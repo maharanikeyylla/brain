@@ -184,15 +184,23 @@ def load_pause(path):
             raw = json.load(f)
     except FileNotFoundError:
         return None, False
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        # A pause file nested deeper than this interpreter can parse (json
+        # recurses per level) is unreadable the same way one that is not
+        # JSON is — the same defect class as thread-walk #975.
         return None, True
     if not isinstance(raw, dict) or not isinstance(raw.get("paused"), bool):
         return None, True
     if raw["paused"]:
         nxt = raw.get("next_try")
-        if (nxt is not None and (isinstance(nxt, bool)
-                                 or not isinstance(nxt, (int, float))
-                                 or not math.isfinite(nxt))):
+        try:
+            bad_next_try = (nxt is not None and (isinstance(nxt, bool)
+                                                 or not isinstance(nxt, (int, float))
+                                                 or not math.isfinite(nxt)))
+        except OverflowError:
+            # An int past float range (10**400) cannot be a real time.
+            return None, True
+        if bad_next_try:
             return None, True
     return raw, False
 
@@ -252,10 +260,14 @@ def pause_next_try(detail, at):
     when = None
     if isinstance(raw, str):
         when = parse_time(raw)
-    elif isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+    elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
         try:
-            when = datetime.datetime.fromtimestamp(raw, tz=datetime.timezone.utc)
+            if math.isfinite(raw):
+                when = datetime.datetime.fromtimestamp(raw, tz=datetime.timezone.utc)
         except (OverflowError, OSError, ValueError):
+            # An int past float range (10**400) is no usable time: fall
+            # through to one interval out. isfinite itself raises
+            # OverflowError on such an int, so it sits inside the try.
             when = None
     if when is not None and when > at:
         return when.timestamp(), "refusal"

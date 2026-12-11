@@ -262,6 +262,61 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertTrue(Path(self.pause + ".bad").exists())
         self.assertFalse(self.pause_file()["paused"])
 
+    def test_deeply_nested_pause_file_is_set_aside_and_the_run_exits_2(self):
+        # json recurses per nesting level, so a pause file nested past the
+        # interpreter's limit raises RecursionError, not ValueError: the
+        # drain must set it aside the same way it does a broken file.
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 2)
+        self.assertEqual(data["sent"], 1)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(self.pause_file()["paused"])
+        Path(self.pause).write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+        code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+
+    def test_pause_file_with_huge_next_try_is_set_aside_and_the_run_exits_2(self):
+        # math.isfinite raises OverflowError on an int past float range
+        # (10**400), so a pause file carrying one must be corrupt, not a
+        # crash: every later run would hit the same file otherwise.
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(json.dumps(
+            {"paused": True, "next_try": 10 ** 400, "seen_at": epoch(T0)}),
+            encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 2)
+        self.assertEqual(data["sent"], 1)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(self.pause_file()["paused"])
+        Path(self.pause).write_text(json.dumps(
+            {"paused": True, "next_try": 10 ** 400, "seen_at": epoch(T0)}),
+            encoding="utf-8")
+        code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+
+    def test_gap_refusal_with_huge_next_at_falls_back_to_one_interval(self):
+        # A refusal body carrying next_at past float range must not crash
+        # the drain in pause_next_try: it waits one interval out instead.
+        entry = self.stage("notes/draft.md")
+        self.set_broker(refused_answer("gap", next_at=10 ** 400))
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "gap")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T1) + 900)
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(stored["source"], "interval")
+        kept = self.entry(entry["id"])
+        self.assertEqual(kept["status"], "queued")
+        self.assertEqual(kept["refusals"], [])
+
     def test_a_failed_do_call_keeps_the_entry_queued(self):
         cases = [
             ("non-zero exit, no JSON", {"stdout": "boom\n", "exit": 1, "sleep": 0}),
