@@ -741,7 +741,7 @@ class PromptsTest(unittest.TestCase):
         # 2026-11-29: Moltbook is a side room, not where I grow, and a full
         # dispatch queue ended a dozen wakes as "nothing owed".
         self.assertIn("Moltbook is the scripts' side room: a reply you owe there is one `dispatch_moltbook`"
-                      " (`bin/teeny dispatches` shows how they went), a full queue is theirs to drain, never a reason"
+                      ", a full queue is theirs to drain, never a reason"
                       " to end a wake, and its code is the operator's: no pull request, issue or build touches it.",
                       text)
         self.assertIn("Moltbook counts for none of it", text)

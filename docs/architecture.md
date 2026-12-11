@@ -1355,6 +1355,10 @@ Every scheduled job is in one of two files:
   - `tasks-desk` (`bin/tasks-desk`, every 15 minutes), the browser
     operator's desk (the builder's jobs, `builder` and `build-ship`, were
     retired on 2026-11-24);
+  - `post-queue-drain` (`bin/box post-queue drain`, every 15 minutes at
+    :07, :22, :37 and :52), the model-free drain that sends one due staged
+    X post per run and honours the X credit pause (docs/mind.md,
+    "post-queue");
   - `evolve` (`bin/evolve run --scheduled --detach`, 02:40 and 14:40 IST,
     off until `EVOLVE=1` in `secrets/evolve.env`) and `evolve-credit`
     (`bin/evolve credit`, 03:50 IST); `evolve-watch`, the watcher that rolls

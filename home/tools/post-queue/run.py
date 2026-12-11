@@ -41,21 +41,29 @@ Rules (issue #839):
 - `refused` records a refusal. `gap` and `cap` set one later retry time
   (6 hours for a minimum-gap refusal, the next UTC midnight for a daily-cap
   refusal). A cap refusal becomes `waiting`
-  and records `carried` with reason `no-slot`, never a failed post. `voice`
-  marks the entry
+  and records `carried` with reason `no-slot`, never a failed post. An
+  `x_paused` refusal waits like a cap, one drain interval out: a credit
+  outage is not the post's fault, so it never counts toward parking.
+  `voice` marks the entry
   needs-rewrite, which is never retried unchanged. `other` records the
-  refusal without moving the retry time. Three non-cap refusals park the
-  entry, whether it is `queued` or `waiting`.
+  refusal without moving the retry time. Three non-cap, non-`x_paused`
+  refusals park the entry, whether it is `queued` or `waiting`.
 - `sent` closes an entry and records `posted`.
 - `drain` sends at most one due post per run through `$TEENY_CLI do`
   (`post_x`, the same verb the mind uses), honouring the X credit pause in
   `work/x-pause.json`: while it says paused and `now` is before `next_try`,
-  no `do` call is made. An `x_paused` refusal writes the pause file (the
+  no `do` call is made. A pause whose `next_try` has passed is cleared at
+  the start of the run, so a drain with nothing due never leaves the file
+  saying paused. An `x_paused` refusal writes the pause file (the
   refusal body's next-try time, or one drain interval out); `gap`, `cap` and
   `voice` refusals go through the `refused` handling unchanged, any other
   refusal is recorded as `other`, and a failed `do` call with no refusal
-  body keeps the entry queued and exits 1. `pause-status` prints the pause
-  file; a corrupt one is renamed to `x-pause.json.bad` and the run exits 2.
+  body keeps the entry queued, pushes its next try one interval out so the
+  next run offers the next due entry, and exits 1. Delivery is at-least-once,
+  not exactly-once: a `do` call that times out, or a crash after the broker
+  posts but before the entry is saved as sent, leaves the entry queued, so
+  the next drain reposts it. `pause-status` prints the pause file; a corrupt
+  one is renamed to `x-pause.json.bad` and the run exits 2.
 - Every result is appended to `events`: `posted`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window, including
   `no_slot_refused` separately. `no_slot_lost` counts final expiry/refusal
@@ -371,17 +379,26 @@ def close_expired(entries, at):
 def apply_refusal(entry, reason, at):
     """Record one refusal on an entry, the way `refused` does: the retry
     time for a gap or cap, the carried/waiting state for a cap, needs-rewrite
-    for voice, and parking after three non-cap refusals. Raises OverflowError
-    when the retry time is out of range, before anything is changed."""
+    for voice, and parking after three non-cap refusals. An `x_paused`
+    refusal waits like a cap, one drain interval out, because a credit
+    outage is not the post's fault: it never counts toward parking. Raises
+    OverflowError when the retry time is out of range, before anything is
+    changed."""
     retry_at = None
     if reason in ("cap", "gap"):
         retry_at = next_utc_day(at) if reason == "cap" else at + GAP_RETRY
+    elif reason == "x_paused":
+        retry_at = at + PAUSE_INTERVAL
     entry.setdefault("refusals", []).append({"reason": reason, "at": fmt_time(at)})
     entry["refusal_count"] = len(entry["refusals"])
     if reason == "cap":
         entry["status"] = "waiting"
         entry["next_try"] = fmt_time(retry_at)
         record_result(entry, "carried", at, "no-slot")
+    elif reason == "x_paused":
+        entry["status"] = "waiting"
+        entry["next_try"] = fmt_time(retry_at)
+        record_result(entry, "refused", at, reason)
     else:
         record_result(entry, "refused", at, reason)
         if reason == "gap":
@@ -389,10 +406,21 @@ def apply_refusal(entry, reason, at):
         elif reason == "voice":
             entry["status"] = "needs-rewrite"
             entry["next_try"] = None
-    non_cap = sum(1 for r in entry["refusals"] if r.get("reason") != "cap")
+    non_cap = sum(1 for r in entry["refusals"]
+                  if r.get("reason") not in ("cap", "x_paused"))
     if non_cap >= PARK_AFTER_REFUSALS and entry["status"] in ACTIVE_STATUSES:
         entry["status"] = "parked"
         entry["next_try"] = None
+
+
+def defer_entry(entry, at):
+    """Push an entry's next try one drain interval out, so the next run
+    offers the next due entry instead of retrying the same stuck one. The
+    entry stays queued: the failure is the drain's, not the post's."""
+    try:
+        entry["next_try"] = fmt_time(at + PAUSE_INTERVAL)
+    except OverflowError:
+        pass
 
 
 def mark_sent(entry, at):
@@ -556,7 +584,7 @@ def cmd_next(flags, pos, at):
 
 def cmd_refused(flags, pos, at):
     if not pos:
-        return fail("usage: refused <id> [--reason gap|cap|voice|other]")
+        return fail("usage: refused <id> [--reason gap|cap|voice|x_paused|other]")
     entry_id = pos[0]
     if "reason" in flags and len(pos) > 1:
         return fail("give the reason either positionally or with --reason, not both")
@@ -768,11 +796,17 @@ def _drain(flags, at):
     with locked(queue_path):
         entries = load_queue(queue_path)
         changed = close_expired(entries, at)
+        if pause is not None and pause.get("paused") and not pause_active(pause, at):
+            # The pause lapsed without a send (an empty queue, or every
+            # entry expired): clear the file, so it never still says paused
+            # while the run reports the drain as open.
+            if write_pause(pause_file, pause_record(False, None, at)):
+                pause = pause_record(False, None, at)
         if pause_active(pause, at):
             if changed:
                 save_queue(queue_path, entries)
             print(json.dumps({"ok": True, "sent": 0, "refused": None, "paused": True,
-                              "next_try": pause["next_try"], "left": active_left(entries),
+                              "next_try": pause.get("next_try"), "left": active_left(entries),
                               "skipped": "x_paused"}, sort_keys=True))
             return done(0)
         entry = due_entry(entries, at)
@@ -785,8 +819,8 @@ def _drain(flags, at):
         text, err = read_draft(entry.get("ref") or "")
         if err is not None:
             print(f"post-queue: drain: {err}", file=sys.stderr)
-            if changed:
-                save_queue(queue_path, entries)
+            defer_entry(entry, at)
+            save_queue(queue_path, entries)
             return done(1)
         cli = os.environ.get("TEENY_CLI")
         if not cli:
@@ -827,8 +861,8 @@ def _drain(flags, at):
                               "next_try": None, "left": active_left(entries)}, sort_keys=True))
             return done(0)
         print(f"post-queue: drain: {detail}", file=sys.stderr)
-        if changed:
-            save_queue(queue_path, entries)
+        defer_entry(entry, at)
+        save_queue(queue_path, entries)
         return done(1)
 
 
