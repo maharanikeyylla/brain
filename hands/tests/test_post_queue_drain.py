@@ -186,7 +186,9 @@ class PostQueueDrainTest(unittest.TestCase):
         import tomllib
         cron = tomllib.loads((REPO / "brain" / "cron.toml").read_text(encoding="utf-8"))
         job = cron["jobs"]["post-queue-drain"]
-        self.assertEqual(job["schedule"], "*/15 * * * *")
+        # Offset :07 so the drain does not share tasks-desk's "*/15" slot:
+        # seed-cron refuses two enabled jobs on the same schedule.
+        self.assertEqual(job["schedule"], "7-59/15 * * * *")
         self.assertEqual(job["command"], "bin/box post-queue drain")
 
     def test_mind_prompt_contains_the_line_verbatim(self):

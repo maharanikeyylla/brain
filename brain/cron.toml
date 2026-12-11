@@ -507,6 +507,6 @@ command = "bin/box originals-count days=7 until=yesterday log"
 # wakes. The command runs the tool through bin/box, the only form the cron
 # policy allows for a tool.
 [jobs.post-queue-drain]
-schedule = "*/15 * * * *"
+schedule = "7-59/15 * * * *"
 tz = "UTC"
 command = "bin/box post-queue drain"
