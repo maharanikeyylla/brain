@@ -4,6 +4,7 @@ changes nothing it would have to undo."""
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from unittest import mock
@@ -135,6 +136,46 @@ class CreditTest(Scratch):
         self.refused()
         credit.probed(token, 200)
         self.assertEqual(row()["strikes"], 1)
+
+    def pause_file(self) -> dict:
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_a_402_is_mirrored_into_the_minds_pause_file(self):
+        # CodeRabbit on #1354: a 402 a reply hears while the post queue is
+        # empty records the pause in SQLite only, so the mind — which looks
+        # at work/x-pause.json — retries X during it. The hand mirrors the
+        # pause into that file, in the drain's shape.
+        self.assertEqual(self.refused().detail["wait_seconds"], 900.0)
+        stored = self.pause_file()
+        self.assertEqual(stored, {"paused": True, "next_try": T0 + 900,
+                                  "seen_at": T0, "rule": "x_paused", "source": "hand"})
+
+    def test_a_doubled_wait_rewrites_the_mirror_and_a_good_probe_clears_it(self):
+        self.refused()
+        self.probe.status = 402
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.refused().detail["wait_seconds"], 1800.0)
+        self.assertEqual(self.pause_file()["next_try"], T0 + 45 * MINUTE)
+        self.probe.status = 200
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 45 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        self.assertIsNone(row())
+        self.assertFalse(self.pause_file()["paused"])
+        self.assertIsNone(self.pause_file()["next_try"])
+
+    def test_a_good_probe_leaves_a_drain_written_gap_pause_alone(self):
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        gap = {"paused": True, "next_try": T0 + 6 * 3600, "seen_at": T0,
+               "rule": "gap", "source": "refusal"}
+        path.write_text(json.dumps(gap, sort_keys=True) + "\n", encoding="utf-8")
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        self.assertIsNone(row())
+        self.assertEqual(self.pause_file(), gap)
 
     def test_calls_already_under_way_neither_lengthen_nor_end_it(self):
         first = credit.ran_out()

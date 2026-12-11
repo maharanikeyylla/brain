@@ -60,6 +60,7 @@ class Cli(Scratch):
         (lib / "guard").mkdir(parents=True)
         shutil.copy(LIB / "teeny_hands" / "__init__.py", lib / "__init__.py")
         (lib / "hand.py").symlink_to(LIB / "teeny_hands" / "hand.py")
+        (lib / "mind_home.py").symlink_to(LIB / "teeny_hands" / "mind_home.py")
         (lib / "tags.py").symlink_to(LIB / "teeny_hands" / "tags.py")
         (lib / "peerfile.py").symlink_to(LIB / "teeny_hands" / "peerfile.py")
         (lib / "x").symlink_to(LIB / "teeny_hands" / "x", target_is_directory=True)

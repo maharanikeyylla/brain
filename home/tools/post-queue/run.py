@@ -54,7 +54,10 @@ Rules (issue #839):
   `work/x-pause.json`: while it says paused and `now` is before `next_try`,
   no `do` call is made. A pause whose `next_try` has passed is cleared at
   the start of the run, so a drain with nothing due never leaves the file
-  saying paused. An `x_paused` refusal writes the pause file (the
+  saying paused. The hand mirrors its own credit pause there too
+  (`hands/lib/teeny_hands/x/credit.py`): a 402 any X call hears writes the
+  file, so a pause the drain never saw still reaches it. An `x_paused`
+  refusal writes the pause file (the
   refusal body's next-try time, or one drain interval out), and a `gap`
   refusal does the same: the gap is queue-wide, not the post's fault, so
   the entry is left queued with no refusal recorded. `cap` and `voice`

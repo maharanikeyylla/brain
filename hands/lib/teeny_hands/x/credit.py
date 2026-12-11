@@ -15,6 +15,12 @@ ran out (issue #686).
   429) proves nothing, so the pause stands for another FIRST_WAIT.
 - Calls already under way when a pause starts neither lengthen nor end it:
   only the probe does.
+- The pause is mirrored into the mind's `work/x-pause.json`, the one place
+  the mind looks before doing X work: a 402 a reply hears while the post
+  queue is empty still reaches the file, so a later wake does not spend
+  turns retrying X while the hand refuses. A good probe clears the mirror,
+  but only when the file still holds this mirror: a drain-written gap pause
+  must survive.
 
 twitr.sh has its own meter (the wallet), so it never comes through here. A
 store that cannot be read or written never stops a call: the pause saves
@@ -23,13 +29,14 @@ pointless calls, and X still says no by itself.
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from .. import hand
+from .. import hand, mind_home
 from . import open_db
 
 #: What a refusal's `rule` says.
@@ -65,6 +72,33 @@ def _row(conn: sqlite3.Connection) -> Any:
 def _next_at(row: Any, now: float) -> float:
     """When the next try is: the wait's end, or the end of the probe under way."""
     return row["until"] if row["until"] > now else max(now, row["probe_until"])
+
+
+def _sync_pause_file(until: float | None) -> None:
+    """Mirror the pause into the mind's `work/x-pause.json`, in the shape
+    the post-queue drain writes there, so a later wake sees the hand's
+    pause the way it sees the drain's. `until` is None when the pause is
+    over: the file is cleared, but only when it still holds this mirror —
+    a drain-written gap pause must survive. A home that cannot be written
+    never stops a call: the SQLite pause still refuses it."""
+    now = hand.now()
+    try:
+        if until is None:
+            try:
+                data = json.loads(mind_home.head(("work",), "x-pause.json") or "")
+            except ValueError:
+                return
+            if (not isinstance(data, dict) or not data.get("paused")
+                    or data.get("rule") != RULE or data.get("source") != "hand"):
+                return
+            record: dict[str, Any] = {"paused": False, "next_try": None,
+                                      "seen_at": now, "rule": None, "source": None}
+        else:
+            record = {"paused": True, "next_try": until, "seen_at": now,
+                      "rule": RULE, "source": "hand"}
+        mind_home.write(("work",), "x-pause.json", json.dumps(record, sort_keys=True) + "\n")
+    except OSError as exc:
+        _warn(exc)
 
 
 def paused() -> float | None:
@@ -137,11 +171,13 @@ def probed(token: str, status: int | None) -> float | None:
                     return max(now + 1, _next_at(row, now))
                 if status == 200:
                     conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
+                    _sync_pause_file(None)
                     return None
                 strikes = row["strikes"] + (status == 402)
                 until = now + (_wait(strikes) if status == 402 else FIRST_WAIT)
                 conn.execute("UPDATE x_credit_pause SET strikes = ?, until = ?, probe = NULL, probe_until = 0 WHERE id = 1",
                              (strikes, until))
+                _sync_pause_file(until)
                 return until
         finally:
             conn.close()
@@ -161,12 +197,14 @@ def ran_out() -> float:
             with hand.transaction(conn):
                 conn.execute("INSERT OR IGNORE INTO x_credit_pause (id, since, strikes, until) VALUES (1, ?, 1, ?)",
                              (now, now + _wait(1)))
-                return _next_at(_row(conn), now)
+                at = _next_at(_row(conn), now)
         finally:
             conn.close()
     except _BROKEN as exc:
         _warn(exc)
-        return now + FIRST_WAIT
+        at = now + FIRST_WAIT
+    _sync_pause_file(at)
+    return at
 
 
 def iso(at: float) -> str:

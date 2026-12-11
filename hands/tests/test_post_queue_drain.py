@@ -134,6 +134,19 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(data["sent"], 0)
         self.assertEqual(self.broker_calls(), [])
 
+    def test_a_hand_mirrored_credit_pause_blocks_the_drain(self):
+        # CodeRabbit on #1354: the hand mirrors its SQLite credit pause into
+        # work/x-pause.json (hands/lib/teeny_hands/x/credit.py), so a 402 a
+        # reply hears while the queue is empty still stops the drain.
+        self.stage("notes/draft.md")
+        self.write_pause(True, epoch(T2), source="hand")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.broker_calls(), [])
+
     def test_x_paused_refusal_writes_the_refusal_next_try(self):
         entry = self.stage("notes/draft.md")
         self.set_broker(refused_answer("x_paused", next_at="2026-12-03T08:00:00Z"))
