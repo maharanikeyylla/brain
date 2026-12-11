@@ -631,6 +631,97 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertIsNone(data["next_try"])
         self.assertEqual(self.broker_calls(), [])
 
+    def test_a_filed_studio_pitch_closes_the_entry_as_pitched(self):
+        # The maintainer on #1354 (13:36:13Z): with the studio on,
+        # tick._post_x files a post_x as a studio pitch and the broker
+        # answers status ok with filed: studio_pitch. The drain used to
+        # count that as failed, defer the entry and exit 1, forever: the
+        # next run got studio_pitch_already_filed and did the same. A
+        # filed pitch closes the entry — the words are with the studio
+        # now, and the drain's job for it is done.
+        for filed in ("studio_pitch", "studio_pitch_already_filed"):
+            with self.subTest(filed=filed):
+                entry = self.stage(f"notes/{filed}.md")
+                self.set_broker({"status": "ok",
+                                 "result": {"ok": True, "id": "1870000000000000000"},
+                                 "filed": filed,
+                                 "message": "filed as a pitch for the studio (STUDIO=1), not posted"})
+                code, data = self.drain(now=T1)
+                self.assertEqual(code, 0)
+                self.assertEqual(data["sent"], 0)
+                self.assertEqual(data["pitched"], 1)
+                self.assertEqual(data["filed"], filed)
+                stored = self.entry(entry["id"])
+                self.assertEqual(stored["status"], "pitched")
+                self.assertIsNone(stored["next_try"])
+                self.assertEqual(stored["events"][-1]["result"], "pitched")
+                self.assertEqual(stored["events"][-1]["reason"], filed)
+                self.assertEqual(stored["refusals"], [])
+                self.assertFalse(Path(self.pause).exists())
+
+    def test_a_pitched_entry_is_never_offered_again(self):
+        entry = self.stage("notes/draft.md")
+        self.set_broker({"status": "ok",
+                         "result": {"ok": True, "id": "1870000000000000000"},
+                         "filed": "studio_pitch",
+                         "message": "filed as a pitch for the studio (STUDIO=1), not posted"})
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["left"], 0)
+        # The closed entry is never offered again: the next run makes no
+        # do call, and the same ref can be staged afresh.
+        before = len(self.broker_calls())
+        self.set_broker(ok_answer())
+        code, data = self.drain(now="2026-12-03T07:15:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.broker_calls()), before)
+        code, data = self.run_tool("add", "notes/draft.md", "0",
+                                   "--now", "2026-12-03T07:15:00Z")
+        self.assertEqual(code, 0)
+        self.assertFalse(data["already_queued"])
+
+    def test_a_rehearsed_post_stays_queued_and_exits_0(self):
+        # The same loop for dry_run: a rehearsal sends nothing, so the
+        # entry must stay queued for a live run — but it is not a
+        # failure, so the run exits 0 instead of deferring the entry
+        # and going red on every run.
+        cases = [
+            ("a rehearsed post",
+             {"status": "ok", "result": {"dry_run": True, "ok": True}}),
+            ("a rehearsed pitch",
+             {"status": "ok", "dry_run": True, "result": {"dry_run": True, "ok": True},
+              "would_file": "studio_pitch",
+              "message": "would be filed as a pitch for the studio (STUDIO=1), not posted"}),
+        ]
+        for i, (label, answer) in enumerate(cases):
+            with self.subTest(label=label):
+                # A fresh ref per case: the first case's entry is sent by
+                # the live run at the end, and a queued entry blocks
+                # re-adding the same ref.
+                entry = self.stage(f"notes/rehearsed{i}.md")
+                self.set_broker(answer)
+                # A rehearsal touches neither the queue nor the pause file.
+                pause_before = (Path(self.pause).read_bytes()
+                                if Path(self.pause).exists() else None)
+                code, data = self.drain(now=T1)
+                self.assertEqual(code, 0)
+                self.assertEqual(data["sent"], 0)
+                self.assertTrue(data["rehearsed"])
+                self.assertEqual(data["left"], 1)
+                stored = self.entry(entry["id"])
+                self.assertEqual(stored["status"], "queued")
+                self.assertIsNone(stored["next_try"])
+                self.assertEqual(stored["refusals"], [])
+                pause_after = (Path(self.pause).read_bytes()
+                               if Path(self.pause).exists() else None)
+                self.assertEqual(pause_after, pause_before)
+                # The next live run sends it: the rehearsal lost nothing.
+                self.set_broker(ok_answer())
+                code, data = self.drain(now="2026-12-03T07:15:00Z")
+                self.assertEqual(code, 0)
+                self.assertEqual(data["sent"], 1)
+                self.assertEqual(self.entry(entry["id"])["status"], "sent")
+
     def test_pause_status_prints_the_file(self):
         code, data = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 0)

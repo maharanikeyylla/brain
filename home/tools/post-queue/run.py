@@ -62,14 +62,19 @@ Rules (issue #839):
   refusal does the same: the gap is queue-wide, not the post's fault, so
   the entry is left queued with no refusal recorded. `cap` and `voice`
   refusals go through the `refused` handling unchanged, any other
-  refusal is recorded as `other`, and a failed `do` call with no refusal
-  body keeps the entry queued, pushes its next try one interval out so the
-  next run offers the next due entry, and exits 1. Delivery is at-least-once,
+  refusal is recorded as `other`. A `filed` answer — the broker filed
+  the post's words as a studio pitch instead of posting them, while
+  the studio owns original posts — closes the entry as pitched, so it
+  is never offered again; a rehearsal leaves the entry queued
+  untouched and exits 0, since nothing was sent or filed and a live
+  run still sends it, but a rehearsal is not a failure. A failed `do` call
+  with no refusal body keeps the entry queued, pushes its next try one
+  interval out so the next run offers the next due entry, and exits 1. Delivery is at-least-once,
   not exactly-once: a `do` call that times out, or a crash after the broker
   posts but before the entry is saved as sent, leaves the entry queued, so
   the next drain reposts it. `pause-status` prints the pause file; a corrupt
   one is renamed to `x-pause.json.bad` and the run exits 2.
-- Every result is appended to `events`: `posted`, `carried`, `expired` or
+- Every result is appended to `events`: `posted`, `pitched`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window, including
   `no_slot_refused` separately. `no_slot_lost` counts final expiry/refusal
   events after a no-slot carry, and `longest_ready_to_posted_seconds` is
@@ -462,6 +467,18 @@ def mark_sent(entry, at):
     record_result(entry, "posted", at)
 
 
+def mark_pitched(entry, at, filed):
+    """Close an entry as pitched, the way `sent` does: the broker filed
+    the post's words as a studio pitch instead of posting them, so the
+    drain's job for this entry is done — the studio decides at its next
+    slot whether anything comes of it. The entry is closed, never
+    retried, and the filed answer (a first filing, or one already filed)
+    is kept as the event's reason."""
+    entry["status"] = "pitched"
+    entry["next_try"] = None
+    record_result(entry, "pitched", at, filed)
+
+
 def due_entry(entries, at):
     """The one entry `next` would return, or None."""
     due = [e for e in entries if is_due(e, at)]
@@ -767,9 +784,12 @@ def read_draft(ref):
 
 def call_broker(cli, text):
     """One `$TEENY_CLI do` for an X post. Returns (kind, detail): "ok" when a
-    post went out, "refused" when a rule said no, "failed" when the call
-    itself did not answer. A rehearsal, or a studio pitch filed instead of
-    a post, is not a send."""
+    post went out, "filed" when the broker filed the post's words as a
+    studio pitch instead of posting them (the filed answer, `studio_pitch`
+    or `studio_pitch_already_filed`), "rehearsed" when the broker only
+    rehearsed it — a dry run, in the answer or its result, so nothing was
+    sent or filed — "refused" when a rule said no, "failed" when the call
+    itself did not answer."""
     payload = {"do": X_POST_VERB, "text": text}
     try:
         proc = subprocess.run([cli, "do", json.dumps(payload)],
@@ -785,8 +805,11 @@ def call_broker(cli, text):
         return "failed", "the broker printed JSON that is not an object"
     result = answer.get("result")
     if answer.get("status") == "ok" and isinstance(result, dict):
-        if result.get("dry_run") or "filed" in answer:
-            return "failed", "the broker rehearsed or filed the post instead of sending it"
+        if "filed" in answer:
+            return "filed", answer["filed"]
+        if result.get("dry_run") or answer.get("dry_run"):
+            would = answer.get("would_file")
+            return "rehearsed", f"would file {would}" if would else "would post"
         return "ok", result
     if answer.get("status") == "refused" and isinstance(result, dict):
         return "refused", result
@@ -890,6 +913,31 @@ def _drain(flags, at):
             print(json.dumps({"ok": True, "sent": 1, "refused": None, "paused": False,
                               "next_try": None, "left": active_left(entries)}, sort_keys=True))
             return 1 if not written else done(0)
+        if kind == "filed":
+            # The broker filed the post's words as a studio pitch instead
+            # of posting them: close the entry as pitched, so the drain
+            # never offers it again and the job stays green. A pitch is
+            # not a post, so it counts as sent: 0, and the pause file is
+            # left alone — a pitch says nothing about whether X is
+            # postable, and no pause was active or no do call would have
+            # been made.
+            mark_pitched(entry, at, detail)
+            save_queue(queue_path, entries)
+            print(json.dumps({"ok": True, "sent": 0, "pitched": 1, "filed": detail,
+                              "refused": None, "paused": False, "next_try": None,
+                              "left": active_left(entries)}, sort_keys=True))
+            return done(0)
+        if kind == "rehearsed":
+            # A rehearsal sent and filed nothing: the entry stays queued
+            # exactly as it was, for a live run to send — but it is not
+            # a failure, so the run exits 0 instead of deferring the
+            # entry and leaving an exit-1 note on every run.
+            if changed:
+                save_queue(queue_path, entries)
+            print(json.dumps({"ok": True, "sent": 0, "refused": None, "paused": False,
+                              "next_try": None, "left": active_left(entries),
+                              "rehearsed": True}, sort_keys=True))
+            return done(0)
         if kind == "refused":
             rule = detail.get("rule") if isinstance(detail, dict) else None
             if rule in ("x_paused", "gap"):
