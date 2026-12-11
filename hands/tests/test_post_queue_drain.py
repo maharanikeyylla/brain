@@ -283,9 +283,8 @@ class PostQueueDrainTest(unittest.TestCase):
                 self.assertEqual(stored["next_try"], "2026-12-03T07:15:00Z")
                 self.assertFalse(Path(self.pause).exists())
 
-    def test_gap_cap_and_voice_refusals_use_the_existing_path(self):
+    def test_cap_and_voice_refusals_use_the_existing_path(self):
         cases = [
-            ("gap", "gap", "queued", "2026-12-03T13:00:00Z"),
             ("daily_cap", "cap", "waiting", "2026-12-04T00:00:00Z"),
             ("voice", "voice", "needs-rewrite", None),
         ]
@@ -300,6 +299,96 @@ class PostQueueDrainTest(unittest.TestCase):
                 self.assertEqual(stored["status"], status)
                 self.assertEqual(stored["next_try"], next_try)
                 self.assertFalse(Path(self.pause).exists())
+
+    def test_gap_refusal_waits_queue_wide_until_next_at(self):
+        # A gap refusal is queue-wide, not the post's fault, so the drain
+        # waits until the slot opens the way an x_paused refusal does, and
+        # the entry is left untouched: no refusal recorded, no retry pushed.
+        entry = self.stage("notes/draft.md")
+        self.set_broker(refused_answer("gap", next_at=T2))
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "gap")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(stored["source"], "refusal")
+        kept = self.entry(entry["id"])
+        self.assertEqual(kept["status"], "queued")
+        self.assertIsNone(kept["next_try"])
+        self.assertEqual(kept["refusals"], [])
+        # While the gap pause is active the drain makes no do call at all.
+        self.set_broker(ok_answer())
+        before = len(self.broker_calls())
+        code, data = self.drain(now="2026-12-03T07:15:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "gap")
+        self.assertEqual(len(self.broker_calls()), before)
+        # At the slot's opening time the entry goes out.
+        code, data = self.drain(now=T2)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(self.entry(entry["id"])["status"], "sent")
+
+    def test_gap_refusal_without_a_usable_next_try_uses_one_interval(self):
+        entry = self.stage("notes/draft.md")
+        self.set_broker(refused_answer("gap"))
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "gap")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T1) + 900)
+        self.assertEqual(self.pause_file()["source"], "interval")
+        self.assertEqual(self.entry(entry["id"])["status"], "queued")
+        self.assertEqual(self.entry(entry["id"])["refusals"], [])
+
+    def test_three_due_entries_survive_repeated_gap_refusals(self):
+        # The maintainer's example: A, B and C are due, one post goes out,
+        # and the runs after it hit the gap again and again. No entry is
+        # parked for it: each gap refusal waits queue-wide until the slot
+        # opens, and every entry eventually posts.
+        ids = [self.stage(f"notes/{name}.md")["id"] for name in ("a", "b", "c")]
+        slot2 = "2026-12-03T17:00:00Z"
+        # One post goes out at S.
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        # The next run hits the gap: the drain waits until the slot opens
+        # instead of handing the next due entry a refusal.
+        self.set_broker(refused_answer("gap", next_at=T2))
+        code, data = self.drain(now="2026-12-03T07:15:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "gap")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
+        # Runs before the slot opens make no do call at all.
+        before = len(self.broker_calls())
+        code, data = self.drain(now="2026-12-03T07:30:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "gap")
+        self.assertEqual(len(self.broker_calls()), before)
+        # At the slot, the next entry goes out, opening a new gap.
+        self.set_broker(ok_answer())
+        code, data = self.drain(now=T2)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.set_broker(refused_answer("gap", next_at=slot2))
+        code, data = self.drain(now="2026-12-03T12:15:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "gap")
+        self.assertEqual(data["next_try"], epoch(slot2))
+        # At the second slot, the last entry goes out.
+        self.set_broker(ok_answer())
+        code, data = self.drain(now=slot2)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(data["left"], 0)
+        stored = {e["id"]: e for e in post_queue.load_queue(self.queue)}
+        for entry_id in ids:
+            self.assertEqual(stored[entry_id]["status"], "sent")
+            self.assertEqual(stored[entry_id]["refusals"], [])
+            self.assertEqual(stored[entry_id]["refusal_count"], 0)
 
     def test_empty_queue_makes_no_do_call(self):
         code, data = self.drain(now=T1)
@@ -388,8 +477,14 @@ class PostQueueDrainTest(unittest.TestCase):
         code, data = self.drain(now=T1)
         self.assertEqual(code, 0)
         self.assertEqual(data["refused"], "gap")
-        self.assertFalse(data["paused"])
-        self.assertFalse(self.pause_file()["paused"])
+        # The stale pause is cleared at the start of the run, and the gap
+        # refusal writes a fresh queue-wide wait in its place.
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T1) + 900)
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(self.entry(entry["id"])["status"], "queued")
 
     def test_a_stale_pause_is_replaced_by_a_fresh_refusal(self):
         entry = self.stage("notes/draft.md")

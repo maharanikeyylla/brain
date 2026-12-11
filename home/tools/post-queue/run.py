@@ -55,8 +55,10 @@ Rules (issue #839):
   no `do` call is made. A pause whose `next_try` has passed is cleared at
   the start of the run, so a drain with nothing due never leaves the file
   saying paused. An `x_paused` refusal writes the pause file (the
-  refusal body's next-try time, or one drain interval out); `gap`, `cap` and
-  `voice` refusals go through the `refused` handling unchanged, any other
+  refusal body's next-try time, or one drain interval out), and a `gap`
+  refusal does the same: the gap is queue-wide, not the post's fault, so
+  the entry is left queued with no refusal recorded. `cap` and `voice`
+  refusals go through the `refused` handling unchanged, any other
   refusal is recorded as `other`, and a failed `do` call with no refusal
   body keeps the entry queued, pushes its next try one interval out so the
   next run offers the next due entry, and exits 1. Delivery is at-least-once,
@@ -814,7 +816,7 @@ def _drain(flags, at):
                 save_queue(queue_path, entries)
             print(json.dumps({"ok": True, "sent": 0, "refused": None, "paused": True,
                               "next_try": pause.get("next_try"), "left": active_left(entries),
-                              "skipped": "x_paused"}, sort_keys=True))
+                              "skipped": pause.get("rule") or "x_paused"}, sort_keys=True))
             return done(0)
         entry = due_entry(entries, at)
         if entry is None:
@@ -846,13 +848,18 @@ def _drain(flags, at):
             return 1 if not written else done(0)
         if kind == "refused":
             rule = detail.get("rule") if isinstance(detail, dict) else None
-            if rule == "x_paused":
+            if rule in ("x_paused", "gap"):
+                # A gap refusal is queue-wide, like a credit pause: the
+                # slot opens at the refusal's next-try time, so the drain
+                # waits there instead of handing the next due entry the
+                # same refusal and parking it after three. The entry is
+                # left queued, with no refusal recorded.
                 next_try, source = pause_next_try(detail, at)
                 if changed:
                     save_queue(queue_path, entries)
                 written = write_pause(pause_file,
-                                      pause_record(True, next_try, at, "x_paused", source))
-                print(json.dumps({"ok": True, "sent": 0, "refused": "x_paused", "paused": True,
+                                      pause_record(True, next_try, at, rule, source))
+                print(json.dumps({"ok": True, "sent": 0, "refused": rule, "paused": True,
                                   "next_try": next_try, "left": active_left(entries)},
                                  sort_keys=True))
                 return 1 if not written else done(0)
