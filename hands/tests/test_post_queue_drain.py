@@ -544,6 +544,56 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertFalse(data["paused"])
         self.assertFalse(self.pause_file()["paused"])
 
+    def test_a_hand_pause_mirrored_while_waiting_for_the_lock_survives(self):
+        # CodeRabbit on #1354 (12:39:45Z): the drain reads an expired pause,
+        # then waits for the queue lock while an X reply hears a 402 and
+        # the hand mirrors a fresh credit pause into work/x-pause.json; the
+        # drain must not clear that fresh pause with paused: false, or a
+        # later wake retries X during the SQLite pause.
+        self.stage("notes/draft.md")
+        self.write_pause(True, epoch(T0))  # next_try already past: not active
+        real_locked = post_queue.locked
+
+        @contextlib.contextmanager
+        def locked_with_hand_pause(path):
+            with real_locked(path):
+                # The hand's 402 lands while the drain holds the queue lock.
+                self.write_pause(True, epoch(T2), source="hand")
+                yield
+
+        with mock.patch.object(post_queue, "locked", locked_with_hand_pause):
+            code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.broker_calls(), [])
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["next_try"], epoch(T2))
+        self.assertEqual(stored["source"], "hand")
+
+    def test_a_hand_pause_mirrored_during_a_send_survives(self):
+        # Same race at the send's clear: a reply hears a 402 while the
+        # drain's broker call is in flight, and the hand mirrors a fresh
+        # pause; the drain must not clear it just because its own send
+        # succeeded.
+        self.stage("notes/draft.md")
+        real_call_broker = post_queue.call_broker
+
+        def call_broker_then_hand_pause(cli, text):
+            kind, detail = real_call_broker(cli, text)
+            self.write_pause(True, epoch(T2), source="hand")
+            return kind, detail
+
+        with mock.patch.object(post_queue, "call_broker", call_broker_then_hand_pause):
+            code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["next_try"], epoch(T2))
+        self.assertEqual(stored["source"], "hand")
+
     def test_a_stale_pause_is_cleared_before_a_gap_refusal(self):
         entry = self.stage("notes/draft.md")
         self.write_pause(True, epoch(T0))  # next_try already past: not active

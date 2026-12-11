@@ -240,6 +240,21 @@ def write_pause(path, data):
         return False
 
 
+def pause_file_changed(pause_file, pause):
+    """Whether the pause file now holds a different, readable record.
+
+    The hand mirrors a fresh credit pause into this file whenever X
+    answers 402 (hands/lib/teeny_hands/x/credit.py), and the hand is a
+    frozen path the drain cannot make take the queue lock — so a record
+    read before waiting on the lock can be stale by the time we write.
+    Re-read before clearing: never clear a pause we did not read. A
+    file that cannot be read is not a change: the caller still tries
+    the write, and its failure still drives the exit code.
+    """
+    fresh, corrupt = load_pause(pause_file)
+    return not corrupt and fresh != pause
+
+
 def pause_record(paused, next_try, at, rule=None, source=None):
     return {"paused": paused, "next_try": next_try, "seen_at": at.timestamp(),
             "rule": rule if paused else None, "source": source if paused else None}
@@ -823,8 +838,16 @@ def _drain(flags, at):
         if pause is not None and pause.get("paused") and not pause_active(pause, at):
             # The pause lapsed without a send (an empty queue, or every
             # entry expired): clear the file, so it never still says paused
-            # while the run reports the drain as open.
-            if write_pause(pause_file, pause_record(False, None, at)):
+            # while the run reports the drain as open — but only when the
+            # file still holds the pause we read. A hand may have mirrored
+            # a fresh credit pause while we waited on the queue lock, and
+            # clearing that would let a later wake retry X during the
+            # SQLite pause: keep the fresh record instead.
+            if pause_file_changed(pause_file, pause):
+                fresh, corrupt = load_pause(pause_file)
+                if not corrupt:
+                    pause = fresh
+            elif write_pause(pause_file, pause_record(False, None, at)):
                 pause = pause_record(False, None, at)
         if pause_active(pause, at):
             if changed:
@@ -857,7 +880,13 @@ def _drain(flags, at):
         if kind == "ok":
             mark_sent(entry, at)
             save_queue(queue_path, entries)
-            written = write_pause(pause_file, pause_record(False, None, at))
+            # A hand may have mirrored a fresh credit pause while the send
+            # was in flight: keep it, the way the stale-pause clear above
+            # does, instead of wiping it with paused: false.
+            if pause_file_changed(pause_file, pause):
+                written = True
+            else:
+                written = write_pause(pause_file, pause_record(False, None, at))
             print(json.dumps({"ok": True, "sent": 1, "refused": None, "paused": False,
                               "next_try": None, "left": active_left(entries)}, sort_keys=True))
             return 1 if not written else done(0)
