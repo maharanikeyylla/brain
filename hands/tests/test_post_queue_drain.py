@@ -340,6 +340,24 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(stored["status"], "queued")
         self.assertEqual(stored["next_try"], "2026-12-03T07:15:00Z")
 
+    def test_a_draft_symlinked_outside_the_home_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        secret = Path(outside.name) / "secret.md"
+        secret.write_text("this must never be posted", encoding="utf-8")
+        link = self.home / "notes" / "draft.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(secret)
+        code, data = self.run_tool("add", "notes/draft.md", "0", "--now", T0)
+        self.assertEqual(code, 0)
+        entry = data["entry"]
+        code, _ = self.drain(now=T1)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.broker_calls(), [])
+        stored = self.entry(entry["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T07:15:00Z")
+
     def test_a_failed_draft_lets_the_next_entry_through(self):
         code, data = self.run_tool("add", "notes/gone.md", "1", "--now", T0)
         self.assertEqual(code, 0)

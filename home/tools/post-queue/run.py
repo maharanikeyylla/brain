@@ -715,7 +715,14 @@ def read_draft(ref):
     an error, never a read outside it."""
     if not ref or os.path.isabs(ref) or ".." in ref.split("/"):
         return None, f"draft ref {ref!r} is not a plain path under the home"
-    path = os.path.join(home_dir(), ref)
+    home = os.path.realpath(home_dir())
+    path = os.path.realpath(os.path.join(home, ref))
+    try:
+        inside = os.path.commonpath([home, path]) == home
+    except ValueError:
+        inside = False
+    if not inside:
+        return None, f"draft ref {ref!r} is not a plain path under the home"
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read().strip()
