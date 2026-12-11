@@ -209,11 +209,17 @@ class PostQueueDrainTest(unittest.TestCase):
         # The maintainer asked for this line shorter, so it no longer
         # matches issue #1336 word for word: the prompt must stay under
         # 9,400 bytes, and the pause still means next_try ahead.
+        # CodeRabbit on #1354: only a credit pause (rule x_paused) stops
+        # all X work. A gap pause holds staged posts only: the drain waits
+        # queue-wide for the slot, but replies are never subject to the
+        # gap, so they still go.
         line = ("Staged X posts go into post-queue with add; I never arm a wake to retry one. "
-                "While the X pause is active (work/x-pause.json, next_try ahead), "
-                "I do nothing on X: the drain sends it.")
+                "While a credit pause is active (work/x-pause.json, rule x_paused, next_try ahead), "
+                "I do nothing on X: the drain sends it. "
+                "A gap pause holds staged posts only; replies still go.")
         text = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8")
         self.assertIn(line, text)
+        self.assertNotIn("While the X pause is active", text)
 
     def test_docs_say_staged_posts_wait_in_post_queue(self):
         text = (REPO / "docs" / "mind.md").read_text(encoding="utf-8")
