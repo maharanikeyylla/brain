@@ -500,3 +500,13 @@ catch_up = true
 schedule = "30 9 * * *"
 tz = "UTC"
 command = "bin/box originals-count days=7 until=yesterday log"
+
+# The post-queue drain (issue #1336): every 15 minutes, no model. It sends
+# one due staged X post per run through the broker and honours the X credit
+# pause in state/home/work/x-pause.json, so a paused X costs the mind no
+# wakes. The command runs the tool through bin/box, the only form the cron
+# policy allows for a tool.
+[jobs.post-queue-drain]
+schedule = "*/15 * * * *"
+tz = "UTC"
+command = "bin/box post-queue drain"

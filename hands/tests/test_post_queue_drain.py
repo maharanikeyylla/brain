@@ -1,0 +1,327 @@
+"""Tests for the post-queue drain (issue #1336).
+
+The tool is loaded from source, never imported as a module: its folder name
+has a dash. The broker is faked: TEENY_CLI points at a small script in the
+temporary home that logs its calls and answers from a control file the test
+writes, so no test posts anything or depends on the clock.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "home" / "tools" / "post-queue" / "run.py"
+
+_spec = importlib.util.spec_from_file_location("post_queue", TOOL)
+post_queue = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(post_queue)
+
+T0 = "2026-12-03T06:00:00Z"
+T1 = "2026-12-03T07:00:00Z"
+T2 = "2026-12-03T12:00:00Z"
+
+FAKE_BROKER = '''#!/usr/bin/env python3
+"""A stand-in for $TEENY_CLI: log the call, answer from the control file."""
+import json, os, sys, time
+with open(os.environ["FAKE_TEENY_CALLS"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+control = json.load(open(os.environ["FAKE_TEENY_CONTROL"]))
+time.sleep(control.get("sleep", 0))
+out = control.get("stdout", {})
+sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+sys.stdout.flush()
+sys.exit(control.get("exit", 0))
+'''
+
+
+def epoch(iso):
+    return post_queue.parse_time(iso).timestamp()
+
+
+def ok_answer():
+    return {"status": "ok", "exit": 0, "result": {"ok": True, "id": "1870000000000000000"}}
+
+
+def refused_answer(rule, next_at=None):
+    result = {"ok": False, "refused": f"refused: {rule}", "rule": rule}
+    if next_at is not None:
+        result["next_at"] = next_at
+    return {"status": "refused", "exit": 2, "result": result, "reason": f"refused: {rule}"}
+
+
+class PostQueueDrainTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.queue = str(self.home / "work" / "post-queue.jsonl")
+        self.pause = str(self.home / "work" / "x-pause.json")
+        self.calls = self.home / "calls.jsonl"
+        self.control = self.home / "control.json"
+        self.control.write_text(json.dumps({"stdout": ok_answer()}), encoding="utf-8")
+        self.calls.write_text("", encoding="utf-8")
+        broker = self.home / "bin" / "teeny"
+        broker.parent.mkdir(parents=True)
+        broker.write_text(FAKE_BROKER, encoding="utf-8")
+        broker.chmod(0o755)
+        patch = mock.patch.dict(os.environ, {
+            "TEENY_CLI": str(broker),
+            "FAKE_TEENY_CONTROL": str(self.control),
+            "FAKE_TEENY_CALLS": str(self.calls),
+            # The drain lock's default is the working folder; point it at
+            # the temporary home so no test writes into the checkout.
+            "POST_QUEUE_DRAIN_LOCK": str(self.home / "drain.lock"),
+        })
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_tool(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = post_queue.main(["--queue", self.queue, *argv])
+        text = out.getvalue()
+        return code, json.loads(text) if text.strip() else None
+
+    def stage(self, ref, text="hello world, this is a staged post", now=T0):
+        draft = self.home / ref
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(text, encoding="utf-8")
+        code, data = self.run_tool("add", ref, "0", "--now", now)
+        self.assertEqual(code, 0, data)
+        return data["entry"]
+
+    def drain(self, now=T1):
+        return self.run_tool("drain", "--now", now)
+
+    def set_broker(self, stdout, exit=0, sleep=0):
+        self.control.write_text(
+            json.dumps({"stdout": stdout, "exit": exit, "sleep": sleep}), encoding="utf-8")
+
+    def broker_calls(self):
+        return [json.loads(line) for line in
+                self.calls.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def pause_file(self):
+        return json.loads(Path(self.pause).read_text(encoding="utf-8"))
+
+    def entry(self, entry_id):
+        return next(e for e in post_queue.load_queue(self.queue) if e["id"] == entry_id)
+
+    def write_pause(self, paused, next_try, source="refusal"):
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(json.dumps({
+            "paused": paused, "next_try": next_try, "seen_at": epoch(T0),
+            "rule": "x_paused" if paused else None,
+            "source": source if paused else None}), encoding="utf-8")
+
+    def test_pause_active_makes_no_do_call(self):
+        self.stage("notes/draft.md")
+        self.write_pause(True, epoch(T2))
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_x_paused_refusal_writes_the_refusal_next_try(self):
+        entry = self.stage("notes/draft.md")
+        self.set_broker(refused_answer("x_paused", next_at="2026-12-03T08:00:00Z"))
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "x_paused")
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch("2026-12-03T08:00:00Z"))
+        stored = self.pause_file()
+        self.assertEqual(stored["source"], "refusal")
+        self.assertEqual(stored["rule"], "x_paused")
+        self.assertEqual(self.entry(entry["id"])["status"], "queued")
+
+    def test_success_after_a_pause_sends_and_clears_it(self):
+        entry = self.stage("notes/draft.md")
+        self.write_pause(True, epoch(T0))  # next_try already past: not active
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.assertFalse(data["paused"])
+        self.assertIsNone(data["next_try"])
+        self.assertEqual(self.entry(entry["id"])["status"], "sent")
+        self.assertFalse(self.pause_file()["paused"])
+        calls = self.broker_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "do")
+        self.assertEqual(json.loads(calls[0][1]),
+                         {"do": "post_x", "text": "hello world, this is a staged post"})
+
+    def test_one_run_sends_at_most_one_post(self):
+        for i in range(3):
+            self.stage(f"notes/d{i}.md")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(data["left"], 2)
+        self.assertEqual(len(self.broker_calls()), 1)
+        sent = [e for e in post_queue.load_queue(self.queue) if e["status"] == "sent"]
+        self.assertEqual(len(sent), 1)
+
+    def test_x_paused_is_a_known_refusal_reason(self):
+        self.assertIn("x_paused", post_queue.REASONS)
+        entry = self.stage("notes/draft.md")
+        code, data = self.run_tool("refused", entry["id"], "--reason", "x_paused", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["status"], "queued")
+        self.assertEqual(data["entry"]["refusals"][-1]["reason"], "x_paused")
+
+    def test_cron_has_the_drain_every_15_minutes(self):
+        import tomllib
+        cron = tomllib.loads((REPO / "brain" / "cron.toml").read_text(encoding="utf-8"))
+        job = cron["jobs"]["post-queue-drain"]
+        self.assertEqual(job["schedule"], "*/15 * * * *")
+        self.assertEqual(job["command"], "bin/box post-queue drain")
+
+    def test_mind_prompt_contains_the_line_verbatim(self):
+        line = ("A staged X post goes into post-queue with add; I never arm a wake to retry it. "
+                "While work/x-pause.json says \"paused\": true, I do not try, search or schedule "
+                "anything on X: the post-queue drain sends it.")
+        text = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8")
+        self.assertIn(line, text)
+
+    def test_docs_say_staged_posts_wait_in_post_queue(self):
+        text = (REPO / "docs" / "mind.md").read_text(encoding="utf-8")
+        self.assertIn("Staged X posts wait in post-queue", text)
+
+    def test_x_paused_refusal_without_a_usable_next_try_uses_one_interval(self):
+        cases = [
+            ("no next-try in the body", {}),
+            ("a non-numeric next-try", {"next_at": "soon"}),
+            ("a next-try in the past", {"next_at": T0}),
+        ]
+        for i, (label, extra) in enumerate(cases):
+            with self.subTest(label=label):
+                self.stage(f"notes/case{i}.md")
+                result = {"ok": False, "refused": "paused", "rule": "x_paused", **extra}
+                self.set_broker({"status": "refused", "exit": 2,
+                                 "result": result, "reason": "paused"})
+                code, data = self.drain(now=T1)
+                self.assertEqual(code, 0)
+                self.assertEqual(data["next_try"], epoch(T1) + 900)
+                self.assertEqual(self.pause_file()["source"], "interval")
+
+    def test_missing_pause_file_is_treated_as_not_paused(self):
+        entry = self.stage("notes/draft.md")
+        self.assertFalse(Path(self.pause).exists())
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+        self.assertTrue(Path(self.pause).exists())
+        self.assertFalse(self.pause_file()["paused"])
+
+    def test_corrupt_pause_file_is_set_aside_and_the_run_exits_2(self):
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text("{not json", encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 2)
+        self.assertEqual(data["sent"], 1)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(self.pause_file()["paused"])
+
+    def test_a_failed_do_call_keeps_the_entry_queued(self):
+        entry = self.stage("notes/draft.md")
+        cases = [
+            ("non-zero exit, no JSON", {"stdout": "boom\n", "exit": 1, "sleep": 0}),
+            ("garbage stdout", {"stdout": "not json at all", "exit": 0, "sleep": 0}),
+            ("timeout", {"stdout": ok_answer(), "exit": 0, "sleep": 5}),
+        ]
+        for label, control in cases:
+            with self.subTest(label=label):
+                self.control.write_text(json.dumps(control), encoding="utf-8")
+                with mock.patch.object(post_queue, "DO_TIMEOUT_SECS", 1):
+                    code, _ = self.drain(now=T1)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.entry(entry["id"])["status"], "queued")
+                self.assertFalse(Path(self.pause).exists())
+
+    def test_gap_cap_and_voice_refusals_use_the_existing_path(self):
+        cases = [
+            ("gap", "gap", "queued", "2026-12-03T13:00:00Z"),
+            ("daily_cap", "cap", "waiting", "2026-12-04T00:00:00Z"),
+            ("voice", "voice", "needs-rewrite", None),
+        ]
+        for hand_rule, reason, status, next_try in cases:
+            with self.subTest(rule=hand_rule):
+                entry = self.stage(f"notes/{hand_rule}.md")
+                self.set_broker(refused_answer(hand_rule))
+                code, data = self.drain(now=T1)
+                self.assertEqual(code, 0)
+                self.assertEqual(data["refused"], reason)
+                stored = self.entry(entry["id"])
+                self.assertEqual(stored["status"], status)
+                self.assertEqual(stored["next_try"], next_try)
+                self.assertFalse(Path(self.pause).exists())
+
+    def test_empty_queue_makes_no_do_call(self):
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {"ok": True, "sent": 0, "refused": None, "paused": False,
+                                "next_try": None, "left": 0})
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_two_drains_at_once_second_is_skipped(self):
+        self.stage("notes/draft.md")
+        lock = self.home / "drain.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, data = self.drain(now=T1)
+            self.assertEqual(code, 0)
+            self.assertEqual(data, {"ok": True, "skipped": "locked"})
+            self.assertEqual(self.broker_calls(), [])
+        finally:
+            os.close(fd)
+
+    def test_unwritable_pause_file_still_records_the_queue_result(self):
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).mkdir(parents=True, exist_ok=True)  # a directory, not a file
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 1)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(self.entry(entry["id"])["status"], "sent")
+
+    def test_missing_draft_is_a_clean_failure(self):
+        code, data = self.run_tool("add", "notes/gone.md", "0", "--now", T0)
+        self.assertEqual(code, 0)
+        entry = data["entry"]
+        code, _ = self.drain(now=T1)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.broker_calls(), [])
+        self.assertEqual(self.entry(entry["id"])["status"], "queued")
+
+    def test_pause_status_prints_the_file(self):
+        code, data = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {"paused": False, "next_try": None, "seen_at": epoch(T1),
+                                "rule": None, "source": None})
+        self.write_pause(True, epoch(T2), source="interval")
+        code, data = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
+        Path(self.pause).write_text("{broken", encoding="utf-8")
+        code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertTrue(Path(self.pause + ".bad").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

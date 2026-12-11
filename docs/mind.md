@@ -861,7 +861,7 @@ off).
 
 A job in `brain/cron.toml` may run a tool: `command = "bin/box <name>"` with
 up to 8 plain words after it. That is how Teeny gives itself a pipeline that
-needs no model: a scraper, a counter, a report. A tool acts on the world
+needs no model: a scraper, a counter, a report. Staged X posts wait in post-queue, never in a note with a retry: the post-queue drain sends one due post per run and honours the X credit pause in `state/home/work/x-pause.json`. A tool acts on the world
 only through the broker (`"$TEENY_CLI" do '{...}'`), so the guard, the caps
 and the rehearsal hold it as they hold the mind. What it prints is left in
 the mind's inbox as `notes/inbox/tool-<name>.md`, marked as data, and each
