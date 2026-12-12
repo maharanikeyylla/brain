@@ -82,6 +82,26 @@ class ThreadWalkFlagsTest(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
         self.assertIn("not found", proc.stderr)
 
+    def test_a_config_key_named_twice_is_refused_not_the_last_one(self):
+        # A config key named twice has no one value: json.load keeps
+        # only the last, discarding the first with no sign anything was
+        # dropped — the same silent-last-value the single-value flags
+        # used to have. The run refuses it instead, naming the key.
+        for raw, key in (
+                ('{"threads": ["aaaaaaaa-1111-2222-3333-444444444444"], '
+                 '"threads": ["bbbbbbbb-1111-2222-3333-444444444444"]}',
+                 "threads"),
+                ('{"threads": ["aaaaaaaa-1111-2222-3333-444444444444"], '
+                 '"sort": "new", "sort": "old"}', "sort")):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "thread-walk.json"
+                cfg.write_text(raw)
+                proc = self.run_tool("--config", str(cfg))
+            self.assertEqual(proc.returncode, 1, raw)
+            self.assertNotIn("Traceback", proc.stderr, raw)
+            self.assertIn(f"config {cfg}: '{key}' given twice",
+                          proc.stderr, raw)
+
     def test_a_config_of_the_wrong_shape_is_a_clean_error(self):
         # Valid JSON that is not the config object the tool reads (or
         # whose threads/find are not the lists it walks) used to crash

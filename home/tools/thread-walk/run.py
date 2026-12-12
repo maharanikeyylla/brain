@@ -244,9 +244,22 @@ def summarize(post_id, rows, meta, errors, targets):
 
 
 def _load_config(path):
+    # A config key named twice has no one value: refuse it instead of
+    # silently keeping the last (a plain json.load keeps the last
+    # duplicate with no sign the first was dropped), the same way a
+    # single-value flag named twice is refused.
+    def _refuse_duplicates(pairs):
+        seen = set()
+        obj = {}
+        for key, value in pairs:
+            if key in seen:
+                sys.exit(f"config {path}: '{key}' given twice")
+            seen.add(key)
+            obj[key] = value
+        return obj
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return json.load(fh, object_pairs_hook=_refuse_duplicates)
     except FileNotFoundError:
         raise
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
