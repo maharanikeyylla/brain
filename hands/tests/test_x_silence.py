@@ -41,7 +41,7 @@ if [ "$1" = gh ]; then
     opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
     opens=$((opens + 1))
     echo "$opens" > "$FAKE_DIR/gh-open-count"
-    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
+    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
     if [ -f "$FAKE_DIR/gh-open-lost" ]; then echo '{"status": "error"}'; exit 0; fi
     echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
@@ -54,8 +54,13 @@ if [ "$1" = gh ]; then
     echo '{"status": "ok", "result": {"commented": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
-  if [ "$2" = close-issue ] && [ -f "$FAKE_DIR/gh-refuse-close" ]; then
-    echo '{"status": "refused", "reason": "the guard refused"}'
+  if [ "$2" = close-issue ]; then
+    if [ -f "$FAKE_DIR/gh-refuse-close" ]; then
+      echo '{"status": "refused", "reason": "the guard refused"}'
+      exit 0
+    fi
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; number=json.loads(os.environ["BODY"]).get("number"); items=[i for i in items if i.get("number") != number]; json.dump(items, open(p, "w"))'
+    echo '{"status": "ok", "result": {"closed_issue": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
   echo '{"status": "ok", "result": {"closed_issue": "tiny-terminal/brain", "number": 4242}}'
@@ -376,6 +381,214 @@ class XSilenceTest(unittest.TestCase):
         self.assertIsNone(out["issue"],
                           "an empty filtered listing opens nothing")
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+
+    def test_the_first_alarm_opens_without_a_labelled_witness(self):
+        # CodeRabbit on #1967: absence needed both listings to
+        # prove it, but with no labelled issue open the labelled
+        # list is empty and an empty list proves nothing — the
+        # first alarm could never open, and closing the last
+        # labelled alarm put the next silence in the same state.
+        # The unlabelled page reaching past the silence holds
+        # every issue created after it began, labelled or not,
+        # so it proves absence on its own.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 1, "title": "an old issue",
+              "created_at": "2020-01-01T00:00:00Z", "labels": []}]))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "the first alarm opens on the unlabelled "
+                         "page's reach alone")
+
+    def test_a_clipped_listing_that_reaches_the_silence_proves_absence(self):
+        # CodeRabbit on #1967: 100 full issue records outgrow
+        # the broker's 20,000-character budget, so the broker
+        # clips the listing and the checker rejected it even
+        # when the returned issues already reached the silence
+        # start. The broker cuts lists from their end, so what
+        # returns is a newest-first prefix and everything
+        # omitted is older than it: a prefix reaching the
+        # silence proves absence, a prefix that does not reach
+        # it still proves nothing.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-omitted").write_text("7")
+        recent = [{"number": 5000 + n, "title": f"other {n}",
+                   "created_at": "2026-12-14T07:00:00Z",
+                   "labels": []} for n in range(5)]
+        (self.dir / "gh-issues.json").write_text(json.dumps(recent))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "a clipped prefix short of the silence "
+                          "opens nothing")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 1, "title": "an old issue",
+              "created_at": "2020-01-01T00:00:00Z", "labels": []}]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a clipped prefix reaching the silence "
+                         "proves absence, so it opens")
+
+    def test_an_uncertain_open_is_not_retried_against_a_stale_listing(self):
+        # CodeRabbit on #1967: an open whose answer was lost
+        # could be retried against a listing cached before it
+        # landed, opening a duplicate. The attempt is recorded
+        # at the create write, and the next create waits until
+        # the absence check postdates the attempt by more than
+        # the cache span; a standing issue is still adopted at
+        # once (covered by the lost-answer test above).
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"])
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+        (self.dir / "gh-open-lost").unlink()
+        issues = json.loads((self.dir / "gh-issues.json").read_text())
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [i for i in issues if i["number"] != 4242]))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "absence inside the cache span opens nothing")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1",
+                         "no duplicate was opened against the stale listing")
+        entry = self.alarms()["silences"][out["silence_id"]]
+        self.assertEqual(entry["state"], "alarm_pending")
+        self.assertEqual(entry["open_attempted_at"], "2026-12-14T07:30:00Z",
+                         "the attempt stands at the create write")
+        code, out, _ = self.run_tool("2026-12-14T07:45:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4243,
+                         "past the cache span the fresh absence opens")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "2")
+
+    def test_a_pending_ending_is_recorded_before_the_lookup_answers(self):
+        # CodeRabbit on #1967: a pending entry whose issue
+        # lookup was unreadable when a landing ended its
+        # silence kept no ending time, so the next landing
+        # stretched the silence in the closing comment. The
+        # first ending is recorded before the lookup answers.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"])
+        (self.dir / "gh-open-lost").unlink()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        (self.dir / "gh-fail").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "the unreadable lookup retires nothing")
+        self.assertEqual(entry["ended_at"], "2026-12-14T08:00:00Z",
+                         "the first ending stands in the ledger")
+        (self.dir / "gh-fail").unlink()
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242)
+        self.assertTrue(any(
+            "landed again at 2026-12-14T08:00:00Z" in call
+            and "8.0 hours" in call for call in self.gh_calls()),
+            "the closing comment reports the first ending, "
+            "not the later landing")
+
+    def test_the_issue_listings_are_fetched_once_per_check(self):
+        # CodeRabbit on #1967: each ended pending entry fetched
+        # the same two listing pages again, so accumulated
+        # pending entries could spend the check budget on
+        # repeated broker timeouts. One fetch serves the check.
+        sid_a = "2026-12-12T23:59:59Z"
+        sid_b = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").write_text(json.dumps(
+            {"silences": {sid_a: {"state": "alarm_pending"},
+                          sid_b: {"state": "alarm_pending"}},
+             "seen": {"count": 3, "last_landed_at": sid_b, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid_b, "silent_hours": 7.5,
+             "silence_id": sid_b, "issue": None, "probes": 0,
+             "probe_missing": False}), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        lines = (self.dir / "gh-calls.log").read_text().splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith("issues ")]), 2,
+                         "two listings fetched once for both entries")
+        silences = self.alarms()["silences"]
+        for sid in (sid_a, sid_b):
+            self.assertEqual(silences[sid]["absent_since"],
+                             "2026-12-14T08:00:00Z")
+            self.assertEqual(silences[sid]["ended_at"],
+                             "2026-12-14T08:00:00Z")
+
+    def test_an_unconfirmed_shared_seed_takes_the_newest_legacy_snapshot(self):
+        # CodeRabbit on #1967: with no confirmed shared
+        # snapshot, importing the mind ledger's issue first
+        # made its 01:00 snapshot look confirmed, so the box
+        # ledger's 08:00 baseline was refused and an unchanged
+        # pulse count stood as a landing ending B. The shared
+        # snapshot is classified before any import, and the
+        # baseline is the most recent confirmed legacy
+        # observation whatever the import order.
+        earlier = "2026-12-14T01:00:00Z"
+        later = "2026-12-14T08:00:00Z"
+        mindhome = self.dir / "mindhome"
+        mindhome.mkdir()
+        (mindhome / "alarms.json").write_text(json.dumps(
+            {"silences": {earlier: {"state": "alarmed", "issue": 4242,
+                                    "opened_at": "2026-12-14T07:00:00Z"}},
+             "seen": {"count": 2, "last_landed_at": earlier, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 2, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 2,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        box_ledger = self.dir / "state" / "box" / "tools" / "x-silence" / "alarms.json"
+        box_ledger.parent.mkdir(parents=True)
+        box_ledger.write_text(json.dumps(
+            {"silences": {later: {"state": "alarmed", "issue": 7777,
+                                  "opened_at": "2026-12-14T14:30:00Z"}},
+             "seen": {"count": 3, "last_landed_at": later, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T14:30:00Z", "silent": True,
+             "last_landed_at": later, "silent_hours": 6.5, "silence_id": later,
+             "issue": 7777, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        out = self.run_from_mindhome("2026-12-14T15:00:00Z")
+        self.assertTrue(out["silent"], "nothing new landed, so B still stands")
+        self.assertEqual(out["last_landed_at"], later,
+                         "the newest legacy baseline is taken")
+        self.assertEqual(out["issue"], 7777)
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][later]["state"], "alarmed",
+                         "B was not ended by a manufactured landing")
+        self.assertEqual(shared["silences"][earlier]["state"], "closed",
+                         "A was imported and ended by the 08:00 landing")
+        self.assertEqual(shared["silences"][earlier].get("ended_at"), later)
+        self.assertFalse(any("close-issue" in call and '"number": 7777' in call
+                             for call in self.gh_calls()),
+                         "B's issue was not closed")
 
     def test_a_pending_alarm_whose_open_landed_is_closed_not_forgotten(self):
         # A lost open whose issue stands when a landing ends
@@ -924,6 +1137,68 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
+    def _start_lock_holder(self, state, done):
+        # A holder standing in for an in-flight check: it flocks
+        # the lock file, signals readiness, and only publishes
+        # its state and completion record once the test has
+        # confirmed the checker is blocked on the lock — no
+        # sleep decides whether the checker contended in time.
+        ready = self.dir / "holder-ready"
+        release = self.dir / "holder-release"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, os, sys, time\n"
+             "fd = open(sys.argv[1], 'a+')\n"
+             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+             "open(sys.argv[3], 'w').write('ready')\n"
+             "deadline = time.time() + 60\n"
+             "while not os.path.exists(sys.argv[5]):\n"
+             "    assert time.time() < deadline, 'never released'\n"
+             "    time.sleep(0.02)\n"
+             "open(sys.argv[2], 'w').write(sys.argv[6])\n"
+             "open(sys.argv[4], 'w').write(sys.argv[7])\n",
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
+             str(self.own / ".x-silence.done"), str(release),
+             json.dumps(state), json.dumps(done)])
+        deadline = time.time() + 30
+        while not ready.exists():
+            if holder.poll() is not None or time.time() > deadline:
+                self.fail("the lock holder never signalled readiness")
+            time.sleep(0.02)
+        return holder, release
+
+    def _run_checker_waiting_on_lock(self, holder, release,
+                                     now="2026-12-14T01:06:00Z"):
+        checker = subprocess.Popen(
+            [sys.executable, "-I", str(TOOL), "check"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env(now))
+        try:
+            # The holder publishes only after the checker is
+            # seen blocked in flock (/proc/locks names the
+            # waiter's pid), so a delayed checker start cannot
+            # turn the wait into its own check.
+            deadline = time.time() + 30
+            while True:
+                if checker.poll() is not None:
+                    self.fail("the checker exited before contending "
+                              "on the lock")
+                try:
+                    locks = Path("/proc/locks").read_text()
+                except OSError:
+                    locks = ""
+                if f" {checker.pid} " in locks:
+                    break
+                if time.time() > deadline:
+                    self.fail("the checker never contended on the lock")
+                time.sleep(0.02)
+            release.write_text("go")
+            out, err = checker.communicate(timeout=30)
+        finally:
+            holder.wait(timeout=30)
+        return (checker.returncode,
+                json.loads(out) if out.strip() else None, err)
+
     def test_a_second_run_waits_for_the_in_flight_check(self):
         # CodeRabbit on #1967: the lock claim must be atomic, and
         # a refresh that finds a check in flight must answer with
@@ -932,36 +1207,14 @@ class XSilenceTest(unittest.TestCase):
         # writes a fresh state, then releases.
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         self.run_tool("2026-12-14T01:00:00Z")
-        ready = self.dir / "holder-ready"
-        holder = subprocess.Popen(
-            [sys.executable, "-c",
-             "import fcntl, json, sys, time\n"
-             "fd = open(sys.argv[1], 'a+')\n"
-             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-             "open(sys.argv[3], 'w').write('ready')\n"
-             "time.sleep(1)\n"
-             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': False,"
-             " 'last_landed_at': '2026-12-14T01:05:00Z', 'silent_hours': 0.0,"
-             " 'silence_id': None, 'issue': None, 'probes': 0,"
-             " 'probe_missing': False}\n"
-             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
-             "open(sys.argv[4], 'w').write(json.dumps("
-             "{'checked_at': '2026-12-14T01:05:00Z', 'exit': 0}))\n"
-             "time.sleep(0.5)\n",
-             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
-             str(self.own / ".x-silence.done")])
-        try:
-            # Popen alone does not prove the child reached flock:
-            # wait for its readiness signal so the checker cannot
-            # win the lock first and answer with its own state.
-            deadline = time.time() + 30
-            while not ready.exists():
-                if holder.poll() is not None or time.time() > deadline:
-                    self.fail("the lock holder never signalled readiness")
-                time.sleep(0.05)
-            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
-        finally:
-            holder.wait(timeout=30)
+        holder, release = self._start_lock_holder(
+            {"checked_at": "2026-12-14T01:05:00Z", "silent": False,
+             "last_landed_at": "2026-12-14T01:05:00Z", "silent_hours": 0.0,
+             "silence_id": None, "issue": None, "probes": 0,
+             "probe_missing": False, "publication": "holder-1"},
+            {"publication": "holder-1",
+             "checked_at": "2026-12-14T01:05:00Z", "exit": 0})
+        code, out, _ = self._run_checker_waiting_on_lock(holder, release)
         self.assertEqual(code, 0, out)
         self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z",
                          "the refresh answers with the in-flight check's fresh state")
@@ -976,39 +1229,44 @@ class XSilenceTest(unittest.TestCase):
         # answers with the completed check's state and exit.
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         self.run_tool("2026-12-14T01:00:00Z")
-        ready = self.dir / "holder-ready"
-        holder = subprocess.Popen(
-            [sys.executable, "-c",
-             "import fcntl, json, sys, time\n"
-             "fd = open(sys.argv[1], 'a+')\n"
-             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-             "open(sys.argv[3], 'w').write('ready')\n"
-             "time.sleep(1)\n"
-             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': None,"
-             " 'last_landed_at': '2026-12-14T01:00:00Z', 'silent_hours': None,"
-             " 'silence_id': None, 'issue': None, 'probes': 0,"
-             " 'probe_missing': False}\n"
-             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
-             "open(sys.argv[4], 'w').write(json.dumps("
-             "{'checked_at': '2026-12-14T01:05:00Z', 'exit': 2}))\n"
-             "time.sleep(0.5)\n",
-             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
-             str(self.own / ".x-silence.done")])
-        try:
-            deadline = time.time() + 30
-            while not ready.exists():
-                if holder.poll() is not None or time.time() > deadline:
-                    self.fail("the lock holder never signalled readiness")
-                time.sleep(0.05)
-            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
-        finally:
-            holder.wait(timeout=30)
+        holder, release = self._start_lock_holder(
+            {"checked_at": "2026-12-14T01:05:00Z", "silent": None,
+             "last_landed_at": "2026-12-14T01:00:00Z", "silent_hours": None,
+             "silence_id": None, "issue": None, "probes": 0,
+             "probe_missing": False, "publication": "holder-1"},
+            {"publication": "holder-1",
+             "checked_at": "2026-12-14T01:05:00Z", "exit": 2})
+        code, out, _ = self._run_checker_waiting_on_lock(holder, release)
         self.assertEqual(code, 2, out)
         self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z")
         self.assertIsNone(out["silent"])
         self.assertEqual(json.loads(self.work.read_text())["checked_at"],
                          "2026-12-14T01:05:00Z",
                          "the waiting run writes nothing over the fresh state")
+
+    def test_a_completion_record_for_another_publication_is_not_reused(self):
+        # CodeRabbit on #1967: checked_at cannot name a state
+        # publication — two checks in the same formatted second
+        # share one, so a completion record left by the first
+        # lent its exit to the second's state. The waiter reuses
+        # an exit only when the record names the fresh state's
+        # publication; a record naming another publication
+        # sends it to its own check.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        holder, release = self._start_lock_holder(
+            {"checked_at": "2026-12-14T01:05:00Z", "silent": None,
+             "last_landed_at": "2026-12-14T01:00:00Z", "silent_hours": None,
+             "silence_id": None, "issue": None, "probes": 0,
+             "probe_missing": False, "publication": "holder-2"},
+            {"publication": "holder-1",
+             "checked_at": "2026-12-14T01:05:00Z", "exit": 0})
+        code, out, _ = self._run_checker_waiting_on_lock(holder, release)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:06:00Z",
+                         "the waiter ran its own check instead of "
+                         "borrowing the other publication's exit")
+        self.assertFalse(out["silent"])
 
     def test_a_refused_close_keeps_the_first_ending_time(self):
         self.seed_and_open()
