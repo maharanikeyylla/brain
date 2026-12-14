@@ -14,16 +14,28 @@ gets a comment with the silence's length and is closed.
 
     run.py check
 
-Pulse counts what landed in a 7-day window and names example days, but
-it carries no exact landed times, so I keep my own ledger in
-alarms.json beside this file: the landed count each run saw, and the
-moment the count last grew, which is when something new landed (within
-one 30-minute run of the landing itself). The newest example day pulse
-names also bounds that moment, so a landing the sliding window nets
-against an old post ageing out is still seen. On the first run the
-newest example day's end, or now when pulse names no day, is my best
-reading of the last landing; I never alarm on a first run that has no
-history at all.
+Pulse counts what landed in a 7-day window and names a few example
+rows with day-precision dates, but it carries no exact landed times
+and no post ids, so I keep my own ledger, alarms.json in my working
+folder (the folder bin/box runs me in; X_SILENCE_DIR overrides it for
+tests). The ledger holds the landed count each run saw, how many of
+those landings pulse cannot name yet (made, but neither drawn people
+nor settled, so younger than the 6-hour settle window or a reply
+whose parent pulse cannot see), a hash of each example row pulse
+named, and the moment the last landing stands at. A landing moves
+that moment when the count grows, when the unnamed count grows (a
+new landing the sliding window netted against an old post ageing
+out), or when an example row appears that no earlier run saw (a
+landing pulse can finally name, bounded by its day's end: late,
+never a false alarm). A landing that is unnamed, nets the count,
+and never reaches an example row can still be missed until a named
+landing ends the silence; pulse gives me nothing finer to read.
+
+The first run only seeds the ledger and opens nothing: a seed read
+from example days could predate a landing pulse counts but cannot
+name yet, so when unnamed landings exist the seed is now, and the
+seed run itself never opens an issue. The next run, 30 minutes
+later, confirms the silence from the ledger before anything opens.
 
 Each run writes state/home/work/x-silence.json, which my mind reads as
 work/x-silence.json, and prints the same object:
@@ -34,29 +46,37 @@ work/x-silence.json, and prints the same object:
 
 The last two fields watch the x-silent playbook: my mind records one
 probe per silence in work/x-probes.jsonl, and `probe_missing` is true
-when the silence issue is more than 2 hours old and no probe line
-names its id, so an ignored probe says so where my mind will see it.
+when the silence issue is more than 2 hours old and no probe answer
+line names its id, so an ignored probe says so where my mind will
+see it. Reservation and comment lines in that file are the
+playbook's own bookkeeping and do not count as probes.
 
 The silence id is the last_landed_at the silence started from. The
 issue is opened and closed through the broker's GitHub verbs
 (`teeny gh open-issue` / `close-issue`), so the guard and the caps
-hold it as they hold my mind. If the open fails or is refused, the
-silence stays alarm_pending and the next run tries again; at most one
-issue is ever opened per silence id. A corrupt alarms.json is rebuilt
-empty with one line on stderr, and that run opens no issue, so a torn
-file can never cause a duplicate. Closed entries older than 30 days
-are dropped.
+hold it as they hold my mind. Only a broker answer with status ok
+counts, and the issue number is read from its result; a refused or
+dry-run answer leaves the silence alarm_pending (or the issue open)
+for the next run to retry. The work file is written before the
+ledger, and a run adopts the issue number its predecessor recorded
+there, so an open that succeeded while the ledger save failed is
+not repeated. A corrupt alarms.json (unreadable, not UTF-8, or not
+the ledger's shape) is rebuilt with one line on stderr and opens no
+issue that run; an open silence the work file still names is
+recovered into the rebuilt ledger, so a torn file can never cause
+a duplicate either. Closed entries older than 30 days are dropped.
 
 Exit codes: 0 checked (a second run that finds a fresh lock file also
 exits 0, writing nothing); 2 pulse unreadable, timed out after 30s or
 not JSON, or the work file could not be written — the file is then
 rewritten with silent: null and the last known landing kept; 1 usage.
-No model, no key. It writes only in its own folder and
+No model, no key. It writes only in its working folder and
 state/home/work/.
 """
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -73,6 +93,7 @@ LOCK_FRESH = dt.timedelta(minutes=10)
 KEEP_CLOSED = dt.timedelta(days=30)
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 USAGE = "usage: run.py check"
+PROBE_ANSWERS = frozenset({"landed", "paused", "402", "refused", "error", "nothing_staged"})
 
 
 def parse_time(value):
@@ -97,8 +118,12 @@ def now():
 
 
 def own_dir():
+    # bin/box runs this file from the checkout but makes the tool's
+    # state folder the working folder (and HOME), and grants writes
+    # only there and in the shared work folder. The ledger lives in
+    # the working folder, never beside the source.
     configured = os.environ.get("X_SILENCE_DIR")
-    return Path(configured) if configured else Path(__file__).resolve().parent
+    return Path(configured) if configured else Path.cwd()
 
 
 def work_file():
@@ -118,8 +143,10 @@ def probes_file():
 
 
 def read_probes(silence_id):
-    """How many probe lines name this silence. A missing file is 0, not
-    an error; a malformed line is skipped and counted on stderr."""
+    """How many probe answer lines name this silence. Reservation and
+    comment lines are the playbook's bookkeeping, not probes. A
+    missing file is 0, not an error; a malformed line is skipped and
+    counted on stderr."""
     if silence_id is None:
         return 0
     try:
@@ -137,7 +164,7 @@ def read_probes(silence_id):
         except (ValueError, RecursionError, json.JSONDecodeError):
             malformed += 1
             continue
-        if row["silence_id"] == silence_id:
+        if row["silence_id"] == silence_id and row.get("answer") in PROBE_ANSWERS:
             found += 1
     if malformed:
         print(f"x-silence: skipped {malformed} malformed line(s) in x-probes.jsonl", file=sys.stderr)
@@ -161,11 +188,22 @@ class PulseUnreadable(Exception):
     pass
 
 
-def read_pulse():
-    """What landed on X in the window: (count, newest example day or None).
+def _count(part, key, kind):
+    value = part.get(key)
+    if type(value) is not int or value < 0:
+        raise PulseUnreadable(f"pulse x {kind} {key} is not a count")
+    return value
 
-    count is None when pulse is readable but records no landed X post
-    in its window at all. Anything else wrong with the read raises
+
+def read_pulse():
+    """What landed on X in the window.
+
+    Returns (count, newest example day or None, identities, unnamed):
+    count is None when pulse is readable but records no landed X
+    post in its window at all; identities maps a hash of each
+    example row pulse named to that row's day; unnamed counts the
+    landings pulse made but cannot name yet (neither drawn people
+    nor settled). Anything else wrong with the read raises
     PulseUnreadable.
     """
     try:
@@ -187,33 +225,44 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None
+        return None, None, {}, 0
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
+    unnamed = 0
     days = []
+    identities = {}
+    named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
     for kind in ("posts", "replies"):
         part = section.get(kind)
         if not isinstance(part, dict):
             raise PulseUnreadable(f"pulse x {kind} section is not an object")
-        made = part.get("made")
-        if type(made) is not int or made < 0:
-            raise PulseUnreadable(f"pulse x {kind} made is not a count")
+        made = _count(part, "made", kind)
+        named = sum(_count(part, key, kind) for key in named_keys[kind])
         count += made
+        unnamed += max(0, made - named)
         for key in ("best", "drew_nobody_examples", "answered_back_examples", "no_answer_examples"):
             rows = part.get(key)
             if not isinstance(rows, list):
                 continue
             for row in rows:
-                at = row.get("at") if isinstance(row, dict) else None
-                if isinstance(at, str) and DAY.fullmatch(at):
-                    try:
-                        days.append(dt.date.fromisoformat(at))
-                    except ValueError:
-                        continue
+                if not isinstance(row, dict):
+                    continue
+                at = row.get("at")
+                if not (isinstance(at, str) and DAY.fullmatch(at)):
+                    continue
+                try:
+                    day = dt.date.fromisoformat(at)
+                except ValueError:
+                    continue
+                days.append(day)
+                text = row.get("text")
+                if isinstance(text, str):
+                    mark = hashlib.sha256(f"{kind}|{at}|{text}".encode("utf-8")).hexdigest()[:16]
+                    identities[mark] = day
     if count == 0:
-        return None, None
-    return count, (max(days) if days else None)
+        return None, None, {}, 0
+    return count, (max(days) if days else None), identities, unnamed
 
 
 def day_end(day):
@@ -226,7 +275,7 @@ def load_alarms(path):
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {"silences": {}, "seen": None}, False
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {"silences": {}, "seen": None}, True
     try:
         value = json.loads(raw)
@@ -244,7 +293,15 @@ def load_alarms(path):
                 raise ValueError("bad seen count")
             if parse_time(seen.get("last_landed_at")) is None:
                 raise ValueError("bad seen landing")
-        return value, False
+            examples = seen.get("examples", [])
+            unnamed = seen.get("unnamed", 0)
+            if not isinstance(examples, list) or not all(isinstance(mark, str) for mark in examples):
+                raise ValueError("bad seen examples")
+            if type(unnamed) is not int or unnamed < 0:
+                raise ValueError("bad seen unnamed")
+            seen = {"count": seen["count"], "last_landed_at": seen["last_landed_at"],
+                    "examples": examples, "unnamed": unnamed}
+        return {"silences": silences, "seen": seen}, False
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
         return {"silences": {}, "seen": None}, True
 
@@ -271,16 +328,18 @@ def load_previous(path):
 
 
 def gh_call(verb, body):
-    """One broker GitHub verb; the answer dict, or None when it failed."""
+    """One broker GitHub verb; its result dict, or None when the
+    broker did not answer ok (failed, refused, or unparseable)."""
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
                               capture_output=True, text=True, encoding="utf-8", timeout=60)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
         return None
-    if not isinstance(answer, dict) or answer.get("status") == "error":
+    if not isinstance(answer, dict) or answer.get("status") != "ok":
         return None
-    return answer
+    result = answer.get("result")
+    return result if isinstance(result, dict) else None
 
 
 def open_alarm(silence_id, hours, landed_in_window):
@@ -288,8 +347,10 @@ def open_alarm(silence_id, hours, landed_in_window):
             f"when this was opened. Pulse records {landed_in_window} landed X posts in its "
             f"{WINDOW_DAYS}-day window, none newer than that moment. My x-silence tool opened "
             f"this so a person can look at the lane; it closes itself when a post lands again.")
-    answer = gh_call("open-issue", {"repo": REPO, "title": f"X silent since {silence_id}", "body": body})
-    number = answer.get("number") if answer else None
+    result = gh_call("open-issue", {"repo": REPO, "title": f"X silent since {silence_id}", "body": body})
+    if result is None or result.get("dry_run"):
+        return None
+    number = result.get("number")
     return number if type(number) is int else None
 
 
@@ -298,7 +359,8 @@ def close_alarm(issue, silence_id, ended_at):
     hours = (ended_at - started).total_seconds() / 3600 if started else 0
     comment = (f"A post landed again at {fmt_time(ended_at)}. This silence lasted "
                f"{hours:.1f} hours, from {silence_id}.")
-    return gh_call("close-issue", {"repo": REPO, "number": issue, "comment": comment}) is not None
+    result = gh_call("close-issue", {"repo": REPO, "number": issue, "comment": comment})
+    return result is not None and not result.get("dry_run") and "closed_issue" in result
 
 
 def emit(state):
@@ -338,17 +400,25 @@ def check(at):
 def run_check(at, folder, work, previous):
     alarms_path = folder / "alarms.json"
     ledger, corrupt = load_alarms(alarms_path)
-    if corrupt:
-        print("x-silence: alarms.json was corrupt; rebuilt empty, opening no issue this run",
-              file=sys.stderr)
     silences = ledger["silences"]
     seen = ledger["seen"]
+    if corrupt:
+        print("x-silence: alarms.json was corrupt; rebuilt, opening no issue this run",
+              file=sys.stderr)
+        # The work file outlives the ledger: an open silence it still
+        # names goes back into the rebuilt ledger, so the rebuild
+        # cannot open a second issue for it.
+        kept_id = previous.get("silence_id")
+        kept_issue = previous.get("issue")
+        if isinstance(kept_id, str) and type(kept_issue) is int and parse_time(kept_id) is not None:
+            silences[kept_id] = {"state": "alarmed", "issue": kept_issue,
+                                 "opened_at": previous.get("checked_at") or fmt_time(at)}
 
     try:
-        count, newest_day = read_pulse()
+        count, newest_day, identities, unnamed = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, unreadable = None, None, True
+        count, newest_day, identities, unnamed, unreadable = None, None, {}, 0, True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -366,6 +436,11 @@ def run_check(at, folder, work, previous):
         emit(state)
         return 2
 
+    # The first readable run only seeds the ledger (below): a seed
+    # taken from example days could predate a landing pulse counts
+    # but cannot name yet, so it must not open an issue by itself.
+    seed_run = seen is None and not corrupt and count is not None
+
     # Where the last landing stands after this read.
     if count is None:
         # Pulse is readable and nothing landed in its window: the silence
@@ -375,16 +450,23 @@ def run_check(at, folder, work, previous):
     else:
         landed_in_window = count
         if seen is None:
-            last_landed = min(at, day_end(newest_day)) if newest_day else at
+            # Unnamed landings may be younger than the settle window,
+            # so the seed cannot prove silence yet: it stands at now.
+            # With every landing named, the newest example day's end
+            # (never past now) is the latest the last one can stand.
+            last_landed = at if unnamed > 0 or newest_day is None else min(at, day_end(newest_day))
         else:
             last_landed = parse_time(seen["last_landed_at"])
-            if count > seen["count"]:
+            if count > seen["count"] or unnamed > seen["unnamed"]:
                 last_landed = at
-            # A newer example day than the last landing's day means a post
-            # landed that day even when the sliding window netted the
-            # count against an old post ageing out. The day's end, never
-            # past now, is the latest it can have landed: late, never a
-            # false alarm.
+            # An example row no earlier run saw is a landing pulse
+            # can finally name; its day's end, never past now, is
+            # the latest it can have landed: late, never a false
+            # alarm. The newest named day bounds it the same way
+            # when the example rows were capped.
+            for mark, day in identities.items():
+                if mark not in seen["examples"]:
+                    last_landed = max(last_landed, min(at, day_end(day)))
             if newest_day is not None and newest_day > last_landed.date():
                 last_landed = max(last_landed, min(at, day_end(newest_day)))
 
@@ -400,9 +482,10 @@ def run_check(at, folder, work, previous):
         emit(state)
         return 2
 
-    if seen is None or count is not None:
-        ledger["seen"] = {"count": count if count is not None else seen["count"],
-                          "last_landed_at": fmt_time(last_landed)}
+    ledger["seen"] = {"count": count if count is not None else 0,
+                      "last_landed_at": fmt_time(last_landed),
+                      "examples": sorted(identities) if count is not None else [],
+                      "unnamed": unnamed if count is not None else 0}
 
     silent_for = at - last_landed
     silent = silent_for > SILENCE_AFTER
@@ -425,17 +508,26 @@ def run_check(at, folder, work, previous):
         if entry is None:
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
-        if entry["state"] == "alarm_pending" and not corrupt:
-            number = open_alarm(silence_id, silent_for.total_seconds() / 3600, landed_in_window)
-            if number is not None:
+        if entry["state"] == "alarm_pending":
+            # An earlier run may have opened this issue and recorded
+            # it in the work file while its ledger save failed; that
+            # number is this silence's issue, not a reason to open
+            # another.
+            if previous.get("silence_id") == silence_id and type(previous.get("issue")) is int:
                 entry["state"] = "alarmed"
-                entry["issue"] = number
-                entry["opened_at"] = fmt_time(at)
+                entry["issue"] = previous["issue"]
+                entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
+            elif not corrupt and not seed_run:
+                number = open_alarm(silence_id, silent_for.total_seconds() / 3600, landed_in_window)
+                if number is not None:
+                    entry["state"] = "alarmed"
+                    entry["issue"] = number
+                    entry["opened_at"] = fmt_time(at)
         if entry["state"] == "alarmed":
             issue = entry["issue"]
 
     # The check that catches the probe being ignored: a silence issue
-    # more than 2 hours old with no probe line for its id.
+    # more than 2 hours old with no probe answer for its id.
     probes = read_probes(silence_id)
     probe_missing = False
     if silent and issue is not None and probes == 0:
@@ -453,8 +545,11 @@ def run_check(at, folder, work, previous):
              "silence_id": silence_id, "issue": issue,
              "probes": probes, "probe_missing": probe_missing}
     try:
-        save_json(alarms_path, ledger)
+        # Work file first: if the ledger save then fails, the next
+        # run adopts the issue number recorded here instead of
+        # opening a second issue for the same silence.
         save_json(work, state)
+        save_json(alarms_path, ledger)
     except OSError:
         return 2
     emit(state)
