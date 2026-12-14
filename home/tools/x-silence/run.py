@@ -789,10 +789,16 @@ def run_check(at, folder, work, previous):
             save_json(work, state)
             save_json(alarms_path, ledger)
     except OSError:
-        # A live silence's work file already holds the right
-        # eligibility when its write landed; only a silence that
-        # ended can leave a stale silent: true behind.
-        if not silent:
+        # The work file still authorizes the previous silence
+        # unless this run's write landed for that same silence.
+        # A silence that ended, or one replaced by a newer silence
+        # while silent stays true, leaves a stale silent: true
+        # behind when the ledger-first save fails, so its
+        # eligibility is invalidated, keeping its issue and id
+        # for recovery. The same silence still active needs no
+        # invalidation: its write landed, or the state already
+        # on disk names it correctly.
+        if erases_issue or not silent:
             invalidate_probe_eligibility()
         return 2
     emit(state)

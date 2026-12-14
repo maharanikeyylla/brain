@@ -149,16 +149,27 @@ def reserved_queue_ids(queue_path):
     followed, the entry may already have been sent by a wake that
     died mid-probe, so `next` must not hand it out again: its owner
     or recovery closes the entry and records the answer, which ends
-    the reservation. A missing probes file reserves nothing; a
-    malformed line is skipped, as x-silence skips it.
+    the reservation. A missing probes file reserves nothing; an
+    unreadable one fails closed, as an unreadable queue does —
+    treating it as empty could hand out a draft a probe may
+    already have sent. A malformed line (bad UTF-8 or bad JSON)
+    is skipped, as x-silence skips it.
     """
+    path = probes_path(queue_path)
     try:
-        with open(probes_path(queue_path), encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except (OSError, UnicodeDecodeError):
+        with open(path, "rb") as f:
+            raw_lines = f.read().splitlines()
+    except FileNotFoundError:
         return set()
+    except OSError as e:
+        print(f"post-queue: cannot read {path}: {e}", file=sys.stderr)
+        raise SystemExit(2)
     reserved = {}
-    for line in lines:
+    for raw in raw_lines:
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
         if not line.strip():
             continue
         try:

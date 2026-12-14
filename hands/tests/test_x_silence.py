@@ -633,6 +633,40 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
 
+    def test_a_failed_final_save_invalidates_a_replaced_silence(self):
+        # A later-day example ends silence A and the landing it proves
+        # is already more than six hours old, so silent stays true for
+        # a new silence B. The final save is ledger-first (the work
+        # file's issue is being dropped); its failure must still
+        # invalidate A's eligibility, or the stale work file would
+        # authorize a probe for the ended silence A.
+        self.seed_and_open()
+        ledger = self.alarms()
+        entry = ledger["silences"]["2026-12-13T23:59:59Z"]
+        entry["ended_at"] = "2026-12-14T23:59:59Z"
+        entry["close_commented"] = True
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        os.chmod(self.own, 0o500)
+        try:
+            code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
+        finally:
+            os.chmod(self.own, 0o700)
+        self.assertEqual(code, 2)
+        work = json.loads(self.work.read_text())
+        self.assertIsNone(work["silent"],
+                          "the replaced silence leaves no stale probe eligibility")
+        self.assertEqual(work["issue"], 4242,
+                         "the previous silence's issue is kept for recovery")
+        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        code, out, _ = self.run_tool("2026-12-15T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["silence_id"], "2026-12-14T23:59:59Z",
+                         "the retry names the replacement silence")
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
+                         "closed")
+
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()
         self.pulse(pulse_with(posts=4, day="2026-12-14"))

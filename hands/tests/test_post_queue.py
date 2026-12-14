@@ -500,6 +500,32 @@ class PostQueueTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(data["entry"]["id"], entry["id"])
 
+    def test_an_undecodable_probes_line_skips_only_itself(self):
+        # One torn line that is not UTF-8 must not discard the valid
+        # reservations around it: the reserved draft stays withheld.
+        reserved = self.add("notes/draft-reserved.md", "9")
+        other = self.add("notes/draft-other.md", "1")
+        path = Path(self.tmp.name) / "x-probes.jsonl"
+        path.write_bytes(
+            b"\xff\xfe torn\n"
+            + ('{"silence_id": "2026-12-03T00:00:00Z", "at": "2026-12-03T06:30:00Z", '
+               f'"answer": "reserved", "queue_id": "{reserved["id"]}", "issue": 4242}}\n').encode())
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], other["id"],
+                         "the valid reservation after the torn line still withholds its draft")
+
+    def test_an_unreadable_probes_file_fails_closed(self):
+        # An existing probes file that cannot be read is not an empty
+        # one: treating it as empty could hand out a draft a probe
+        # already sent, so `next` refuses, as an unreadable queue does.
+        self.add("notes/draft-any.md", "5")
+        (Path(self.tmp.name) / "x-probes.jsonl").mkdir()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                post_queue.main(["--queue", self.queue, "next", "--now", T1])
+        self.assertEqual(caught.exception.code, 2)
+
     def test_gap_refusal_sets_one_later_retry_time(self):
         entry = self.add("notes/draft-gap.md", "5")
         code, data = self.run_tool("refused", entry["id"], "--reason", "gap", "--now", T1)
