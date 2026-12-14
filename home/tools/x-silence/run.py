@@ -164,7 +164,8 @@ def read_probes(silence_id):
         except (ValueError, RecursionError, json.JSONDecodeError):
             malformed += 1
             continue
-        if row["silence_id"] == silence_id and row.get("answer") in PROBE_ANSWERS:
+        if row["silence_id"] == silence_id and isinstance(row.get("answer"), str) \
+                and row["answer"] in PROBE_ANSWERS:
             found += 1
     if malformed:
         print(f"x-silence: skipped {malformed} malformed line(s) in x-probes.jsonl", file=sys.stderr)
