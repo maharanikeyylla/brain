@@ -28,6 +28,11 @@ fi
 if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
+  if [ "$2" = issues ]; then
+    issues=$(cat "$FAKE_DIR/gh-issues.json" 2>/dev/null || echo '[]')
+    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"issues\\": $issues}}"
+    exit 0
+  fi
   if [ "$2" = open-issue ]; then
     if [ -f "$FAKE_DIR/gh-dryrun" ]; then
       echo '{"status": "ok", "result": {"dry_run": true, "would_open_issue": "tiny-terminal/brain"}}'
@@ -36,6 +41,9 @@ if [ "$1" = gh ]; then
     opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
     opens=$((opens + 1))
     echo "$opens" > "$FAKE_DIR/gh-open-count"
+    title=$(printf %s "$3" | sed -n 's/.*"title": "\\([^"]*\\)".*/\\1/p')
+    TITLE="$title" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; items.append({"number": int(os.environ["NUM"]), "title": os.environ["TITLE"], "created_at": "2026-12-14T07:30:00Z"}); json.dump(items, open(p, "w"))'
+    if [ -f "$FAKE_DIR/gh-open-lost" ]; then echo '{"status": "error"}'; exit 0; fi
     echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
   fi
@@ -81,14 +89,14 @@ exit 9
 
 
 def pulse_with(posts=0, replies=0, day=None, examples=None, unsettled_posts=0,
-               unsettled_replies=0, answered=0):
+               unsettled_replies=0, answered=0, people_posts=0):
     """A pulse answer shaped like the producer's: `made` counts every
     landing, the named counts only the ones pulse can name (drawn
     people or settled), and the rest are unnamed."""
     if examples is None:
         examples = ([{"at": day, "text": "x", "replies": 0, "people": 0}] if day is not None else [])
-    section = {"posts": {"made": posts, "drew_people": 0, "drew_replies": 0,
-                         "drew_nobody": posts - unsettled_posts,
+    section = {"posts": {"made": posts, "drew_people": people_posts, "drew_replies": 0,
+                         "drew_nobody": posts - unsettled_posts - people_posts,
                          "best": [], "drew_nobody_examples": examples},
                "replies": {"made": replies, "answered_back": answered,
                            "no_answer": replies - answered - unsettled_replies,
@@ -137,7 +145,9 @@ class XSilenceTest(unittest.TestCase):
     def gh_calls(self):
         log = self.dir / "gh-calls.log"
         lines = log.read_text().splitlines() if log.exists() else []
-        return [c for c in lines if not c.startswith(("wake ", "drop-wake "))]
+        # The issues search is a read the open makes first, not a
+        # write: the call assertions below count writes.
+        return [c for c in lines if not c.startswith(("wake ", "drop-wake ", "issues "))]
 
     def wake_calls(self):
         log = self.dir / "gh-calls.log"
@@ -290,7 +300,102 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["issue"], 4242)
         opens = [c for c in self.gh_calls() if "open-issue" in c]
-        self.assertEqual(len(opens), 2)
+        self.assertEqual(len(opens), 1,
+                         "the failed run could not search either, so it opened nothing blind")
+
+    def test_an_open_whose_answer_was_lost_is_adopted_not_duplicated(self):
+        # CodeRabbit on #1967: an open that created the issue while
+        # its answer was lost was retried blind, leaving a duplicate
+        # issue. The retry searches the open issues for the
+        # silence's title first and adopts the issue that stands.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertIsNone(out["issue"], "the lost answer opens nothing the tool can name")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242, "the standing issue is adopted")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1",
+                         "no second issue was opened")
+        entry = self.alarms()["silences"][out["silence_id"]]
+        self.assertEqual(entry["state"], "alarmed")
+        self.assertEqual(entry["opened_at"], "2026-12-14T07:30:00Z")
+
+    def test_a_reply_landing_as_a_post_ages_out_ends_the_silence(self):
+        # CodeRabbit on #1967: a landing netted in the total count
+        # was missed. A reply landing while a post ages out of the
+        # window keeps the total and the unnamed count level, but
+        # the replies kind grows, and that ends the silence.
+        self.seed_and_open()
+        self.pulse(pulse_with(posts=2, replies=1, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"], "the replies count grew: something landed")
+        self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
+
+    def craft_open_silence(self):
+        """An open silence whose ledger stands at four posts: one
+        drew people, two drew nobody, one unnamed, last landed at
+        the end of 2026-12-13."""
+        import hashlib
+        mark = hashlib.sha256(b"posts|2026-12-13|x").hexdigest()[:16]
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 4, "last_landed_at": sid, "examples": [mark],
+                           "unnamed": 1, "kinds": {"posts": 4, "replies": 0},
+                           "buckets": {"drew_people": 1, "drew_nobody": 2,
+                                       "answered_back": 0, "no_answer": 0}}}
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        return sid
+
+    def test_a_settling_landing_netted_against_an_ageing_out_ends_the_silence(self):
+        # CodeRabbit on #1967: a landing that settles into
+        # drew_nobody while the drew_people post ages out and a
+        # fresh landing holds the unnamed count level nets every
+        # total. The settling bucket grew with unnamed level: the
+        # landing that replaced the settled one is the unnamed
+        # that stayed.
+        sid = self.craft_open_silence()
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "closed")
+
+    def test_engagement_moving_a_post_between_buckets_ends_nothing(self):
+        # A post gaining engagement moves drew_nobody to
+        # drew_people: discovery, not a landing. The silence stands.
+        sid = self.craft_open_silence()
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, people_posts=2,
+                              day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def test_settling_alone_moves_no_landing(self):
+        # The unnamed landing settles into drew_nobody: the bucket
+        # grows but unnamed falls by the same step, so nothing new
+        # landed and the last landing stands where it was.
+        sid = self.craft_open_silence()
+        self.pulse(pulse_with(posts=4, people_posts=1, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["last_landed_at"], sid)
 
     def test_a_dry_run_open_is_not_an_open(self):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))

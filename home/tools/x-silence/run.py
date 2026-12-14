@@ -18,23 +18,33 @@ Pulse counts what landed in a 7-day window and names a few example
 rows with day-precision dates, but it carries no exact landed times
 and no post ids, so I keep my own ledger, alarms.json in my working
 folder (the folder bin/box runs me in; X_SILENCE_DIR overrides it for
-tests). The ledger holds the landed count each run saw, how many of
-those landings pulse cannot name yet (made, but neither drawn people
-nor settled, so younger than the 6-hour settle window or a reply
-whose parent pulse cannot see), a hash of each example row pulse
-named, and the moment the last landing stands at. A landing moves
-that moment when the count grows, when the unnamed count grows (a
-new landing the sliding window netted against an old post ageing
-out), or when an example row from a later day than the moment
-stands on appears: pulse ranks its `best` examples by engagement
-and keeps three, so a row can surface days after it landed when
-engagement arrives, and discovery is not a landing. A row from a
-later day proves a landing after the known one (bounded by its
-day's end: late, never a false alarm); a same-day row proves only
-that something landed that day, which the count signals cover
-when they move. A landing that is unnamed, nets the count,
-and never reaches an example row can still be missed until a named
-landing ends the silence; pulse gives me nothing finer to read.
+tests). The ledger holds the landed count each run saw — in total,
+per kind (posts, replies), and per named outcome bucket — how many
+of those landings pulse cannot name yet (made, but neither drawn
+people nor settled, so younger than the 6-hour settle window or a
+reply whose parent pulse cannot see), a hash of each example row
+pulse named, and the moment the last landing stands at. A landing
+moves that moment when any count it must move grows: the total, the
+unnamed count (a new landing the sliding window netted against an
+old post ageing out), its own kind's made count (a reply landing as
+a post ages out nets the total but not the kind), or a settling
+bucket (drew_nobody, no_answer) while the unnamed count has not
+fallen — settling alone drops unnamed by the same step, so a bucket
+that grows with unnamed level means a new landing replaced the one
+that settled. drew_people and answered_back grow on engagement and
+answers alone, so they prove nothing. A landing also moves the
+moment when an example row from a later day than the moment stands
+on appears: pulse ranks its `best` examples by engagement and keeps
+three, so a row can surface days after it landed when engagement
+arrives, and discovery is not a landing. A row from a later day
+proves a landing after the known one (bounded by its day's end:
+late, never a false alarm); a same-day row proves only that
+something landed that day, which the count signals cover when they
+move. A landing netted in every count pulse carries — same kind,
+same settling bucket, an old post ageing out in the same half
+hour — and never reaching an example row can still be missed until
+a named landing, or the probe's own post, ends the silence; pulse
+gives me nothing finer to read.
 
 The first run only seeds the ledger and opens nothing: a seed read
 from example days could predate a landing pulse counts but cannot
@@ -79,7 +89,11 @@ issue is opened and closed through the broker's GitHub verbs
 hold it as they hold my mind. Only a broker answer with status ok
 counts, and the issue number is read from its result; a refused or
 dry-run answer leaves the silence alarm_pending (or the issue open)
-for the next run to retry. Closing is two calls, the length comment
+for the next run to retry. The retry is not blind: an open can have
+created the issue while its answer was lost, so before opening, the
+open issues are searched for this silence's title (`X silent since
+<id>`) and a match is adopted instead of duplicated; when the
+search cannot be read, nothing opens that run. Closing is two calls, the length comment
 first and the close after it, because the broker's close-issue posts
 its comment before it closes: a close refused after the comment
 landed would repost it on retry. The ledger records the comment and
@@ -237,13 +251,17 @@ def _count(part, key, kind):
 def read_pulse():
     """What landed on X in the window.
 
-    Returns (count, newest example day or None, identities, unnamed):
-    count is None when pulse is readable but records no landed X
-    post in its window at all; identities maps a hash of each
-    example row pulse named to that row's day; unnamed counts the
-    landings pulse made but cannot name yet (neither drawn people
-    nor settled). Anything else wrong with the read raises
-    PulseUnreadable.
+    Returns (count, newest example day or None, identities, unnamed,
+    kinds, buckets): count is None when pulse is readable but
+    records no landed X post in its window at all; identities maps a
+    hash of each example row pulse named to that row's day; unnamed
+    counts the landings pulse made but cannot name yet (neither
+    drawn people nor settled); kinds holds the made count per kind
+    (posts, replies) and buckets the named count per outcome bucket,
+    so a landing netted in the total — a reply landing as a post
+    ages out of the window, a settling landing replacing one that
+    left — still moves a count of its own. Anything else wrong with
+    the read raises PulseUnreadable.
     """
     try:
         proc = subprocess.run([cli_path(), "pulse", json.dumps({"days": WINDOW_DAYS})],
@@ -264,20 +282,26 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None, {}, 0
+        return None, None, {}, 0, {}, {}
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
     unnamed = 0
     days = []
     identities = {}
+    kinds = {}
+    buckets = {}
     named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
     for kind in ("posts", "replies"):
         part = section.get(kind)
         if not isinstance(part, dict):
             raise PulseUnreadable(f"pulse x {kind} section is not an object")
         made = _count(part, "made", kind)
-        named = sum(_count(part, key, kind) for key in named_keys[kind])
+        kinds[kind] = made
+        named = 0
+        for key in named_keys[kind]:
+            buckets[key] = _count(part, key, kind)
+            named += buckets[key]
         count += made
         unnamed += max(0, made - named)
         for key in ("best", "drew_nobody_examples", "answered_back_examples", "no_answer_examples"):
@@ -300,8 +324,8 @@ def read_pulse():
                     mark = hashlib.sha256(f"{kind}|{at}|{text}".encode("utf-8")).hexdigest()[:16]
                     identities[mark] = day
     if count == 0:
-        return None, None, {}, 0
-    return count, (max(days) if days else None), identities, unnamed
+        return None, None, {}, 0, {}, {}
+    return count, (max(days) if days else None), identities, unnamed, kinds, buckets
 
 
 def day_end(day):
@@ -338,8 +362,18 @@ def load_alarms(path):
                 raise ValueError("bad seen examples")
             if type(unnamed) is not int or unnamed < 0:
                 raise ValueError("bad seen unnamed")
+            kinds = seen.get("kinds", {})
+            buckets = seen.get("buckets", {})
+            for held, keys in ((kinds, ("posts", "replies")),
+                               (buckets, ("drew_people", "drew_nobody",
+                                          "answered_back", "no_answer"))):
+                if not isinstance(held, dict) or any(
+                        key in held and (type(held[key]) is not int or held[key] < 0)
+                        for key in keys):
+                    raise ValueError("bad seen counts")
             seen = {"count": seen["count"], "last_landed_at": seen["last_landed_at"],
-                    "examples": examples, "unnamed": unnamed}
+                    "examples": examples, "unnamed": unnamed,
+                    "kinds": kinds, "buckets": buckets}
         return {"silences": silences, "seen": seen}, False
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
         return {"silences": {}, "seen": None}, True
@@ -382,15 +416,34 @@ def gh_call(verb, body):
 
 
 def open_alarm(silence_id, hours, landed_in_window):
+    """(issue number, opened_at or None), or (None, None) when no
+    issue stands for this silence yet and none could be opened.
+
+    The open is not blind: an earlier open can have created the
+    issue while its answer was lost (a timeout, a broker error
+    after GitHub accepted it), and opening again would leave a
+    duplicate a person has to close by hand. The silence's title
+    names its id, so the open issues are searched for it first and
+    a match is adopted. When the search itself cannot be read,
+    nothing is opened this run — the alarm waits 30 minutes rather
+    than risk the duplicate."""
+    title = f"X silent since {silence_id}"
+    listing = gh_call("issues", {"repo": REPO, "max": 100})
+    if listing is None or not isinstance(listing.get("issues"), list):
+        return None, None
+    for item in listing["issues"]:
+        if isinstance(item, dict) and item.get("title") == title \
+                and type(item.get("number")) is int:
+            return item["number"], item.get("created_at")
     body = (f"Nothing of mine has landed on X since {silence_id} — {hours:.1f} hours of silence "
             f"when this was opened. Pulse records {landed_in_window} landed X posts in its "
             f"{WINDOW_DAYS}-day window, none newer than that moment. My x-silence tool opened "
             f"this so a person can look at the lane; it closes itself when a post lands again.")
-    result = gh_call("open-issue", {"repo": REPO, "title": f"X silent since {silence_id}", "body": body})
+    result = gh_call("open-issue", {"repo": REPO, "title": title, "body": body})
     if result is None or result.get("dry_run"):
-        return None
+        return None, None
     number = result.get("number")
-    return number if type(number) is int else None
+    return (number, None) if type(number) is int else (None, None)
 
 
 def post_close_comment(issue, silence_id, ended_at):
@@ -529,10 +582,11 @@ def run_check(at, folder, work, previous):
             recovered_id = kept_id
 
     try:
-        count, newest_day, identities, unnamed = read_pulse()
+        count, newest_day, identities, unnamed, kinds, buckets = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, identities, unnamed, unreadable = None, None, {}, 0, True
+        count, newest_day, identities, unnamed, kinds, buckets, unreadable = \
+            None, None, {}, 0, {}, {}, True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -592,7 +646,23 @@ def run_check(at, folder, work, previous):
         else:
             last_landed = parse_time(seen["last_landed_at"])
             base_day = last_landed.date()
-            if count > seen["count"] or unnamed > seen["unnamed"]:
+            # A landing moves its own kind's made count even when
+            # the total nets against another kind ageing out of the
+            # window. It also moves a settling bucket (drew_nobody,
+            # no_answer) when it settles — but settling alone moves
+            # unnamed down by the same step, so the bucket only
+            # proves a landing while unnamed has not fallen: the
+            # landing that replaced the settled one is the unnamed
+            # that stayed. drew_people and answered_back grow on
+            # engagement and answers alone, so they prove nothing.
+            seen_kinds = seen.get("kinds") or {}
+            seen_buckets = seen.get("buckets") or {}
+            kind_grew = any(kinds.get(kind, 0) > seen_kinds[kind]
+                            for kind in kinds if kind in seen_kinds)
+            settled_grew = unnamed >= seen["unnamed"] and any(
+                buckets.get(key, 0) > seen_buckets[key]
+                for key in ("drew_nobody", "no_answer") if key in seen_buckets)
+            if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a
             # landing: pulse ranks `best` by engagement, so an old
@@ -623,7 +693,9 @@ def run_check(at, folder, work, previous):
     ledger["seen"] = {"count": count if count is not None else 0,
                       "last_landed_at": fmt_time(last_landed),
                       "examples": sorted(identities) if count is not None else [],
-                      "unnamed": unnamed if count is not None else 0}
+                      "unnamed": unnamed if count is not None else 0,
+                      "kinds": kinds if count is not None else {},
+                      "buckets": buckets if count is not None else {}}
 
     silent_for = at - last_landed
     silent = silent_for > SILENCE_AFTER
@@ -729,11 +801,13 @@ def run_check(at, folder, work, previous):
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
         if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
-            number = open_alarm(silence_id, silent_for.total_seconds() / 3600, landed_in_window)
+            number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,
+                                           landed_in_window)
             if number is not None:
                 entry["state"] = "alarmed"
                 entry["issue"] = number
-                entry["opened_at"] = fmt_time(at)
+                entry["opened_at"] = opened_at if parse_time(opened_at) is not None \
+                    else fmt_time(at)
         if entry["state"] == "alarmed":
             issue = entry["issue"]
 

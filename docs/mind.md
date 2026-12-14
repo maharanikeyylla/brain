@@ -891,7 +891,10 @@ the issue it opened about it. One silence gets one `X silent since
 the broker's GitHub verbs; a landing closes it with the silence's length.
 It reads outcomes, not the credit-pause row, so a lane that stays dead
 between short pauses is still noticed. The `x-silent` playbook answers a
-silence with exactly one probe — the oldest staged draft, sent once, its
+silence with exactly one probe — the staged draft `post-queue next`
+selects (a due entry: releases and soon-expiring first, then the
+oldest ready), sent once after a fresh `x-silence check` re-proves
+the silence, its
 answer (`landed`, `paused`, `402`, `refused`, `error`, or
 `nothing_staged`) recorded in `work/x-probes.jsonl` and commented on the
 silence issue — and then no more knocking for that silence. x-silence
