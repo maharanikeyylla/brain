@@ -140,6 +140,32 @@ X API ─► id recorded at once (a reply: x_replies), then the x_posts ledger r
          a record that fails is logged on stderr, never retried
 ```
 
+### The credit pause
+
+When X answers 402 (the API credits ran out), the hand pauses every call
+that costs credits (`teeny_hands/x/credit.py`, issue #686). The pause
+lives in SQLite (`x_credit_pause` in `state/hands.db`): one row with the
+wait's end, doubling from 15 minutes to an hour on each 402 probe, and a
+lease so one caller at a time probes with a cheap read when the wait
+ends. While it lasts, callers get `XPaused` (`rule: x_paused`) and
+nothing reaches X. The SQLite row is the truth the hand itself obeys.
+
+The hand also mirrors the pause into the mind's `state/home/work/x-pause.json`,
+the one place the mind and the post-queue drain look before X work, so a
+402 a reply hears while the queue is empty still stops later wakes and
+drains. The mirror is published from the committed SQLite row after each
+pause transition (a 402, a probe's verdict), never from a value read
+before the commit. The record keeps two deadlines: `credit_until` (this
+pause) and `gap_until` (the drain's original-post gap), with `rule` and
+`next_try` naming whichever governs — credit until its deadline, when
+the probe is due, then the gap for staged posts. A good probe clears
+only the credit deadline; a drain-written gap pause survives it, and a
+credit pause starting during a gap keeps the gap's deadline. The hand
+and the drain hold the same lock file (`x-pause.json.lock`) for every
+read-check-write of the record. The file is a mirror only: a home that
+cannot be written never stops a call, and the SQLite pause still
+refuses it.
+
 ### Saying what it is
 
 X asks an automated account to switch on the "Automated" label, to say in

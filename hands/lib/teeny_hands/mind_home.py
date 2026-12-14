@@ -17,6 +17,8 @@ there instead of following it.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import secrets
 import stat
@@ -87,6 +89,32 @@ def ensure(*parts: str) -> Path:
     """state/home/<parts...> as real folders."""
     os.close(_open(parts))
     return home().joinpath(*parts)
+
+
+@contextlib.contextmanager
+def locked(parts: tuple[str, ...], name: str):
+    """Hold an exclusive flock on state/home/<parts...>/<name>.lock for the
+    block, so a read-check-write of NAME is one step against every other
+    writer that takes the same lock. The post-queue drain takes the same
+    lock file for `work/x-pause.json` (home/tools/post-queue/run.py), so
+    the hand and the drain cannot clear each other's pause mid-check."""
+    if name in ("", ".", "..") or "/" in name:
+        raise HomeError(f"not a file name: {name!r}")
+    folder = _open(parts)
+    try:
+        try:
+            fd = os.open(name + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+                         dir_fd=folder)
+        except OSError as exc:
+            raise HomeError(f"could not lock {name} in the mind's home "
+                            f"({exc.strerror or exc})") from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        os.close(folder)
 
 
 def write(parts: tuple[str, ...], name: str, text: str, mode: int = 0o644) -> Path:

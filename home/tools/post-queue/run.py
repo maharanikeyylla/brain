@@ -50,30 +50,44 @@ Rules (issue #839):
   refusals park the entry, whether it is `queued` or `waiting`.
 - `sent` closes an entry and records `posted`.
 - `drain` sends at most one due post per run through `$TEENY_CLI do`
-  (`post_x`, the same verb the mind uses), honouring the X credit pause in
-  `work/x-pause.json`: while it says paused and `now` is before `next_try`,
-  no `do` call is made. A pause whose `next_try` has passed is cleared at
-  the start of the run, so a drain with nothing due never leaves the file
-  saying paused. The hand mirrors its own credit pause there too
+  (`post_x`, the same verb the mind uses), honouring the X pause in
+  `work/x-pause.json`. The record keeps two deadlines: `credit_until`
+  (the hand's credit pause) and `gap_until` (the original-post gap).
+  Credit governs until its deadline, when the probe is due; the gap
+  governs staged posts after credit recovers. While a deadline governs,
+  no `do` call is made. The pause is re-read under its lock inside the
+  queue lock at the start of the run, so a pause published while the
+  drain waited still governs; a lapsed deadline is cleared there, so a
+  drain with nothing due never leaves the file saying paused. The hand
+  mirrors its own credit pause there too
   (`hands/lib/teeny_hands/x/credit.py`): a 402 any X call hears writes the
-  file, so a pause the drain never saw still reaches it. An `x_paused`
-  refusal writes the pause file (the
+  file, so a pause the drain never saw still reaches it. Both writers
+  hold the same lock file (`x-pause.json.lock`) for every
+  read-check-write, so neither clears the other's pause mid-check, and
+  a corrupt record is set aside only when it is still corrupt under
+  that lock. An `x_paused`
+  refusal writes the credit deadline (the
   refusal body's next-try time, or one drain interval out), and a `gap`
-  refusal does the same: the gap is queue-wide, not the post's fault, so
+  refusal writes the gap deadline the same way: the gap is queue-wide, not the post's fault, so
   the entry is left queued with no refusal recorded. `cap` and `voice`
   refusals go through the `refused` handling unchanged, any other
-  refusal is recorded as `other`. A `filed` answer — the broker filed
+  refusal is recorded as `other` — including a refusal the broker made
+  before any hand ran, which carries its reason at the top level with
+  no result. A `filed` answer — the broker filed
   the post's words as a studio pitch instead of posting them, while
   the studio owns original posts — closes the entry as pitched, so it
   is never offered again; a rehearsal leaves the entry queued
   untouched and exits 0, since nothing was sent or filed and a live
-  run still sends it, but a rehearsal is not a failure. A failed `do` call
+  run still sends it, but a rehearsal is not a failure (the broker's
+  own studio rehearsal answers at the top level, with no result). A failed `do` call
   with no refusal body keeps the entry queued, pushes its next try one
   interval out so the next run offers the next due entry, and exits 1. Delivery is at-least-once,
   not exactly-once: a `do` call that times out, or a crash after the broker
   posts but before the entry is saved as sent, leaves the entry queued, so
   the next drain reposts it. `pause-status` prints the pause file; a corrupt
-  one is renamed to `x-pause.json.bad` and the run exits 2.
+  one is renamed to `x-pause.json.bad` and the run exits 2, and the
+  report says when the file could not be moved. A pause path or draft
+  that is not a regular file is refused without blocking on it.
 - Every result is appended to `events`: `posted`, `pitched`, `carried`, `expired` or
   `refused`. `stats --days 7` counts those events in the window, including
   `no_slot_refused` separately. `no_slot_lost` counts final expiry/refusal
@@ -91,6 +105,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import uuid
@@ -111,7 +126,7 @@ DO_TIMEOUT_SECS = 120
 #: (`daily_cap`, not `cap`, for the daily cap; an unknown rule is `other`).
 HAND_REFUSAL_TO_QUEUE = {"gap": "gap", "daily_cap": "cap", "quote_cap": "cap", "voice": "voice"}
 KINDS = ("release", "show", "news", "thought")
-RESULTS = ("posted", "carried", "expired", "refused")
+RESULTS = ("posted", "pitched", "carried", "expired", "refused")
 ACTIVE_STATUSES = ("queued", "waiting")
 _ASCII_POS_INT = re.compile(r"[0-9]+")
 _ASCII_SIGNED_INT = re.compile(r"-?[0-9]+")
@@ -187,15 +202,36 @@ def pause_path(flags):
             or default_pause_path())
 
 
+def _bad_deadline(value):
+    """Whether a pause deadline field is present but unusable as a time."""
+    if value is None:
+        return False
+    try:
+        return (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value))
+    except OverflowError:
+        # An int past float range (10**400) cannot be a real time.
+        return True
+
+
 def load_pause(path):
     """Read the pause file. Returns (data, corrupt): data is None when the
     file is missing, and corrupt is True when it is there but unreadable or
-    the wrong shape, so the caller can set it aside."""
+    the wrong shape, so the caller can set it aside. The file is opened
+    without blocking and must be a regular file: a named pipe at the pause
+    path would otherwise wait for a writer before any validation could
+    run, and block the drain and pause-status alike."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return None, False
+    except OSError:
+        return None, True
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, True
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            raw = json.load(f)
     except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         # A pause file nested deeper than this interpreter can parse (json
         # recurses per level) is unreadable the same way one that is not
@@ -204,15 +240,9 @@ def load_pause(path):
     if not isinstance(raw, dict) or not isinstance(raw.get("paused"), bool):
         return None, True
     if raw["paused"]:
-        nxt = raw.get("next_try")
-        try:
-            bad_next_try = (nxt is not None and (isinstance(nxt, bool)
-                                                 or not isinstance(nxt, (int, float))
-                                                 or not math.isfinite(nxt)))
-        except OverflowError:
-            # An int past float range (10**400) cannot be a real time.
-            return None, True
-        if bad_next_try:
+        if (_bad_deadline(raw.get("next_try"))
+                or _bad_deadline(raw.get("credit_until"))
+                or _bad_deadline(raw.get("gap_until"))):
             return None, True
     return raw, False
 
@@ -249,33 +279,163 @@ def write_pause(path, data):
         return False
 
 
-def pause_file_changed(pause_file, pause):
-    """Whether the pause file now holds a different, readable record.
+@contextlib.contextmanager
+def pause_locked(path):
+    """Hold the pause file's lock for one read-check-write. The hand
+    takes the same lock file when it mirrors its credit pause
+    (teeny_hands.mind_home.locked), so a check and the write that
+    follows it are one step against the hand's publishes too: neither
+    writer can clear a pause the other wrote between its check and its
+    write. A lock that cannot be taken is logged and the block goes on
+    unlocked — the pause write stays best-effort, as it was."""
+    fd = None
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except (OSError, ValueError) as e:
+        print(f"post-queue: cannot lock pause file {path}: {e}; going on unlocked",
+              file=sys.stderr)
+        if fd is not None:
+            os.close(fd)
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
-    The hand mirrors a fresh credit pause into this file whenever X
-    answers 402 (hands/lib/teeny_hands/x/credit.py), and the hand is a
-    frozen path the drain cannot make take the queue lock — so a record
-    read before waiting on the lock can be stale by the time we write.
-    Re-read before clearing: never clear a pause we did not read. A
-    file that cannot be read is not a change: the caller still tries
-    the write, and its failure still drives the exit code.
-    """
-    fresh, corrupt = load_pause(pause_file)
-    return not corrupt and fresh != pause
+
+def pause_deadlines(data):
+    """(credit_until, gap_until, indefinite) a pause record carries. A
+    record written before the two deadlines were kept apart holds one
+    `next_try` under its rule; that deadline is the one it names. A
+    paused record with no deadline at all pauses indefinitely."""
+    if not data or not data.get("paused"):
+        return None, None, False
+    credit, gap = data.get("credit_until"), data.get("gap_until")
+    if credit is None and gap is None:
+        nxt = data.get("next_try")
+        if nxt is None:
+            return None, None, True
+        if data.get("rule") == "gap":
+            gap = nxt
+        else:
+            credit = nxt
+    return credit, gap, False
 
 
-def pause_record(paused, next_try, at, rule=None, source=None):
-    return {"paused": paused, "next_try": next_try, "seen_at": at.timestamp(),
-            "rule": rule if paused else None, "source": source if paused else None}
+def pause_record(credit_until, gap_until, at, source=None, indefinite=False):
+    """The pause record both writers keep: the two deadlines, and the
+    governing pause derived from them for readers that only look at
+    `rule` and `next_try` (the mind). Credit governs while it stands —
+    its deadline is when the probe is due — and the gap governs staged
+    posts after credit recovers, so a credit pause that starts during a
+    gap keeps the gap's deadline instead of replacing it."""
+    if credit_until is not None:
+        rule, next_try = "x_paused", credit_until
+    elif gap_until is not None:
+        rule, next_try = "gap", gap_until
+    else:
+        rule, next_try = None, None
+    return {"paused": bool(indefinite or credit_until is not None or gap_until is not None),
+            "next_try": next_try, "seen_at": at.timestamp(), "rule": rule,
+            "source": source if rule is not None else None,
+            "credit_until": credit_until, "gap_until": gap_until}
+
+
+def pause_state(data, at):
+    """(active, next_try, rule): the pause governing at `at`, derived
+    from the record's two deadlines. Credit governs until its deadline
+    (the probe is due then), the gap governs staged posts after it,
+    and a deadline-free paused record governs indefinitely."""
+    credit, gap, indefinite = pause_deadlines(data)
+    now = at.timestamp()
+    if credit is not None and credit > now:
+        return True, credit, "x_paused"
+    if gap is not None and gap > now:
+        return True, gap, "gap"
+    if indefinite:
+        return True, None, (data.get("rule") if data else None)
+    return False, None, None
 
 
 def pause_active(data, at):
-    """Whether the pause file says X is paused now: paused, and either no
-    next-try time or one still in the future."""
-    if not data or not data.get("paused"):
-        return False
-    nxt = data.get("next_try")
-    return nxt is None or at.timestamp() < nxt
+    """Whether the pause file says X is paused now."""
+    return pause_state(data, at)[0]
+
+
+def refresh_pause(pause_file, at):
+    """Re-read the pause file under its lock at the start of a drain:
+    a record that is still corrupt is set aside, a lapsed one is
+    rewritten cleared (or with the deadline that still governs), and
+    an active one is returned as read. Returns (pause, corrupt). The
+    re-read is what makes a pause published while the drain waited
+    for the queue lock govern this run, whatever the first read saw."""
+    with pause_locked(pause_file):
+        data, corrupt = load_pause(pause_file)
+        if corrupt:
+            set_aside_pause(pause_file)
+            return None, True
+        if data is None:
+            return None, False
+        credit, gap, indefinite = pause_deadlines(data)
+        now = at.timestamp()
+        live_credit = credit if credit is not None and credit > now else None
+        live_gap = gap if gap is not None and gap > now else None
+        settled = pause_record(live_credit, live_gap, at,
+                               data.get("source"), indefinite)
+        # Rewrite only when a deadline or the governing fields changed:
+        # seen_at alone is not a change worth a write (a rehearsal run
+        # must leave the file byte for byte as it found it).
+        unchanged = all(settled[key] == data.get(key) for key in settled if key != "seen_at")
+        if not unchanged:
+            if write_pause(pause_file, settled):
+                return settled, False
+            return data, False
+        return data, False
+
+
+def settle_pause_after_send(pause_file, at):
+    """After a post went out: keep a fresh pause the hand mirrored
+    during the send, else write the cleared record. Returns
+    (written, pause, corrupt): the record now governing, so the run
+    reports the pause it preserved instead of claiming none."""
+    with pause_locked(pause_file):
+        data, corrupt = load_pause(pause_file)
+        if corrupt:
+            set_aside_pause(pause_file)
+            data = None
+        if pause_active(data, at):
+            return True, data, corrupt
+        credit, gap, indefinite = pause_deadlines(data)
+        record = pause_record(credit, gap, at, None, indefinite)
+        return write_pause(pause_file, record), record, corrupt
+
+
+def record_refusal_pause(pause_file, rule, next_try, source, at):
+    """Write a refusal's pause under the pause lock, keeping the other
+    deadline: an x_paused refusal sets the credit deadline (never
+    shortening one already recorded), a gap refusal sets the gap
+    deadline. Returns (written, pause, corrupt)."""
+    with pause_locked(pause_file):
+        data, corrupt = load_pause(pause_file)
+        if corrupt:
+            set_aside_pause(pause_file)
+            data = None
+        credit, gap, indefinite = pause_deadlines(data)
+        if rule == "x_paused":
+            credit = max(next_try, credit) if credit is not None else next_try
+            governing_source = source
+        else:
+            gap = max(next_try, gap) if gap is not None else next_try
+            governing_source = source
+            if credit is not None and credit > at.timestamp():
+                governing_source = (data.get("source") if data else None) or "hand"
+        record = pause_record(credit, gap, at, governing_source, indefinite)
+        return write_pause(pause_file, record), record, corrupt
 
 
 def pause_next_try(detail, at):
@@ -761,13 +921,14 @@ def cmd_stats(flags, pos, at):
         "parked": 0,
         "expired": 0,
         "sent": 0,
+        "pitched": 0,
         "more_than_two_refusals": 0,
         "no_slot_refused": 0,
     }
     if days is not None:
-        counts.update({"posted": 0, "carried": 0, "expired": 0, "refused": 0,
-                       "no_slot_lost": 0, "longest_ready_to_posted_seconds": 0,
-                       "by_day": {}})
+        counts.update({"posted": 0, "pitched": 0, "carried": 0, "expired": 0,
+                       "refused": 0, "no_slot_lost": 0,
+                       "longest_ready_to_posted_seconds": 0, "by_day": {}})
     for e in entries:
         status = str(e.get("status")).replace("-", "_")
         if status in counts and (days is None or status not in RESULTS):
@@ -825,7 +986,18 @@ def read_draft(ref):
     if not inside:
         return None, f"draft ref {ref!r} is not a plain path under the home"
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # Opened without blocking and checked regular before reading: a
+        # named pipe at the ref would otherwise wait for a writer while
+        # the drain holds the queue lock, and every other queue command
+        # would wait behind it.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        return None, f"cannot read draft {ref!r}: {e}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None, f"draft {ref!r} is not a regular file"
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
             text = f.read().strip()
     except (OSError, UnicodeDecodeError) as e:
         return None, f"cannot read draft {ref!r}: {e}"
@@ -856,15 +1028,30 @@ def call_broker(cli, text):
     if not isinstance(answer, dict):
         return "failed", "the broker printed JSON that is not an object"
     result = answer.get("result")
-    if answer.get("status") == "ok" and isinstance(result, dict):
+    if answer.get("status") == "ok":
         if "filed" in answer:
             return "filed", answer["filed"]
-        if result.get("dry_run") or answer.get("dry_run"):
+        # A rehearsal is recognised before any result is required: the
+        # broker rehearses a studio pitch itself (the stimuli hand has
+        # no dry run of its own) and answers at the top level — status
+        # ok, dry_run, would_file, and no result at all.
+        if answer.get("dry_run") or (isinstance(result, dict) and result.get("dry_run")):
             would = answer.get("would_file")
             return "rehearsed", f"would file {would}" if would else "would post"
-        return "ok", result
-    if answer.get("status") == "refused" and isinstance(result, dict):
-        return "refused", result
+        if isinstance(result, dict):
+            return "ok", result
+        return "failed", "the broker answered 'ok' with no usable result"
+    if answer.get("status") == "refused":
+        if isinstance(result, dict):
+            return "refused", result
+        # A refusal the broker made before any hand ran (the studio
+        # off, no such verb) carries its reason at the top level and
+        # no result: it is still a refusal, recorded as `other`, not
+        # a transport failure to defer past.
+        reason = answer.get("reason")
+        if isinstance(reason, str) and reason:
+            return "refused", {"reason": reason}
+        return "failed", "the broker answered 'refused' with no usable result"
     return "failed", f"the broker answered {answer.get('status')!r} with no usable result"
 
 
@@ -899,10 +1086,7 @@ def cmd_drain(flags, pos, at):
 def _drain(flags, at):
     queue_path = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
     pause_file = pause_path(flags)
-    pause, corrupt = load_pause(pause_file)
-    if corrupt:
-        set_aside_pause(pause_file)
-        pause = None
+    corrupt = False
 
     def done(code):
         return 2 if corrupt else code
@@ -910,26 +1094,19 @@ def _drain(flags, at):
     with locked(queue_path):
         entries = load_queue(queue_path)
         changed = close_expired(entries, at)
-        if pause is not None and pause.get("paused") and not pause_active(pause, at):
-            # The pause lapsed without a send (an empty queue, or every
-            # entry expired): clear the file, so it never still says paused
-            # while the run reports the drain as open — but only when the
-            # file still holds the pause we read. A hand may have mirrored
-            # a fresh credit pause while we waited on the queue lock, and
-            # clearing that would let a later wake retry X during the
-            # SQLite pause: keep the fresh record instead.
-            if pause_file_changed(pause_file, pause):
-                fresh, corrupt = load_pause(pause_file)
-                if not corrupt:
-                    pause = fresh
-            elif write_pause(pause_file, pause_record(False, None, at)):
-                pause = pause_record(False, None, at)
-        if pause_active(pause, at):
+        # The pause is re-read under its lock inside the queue lock, for
+        # every starting state: a pause the hand mirrored while this run
+        # waited for the queue lock governs the run, a lapsed one is
+        # cleared, and a record still corrupt is set aside — never one
+        # a writer has since replaced with a valid pause.
+        pause, corrupt = refresh_pause(pause_file, at)
+        active, next_try, rule = pause_state(pause, at)
+        if active:
             if changed:
                 save_queue(queue_path, entries)
             print(json.dumps({"ok": True, "sent": 0, "refused": None, "paused": True,
-                              "next_try": pause.get("next_try"), "left": active_left(entries),
-                              "skipped": pause.get("rule") or "x_paused"}, sort_keys=True))
+                              "next_try": next_try, "left": active_left(entries),
+                              "skipped": rule or "x_paused"}, sort_keys=True))
             return done(0)
         entry = due_entry(entries, at)
         if entry is None:
@@ -956,14 +1133,13 @@ def _drain(flags, at):
             mark_sent(entry, at)
             save_queue(queue_path, entries)
             # A hand may have mirrored a fresh credit pause while the send
-            # was in flight: keep it, the way the stale-pause clear above
-            # does, instead of wiping it with paused: false.
-            if pause_file_changed(pause_file, pause):
-                written = True
-            else:
-                written = write_pause(pause_file, pause_record(False, None, at))
-            print(json.dumps({"ok": True, "sent": 1, "refused": None, "paused": False,
-                              "next_try": None, "left": active_left(entries)}, sort_keys=True))
+            # was in flight: keep it, and report it, instead of wiping it
+            # with paused: false.
+            written, settled, settled_corrupt = settle_pause_after_send(pause_file, at)
+            corrupt = corrupt or settled_corrupt
+            active, next_try, _rule = pause_state(settled, at)
+            print(json.dumps({"ok": True, "sent": 1, "refused": None, "paused": active,
+                              "next_try": next_try, "left": active_left(entries)}, sort_keys=True))
             return 1 if not written else done(0)
         if kind == "filed":
             # The broker filed the post's words as a studio pitch instead
@@ -997,15 +1173,18 @@ def _drain(flags, at):
                 # slot opens at the refusal's next-try time, so the drain
                 # waits there instead of handing the next due entry the
                 # same refusal and parking it after three. The entry is
-                # left queued, with no refusal recorded.
+                # left queued, with no refusal recorded. The refusal sets
+                # its own deadline and keeps the other one.
                 next_try, source = pause_next_try(detail, at)
                 if changed:
                     save_queue(queue_path, entries)
-                written = write_pause(pause_file,
-                                      pause_record(True, next_try, at, rule, source))
+                written, record, record_corrupt = record_refusal_pause(
+                    pause_file, rule, next_try, source, at)
+                corrupt = corrupt or record_corrupt
+                _active, governing_next_try, _rule = pause_state(record, at)
                 print(json.dumps({"ok": True, "sent": 0, "refused": rule, "paused": True,
-                                  "next_try": next_try, "left": active_left(entries)},
-                                 sort_keys=True))
+                                  "next_try": governing_next_try,
+                                  "left": active_left(entries)}, sort_keys=True))
                 return 1 if not written else done(0)
             reason = HAND_REFUSAL_TO_QUEUE.get(rule, "other")
             try:
@@ -1026,14 +1205,23 @@ def _drain(flags, at):
 
 def cmd_pause_status(flags, pos, at):
     path = pause_path(flags)
-    data, corrupt = load_pause(path)
-    if corrupt:
-        set_aside_pause(path)
-        print(f"post-queue: pause file {path} is corrupt; set aside as {path}.bad",
-              file=sys.stderr)
-        return 2
+    with pause_locked(path):
+        data, corrupt = load_pause(path)
+        if corrupt:
+            # Only a record still corrupt under the lock is set aside,
+            # and the report says whether the move actually happened:
+            # a directory at the pause path cannot be moved, and
+            # claiming it was would send the operator looking for a
+            # .bad file that is not there.
+            if set_aside_pause(path):
+                print(f"post-queue: pause file {path} is corrupt; set aside as {path}.bad",
+                      file=sys.stderr)
+            else:
+                print(f"post-queue: pause file {path} is corrupt and could not be "
+                      f"set aside; left in place", file=sys.stderr)
+            return 2
     if data is None:
-        print(json.dumps(pause_record(False, None, at), sort_keys=True))
+        print(json.dumps(pause_record(None, None, at), sort_keys=True))
         return 0
     print(json.dumps(data, sort_keys=True))
     return 0

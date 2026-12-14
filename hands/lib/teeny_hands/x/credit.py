@@ -18,9 +18,17 @@ ran out (issue #686).
 - The pause is mirrored into the mind's `work/x-pause.json`, the one place
   the mind looks before doing X work: a 402 a reply hears while the post
   queue is empty still reaches the file, so a later wake does not spend
-  turns retrying X while the hand refuses. A good probe clears the mirror,
-  but only when the file still holds this mirror: a drain-written gap pause
-  must survive.
+  turns retrying X while the hand refuses. The mirror is published from
+  the committed SQLite state, never from a value read before the commit,
+  so a stale publisher cannot shorten a pause a probe just extended and
+  a failed commit publishes nothing. The record keeps both deadlines:
+  `credit_until` (this pause) and `gap_until` (the drain's original-post
+  gap), so a credit pause starting during a gap does not lose the gap's
+  deadline, and a good probe clears only the credit deadline. The hand
+  and the drain hold the same lock file for every read-check-write of
+  the record, so neither clears the other's pause mid-check. The SQLite
+  row stays the truth the hand itself obeys; the file is only its
+  mirror for the mind and the drain.
 
 twitr.sh has its own meter (the wallet), so it never comes through here. A
 store that cannot be read or written never stops a call: the pause saves
@@ -74,29 +82,89 @@ def _next_at(row: Any, now: float) -> float:
     return row["until"] if row["until"] > now else max(now, row["probe_until"])
 
 
-def _sync_pause_file(until: float | None) -> None:
+def _deadlines(data: Any) -> tuple[float | None, float | None, bool]:
+    """(credit_until, gap_until, indefinite) a pause record carries. A
+    record written before the two deadlines were kept apart holds one
+    `next_try` under its rule; that deadline is the one it names. A
+    paused record with no deadline at all pauses indefinitely."""
+    if not isinstance(data, dict) or not data.get("paused"):
+        return None, None, False
+    credit, gap = data.get("credit_until"), data.get("gap_until")
+    if credit is None and gap is None:
+        nxt = data.get("next_try")
+        if nxt is None:
+            return None, None, True
+        if data.get("rule") == "gap":
+            gap = nxt
+        else:
+            credit = nxt
+    return credit, gap, False
+
+
+def _record(credit_until: float | None, gap_until: float | None, now: float,
+            source: str | None, indefinite: bool = False) -> dict[str, Any]:
+    """The pause record both writers keep: the two deadlines, and the
+    governing pause derived from them for readers that only look at
+    `rule` and `next_try` (the mind). Credit governs while it stands —
+    its deadline is when the probe is due — and the gap governs staged
+    posts after credit recovers."""
+    if credit_until is not None:
+        rule, next_try = RULE, credit_until
+    elif gap_until is not None:
+        rule, next_try = "gap", gap_until
+    else:
+        rule, next_try = None, None
+    return {"paused": bool(indefinite or credit_until is not None or gap_until is not None),
+            "next_try": next_try, "seen_at": now, "rule": rule,
+            "source": source if rule is not None else None,
+            "credit_until": credit_until, "gap_until": gap_until}
+
+
+_FROM_DB = object()
+
+
+def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
     """Mirror the pause into the mind's `work/x-pause.json`, in the shape
     the post-queue drain writes there, so a later wake sees the hand's
-    pause the way it sees the drain's. `until` is None when the pause is
-    over: the file is cleared, but only when it still holds this mirror —
-    a drain-written gap pause must survive. A home that cannot be written
-    never stops a call: the SQLite pause still refuses it."""
+    pause the way it sees the drain's. The credit deadline comes from the
+    committed SQLite row, read again here, so a publisher that was
+    delayed past a probe's extension writes the extension, not the older
+    deadline it saw first; callers pass a deadline only when the store
+    itself is broken and the mirror is the last signal left. The drain's
+    gap deadline in the file is kept, and the whole read-merge-write
+    holds the pause lock the drain also takes. A record that cannot be
+    read is left for the drain to quarantine. A home that cannot be
+    written never stops a call: the SQLite pause still refuses it."""
     now = hand.now()
-    try:
-        if until is None:
+    if credit_until is _FROM_DB:
+        try:
+            conn = open_db(SCHEMA)
             try:
-                data = json.loads(mind_home.head(("work",), "x-pause.json") or "")
-            except ValueError:
-                return
-            if (not isinstance(data, dict) or not data.get("paused")
-                    or data.get("rule") != RULE or data.get("source") != "hand"):
-                return
-            record: dict[str, Any] = {"paused": False, "next_try": None,
-                                      "seen_at": now, "rule": None, "source": None}
-        else:
-            record = {"paused": True, "next_try": until, "seen_at": now,
-                      "rule": RULE, "source": "hand"}
-        mind_home.write(("work",), "x-pause.json", json.dumps(record, sort_keys=True) + "\n")
+                row = _row(conn)
+            finally:
+                conn.close()
+        except _BROKEN as exc:
+            _warn(exc)
+            return
+        credit_until = row["until"] if row is not None else None
+    try:
+        with mind_home.locked(("work",), "x-pause.json"):
+            raw = mind_home.head(("work",), "x-pause.json")
+            gap_until: float | None = None
+            indefinite = False
+            source: str | None = "hand" if credit_until is not None else "refusal"
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except (ValueError, RecursionError):
+                    return
+                if not isinstance(data, dict) or not isinstance(data.get("paused"), bool):
+                    return
+                _, gap_until, indefinite = _deadlines(data)
+                if credit_until is None and data.get("rule") == "gap":
+                    source = data.get("source") or "refusal"
+            record = _record(credit_until, gap_until, now, source, indefinite)
+            mind_home.write(("work",), "x-pause.json", json.dumps(record, sort_keys=True) + "\n")
     except OSError as exc:
         _warn(exc)
 
@@ -158,32 +226,39 @@ def enter() -> tuple[float | None, str | None]:
 def probed(token: str, status: int | None) -> float | None:
     """What the probe heard (200 for any success). None when the pause is
     over, else when the next try is. A prober whose lease ran out changes
-    nothing: somebody else holds the probe."""
+    nothing: somebody else holds the probe. The mirror is published only
+    after the transaction commits, from the committed row: a commit that
+    fails leaves the file saying what the database still says."""
     now = hand.now()
+    outcome: float | None = None
+    publish = False
     try:
         conn = open_db(SCHEMA)
         try:
             with hand.transaction(conn):
                 row = _row(conn)
                 if row is None:
-                    return None
-                if row["probe"] != token:
-                    return max(now + 1, _next_at(row, now))
-                if status == 200:
+                    publish = True
+                elif row["probe"] != token:
+                    outcome = max(now + 1, _next_at(row, now))
+                elif status == 200:
                     conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
-                    _sync_pause_file(None)
-                    return None
-                strikes = row["strikes"] + (status == 402)
-                until = now + (_wait(strikes) if status == 402 else FIRST_WAIT)
-                conn.execute("UPDATE x_credit_pause SET strikes = ?, until = ?, probe = NULL, probe_until = 0 WHERE id = 1",
-                             (strikes, until))
-                _sync_pause_file(until)
-                return until
+                    publish = True
+                else:
+                    strikes = row["strikes"] + (status == 402)
+                    until = now + (_wait(strikes) if status == 402 else FIRST_WAIT)
+                    conn.execute("UPDATE x_credit_pause SET strikes = ?, until = ?, probe = NULL, probe_until = 0 WHERE id = 1",
+                                 (strikes, until))
+                    publish = True
+                    outcome = until
         finally:
             conn.close()
     except _BROKEN as exc:
         _warn(exc)
         return None if status == 200 else now + FIRST_WAIT
+    if publish:
+        _publish_pause_file()
+    return outcome
 
 
 def ran_out() -> float:
@@ -203,7 +278,14 @@ def ran_out() -> float:
     except _BROKEN as exc:
         _warn(exc)
         at = now + FIRST_WAIT
-    _sync_pause_file(at)
+        # The store is broken, so the mirror is the only signal the mind
+        # and the drain get: publish the wait this call is refusing with.
+        _publish_pause_file(at)
+        return at
+    # Published from the committed row, read again in _publish_pause_file:
+    # a probe that extended the pause while this call was in flight keeps
+    # its later deadline in the file.
+    _publish_pause_file()
     return at
 
 

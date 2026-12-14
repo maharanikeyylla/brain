@@ -409,8 +409,8 @@ class PostQueueTest(unittest.TestCase):
         self.run_tool("refused", b["id"], "--reason", "other", "--now", T3)
         _, stats = self.run_tool("stats", "--days", "7", "--now", T4)
         self.assertEqual(stats["by_day"], {
-            "2026-12-03": {"posted": 0, "carried": 1, "expired": 0, "refused": 0},
-            "2026-12-04": {"posted": 1, "carried": 0, "expired": 0, "refused": 1},
+            "2026-12-03": {"posted": 0, "pitched": 0, "carried": 1, "expired": 0, "refused": 0},
+            "2026-12-04": {"posted": 1, "pitched": 0, "carried": 0, "expired": 0, "refused": 1},
         })
 
     def test_stats_days_ignores_events_after_the_window_end(self):

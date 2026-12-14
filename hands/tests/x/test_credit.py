@@ -149,7 +149,8 @@ class CreditTest(Scratch):
         self.assertEqual(self.refused().detail["wait_seconds"], 900.0)
         stored = self.pause_file()
         self.assertEqual(stored, {"paused": True, "next_try": T0 + 900,
-                                  "seen_at": T0, "rule": "x_paused", "source": "hand"})
+                                  "seen_at": T0, "rule": "x_paused", "source": "hand",
+                                  "credit_until": T0 + 900, "gap_until": None})
 
     def test_a_doubled_wait_rewrites_the_mirror_and_a_good_probe_clears_it(self):
         self.refused()
@@ -175,7 +176,133 @@ class CreditTest(Scratch):
         self.at(T0 + 15 * MINUTE)
         self.assertEqual(self.call()["data"]["id"], "5")
         self.assertIsNone(row())
-        self.assertEqual(self.pause_file(), gap)
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(stored["next_try"], T0 + 6 * 3600)
+        self.assertEqual(stored["gap_until"], T0 + 6 * 3600)
+        self.assertIsNone(stored["credit_until"])
+        self.assertEqual(stored["source"], "refusal")
+
+    def test_a_402_during_a_gap_keeps_both_deadlines(self):
+        # CodeRabbit on #1354: a credit pause starting during an
+        # original-post gap used to replace the gap record, so the
+        # drain lost the gap's deadline and could call the broker as
+        # soon as credit recovered. The record now keeps both: credit
+        # governs until its deadline, then the gap governs staged
+        # posts until its own.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"paused": True, "next_try": T0 + 6 * 3600, "seen_at": T0,
+             "rule": "gap", "source": "refusal"}, sort_keys=True) + "\n",
+            encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "x_paused")
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertEqual(stored["gap_until"], T0 + 6 * 3600)
+        self.assertEqual(stored["next_try"], T0 + 900)
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "gap", "credit recovered; the gap still holds staged posts")
+        self.assertEqual(stored["next_try"], T0 + 6 * 3600)
+        self.assertIsNone(stored["credit_until"])
+
+    def test_a_deeply_nested_pause_file_does_not_abort_a_good_probe(self):
+        # CodeRabbit on #1354: json.loads raises RecursionError, not
+        # ValueError, on a pause file nested past the interpreter's
+        # limit. The mirror read used to let it escape probed(), rolling
+        # back the probe's delete. The unreadable file is left for the
+        # drain to quarantine; the probe still clears the DB pause.
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        nested = "[" * 1500 + "]" * 1500
+        path.write_text(nested, encoding="utf-8")
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        self.assertIsNone(row())
+        self.assertEqual(path.read_text(encoding="utf-8"), nested,
+                         "the corrupt mirror is left for the drain to quarantine")
+
+    def test_publishing_reads_the_committed_row_not_a_stale_deadline(self):
+        # CodeRabbit on #1354: ran_out() used to publish the deadline it
+        # read inside its transaction, after releasing it — a probe that
+        # extended the pause in between could be overwritten by the
+        # older deadline. Publishing re-reads the committed row.
+        self.refused()
+        conn = credit.open_db(credit.SCHEMA)
+        try:
+            conn.execute("UPDATE x_credit_pause SET strikes = 2, until = ? WHERE id = 1",
+                         (T0 + 2700,))
+            conn.commit()
+        finally:
+            conn.close()
+        credit._publish_pause_file()
+        self.assertEqual(self.pause_file()["credit_until"], T0 + 2700)
+        conn = credit.open_db(credit.SCHEMA)
+        try:
+            conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        credit._publish_pause_file()
+        self.assertFalse(self.pause_file()["paused"])
+
+    def test_a_failed_commit_publishes_nothing(self):
+        # CodeRabbit on #1354: the mirror used to be replaced inside
+        # the probe transaction, so a COMMIT failure left the file
+        # cleared while the DB row remained. Publishing happens only
+        # after a successful commit.
+        self.refused()
+        before = self.pause_file()
+        self.at(T0 + 15 * MINUTE)
+        _at, token = credit.enter()
+        self.assertTrue(token)
+        import contextlib
+        import sqlite3
+
+        @contextlib.contextmanager
+        def failing_transaction(conn):
+            yield conn
+            raise sqlite3.Error("commit failed")
+
+        with mock.patch.object(hand, "transaction", failing_transaction):
+            credit.probed(token, 200)
+        self.assertEqual(self.pause_file(), before,
+                         "the mirror still says what the database says")
+
+    def test_the_pause_lock_is_exclusive(self):
+        # The hand and the drain hold the same lock file for every
+        # read-check-write of x-pause.json, so a check and its write
+        # cannot interleave with the other writer's.
+        from teeny_hands import mind_home
+        entered = threading.Event()
+        release = threading.Event()
+        second_got_in = []
+
+        def hold():
+            with mind_home.locked(("work",), "x-pause.json"):
+                entered.set()
+                release.wait(5)
+
+        def contend():
+            with mind_home.locked(("work",), "x-pause.json"):
+                second_got_in.append(True)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(entered.wait(5))
+        contender = threading.Thread(target=contend)
+        contender.start()
+        contender.join(0.3)
+        self.assertEqual(second_got_in, [], "the second writer waits for the lock")
+        release.set()
+        holder.join(5)
+        contender.join(5)
+        self.assertEqual(second_got_in, [True])
 
     def test_calls_already_under_way_neither_lengthen_nor_end_it(self):
         first = credit.ran_out()

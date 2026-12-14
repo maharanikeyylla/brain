@@ -79,6 +79,10 @@ class PostQueueDrainTest(unittest.TestCase):
             # The drain lock's default is the working folder; point it at
             # the temporary home so no test writes into the checkout.
             "POST_QUEUE_DRAIN_LOCK": str(self.home / "drain.lock"),
+            # An inherited pause-file override would point drain and
+            # pause-status outside the fixture: clear it, so the tests
+            # exercise the default path they assert on.
+            "POST_QUEUE_PAUSE_FILE": "",
         })
         patch.start()
         self.addCleanup(patch.stop)
@@ -293,10 +297,16 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(data["sent"], 1)
         self.assertTrue(Path(self.pause + ".bad").exists())
         self.assertFalse(self.pause_file()["paused"])
-        Path(self.pause).write_text("[" * 10000 + "]" * 10000, encoding="utf-8")
+        # The pause-status run must move its own corrupt file: remove
+        # the drain's .bad first, or the assertions would pass on the
+        # file the drain left even if pause-status moved nothing.
+        Path(self.pause + ".bad").unlink()
+        nested = "[" * 10000 + "]" * 10000
+        Path(self.pause).write_text(nested, encoding="utf-8")
         code, _ = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 2)
-        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(Path(self.pause).exists(), "pause-status moved its own corrupt file")
+        self.assertEqual(Path(self.pause + ".bad").read_text(encoding="utf-8"), nested)
 
     def test_pause_file_with_huge_next_try_is_set_aside_and_the_run_exits_2(self):
         # math.isfinite raises OverflowError on an int past float range
@@ -312,12 +322,13 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(data["sent"], 1)
         self.assertTrue(Path(self.pause + ".bad").exists())
         self.assertFalse(self.pause_file()["paused"])
-        Path(self.pause).write_text(json.dumps(
-            {"paused": True, "next_try": 10 ** 400, "seen_at": epoch(T0)}),
-            encoding="utf-8")
+        Path(self.pause + ".bad").unlink()
+        huge = json.dumps({"paused": True, "next_try": 10 ** 400, "seen_at": epoch(T0)})
+        Path(self.pause).write_text(huge, encoding="utf-8")
         code, _ = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 2)
-        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(Path(self.pause).exists(), "pause-status moved its own corrupt file")
+        self.assertEqual(Path(self.pause + ".bad").read_text(encoding="utf-8"), huge)
 
     def test_gap_refusal_with_huge_next_at_falls_back_to_one_interval(self):
         # A refusal body carrying next_at past float range must not crash
@@ -589,6 +600,9 @@ class PostQueueDrainTest(unittest.TestCase):
             code, data = self.drain(now=T1)
         self.assertEqual(code, 0)
         self.assertEqual(data["sent"], 1)
+        # The run reports the pause it preserved, not paused: false.
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["next_try"], epoch(T2))
         stored = self.pause_file()
         self.assertTrue(stored["paused"])
         self.assertEqual(stored["next_try"], epoch(T2))
@@ -688,8 +702,10 @@ class PostQueueDrainTest(unittest.TestCase):
         cases = [
             ("a rehearsed post",
              {"status": "ok", "result": {"dry_run": True, "ok": True}}),
+            # The broker rehearses a studio pitch itself and answers at
+            # the top level: status ok, dry_run, would_file, no result.
             ("a rehearsed pitch",
-             {"status": "ok", "dry_run": True, "result": {"dry_run": True, "ok": True},
+             {"status": "ok", "dry_run": True,
               "would_file": "studio_pitch",
               "message": "would be filed as a pitch for the studio (STUDIO=1), not posted"}),
         ]
@@ -722,11 +738,169 @@ class PostQueueDrainTest(unittest.TestCase):
                 self.assertEqual(data["sent"], 1)
                 self.assertEqual(self.entry(entry["id"])["status"], "sent")
 
+    def test_a_broker_refusal_without_a_result_is_recorded_as_other(self):
+        # CodeRabbit on #1354: with STUDIO=1 and no studio job enabled,
+        # the broker refuses before any hand runs — status refused, a
+        # reason, no result. The drain used to call that a failed do
+        # call, defer the entry and exit 1, never recording the refusal.
+        entry = self.stage("notes/draft.md")
+        self.set_broker({"status": "refused",
+                         "reason": "the studio is off: no studio job in the active cron is enabled"})
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "other")
+        stored = self.entry(entry["id"])
+        self.assertEqual(stored["refusals"][-1]["reason"], "other")
+        self.assertFalse(Path(self.pause).exists())
+        # The `other` policy applies: three such refusals park the entry.
+        for _ in range(2):
+            code, data = self.drain(now=T1)
+            self.assertEqual(code, 0)
+        self.assertEqual(self.entry(entry["id"])["status"], "parked")
+
+    def test_stats_counts_pitched_entries_and_events(self):
+        entry = self.stage("notes/draft.md")
+        self.set_broker({"status": "ok",
+                         "result": {"ok": True, "id": "1870000000000000000"},
+                         "filed": "studio_pitch",
+                         "message": "filed as a pitch for the studio (STUDIO=1), not posted"})
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["pitched"], 1)
+        code, data = self.run_tool("stats", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["pitched"], 1)
+        self.assertEqual(data["sent"], 0)
+        code, data = self.run_tool("stats", "--days", "7", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["pitched"], 1)
+        self.assertEqual(data["posted"], 0)
+        self.assertEqual(data["by_day"]["2026-12-03"]["pitched"], 1)
+
+    def test_a_pause_published_while_waiting_for_the_lock_governs(self):
+        # The first read sees no pause file at all; the hand mirrors a
+        # credit pause while the drain waits for the queue lock. The
+        # drain re-reads the pause inside the lock, so the fresh pause
+        # governs — not only when the first record was expired.
+        self.stage("notes/draft.md")
+        self.assertFalse(Path(self.pause).exists())
+        real_locked = post_queue.locked
+
+        @contextlib.contextmanager
+        def locked_with_hand_pause(path):
+            with real_locked(path):
+                self.write_pause(True, epoch(T2), source="hand")
+                yield
+
+        with mock.patch.object(post_queue, "locked", locked_with_hand_pause):
+            code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_a_valid_pause_replacing_a_corrupt_one_is_not_quarantined(self):
+        # The drain's first read sees corruption, but the hand replaces
+        # the file with a valid pause before the quarantine runs: only
+        # a record still corrupt under the pause lock is set aside.
+        self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text("{not json", encoding="utf-8")
+        real_locked = post_queue.locked
+
+        @contextlib.contextmanager
+        def locked_with_valid_pause(path):
+            with real_locked(path):
+                self.write_pause(True, epoch(T2), source="hand")
+                yield
+
+        with mock.patch.object(post_queue, "locked", locked_with_valid_pause):
+            code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertFalse(Path(self.pause + ".bad").exists(),
+                         "the valid replacement was not quarantined")
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_credit_governs_until_its_deadline_then_the_gap_governs(self):
+        # A record keeping both deadlines: the drain waits for the
+        # credit deadline first (the probe is due then), and staged
+        # posts stay held by the gap after credit recovers.
+        self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(json.dumps({
+            "paused": True, "next_try": epoch(T1) + 900, "seen_at": epoch(T0),
+            "rule": "x_paused", "source": "hand",
+            "credit_until": epoch(T1) + 900, "gap_until": epoch(T2)}),
+            encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertEqual(data["next_try"], epoch(T1) + 900)
+        code, data = self.drain(now="2026-12-03T07:30:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "gap")
+        self.assertEqual(data["next_try"], epoch(T2))
+        self.assertEqual(self.broker_calls(), [])
+        code, data = self.drain(now=T2)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["sent"], 1)
+
+    def test_a_fifo_pause_file_is_unreadable_without_blocking(self):
+        # A named pipe at the pause path: open() would wait for a
+        # writer. The drain and pause-status treat it as corrupt,
+        # without blocking, and pause-status says it could not be set
+        # aside (only a regular file is moved).
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(self.pause)
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 2)
+        self.assertEqual(data["sent"], 1)
+        self.assertEqual(self.entry(entry["id"])["status"], "sent")
+        Path(self.pause).unlink()
+        os.mkfifo(self.pause)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertIn("could not be set aside", err.getvalue())
+        self.assertNotIn("set aside as", err.getvalue())
+
+    def test_pause_status_says_when_a_corrupt_pause_cannot_be_moved(self):
+        Path(self.pause).mkdir(parents=True, exist_ok=True)  # a directory, not a file
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2)
+        self.assertIn("could not be set aside", err.getvalue())
+        self.assertNotIn("set aside as", err.getvalue())
+        self.assertFalse(Path(self.pause + ".bad").exists())
+
+    def test_a_fifo_draft_is_deferred_not_blocked_on(self):
+        # A staged ref naming a named pipe: reading it would wait for a
+        # writer while the drain holds the queue lock. It is refused
+        # as an unreadable draft and deferred like a missing one.
+        fifo = self.home / "notes" / "pipe.md"
+        fifo.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(fifo)
+        code, data = self.run_tool("add", "notes/pipe.md", "0", "--now", T0)
+        self.assertEqual(code, 0)
+        entry = data["entry"]
+        code, _ = self.drain(now=T1)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.broker_calls(), [])
+        stored = self.entry(entry["id"])
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["next_try"], "2026-12-03T07:15:00Z")
+
     def test_pause_status_prints_the_file(self):
         code, data = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 0)
         self.assertEqual(data, {"paused": False, "next_try": None, "seen_at": epoch(T1),
-                                "rule": None, "source": None})
+                                "rule": None, "source": None,
+                                "credit_until": None, "gap_until": None})
         self.write_pause(True, epoch(T2), source="interval")
         code, data = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 0)
