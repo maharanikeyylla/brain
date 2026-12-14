@@ -89,8 +89,9 @@ cannot end the recovered silence by itself — only a landing on a
 later day ends it that run. Closed entries older than 30 days are
 dropped.
 
-Exit codes: 0 checked (a second run that finds a fresh lock file also
-exits 0, writing nothing); 2 pulse unreadable, timed out after 30s or
+Exit codes: 0 checked (a second run waits out the in-flight check
+under flock and answers with the state it wrote, writing nothing
+itself); 2 pulse unreadable, timed out after 30s or
 not JSON, the work file could not be written, or an open issue the
 work file names could not be recorded in the ledger — the work file
 is then kept as the recovery record, with silent: null and the last
@@ -114,7 +115,12 @@ REPO = "tiny-terminal/brain"
 SILENCE_AFTER = dt.timedelta(hours=6)
 WINDOW_DAYS = 7
 PULSE_TIMEOUT = 30
-LOCK_FRESH = dt.timedelta(minutes=10)
+# The broker's issues listing is cached for ten minutes, so a
+# listing fetched within this span after an open attempt can
+# still predate that open: another open waits it out, and a
+# pending alarm is only retired as never-opened once a listing
+# this old still shows no issue for it.
+OPEN_RETRY_AFTER = dt.timedelta(minutes=11)
 KEEP_CLOSED = dt.timedelta(days=30)
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 USAGE = "usage: run.py check"
@@ -187,7 +193,8 @@ def read_pulse():
     """What landed on X in the window.
 
     Returns (count, newest example day or None, identities, unnamed,
-    kinds, buckets): count is None when pulse is readable but
+    kinds, buckets, settled_marks, best_marks, best_complete):
+    count is None when pulse is readable but
     records no landed X post in its window at all; identities maps a
     hash of each example row pulse named to that row's day; unnamed
     counts the landings pulse made but cannot name yet (neither
@@ -217,13 +224,16 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None, {}, 0, {}, {}
+        return None, None, {}, 0, {}, {}, set(), set(), True
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
     unnamed = 0
     days = []
     identities = {}
+    settled_marks = set()
+    best_marks = set()
+    engaged_rows = {"posts": 0, "replies": 0}
     kinds = {}
     buckets = {}
     named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
@@ -243,6 +253,10 @@ def read_pulse():
             rows = part.get(key)
             if not isinstance(rows, list):
                 continue
+            if key == "best":
+                engaged_rows["posts"] += len(rows)
+            elif key == "answered_back_examples":
+                engaged_rows["replies"] += len(rows)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -258,9 +272,22 @@ def read_pulse():
                 if isinstance(text, str):
                     mark = hashlib.sha256(f"{kind}|{at}|{text}".encode("utf-8")).hexdigest()[:16]
                     identities[mark] = day
+                    if key in ("drew_nobody_examples", "no_answer_examples"):
+                        settled_marks.add(mark)
+                    if key in ("best", "answered_back_examples"):
+                        best_marks.add(mark)
+    # Pulse caps its example rows (three `best`), so an engaged
+    # post can stand in the drew_people bucket without ever being
+    # named. The engaged buckets are fully named only while every
+    # engaged landing fits in the rows pulse returned; that is
+    # what lets a newly named settled post prove it was unnamed
+    # rather than an engaged post the cap had hidden.
+    best_complete = (buckets.get("drew_people", 0) <= engaged_rows["posts"]
+                     and buckets.get("answered_back", 0) <= engaged_rows["replies"])
     if count == 0:
-        return None, None, {}, 0, {}, {}
-    return count, (max(days) if days else None), identities, unnamed, kinds, buckets
+        return None, None, {}, 0, {}, {}, set(), set(), True
+    return (count, (max(days) if days else None), identities, unnamed,
+            kinds, buckets, settled_marks, best_marks, best_complete)
 
 
 def day_end(day):
@@ -306,9 +333,17 @@ def load_alarms(path):
                         key in held and (type(held[key]) is not int or held[key] < 0)
                         for key in keys):
                     raise ValueError("bad seen counts")
+            best_examples = seen.get("best_examples", [])
+            if not isinstance(best_examples, list) or not all(
+                    isinstance(mark, str) for mark in best_examples):
+                raise ValueError("bad seen best examples")
+            best_complete = seen.get("best_complete", False)
+            if not isinstance(best_complete, bool):
+                raise ValueError("bad seen best completeness")
             seen = {"count": seen["count"], "last_landed_at": seen["last_landed_at"],
                     "examples": examples, "unnamed": unnamed,
-                    "kinds": kinds, "buckets": buckets}
+                    "kinds": kinds, "buckets": buckets,
+                    "best_examples": best_examples, "best_complete": best_complete}
         return {"silences": silences, "seen": seen}, False
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
         return {"silences": {}, "seen": None}, True
@@ -350,6 +385,25 @@ def gh_call(verb, body):
     return result if isinstance(result, dict) else None
 
 
+def find_alarm_issue(silence_id):
+    """("found", number, created_at), ("absent", None, None), or
+    ("unreadable", None, None): whether an open issue already
+    stands for this silence. The silence's title names its id,
+    so the open issues are searched for it. The broker caches
+    this listing for ten minutes, so "absent" only proves no
+    issue stands once the listing is older than any open it
+    might predate (OPEN_RETRY_AFTER)."""
+    title = f"X silent since {silence_id}"
+    listing = gh_call("issues", {"repo": REPO, "max": 100})
+    if listing is None or not isinstance(listing.get("issues"), list):
+        return "unreadable", None, None
+    for item in listing["issues"]:
+        if isinstance(item, dict) and item.get("title") == title \
+                and type(item.get("number")) is int:
+            return "found", item["number"], item.get("created_at")
+    return "absent", None, None
+
+
 def open_alarm(silence_id, hours, landed_in_window):
     """(issue number, opened_at or None), or (None, None) when no
     issue stands for this silence yet and none could be opened.
@@ -362,14 +416,20 @@ def open_alarm(silence_id, hours, landed_in_window):
     a match is adopted. When the search itself cannot be read,
     nothing is opened this run — the alarm waits 30 minutes rather
     than risk the duplicate."""
-    title = f"X silent since {silence_id}"
-    listing = gh_call("issues", {"repo": REPO, "max": 100})
-    if listing is None or not isinstance(listing.get("issues"), list):
+    found, number, created_at = find_alarm_issue(silence_id)
+    if found == "found":
+        return number, created_at
+    if found == "unreadable":
+        # The listing could not be read: open nothing this run.
         return None, None
-    for item in listing["issues"]:
-        if isinstance(item, dict) and item.get("title") == title \
-                and type(item.get("number")) is int:
-            return item["number"], item.get("created_at")
+    title = f"X silent since {silence_id}"
+    # #1961 asks the body for the landings in the 24 hours before
+    # the silence. Pulse only counts its whole seven-day window
+    # from the call time, so that figure cannot be derived here;
+    # the body reports the seven-day count as what it is. The
+    # substitution is a recorded deviation from #1961, pending a
+    # maintainer decision (the producer change it needs sits
+    # outside home/tools/).
     body = (f"Nothing of mine has landed on X since {silence_id} — {hours:.1f} hours of silence "
             f"when this was opened. Pulse records {landed_in_window} landed X posts in its "
             f"{WINDOW_DAYS}-day window, none newer than that moment. My x-silence tool opened "
@@ -405,28 +465,37 @@ def check(at):
     work = work_file()
     previous = load_previous(work)
 
-    lock = folder / ".x-silence.lock"
+    # One check at a time, held with flock so the claim is atomic
+    # and the system releases it if its holder dies. A second run
+    # waits for the holder instead of answering from the state the
+    # holder is about to replace: when the holder wrote a fresh
+    # state, that state is the answer; when it died without
+    # writing, this run checks itself. The lock file is never
+    # unlinked while held, so a waiter can never flock a fresh
+    # inode beside the holder's.
+    import fcntl
+    lock_fd = None
     try:
-        age = at.timestamp() - lock.stat().st_mtime
-        if age < LOCK_FRESH.total_seconds():
-            emit(previous if previous else {"checked_at": fmt_time(at), "silent": None,
-                                            "last_landed_at": None, "silent_hours": None,
-                                            "silence_id": None, "issue": None})
-            return 0
+        lock_fd = os.open(folder / ".x-silence.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            fresh = load_previous(work)
+            if fresh.get("checked_at") != previous.get("checked_at"):
+                emit(fresh)
+                return 0
+            previous = fresh
     except OSError:
         pass
-    try:
-        lock.write_text(fmt_time(at) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-
     try:
         return run_check(at, folder, work, previous)
     finally:
-        try:
-            lock.unlink()
-        except OSError:
-            pass
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def run_check(at, folder, work, previous):
@@ -474,11 +543,11 @@ def run_check(at, folder, work, previous):
                 return stop_unrecorded(kept_id, kept_issue)
 
     try:
-        count, newest_day, identities, unnamed, kinds, buckets = read_pulse()
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, identities, unnamed, kinds, buckets, unreadable = \
-            None, None, {}, 0, {}, {}, True
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete, unreadable = \
+            None, None, {}, 0, {}, {}, set(), set(), True, True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -549,9 +618,36 @@ def run_check(at, folder, work, previous):
             seen_buckets = seen.get("buckets") or {}
             kind_grew = any(kinds.get(kind, 0) > seen_kinds[kind]
                             for kind in kinds if kind in seen_kinds)
-            settled_grew = unnamed >= seen["unnamed"] and any(
-                buckets.get(key, 0) > seen_buckets[key]
-                for key in ("drew_nobody", "no_answer") if key in seen_buckets)
+            # A settled bucket also grows when a post loses its
+            # engagement (drew_people -> drew_nobody, answered_back
+            # -> no_answer) with no landing at all, so growth the
+            # engaged decline fully explains proves nothing on its
+            # own. A newly named settled post only breaks the tie
+            # while the engaged buckets were fully named on both
+            # reads: pulse caps `best` at three, so with more
+            # engaged posts than rows, an engaged post the cap hid
+            # can lose its engagement and surface in
+            # drew_nobody_examples with an identity I have never
+            # seen — the same shape as a settled unnamed post
+            # whose replacement stayed. While every engaged post
+            # fits in the rows pulse returned, a settled post pulse
+            # names now and never named among the engaged rows was
+            # unnamed, so it is the one that settled and the
+            # unnamed that stayed is its replacement. A settled
+            # mark I already saw among the engaged rows is an
+            # engagement loss, never a proof.
+            settled_gain = sum(max(0, buckets.get(key, 0) - seen_buckets[key])
+                               for key in ("drew_nobody", "no_answer") if key in seen_buckets)
+            engaged_loss = sum(max(0, seen_buckets[key] - buckets.get(key, 0))
+                               for key in ("drew_people", "answered_back") if key in seen_buckets)
+            seen_best = set(seen.get("best_examples") or [])
+            newly_named_settled = any(
+                mark not in seen["examples"] and mark not in seen_best
+                for mark in settled_marks)
+            engaged_fully_named = bool(seen.get("best_complete")) and best_complete
+            settled_grew = (unnamed >= seen["unnamed"] and settled_gain > 0
+                            and (settled_gain > engaged_loss
+                                 or (newly_named_settled and engaged_fully_named)))
             if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a
@@ -584,7 +680,9 @@ def run_check(at, folder, work, previous):
                       "examples": sorted(identities) if count is not None else [],
                       "unnamed": unnamed if count is not None else 0,
                       "kinds": kinds if count is not None else {},
-                      "buckets": buckets if count is not None else {}}
+                      "buckets": buckets if count is not None else {},
+                      "best_examples": sorted(best_marks) if count is not None else [],
+                      "best_complete": best_complete if count is not None else False}
 
     silent_for = at - last_landed
     silent = silent_for > SILENCE_AFTER
@@ -627,8 +725,29 @@ def run_check(at, folder, work, previous):
         if started is None or last_landed <= started:
             continue
         if entry["state"] == "alarm_pending":
-            entry["state"] = "closed"
-            continue
+            attempted = parse_time(entry.get("open_attempted_at"))
+            if attempted is None:
+                entry["state"] = "closed"
+                continue
+            # An open may have been accepted while its answer was
+            # lost, leaving no number anywhere: reconcile before
+            # retiring the entry, or that issue stands open and
+            # untracked. An unreadable listing, or an absence the
+            # ten-minute listing cache cannot yet prove, keeps the
+            # entry pending for the next run.
+            found, number, opened_at = find_alarm_issue(sid)
+            if found == "found":
+                entry["state"] = "alarmed"
+                entry["issue"] = number
+                entry["opened_at"] = opened_at if parse_time(opened_at) is not None \
+                    else fmt_time(attempted)
+                if not save_ledger():
+                    return stop_unrecorded(sid, number)
+            elif found == "absent" and at - attempted >= OPEN_RETRY_AFTER:
+                entry["state"] = "closed"
+                continue
+            else:
+                continue
         if entry["state"] != "alarmed":
             continue
         ended = parse_time(entry.get("ended_at"))
@@ -650,8 +769,26 @@ def run_check(at, folder, work, previous):
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
         if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
-            number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,
-                                           landed_in_window)
+            attempted = parse_time(entry.get("open_attempted_at"))
+            if attempted is not None and at - attempted < OPEN_RETRY_AFTER:
+                # The broker's issues listing is cached for ten
+                # minutes: a retry this soon after an open attempt
+                # can be answered from a listing taken before that
+                # open, miss the issue it created, and open a
+                # duplicate. Wait the cache out; the 30-minute
+                # cron never notices.
+                number, opened_at = None, None
+            else:
+                # Record the attempt before opening: if the open
+                # is accepted but its answer is lost, this marker
+                # is what lets a later run reconcile instead of
+                # trusting a stale listing. An unrecorded attempt
+                # must not open at all.
+                entry["open_attempted_at"] = fmt_time(at)
+                if not save_ledger():
+                    return stop_unrecorded(silence_id, None)
+                number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,
+                                               landed_in_window)
             if number is not None:
                 entry["state"] = "alarmed"
                 entry["issue"] = number

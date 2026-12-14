@@ -343,6 +343,52 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(entry["state"], "alarmed")
         self.assertEqual(entry["opened_at"], "2026-12-14T07:30:00Z")
 
+    def test_a_lost_open_is_reconciled_before_the_pending_alarm_retires(self):
+        # CodeRabbit on #1966: if the open was accepted but its
+        # answer lost, the entry stays alarm_pending with no
+        # number. A landing before the next silent run must not
+        # retire it as closed untracked: the standing issue is
+        # reconciled first, then commented and closed.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        sid = out["silence_id"]
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarm_pending")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242, "the lost open was reconciled, not orphaned")
+        self.assertTrue(any("close-issue" in c for c in self.gh_calls()))
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+
+    def test_a_retry_inside_the_listing_cache_window_opens_nothing(self):
+        # CodeRabbit on #1966: the broker caches the issues
+        # listing for ten minutes, so a manual retry right after
+        # a lost open can be answered from a listing taken before
+        # that open and open a duplicate. The attempt is recorded
+        # before opening, and a retry inside the cache window
+        # waits it out instead.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertIsNone(out["issue"])
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 1, "no second open inside the cache window")
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242, "past the window, the standing issue is adopted")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+
     def test_a_reply_landing_as_a_post_ages_out_ends_the_silence(self):
         # CodeRabbit on #1966: a net-zero landing was missed when
         # both count signals stayed unchanged. A reply landing
@@ -357,7 +403,7 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
 
-    def craft_open_silence(self):
+    def craft_open_silence(self, best_complete=False, best_texts=()):
         """An open silence whose ledger stands at four posts: one
         drew people, two drew nobody, one unnamed, last landed at
         the end of 2026-12-13."""
@@ -369,7 +415,11 @@ class XSilenceTest(unittest.TestCase):
                   "seen": {"count": 4, "last_landed_at": sid, "examples": [mark],
                            "unnamed": 1, "kinds": {"posts": 4, "replies": 0},
                            "buckets": {"drew_people": 1, "drew_nobody": 2,
-                                       "answered_back": 0, "no_answer": 0}}}
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [hashlib.sha256(
+                               f"posts|2026-12-13|{text}".encode()).hexdigest()[:16]
+                               for text in best_texts],
+                           "best_complete": best_complete}}
         (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
         self.work.parent.mkdir(parents=True, exist_ok=True)
         self.work.write_text(json.dumps(
@@ -385,13 +435,32 @@ class XSilenceTest(unittest.TestCase):
         # total. The settling bucket grew with unnamed level: the
         # landing that replaced the settled one is the unnamed
         # that stayed.
-        sid = self.craft_open_silence()
-        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13"))
+        sid = self.craft_open_silence(best_complete=True, best_texts=("engaged",))
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
+                              examples=[{"at": "2026-12-13", "text": "x", "replies": 0, "people": 0},
+                                        {"at": "2026-12-13", "text": "settled-new", "replies": 0, "people": 0}]))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertFalse(out["silent"])
         self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
         self.assertEqual(self.alarms()["silences"][sid]["state"], "closed")
+
+    def test_lost_engagement_is_not_a_new_landing(self):
+        # CodeRabbit on #1966: a settled post can move from
+        # drew_people to drew_nobody when a later metrics
+        # checkpoint loses its engagement, with count and unnamed
+        # unchanged. That growth must not reset the last landing
+        # or close the alarm: the newly settled mark is one pulse
+        # already named among the engaged rows.
+        sid = self.craft_open_silence(best_complete=True, best_texts=("engaged",))
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
+                              examples=[{"at": "2026-12-13", "text": "x", "replies": 0, "people": 0},
+                                        {"at": "2026-12-13", "text": "engaged", "replies": 0, "people": 0}]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
 
     def test_engagement_moving_a_post_between_buckets_ends_nothing(self):
         # A post gaining engagement moves drew_nobody to
@@ -620,18 +689,44 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
-    def test_a_fresh_lock_makes_the_second_run_write_nothing(self):
+    def test_a_second_run_waits_for_the_in_flight_check(self):
+        # CodeRabbit on #1966: the lock claim must be atomic, and
+        # a second run must answer with the state the in-flight
+        # check writes, not the stale one it is about to replace.
+        # The holder below flocks the lock file, signals that it
+        # holds it, writes a fresh state, then releases.
+        import time
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         self.run_tool("2026-12-14T01:00:00Z")
-        before = self.work.read_text()
-        (self.own / ".x-silence.lock").write_text("held\n")
-        import datetime as dt
-        stamp = dt.datetime(2026, 12, 14, 1, 0, tzinfo=dt.timezone.utc).timestamp()
-        os.utime(self.own / ".x-silence.lock", (stamp, stamp))
-        code, out, _ = self.run_tool("2026-12-14T01:05:00Z")
-        self.assertEqual(code, 0)
-        self.assertEqual(self.work.read_text(), before)
-        self.assertEqual(out["checked_at"], "2026-12-14T01:00:00Z")
+        ready = self.dir / "holder-ready"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, json, sys, time\n"
+             "fd = open(sys.argv[1], 'a+')\n"
+             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+             "open(sys.argv[3], 'w').write('ready')\n"
+             "time.sleep(1)\n"
+             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': False,"
+             " 'last_landed_at': '2026-12-14T01:05:00Z', 'silent_hours': 0.0,"
+             " 'silence_id': None, 'issue': None}\n"
+             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
+             "time.sleep(0.5)\n",
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready)])
+        try:
+            deadline = time.time() + 30
+            while not ready.exists():
+                if holder.poll() is not None or time.time() > deadline:
+                    self.fail("the lock holder never signalled readiness")
+                time.sleep(0.05)
+            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
+        finally:
+            holder.wait(timeout=30)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z",
+                         "the second run answers with the in-flight check's fresh state")
+        self.assertEqual(json.loads(self.work.read_text())["checked_at"],
+                         "2026-12-14T01:05:00Z",
+                         "the waiting run writes nothing over the fresh state")
 
     def test_the_job_is_named_with_its_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()
