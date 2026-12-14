@@ -35,6 +35,14 @@ if [ "$1" = gh ]; then
     echo '{"status": "ok", "result": {"opened_issue": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
+  if [ "$2" = comment ]; then
+    if [ -f "$FAKE_DIR/gh-refuse-comment" ]; then
+      echo '{"status": "refused", "reason": "the guard refused"}'
+      exit 0
+    fi
+    echo '{"status": "ok", "result": {"commented": "tiny-terminal/brain", "number": 4242}}'
+    exit 0
+  fi
   if [ "$2" = close-issue ] && [ -f "$FAKE_DIR/gh-refuse-close" ]; then
     echo '{"status": "refused", "reason": "the guard refused"}'
     exit 0
@@ -136,9 +144,10 @@ class XSilenceTest(unittest.TestCase):
         self.assertFalse(out["silent"])
         self.assertIsNone(out["issue"])
         calls = self.gh_calls()
-        self.assertEqual(len(calls), 2)
-        self.assertIn("close-issue", calls[1])
+        self.assertEqual(len(calls), 3)
+        self.assertIn("comment", calls[1], "the length comment lands before the close")
         self.assertIn("9.0 hours", calls[1])
+        self.assertIn("close-issue", calls[2])
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
 
     def test_five_hours_silent_writes_false_and_calls_nothing(self):
@@ -276,6 +285,91 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
         closes = [c for c in self.gh_calls() if "close-issue" in c]
         self.assertEqual(len(closes), 2)
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1, "the retry closes alone, it does not repost the comment")
+
+    def test_a_refused_close_keeps_the_first_ending_time(self):
+        self.seed_and_open()
+        (self.dir / "gh-refuse-close").write_text("1")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z")
+        self.assertTrue(entry["close_commented"])
+        (self.dir / "gh-refuse-close").unlink()
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T10:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0], "the silence ended at 09:00, not at the 10:00 retry")
+
+    def test_a_refused_comment_waits_before_closing(self):
+        self.seed_and_open()
+        (self.dir / "gh-refuse-comment").write_text("1")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "alarmed")
+        closes = [c for c in self.gh_calls() if "close-issue" in c]
+        self.assertEqual(closes, [], "no close before its comment lands")
+        (self.dir / "gh-refuse-comment").unlink()
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
+
+    def test_a_newly_listed_example_from_the_same_day_is_not_a_landing(self):
+        rows = [{"at": "2026-12-14", "text": t, "replies": 0, "people": 0} for t in "abc"]
+        self.pulse(pulse_with(posts=4, examples=rows))
+        code, out, _ = self.run_tool("2026-12-14T07:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["last_landed_at"], "2026-12-14T07:00:00Z")
+        churned = [{"at": "2026-12-14", "text": t, "replies": 0, "people": 0} for t in "dab"]
+        self.pulse(pulse_with(posts=4, examples=churned))
+        code, out, _ = self.run_tool("2026-12-14T14:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["last_landed_at"], "2026-12-14T07:00:00Z",
+                         "engagement surfaced an old post; nothing landed")
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["issue"], 4242)
+
+    def test_corrupt_recovery_keeps_the_baseline_and_the_issue_open(self):
+        self.seed_and_open()
+        (self.own / "alarms.json").write_text("{torn")
+        self.pulse(pulse_with(posts=3, day="2026-12-13", unsettled_posts=1))
+        code, out, stderr = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIn("corrupt", stderr)
+        self.assertEqual(out["last_landed_at"], "2026-12-13T23:59:59Z",
+                         "the work file's landing, not a recovery seed at now")
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["issue"], 4242)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "alarmed", "recovery itself does not end the silence")
+        closes = [c for c in self.gh_calls() if "close-issue" in c or c.startswith("comment")]
+        self.assertEqual(closes, [])
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"], "the unchanged unnamed landing still ends nothing")
+        self.assertEqual(out["issue"], 4242)
+
+    def test_a_work_file_issue_is_adopted_before_ended_silences_close(self):
+        self.seed_and_open()
+        ledger = self.alarms()
+        ledger["silences"]["2026-12-13T23:59:59Z"] = {"state": "alarm_pending"}
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242, "the adopted issue was closed, not orphaned")
+        calls = self.gh_calls()
+        self.assertTrue(any(c.startswith("comment") for c in calls))
+        self.assertTrue(any("close-issue" in c for c in calls))
 
     def test_corrupt_alarms_rebuilds_and_opens_nothing(self):
         (self.own / "alarms.json").write_text("{torn")
