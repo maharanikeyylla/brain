@@ -16,9 +16,11 @@ gets a comment with the silence's length and is closed.
 
 Pulse counts what landed in a 7-day window and names a few example
 rows with day-precision dates, but it carries no exact landed times
-and no post ids, so I keep my own ledger, alarms.json in my working
-folder (the folder bin/box runs me in; X_SILENCE_DIR overrides it for
-tests). The ledger holds the landed count each run saw — in total,
+and no post ids, so I keep my own ledger, x-silence-alarms.json
+beside the work file in the shared work folder, where the scheduled
+checker and my mind's own refresh read the one history (the box
+working folder's alarms.json is adopted on the first run after the
+move; X_SILENCE_DIR names one explicit folder for tests). The ledger holds the landed count each run saw — in total,
 per kind (posts, replies), and per named outcome bucket — how many
 of those landings pulse cannot name yet (made, but neither drawn
 people nor settled, so younger than the 6-hour settle window or a
@@ -31,8 +33,12 @@ a post ages out nets the total but not the kind), or a settling
 bucket (drew_nobody, no_answer) while the unnamed count has not
 fallen — settling alone drops unnamed by the same step, so a bucket
 that grows with unnamed level means a new landing replaced the one
-that settled. drew_people and answered_back grow on engagement and
-answers alone, so they prove nothing. A landing also moves the
+that settled. A post losing its engagement falls from drew_people
+to drew_nobody the same way, so settling growth the engaged
+buckets' decline fully explains proves nothing unless pulse names
+the settled post with an identity I have not seen. drew_people and
+answered_back grow on engagement and answers alone, so they prove
+nothing. A landing also moves the
 moment when an example row from a later day than the moment stands
 on appears: pulse ranks its `best` examples by engagement and keeps
 three, so a row can surface days after it landed when engagement
@@ -172,10 +178,37 @@ def now():
 def own_dir():
     # bin/box runs this file from the checkout but makes the tool's
     # state folder the working folder (and HOME), and grants writes
-    # only there and in the shared work folder. The ledger lives in
-    # the working folder, never beside the source.
+    # only there and in the shared work folder.
     configured = os.environ.get("X_SILENCE_DIR")
     return Path(configured) if configured else Path.cwd()
+
+
+def ledger_path():
+    # One ledger for every caller. The scheduled checker runs under
+    # bin/box with the tool's state folder as its working folder,
+    # while my mind's playbook refresh runs this file from my home:
+    # a ledger keyed to the working folder would be two ledgers,
+    # and the refresh could seed a fresh one and let a stale
+    # silent:true stand over a landing the scheduled ledger had
+    # already counted. The shared work folder is the one place
+    # both callers resolve the same way (the work file lives
+    # there), and bin/box grants writes there, so the ledger
+    # lives beside the work file. X_SILENCE_DIR still names one
+    # explicit folder for tests.
+    configured = os.environ.get("X_SILENCE_DIR")
+    if configured:
+        return Path(configured) / "alarms.json"
+    return work_file().parent / "x-silence-alarms.json"
+
+
+def legacy_ledger_path():
+    # Where the ledger lived before it moved beside the work file:
+    # the box working folder. A first run after the move adopts
+    # it, so the counted history is not reseeded away.
+    if os.environ.get("X_SILENCE_DIR"):
+        return None
+    legacy = own_dir() / "alarms.json"
+    return legacy if legacy != ledger_path() else None
 
 
 def work_file():
@@ -252,7 +285,7 @@ def read_pulse():
     """What landed on X in the window.
 
     Returns (count, newest example day or None, identities, unnamed,
-    kinds, buckets): count is None when pulse is readable but
+    kinds, buckets, settled_marks): count is None when pulse is readable but
     records no landed X post in its window at all; identities maps a
     hash of each example row pulse named to that row's day; unnamed
     counts the landings pulse made but cannot name yet (neither
@@ -282,13 +315,14 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None, {}, 0, {}, {}
+        return None, None, {}, 0, {}, {}, set()
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
     unnamed = 0
     days = []
     identities = {}
+    settled_marks = set()
     kinds = {}
     buckets = {}
     named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
@@ -323,9 +357,11 @@ def read_pulse():
                 if isinstance(text, str):
                     mark = hashlib.sha256(f"{kind}|{at}|{text}".encode("utf-8")).hexdigest()[:16]
                     identities[mark] = day
+                    if key in ("drew_nobody_examples", "no_answer_examples"):
+                        settled_marks.add(mark)
     if count == 0:
-        return None, None, {}, 0, {}, {}
-    return count, (max(days) if days else None), identities, unnamed, kinds, buckets
+        return None, None, {}, 0, {}, {}, set()
+    return count, (max(days) if days else None), identities, unnamed, kinds, buckets, settled_marks
 
 
 def day_end(day):
@@ -521,7 +557,7 @@ def emit(state):
 
 
 def check(at):
-    folder = own_dir()
+    folder = ledger_path().parent
     folder.mkdir(parents=True, exist_ok=True)
     work = work_file()
     previous = load_previous(work)
@@ -551,8 +587,14 @@ def check(at):
 
 
 def run_check(at, folder, work, previous):
-    alarms_path = folder / "alarms.json"
-    ledger, corrupt = load_alarms(alarms_path)
+    alarms_path = ledger_path()
+    # Adopt the pre-move ledger on the first run that finds the
+    # shared one missing; saves always land on the shared path.
+    read_path = alarms_path
+    legacy = legacy_ledger_path()
+    if legacy is not None and not alarms_path.exists() and legacy.exists():
+        read_path = legacy
+    ledger, corrupt = load_alarms(read_path)
     silences = ledger["silences"]
     seen = ledger["seen"]
 
@@ -569,7 +611,7 @@ def run_check(at, folder, work, previous):
         return True
     recovered_id = None
     if corrupt:
-        print("x-silence: alarms.json was corrupt; rebuilt, opening no issue this run",
+        print("x-silence: the ledger was corrupt; rebuilt, opening no issue this run",
               file=sys.stderr)
         # The work file outlives the ledger: an open silence it still
         # names goes back into the rebuilt ledger, so the rebuild
@@ -582,11 +624,11 @@ def run_check(at, folder, work, previous):
             recovered_id = kept_id
 
     try:
-        count, newest_day, identities, unnamed, kinds, buckets = read_pulse()
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, identities, unnamed, kinds, buckets, unreadable = \
-            None, None, {}, 0, {}, {}, True
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, unreadable = \
+            None, None, {}, 0, {}, {}, set(), True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -659,9 +701,31 @@ def run_check(at, folder, work, previous):
             seen_buckets = seen.get("buckets") or {}
             kind_grew = any(kinds.get(kind, 0) > seen_kinds[kind]
                             for kind in kinds if kind in seen_kinds)
-            settled_grew = unnamed >= seen["unnamed"] and any(
-                buckets.get(key, 0) > seen_buckets[key]
-                for key in ("drew_nobody", "no_answer") if key in seen_buckets)
+            # A settling bucket can also grow when a post that drew
+            # people loses its engagement: the metrics writer can
+            # store a zeroed counter, and the post falls from
+            # drew_people to drew_nobody with no new landing. That
+            # move raises the settling bucket and lowers the engaged
+            # one by the same step, so growth the engaged decline
+            # fully explains proves nothing — unless pulse names
+            # the settled post with an identity I have not seen: a
+            # post that was unnamed was never named, so a newly
+            # named settled post is the one that settled, and the
+            # unnamed that stayed is its replacement. A settled
+            # post pulse does not name (its example lists are
+            # capped) netted against an engagement loss stays
+            # indistinguishable; pulse gives me nothing finer.
+            settled_gain = sum(max(0, buckets.get(key, 0) - seen_buckets[key])
+                               for key in ("drew_nobody", "no_answer")
+                               if key in seen_buckets)
+            engaged_loss = sum(max(0, seen_buckets[key] - buckets.get(key, 0))
+                               for key in ("drew_people", "answered_back")
+                               if key in seen_buckets)
+            newly_named_settled = any(mark not in seen["examples"]
+                                      for mark in settled_marks)
+            settled_grew = (unnamed >= seen["unnamed"] and settled_gain > 0
+                            and (settled_gain > engaged_loss
+                                 or newly_named_settled))
             if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a

@@ -363,16 +363,34 @@ class XSilenceTest(unittest.TestCase):
         # CodeRabbit on #1967: a landing that settles into
         # drew_nobody while the drew_people post ages out and a
         # fresh landing holds the unnamed count level nets every
-        # total. The settling bucket grew with unnamed level: the
-        # landing that replaced the settled one is the unnamed
-        # that stayed.
+        # total. Pulse names the settled post with an identity I
+        # have not seen — it was unnamed, so it was never named —
+        # and the unnamed that stayed is its replacement.
         sid = self.craft_open_silence()
-        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13"))
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
+                              examples=[{"at": "2026-12-13", "text": "settled",
+                                         "replies": 0, "people": 0}]))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertFalse(out["silent"])
         self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
         self.assertEqual(self.alarms()["silences"][sid]["state"], "closed")
+
+    def test_a_post_losing_its_engagement_ends_nothing(self):
+        # CodeRabbit on #1967: a settled post can lose its
+        # engagement — the metrics writer stores a zeroed counter
+        # and the post falls from drew_people to drew_nobody with
+        # no new landing. The settling bucket grows, but the
+        # engaged bucket falls by the same step and pulse names
+        # no settled post I have not seen, so the last landing
+        # stands and the silence stays open.
+        sid = self.craft_open_silence()
+        self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
 
     def test_engagement_moving_a_post_between_buckets_ends_nothing(self):
         # A post gaining engagement moves drew_nobody to
@@ -457,17 +475,71 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(entry["state"], "alarmed")
         self.assertEqual(entry["issue"], 4242)
 
-    def test_the_ledger_defaults_to_the_working_folder(self):
-        home = self.dir / "boxhome"
-        home.mkdir()
-        self.pulse(pulse_with(posts=1, day="2026-12-14"))
-        env = self.env("2026-12-14T01:00:00Z")
+    def test_the_ledger_defaults_to_the_shared_work_folder(self):
+        # CodeRabbit on #1967: the scheduled checker runs under
+        # bin/box from the tool's state folder while my mind's
+        # playbook refresh runs the same file from my home. A
+        # ledger keyed to the working folder is two ledgers, and
+        # the refresh could seed its own and let a stale
+        # silent:true stand. Both callers resolve the work file
+        # to the shared work folder, so the ledger lives beside
+        # it and a run from either folder reads one history.
+        boxhome = self.dir / "boxhome"
+        boxhome.mkdir()
+        mindhome = self.dir / "mindhome"
+        mindhome.mkdir()
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+
+        def run_from(cwd, now):
+            env = self.env(now)
+            del env["X_SILENCE_DIR"]
+            proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
+                                  capture_output=True, text=True, env=env,
+                                  cwd=cwd, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+        run_from(boxhome, "2026-12-14T07:00:00Z")
+        out = run_from(mindhome, "2026-12-14T07:30:00Z")
+        self.assertTrue(out["silent"], "the refresh confirms from the scheduled run's ledger")
+        self.assertEqual(out["issue"], 4242)
+        shared = self.work.parent / "x-silence-alarms.json"
+        self.assertTrue(shared.exists(), "the shared work folder holds the ledger")
+        self.assertFalse((boxhome / "alarms.json").exists())
+        self.assertFalse((mindhome / "alarms.json").exists())
+        self.assertFalse((self.own / "alarms.json").exists())
+
+    def test_a_legacy_box_ledger_is_adopted_not_reseeded(self):
+        # The ledger used to live in the box working folder. The
+        # first run after the move adopts that history instead of
+        # seeding a fresh ledger over it.
+        boxhome = self.dir / "boxhome"
+        boxhome.mkdir()
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 3, "last_landed_at": sid, "examples": [],
+                           "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                           "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                       "answered_back": 0, "no_answer": 0}}}
+        (boxhome / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-13"))
+        env = self.env("2026-12-14T08:00:00Z")
         del env["X_SILENCE_DIR"]
         proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
-                              capture_output=True, text=True, env=env, cwd=home, timeout=60)
+                              capture_output=True, text=True, env=env,
+                              cwd=boxhome, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue((home / "alarms.json").exists(), "the box working folder holds the ledger")
-        self.assertFalse((self.own / "alarms.json").exists())
+        out = json.loads(proc.stdout)
+        self.assertFalse(out["silent"], "the adopted ledger sees the count grow")
+        self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][sid]["state"], "closed")
 
     def test_an_unwritable_work_file_exits_2(self):
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
