@@ -56,7 +56,12 @@ Each run writes state/home/work/x-silence.json, which my mind reads as
 work/x-silence.json, and prints the same object:
 
     {"checked_at": "ISO-8601Z", "silent": true, "last_landed_at": ...,
-     "silent_hours": 4.2, "silence_id": ..., "issue": 1234}
+     "silent_hours": 4.2, "silence_id": ..., "issue": 1234,
+     "publication": "..."}
+
+`publication` names that one state write uniquely, so a run that
+waited on the lock can tell which completed check a completion
+record belongs to even when two checks share a checked_at second.
 
 The silence id is the last_landed_at the silence started from. The
 issue is opened and closed through the broker's GitHub verbs
@@ -110,6 +115,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = "tiny-terminal/brain"
@@ -147,6 +153,13 @@ def fmt_time(value):
 def now():
     seam = parse_time(os.environ.get("X_SILENCE_NOW"))
     return seam if seam is not None else dt.datetime.now(dt.timezone.utc)
+
+
+def new_publication():
+    # A name no other state write shares: the process and the
+    # nanosecond it wrote at. Two checks in the same formatted
+    # second still publish under different names.
+    return f"{os.getpid()}-{time.time_ns()}"
 
 
 def own_dir():
@@ -433,19 +446,32 @@ def _listing_proves_absence(listing, omitted, silence_id):
     included or not. An alarm for this silence was created
     after the silence began, so a page whose oldest returned
     issue is no newer than the silence holds the alarm if
-    one stands. A clipped listing (the broker says how much
-    it dropped in `omitted`) and a listing whose ages cannot
-    be read prove nothing. Neither does an empty one: the
-    hand drops pull requests after fetching the page, so a
-    page of 100 pull requests filters to an empty list with
-    nothing omitted, and the alarm can stand on the next
-    page. An empty filtered list carries no oldest issue to
-    bound the page's reach, so it is indeterminate — only a
-    listing that reaches back past the silence proves
-    absence. (Proving a genuinely empty page complete needs
-    the raw page's size or reach from the hand, which is
-    frozen; that is asked for in #2287.)"""
-    if listing is None or not isinstance(listing.get("issues"), list) or omitted > 0:
+    one stands. A listing whose ages cannot be read proves
+    nothing. Neither does an empty one: the hand drops pull
+    requests after fetching the page, so a page of 100 pull
+    requests filters to an empty list with nothing omitted,
+    and the alarm can stand on the next page. An empty
+    filtered list carries no oldest issue to bound the
+    page's reach, so it is indeterminate — only a listing
+    that reaches back past the silence proves absence.
+    (Proving a genuinely empty page complete needs the raw
+    page's size or reach from the hand, which is frozen;
+    that is asked for in #2287.)
+
+    A clipped listing is a prefix, not a hole: the broker
+    brings a read inside its budget by cutting lists from
+    their end (bin/lib/broker.py `_gh_data` pops the longest
+    list's tail), so the issues that come back are the
+    newest ones in order and everything `omitted` counts is
+    older than every issue returned. The reach argument
+    therefore holds on the prefix alone: an alarm created
+    after the silence began is newer than a returned oldest
+    issue that reaches the silence, so it stands in the
+    prefix, and a clipped listing that reaches the silence
+    proves absence even though the broker dropped the
+    older tail. A clipped prefix that does not reach the
+    silence proves nothing, as before."""
+    if listing is None or not isinstance(listing.get("issues"), list):
         return False
     started = parse_time(silence_id)
     if started is None:
@@ -461,7 +487,20 @@ def _listing_proves_absence(listing, omitted, silence_id):
     return oldest is not None and oldest <= started
 
 
-def find_alarm_issue(silence_id):
+def fetch_listings():
+    """The two open-issue listings the alarm lookup reads:
+    under the label every alarm now carries, and unlabelled.
+    One fetch serves a whole check (see run_check): the
+    broker caches these reads for ten minutes, and a timed
+    out page stays indeterminate for every entry it affects
+    without costing another timeout per entry."""
+    labelled, labelled_omitted = gh_call_full(
+        "issues", {"repo": REPO, "label": ALARM_LABEL, "max": 100})
+    listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
+    return labelled, labelled_omitted, listing, omitted
+
+
+def find_alarm_issue(silence_id, listings):
     """("found", number, created_at), ("absent", None, None), or
     ("unreadable", None, None): whether an open issue already
     stands for this silence. The silence's title names its id,
@@ -469,17 +508,22 @@ def find_alarm_issue(silence_id):
     label every alarm now carries, whose page reaches back
     over the tool's own issues, and once unlabelled, which
     still adopts an alarm opened before the label existed.
-    A match in either listing is adopted. "Absent" needs
-    both listings to prove it (see _listing_proves_absence):
-    the labelled page proves no labelled alarm stands, the
-    unlabelled page proves no older unlabelled one does.
-    The broker caches these listings for ten minutes, so
-    "absent" only proves no issue stands once the listing is
-    older than any open it might predate (OPEN_RETRY_AFTER)."""
+    A match in either listing is adopted. "Absent" is the
+    unlabelled listing's to prove (see
+    _listing_proves_absence): a page reaching back past the
+    silence holds every issue created after the silence
+    began, labelled or not, so it proves no alarm of either
+    kind stands. The labelled page alone could never prove
+    the unlabelled half, and demanding its proof too left
+    the first alarm unopenable: with no labelled issue open
+    its list is empty, an empty list proves nothing, and
+    every check waited for a witness that only an opened
+    alarm could provide. The broker caches these listings
+    for ten minutes, so "absent" only proves no issue
+    stands once the listing is older than any open it might
+    predate (OPEN_RETRY_AFTER)."""
     title = f"X silent since {silence_id}"
-    labelled, labelled_omitted = gh_call_full(
-        "issues", {"repo": REPO, "label": ALARM_LABEL, "max": 100})
-    listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
+    labelled, labelled_omitted, listing, omitted = listings
     for candidate in (labelled, listing):
         if candidate is None or not isinstance(candidate.get("issues"), list):
             continue
@@ -487,13 +531,13 @@ def find_alarm_issue(silence_id):
             if isinstance(item, dict) and item.get("title") == title \
                     and type(item.get("number")) is int:
                 return "found", item["number"], item.get("created_at")
-    if _listing_proves_absence(labelled, labelled_omitted, silence_id) \
-            and _listing_proves_absence(listing, omitted, silence_id):
+    if _listing_proves_absence(listing, omitted, silence_id):
         return "absent", None, None
     return "unreadable", None, None
 
 
-def open_alarm(silence_id, hours, landed_in_window):
+def open_alarm(silence_id, hours, landed_in_window, listings,
+               attempted, at, record_attempt):
     """(issue number, opened_at or None), or (None, None) when no
     issue stands for this silence yet and none could be opened.
 
@@ -504,12 +548,27 @@ def open_alarm(silence_id, hours, landed_in_window):
     names its id, so the open issues are searched for it first and
     a match is adopted. When the search itself cannot be read,
     nothing is opened this run — the alarm waits 30 minutes rather
-    than risk the duplicate."""
-    found, number, created_at = find_alarm_issue(silence_id)
+    than risk the duplicate. An absence read from listings the
+    broker may have cached before the previous attempt landed
+    is not proof either: a create waits until the absence check
+    postdates that attempt by more than the cache span
+    (OPEN_RETRY_AFTER), while a positive match is adopted at
+    once. The attempt is recorded immediately before the
+    create write, not before the search, so the retry clock
+    runs from the write it guards; an attempt that cannot be
+    recorded opens nothing (record_attempt says so)."""
+    found, number, created_at = find_alarm_issue(silence_id, listings)
     if found == "found":
         return number, created_at
     if found == "unreadable":
         # The listing could not be read: open nothing this run.
+        return None, None
+    if attempted is not None and at - attempted < OPEN_RETRY_AFTER:
+        # The absence may come from a listing cached before
+        # the previous create landed: open nothing until a
+        # listing fresher than that attempt proves it.
+        return None, None
+    if not record_attempt():
         return None, None
     title = f"X silent since {silence_id}"
     # #1961 asks the body for the landings in the 24 hours before
@@ -559,17 +618,25 @@ def check(at):
     # and the system releases it if its holder dies. A second run
     # waits for the holder instead of answering from the state the
     # holder is about to replace. The holder leaves a completion
-    # record beside the lock — the checked_at it wrote and the
+    # record beside the lock — the publication it wrote and the
     # exit code it finished with — before it lets go: a fresh
     # state alone does not say whether the check behind it
     # succeeded, and a holder that failed (pulse unreadable, the
-    # ledger unwritable) must not be answered as a success. A
-    # waiter answers with the holder's state only when the
-    # completion record matches that state, and returns the
-    # holder's exit code; a holder that died without completing
-    # leaves the waiter to check itself. The lock file is never
+    # ledger unwritable) must not be answered as a success.
+    # checked_at cannot name that publication: two checks in
+    # the same formatted second share one, and a stale record
+    # would lend its exit to the wrong state. A waiter answers
+    # with the holder's state only when the completion record
+    # names that state's publication, and returns the holder's
+    # exit code; a holder that died without completing leaves
+    # the waiter to check itself. The lock file is never
     # unlinked while held, so a waiter can never flock a fresh
-    # inode beside the holder's.
+    # inode beside the holder's. The check time is sampled
+    # under the lock too: a run that sampled before waiting
+    # would publish its older time over the holder's newer
+    # one and date a landing it just saw before the holder
+    # saw it. Reusing a completed check keeps that check's
+    # stored time.
     import fcntl
     lock_fd = None
     waited = False
@@ -586,8 +653,10 @@ def check(at):
         if waited:
             fresh = load_previous(work)
             done = load_previous(folder / ".x-silence.done")
-            if fresh.get("checked_at") != previous.get("checked_at") \
-                    and done.get("checked_at") == fresh.get("checked_at") \
+            publication = fresh.get("publication")
+            if isinstance(publication, str) and publication \
+                    and publication != previous.get("publication") \
+                    and done.get("publication") == publication \
                     and type(done.get("exit")) is int:
                 emit(fresh)
                 return done["exit"]
@@ -597,10 +666,14 @@ def check(at):
         # and checking from the stale read could write the older
         # landing back over it. Under the lock, I read again.
         previous = load_previous(work)
+        at = now()
         code = run_check(at, folder, work, previous)
         try:
+            written = load_previous(work)
             save_json(folder / ".x-silence.done",
-                      {"checked_at": fmt_time(at), "exit": code})
+                      {"publication": written.get("publication"),
+                       "checked_at": written.get("checked_at"),
+                       "exit": code})
         except OSError:
             pass
         return code
@@ -629,6 +702,19 @@ def run_check(at, folder, work, previous):
             return False
         return True
 
+    listings_box = []
+
+    def alarm_listings():
+        # The issue listings are fetched at most once per
+        # check and shared by every pending entry and the
+        # open: indeterminate pages leave entries pending, so
+        # they accumulate, and refetching per entry could
+        # spend the whole check budget on repeated timeouts
+        # before the current silence state is published.
+        if not listings_box:
+            listings_box.append(fetch_listings())
+        return listings_box[0]
+
     def stop_unrecorded(kept_id, kept_issue):
         # The ledger could not take over the issue the work file
         # names, so this run stops with the work file untouched: it
@@ -638,7 +724,8 @@ def run_check(at, folder, work, previous):
         emit({"checked_at": fmt_time(at), "silent": None,
               "last_landed_at": previous.get("last_landed_at"),
               "silent_hours": None,
-              "silence_id": kept_id, "issue": kept_issue})
+              "silence_id": kept_id, "issue": kept_issue,
+              "publication": new_publication()})
         return 2
     recovered_id = None
     if corrupt:
@@ -669,7 +756,8 @@ def run_check(at, folder, work, previous):
                  "last_landed_at": previous.get("last_landed_at"),
                  "silent_hours": None,
                  "silence_id": kept_id,
-                 "issue": previous.get("issue")}
+                 "issue": previous.get("issue"),
+                 "publication": new_publication()}
         try:
             save_json(work, state)
         except OSError:
@@ -819,7 +907,8 @@ def run_check(at, folder, work, previous):
     if last_landed is None:
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
-                 "silent_hours": None, "silence_id": None, "issue": None}
+                 "silent_hours": None, "silence_id": None, "issue": None,
+                 "publication": new_publication()}
         try:
             save_json(work, state)
         except OSError:
@@ -905,7 +994,7 @@ def run_check(at, folder, work, previous):
             # The second absence is served by a listing fetched
             # after the first absence was seen — after any open
             # the attempt could still have been completing.
-            found, number, opened_at = find_alarm_issue(sid)
+            found, number, opened_at = find_alarm_issue(sid, alarm_listings())
             if found == "found":
                 entry["state"] = "alarmed"
                 entry["issue"] = number
@@ -946,27 +1035,26 @@ def run_check(at, folder, work, previous):
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
         if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
-            attempted = parse_time(entry.get("open_attempted_at"))
-            if attempted is not None and at - attempted < OPEN_RETRY_AFTER:
-                # The broker's issues listing is cached for ten
-                # minutes: a retry this soon after an open attempt
-                # can be answered from a listing taken before that
-                # open, miss the issue it created, and open a
-                # duplicate. Wait the cache out; the 30-minute
-                # cron never notices.
-                number, opened_at = None, None
-            else:
-                # Record the attempt before opening: if the open
-                # is accepted but its answer is lost, this marker
-                # is what lets a later run reconcile instead of
-                # trusting a stale listing. An unrecorded attempt
-                # must not open at all.
+            record = {}
+
+            def record_attempt():
+                # Record the attempt at the create write: if the
+                # open is accepted but its answer is lost, this
+                # marker is what lets a later run reconcile
+                # instead of trusting a stale listing. An
+                # unrecorded attempt must not open at all.
                 entry["open_attempted_at"] = fmt_time(at)
                 entry.pop("absent_since", None)
-                if not save_ledger():
-                    return stop_unrecorded(silence_id, None)
-                number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,
-                                               landed_in_window)
+                record["saved"] = save_ledger()
+                return record["saved"]
+
+            number, opened_at = open_alarm(
+                silence_id, silent_for.total_seconds() / 3600,
+                landed_in_window, alarm_listings(),
+                parse_time(entry.get("open_attempted_at")), at,
+                record_attempt)
+            if record.get("saved") is False:
+                return stop_unrecorded(silence_id, None)
             if number is not None:
                 entry["state"] = "alarmed"
                 entry["issue"] = number
@@ -983,7 +1071,8 @@ def run_check(at, folder, work, previous):
     state = {"checked_at": fmt_time(at), "silent": silent,
              "last_landed_at": fmt_time(last_landed),
              "silent_hours": round(silent_for.total_seconds() / 3600, 1),
-             "silence_id": silence_id, "issue": issue}
+             "silence_id": silence_id, "issue": issue,
+             "publication": new_publication()}
     try:
         # Work file first: if the ledger save then fails, the next
         # run adopts the issue number recorded here instead of

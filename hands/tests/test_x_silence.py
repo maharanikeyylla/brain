@@ -39,7 +39,7 @@ if [ "$1" = gh ]; then
     opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
     opens=$((opens + 1))
     echo "$opens" > "$FAKE_DIR/gh-open-count"
-    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
+    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
     if [ -f "$FAKE_DIR/gh-open-lost" ]; then echo '{"status": "error"}'; exit 0; fi
     echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
@@ -52,8 +52,13 @@ if [ "$1" = gh ]; then
     echo '{"status": "ok", "result": {"commented": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
-  if [ "$2" = close-issue ] && [ -f "$FAKE_DIR/gh-refuse-close" ]; then
-    echo '{"status": "refused", "reason": "the guard refused"}'
+  if [ "$2" = close-issue ]; then
+    if [ -f "$FAKE_DIR/gh-refuse-close" ]; then
+      echo '{"status": "refused", "reason": "the guard refused"}'
+      exit 0
+    fi
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; number=json.loads(os.environ["BODY"]).get("number"); items=[i for i in items if i.get("number") != number]; json.dump(items, open(p, "w"))'
+    echo '{"status": "ok", "result": {"closed_issue": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
   echo '{"status": "ok", "result": {"closed_issue": "tiny-terminal/brain", "number": 4242}}'
@@ -364,28 +369,59 @@ class XSilenceTest(unittest.TestCase):
         self.assertTrue(any("close-issue" in c for c in self.gh_calls()))
         self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
 
-    def test_a_retry_inside_the_listing_cache_window_opens_nothing(self):
-        # CodeRabbit on #1966: the broker caches the issues
-        # listing for ten minutes, so a manual retry right after
-        # a lost open can be answered from a listing taken before
-        # that open and open a duplicate. The attempt is recorded
-        # before opening, and a retry inside the cache window
-        # waits it out instead.
+    def test_a_retry_inside_the_listing_cache_window_adopts_the_standing_issue(self):
+        # CodeRabbit on #1967, same lookup here: the cache-window
+        # gate used to skip the search entirely, so a standing
+        # issue waited out the window unadopted. The gate guards
+        # only the create: a positive match is adopted at once,
+        # inside the window or not.
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-open-lost").write_text("1")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"])
         code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
-        self.assertIsNone(out["issue"])
-        opens = [c for c in self.gh_calls() if "open-issue" in c]
-        self.assertEqual(len(opens), 1, "no second open inside the cache window")
-        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(out["issue"], 4242,
+                         "the standing issue is adopted inside the window")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1",
+                         "adoption opens no duplicate")
+
+    def test_an_uncertain_open_is_not_retried_against_a_stale_listing(self):
+        # CodeRabbit on #1967, same lookup here: an open whose
+        # answer was lost could be retried against a listing
+        # cached before it landed, opening a duplicate. The
+        # attempt is recorded at the create write, and the next
+        # create waits until the absence check postdates the
+        # attempt by more than the cache span.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
-        self.assertEqual(out["issue"], 4242, "past the window, the standing issue is adopted")
+        self.assertIsNone(out["issue"])
         self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+        (self.dir / "gh-open-lost").unlink()
+        issues = json.loads((self.dir / "gh-issues.json").read_text())
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [i for i in issues if i["number"] != 4242]))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "absence inside the cache span opens nothing")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1",
+                         "no duplicate was opened against the stale listing")
+        entry = self.alarms()["silences"][out["silence_id"]]
+        self.assertEqual(entry["state"], "alarm_pending")
+        self.assertEqual(entry["open_attempted_at"], "2026-12-14T07:30:00Z",
+                         "the attempt stands at the create write")
+        code, out, _ = self.run_tool("2026-12-14T07:45:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4243,
+                         "past the cache span the fresh absence opens")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "2")
 
     def test_a_reply_landing_as_a_post_ages_out_ends_the_silence(self):
         # CodeRabbit on #1966: a net-zero landing was missed when
@@ -745,7 +781,8 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
-    def run_behind_holder(self, state, completion_exit, waiter_now):
+    def run_behind_holder(self, state, completion_exit, waiter_now,
+                          done_publication=None):
         """Run the tool while a holder flocks the lock file.
 
         The holder signals that it holds the lock, then waits —
@@ -782,10 +819,12 @@ class XSilenceTest(unittest.TestCase):
              "if sys.argv[6] != 'none':\n"
              "    done = os.path.join(os.path.dirname(lock), '.x-silence.done')\n"
              "    open(done, 'w').write(json.dumps(\n"
-             "        {'checked_at': state['checked_at'], 'exit': int(sys.argv[6])}))\n",
+             "        {'publication': sys.argv[7] or state.get('publication'),\n"
+             "         'checked_at': state['checked_at'], 'exit': int(sys.argv[6])}))\n",
              str(self.own / ".x-silence.lock"), str(self.work), str(ready),
              str(saw_waiter), json.dumps(state),
-             "none" if completion_exit is None else str(completion_exit)])
+             "none" if completion_exit is None else str(completion_exit),
+             done_publication or ""])
         try:
             deadline = time.time() + 30
             while not ready.exists():
@@ -807,7 +846,7 @@ class XSilenceTest(unittest.TestCase):
         self.run_tool("2026-12-14T01:00:00Z")
         state = {"checked_at": "2026-12-14T01:05:00Z", "silent": False,
                  "last_landed_at": "2026-12-14T01:05:00Z", "silent_hours": 0.0,
-                 "silence_id": None, "issue": None}
+                 "silence_id": None, "issue": None, "publication": "holder-1"}
         code, out, _ = self.run_behind_holder(state, 0, "2026-12-14T01:06:00Z")
         self.assertEqual(code, 0, out)
         self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z",
@@ -827,7 +866,7 @@ class XSilenceTest(unittest.TestCase):
         self.run_tool("2026-12-14T01:00:00Z")
         state = {"checked_at": "2026-12-14T01:05:00Z", "silent": None,
                  "last_landed_at": "2026-12-14T01:00:00Z", "silent_hours": None,
-                 "silence_id": None, "issue": None}
+                 "silence_id": None, "issue": None, "publication": "holder-1"}
         code, out, _ = self.run_behind_holder(state, 2, "2026-12-14T01:06:00Z")
         self.assertEqual(code, 2, out)
         self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z")
@@ -843,7 +882,7 @@ class XSilenceTest(unittest.TestCase):
         self.run_tool("2026-12-14T01:00:00Z")
         state = {"checked_at": "2026-12-14T01:05:00Z", "silent": False,
                  "last_landed_at": "2026-12-14T01:05:00Z", "silent_hours": 0.0,
-                 "silence_id": None, "issue": None}
+                 "silence_id": None, "issue": None, "publication": "holder-1"}
         self.pulse("not json")
         code, out, _ = self.run_behind_holder(state, None, "2026-12-14T01:06:00Z")
         self.assertEqual(code, 2, out)
@@ -869,7 +908,9 @@ class XSilenceTest(unittest.TestCase):
                  "last_landed_at": "2026-12-14T01:00:00Z"}
         fresh = {"checked_at": "2026-12-14T01:05:00Z",
                  "last_landed_at": "2026-12-14T01:05:00Z"}
-        reads = iter([stale, fresh])
+        # The third read is the completion record's: check()
+        # reads back the state it wrote to name its publication.
+        reads = iter([stale, fresh, fresh])
         seen = {}
         module.load_previous = lambda path: next(reads)
         module.run_check = lambda at, folder, work, previous: seen.update(previous) or 0
@@ -888,11 +929,18 @@ class XSilenceTest(unittest.TestCase):
         # envelope's omitted count, which the tool discarded,
         # and a full page of 100 can hide the alarm issue past
         # the page. Either way a no-match read as "absent" and
-        # the tool opened a duplicate. A partial listing is
-        # unreadable; a match in one is still adopted.
+        # the tool opened a duplicate. A partial listing whose
+        # returned prefix does not reach the silence is
+        # unreadable; a match in one is still adopted. (A
+        # clipped prefix that does reach the silence proves
+        # absence — see the clipped-listing test below.)
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-omitted").write_text("3")
+        recent = [{"number": 5000 + n, "title": f"other {n}",
+                   "created_at": "2026-12-14T07:00:00Z",
+                   "labels": []} for n in range(5)]
+        (self.dir / "gh-issues.json").write_text(json.dumps(recent))
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
@@ -914,6 +962,100 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["issue"], 4242, "a match in a full page is still adopted")
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+
+    def test_the_first_alarm_opens_without_a_labelled_witness(self):
+        # CodeRabbit on #1967, same lookup here: absence needed
+        # both listings to prove it, but with no labelled issue
+        # open the labelled list is empty and an empty list
+        # proves nothing — the first alarm could never open.
+        # The unlabelled page reaching past the silence holds
+        # every issue created after it began, labelled or not.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 1, "title": "an old issue",
+              "created_at": "2020-01-01T00:00:00Z", "labels": []}]))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "the first alarm opens on the unlabelled "
+                         "page's reach alone")
+
+    def test_a_clipped_listing_that_reaches_the_silence_proves_absence(self):
+        # CodeRabbit on #1967, same lookup here: the broker
+        # cuts lists from their end to fit its budget, so a
+        # clipped listing is a newest-first prefix and
+        # everything omitted is older than it. A prefix
+        # reaching the silence proves absence; the alarm
+        # pending indefinitely on `omitted` alone was the bug.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-omitted").write_text("7")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 1, "title": "an old issue",
+              "created_at": "2020-01-01T00:00:00Z", "labels": []}]))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a clipped prefix reaching the silence "
+                         "proves absence, so it opens")
+
+    def test_the_issue_listings_are_fetched_once_per_check(self):
+        # CodeRabbit on #1967, same lookup here: each ended
+        # pending entry fetched the same two listing pages
+        # again, so accumulated pending entries could spend
+        # the check budget on repeated broker timeouts. One
+        # fetch serves the check.
+        sid_a = "2026-12-12T23:59:59Z"
+        sid_b = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").write_text(json.dumps(
+            {"silences": {
+                sid_a: {"state": "alarm_pending",
+                        "open_attempted_at": "2026-12-14T07:30:00Z"},
+                sid_b: {"state": "alarm_pending",
+                        "open_attempted_at": "2026-12-14T07:30:00Z"}},
+             "seen": {"count": 3, "last_landed_at": sid_b, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid_b, "silent_hours": 7.5,
+             "silence_id": sid_b, "issue": None}), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        lines = (self.dir / "gh-calls.log").read_text().splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith("issues ")]), 2,
+                         "two listings fetched once for both entries")
+        silences = self.alarms()["silences"]
+        for sid in (sid_a, sid_b):
+            self.assertEqual(silences[sid]["absent_since"],
+                             "2026-12-14T08:00:00Z")
+            self.assertEqual(silences[sid]["ended_at"],
+                             "2026-12-14T08:00:00Z")
+
+    def test_a_completion_record_for_another_publication_is_not_reused(self):
+        # CodeRabbit on #1967, same lock here: checked_at
+        # cannot name a state publication — two checks in the
+        # same formatted second share one, so a completion
+        # record left by the first lent its exit to the
+        # second's state. The waiter reuses an exit only when
+        # the record names the fresh state's publication.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        state = {"checked_at": "2026-12-14T01:05:00Z", "silent": None,
+                 "last_landed_at": "2026-12-14T01:00:00Z", "silent_hours": None,
+                 "silence_id": None, "issue": None, "publication": "holder-2"}
+        code, out, _ = self.run_behind_holder(
+            state, 0, "2026-12-14T01:06:00Z", done_publication="holder-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:06:00Z",
+                         "the waiter ran its own check instead of "
+                         "borrowing the other publication's exit")
+        self.assertFalse(out["silent"])
 
     def test_a_page_shortened_by_a_pull_request_is_not_proof_of_absence(self):
         # CodeRabbit on #1966: the hand drops pull requests
