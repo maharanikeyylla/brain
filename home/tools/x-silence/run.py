@@ -501,16 +501,98 @@ def load_previous(path):
 def gh_call(verb, body):
     """One broker GitHub verb; its result dict, or None when the
     broker did not answer ok (failed, refused, or unparseable)."""
+    result, _omitted = gh_call_full(verb, body)
+    return result
+
+
+def gh_call_full(verb, body):
+    """(result dict or None, omitted count): as gh_call, but I
+    also keep the envelope's omitted count. The broker clips a
+    read that outgrows its budget and says in `omitted` how
+    much it dropped, so a listing that arrives clipped is a
+    partial listing, not the whole of it."""
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
                               capture_output=True, text=True, encoding="utf-8", timeout=60)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
-        return None
+        return None, 0
     if not isinstance(answer, dict) or answer.get("status") != "ok":
-        return None
+        return None, 0
     result = answer.get("result")
-    return result if isinstance(result, dict) else None
+    omitted = answer.get("omitted")
+    return (result if isinstance(result, dict) else None,
+            omitted if type(omitted) is int and omitted > 0 else 0)
+
+
+ALARM_LABEL = "x-silence"
+OPEN_RETRY_AFTER = dt.timedelta(minutes=11)
+
+
+def _listing_proves_absence(listing, omitted, silence_id):
+    """Whether a no-match listing proves no alarm stands.
+
+    The hand reads one page of open issues newest first and
+    drops pull requests from it, so a page that comes back
+    with room to spare can still be a full page with the
+    alarm past it — 99 issues and one pull request read as
+    "not full". What the page does prove comes from its
+    order: every open item created after the oldest item on
+    the page stands on the page, and the oldest raw item is
+    no newer than the oldest issue returned, pull requests
+    filtered out or not. An alarm for this silence was created
+    after the silence began, so a page whose oldest returned
+    issue is no older than the silence holds the alarm if
+    one stands. A clipped listing (the broker says how much
+    it dropped in `omitted`) and a listing whose ages cannot
+    be read prove nothing; an empty listing is a page with
+    nothing on it at all."""
+    if listing is None or not isinstance(listing.get("issues"), list) or omitted > 0:
+        return False
+    started = parse_time(silence_id)
+    if started is None:
+        return False
+    oldest = None
+    for item in listing["issues"]:
+        if not isinstance(item, dict):
+            return False
+        created = parse_time(item.get("created_at"))
+        if created is None:
+            return False
+        oldest = created if oldest is None else min(oldest, created)
+    return oldest is None or oldest <= started
+
+
+def find_alarm_issue(silence_id):
+    """("found", number, created_at), ("absent", None, None), or
+    ("unreadable", None, None): whether an open issue already
+    stands for this silence. The silence's title names its id,
+    so the open issues are searched for it — once under the
+    label every alarm now carries, whose page reaches back
+    over the tool's own issues, and once unlabelled, which
+    still adopts an alarm opened before the label existed.
+    A match in either listing is adopted. "Absent" needs
+    both listings to prove it (see _listing_proves_absence):
+    the labelled page proves no labelled alarm stands, the
+    unlabelled page proves no older unlabelled one does.
+    The broker caches these listings for ten minutes, so
+    "absent" only proves no issue stands once the listing is
+    older than any open it might predate (OPEN_RETRY_AFTER)."""
+    title = f"X silent since {silence_id}"
+    labelled, labelled_omitted = gh_call_full(
+        "issues", {"repo": REPO, "label": ALARM_LABEL, "max": 100})
+    listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
+    for candidate in (labelled, listing):
+        if candidate is None or not isinstance(candidate.get("issues"), list):
+            continue
+        for item in candidate["issues"]:
+            if isinstance(item, dict) and item.get("title") == title \
+                    and type(item.get("number")) is int:
+                return "found", item["number"], item.get("created_at")
+    if _listing_proves_absence(labelled, labelled_omitted, silence_id) \
+            and _listing_proves_absence(listing, omitted, silence_id):
+        return "absent", None, None
+    return "unreadable", None, None
 
 
 def open_alarm(silence_id, hours, landed_in_window):
@@ -525,19 +607,20 @@ def open_alarm(silence_id, hours, landed_in_window):
     a match is adopted. When the search itself cannot be read,
     nothing is opened this run — the alarm waits 30 minutes rather
     than risk the duplicate."""
-    title = f"X silent since {silence_id}"
-    listing = gh_call("issues", {"repo": REPO, "max": 100})
-    if listing is None or not isinstance(listing.get("issues"), list):
+    found, number, created_at = find_alarm_issue(silence_id)
+    if found == "found":
+        return number, created_at
+    if found == "unreadable":
+        # The listing could not prove absence: open nothing
+        # this run rather than risk a duplicate.
         return None, None
-    for item in listing["issues"]:
-        if isinstance(item, dict) and item.get("title") == title \
-                and type(item.get("number")) is int:
-            return item["number"], item.get("created_at")
+    title = f"X silent since {silence_id}"
     body = (f"Nothing of mine has landed on X since {silence_id} — {hours:.1f} hours of silence "
             f"when this was opened. Pulse records {landed_in_window} landed X posts in its "
             f"{WINDOW_DAYS}-day window, none newer than that moment. My x-silence tool opened "
             f"this so a person can look at the lane; it closes itself when a post lands again.")
-    result = gh_call("open-issue", {"repo": REPO, "title": title, "body": body})
+    result = gh_call("open-issue", {"repo": REPO, "title": title, "body": body,
+                                    "labels": [ALARM_LABEL]})
     if result is None or result.get("dry_run"):
         return None, None
     number = result.get("number")
@@ -998,8 +1081,35 @@ def run_check(at, folder, work, previous):
         if started is None or last_landed <= started:
             continue
         if entry["state"] == "alarm_pending":
-            entry["state"] = "closed"
-            continue
+            # The open may have landed while its answer was
+            # lost. Reconcile before retiring: an issue the
+            # listing finds is adopted and closed below with
+            # its length; absence retires the entry only once
+            # it is proven twice, a listing-cache span apart,
+            # so a listing cached before the open landed
+            # cannot retire it. Anything unreadable waits.
+            found, number, created_at = find_alarm_issue(sid)
+            if found == "found":
+                entry["state"] = "alarmed"
+                entry["issue"] = number
+                entry["opened_at"] = created_at \
+                    if parse_time(created_at) is not None \
+                    else entry.get("open_attempted_at") or fmt_time(at)
+            elif found == "absent":
+                attempted = parse_time(entry.get("open_attempted_at"))
+                if attempted is not None and at - attempted < OPEN_RETRY_AFTER:
+                    continue
+                absent_since = parse_time(entry.get("absent_since"))
+                if absent_since is None:
+                    entry["absent_since"] = fmt_time(at)
+                    save_ledger()
+                    continue
+                if at - absent_since < OPEN_RETRY_AFTER:
+                    continue
+                entry["state"] = "closed"
+                continue
+            else:
+                continue
         if entry["state"] != "alarmed":
             continue
         ended = parse_time(entry.get("ended_at"))
@@ -1040,6 +1150,7 @@ def run_check(at, folder, work, previous):
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
         if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
+            entry["open_attempted_at"] = fmt_time(at)
             number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,
                                            landed_in_window)
             if number is not None:

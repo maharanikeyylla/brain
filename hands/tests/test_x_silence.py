@@ -30,8 +30,7 @@ if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
-    issues=$(cat "$FAKE_DIR/gh-issues.json" 2>/dev/null || echo '[]')
-    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"issues\\": $issues}}"
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -42,8 +41,7 @@ if [ "$1" = gh ]; then
     opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
     opens=$((opens + 1))
     echo "$opens" > "$FAKE_DIR/gh-open-count"
-    title=$(printf %s "$3" | sed -n 's/.*"title": "\\([^"]*\\)".*/\\1/p')
-    TITLE="$title" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; items.append({"number": int(os.environ["NUM"]), "title": os.environ["TITLE"], "created_at": "2026-12-14T07:30:00Z"}); json.dump(items, open(p, "w"))'
+    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
     if [ -f "$FAKE_DIR/gh-open-lost" ]; then echo '{"status": "error"}'; exit 0; fi
     echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
@@ -325,6 +323,94 @@ class XSilenceTest(unittest.TestCase):
         entry = self.alarms()["silences"][out["silence_id"]]
         self.assertEqual(entry["state"], "alarmed")
         self.assertEqual(entry["opened_at"], "2026-12-14T07:30:00Z")
+
+    def test_a_page_shortened_by_a_pull_request_is_not_proof_of_absence(self):
+        # CodeRabbit on #1966, same lookup here: the hand drops
+        # pull requests from the page it fetched, so a full page
+        # of 100 with one pull request on it comes back as 99
+        # issues and reads as "not full" — the alarm can stand
+        # past it, and a no-match opened a duplicate. What
+        # proves absence is the page's reach: it holds every
+        # open item created after its oldest item, and an alarm
+        # was created after the silence began. A page of 99
+        # reaching only to after the silence proves nothing;
+        # the same page reaching back past it does.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        short = [{"number": 5000 + n, "title": f"other {n}",
+                  "created_at": "2026-12-14T07:00:00Z"} for n in range(99)]
+        (self.dir / "gh-issues.json").write_text(json.dumps(short))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "99 issues reaching only past the silence open nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        short[98] = {"number": 5098, "title": "older than the silence",
+                     "created_at": "2026-12-13T20:00:00Z"}
+        (self.dir / "gh-issues.json").write_text(json.dumps(short))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a page reaching past the silence proves absence, so it opens")
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 1)
+        self.assertIn('"x-silence"', opens[0],
+                      "the alarm carries the label the lookup searches under")
+
+    def test_a_pending_alarm_whose_open_landed_is_closed_not_forgotten(self):
+        # A lost open whose issue stands when a landing ends
+        # the silence: the ending run reconciles the pending
+        # entry against the listing, adopts the issue, and
+        # closes it with its length instead of marking the
+        # entry closed and forgetting the issue.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-open-lost").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"])
+        (self.dir / "gh-open-lost").unlink()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242, "the landed open was adopted")
+        closes = [c for c in self.gh_calls() if "close-issue" in c]
+        self.assertEqual(len(closes), 1, "and closed, not forgotten")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "1")
+
+    def test_a_pending_alarm_retires_only_after_two_absences(self):
+        # The open never landed (the broker refused it), then
+        # a landing ends the silence. One absence could be a
+        # listing cached before the open would have landed, so
+        # the entry retires only on a second absence a cache
+        # span later.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-fail").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"])
+        (self.dir / "gh-fail").unlink()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "one absence does not retire it")
+        code, out, _ = self.run_tool("2026-12-14T08:05:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "nor a second inside the cache span")
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed",
+                         "the second absence past the span retires it")
 
     def test_a_reply_landing_as_a_post_ages_out_ends_the_silence(self):
         # CodeRabbit on #1967: a landing netted in the total count
