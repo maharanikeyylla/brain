@@ -36,7 +36,10 @@ that grows with unnamed level means a new landing replaced the one
 that settled. A post losing its engagement falls from drew_people
 to drew_nobody the same way, so settling growth the engaged
 buckets' decline fully explains proves nothing unless pulse names
-the settled post with an identity I have not seen. drew_people and
+the settled post with an identity I have not seen while the
+engaged buckets were fully named on both reads: pulse caps its
+`best` rows at three, so an engaged post beyond the cap can lose
+its engagement and surface with a fresh identity of its own. drew_people and
 answered_back grow on engagement and answers alone, so they prove
 nothing. A landing also moves the
 moment when an example row from a later day than the moment stands
@@ -147,7 +150,6 @@ REPO = "tiny-terminal/brain"
 SILENCE_AFTER = dt.timedelta(hours=6)
 WINDOW_DAYS = 7
 PULSE_TIMEOUT = 30
-LOCK_FRESH = dt.timedelta(minutes=10)
 KEEP_CLOSED = dt.timedelta(days=30)
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 USAGE = "usage: run.py check"
@@ -201,14 +203,31 @@ def ledger_path():
     return work_file().parent / "x-silence-alarms.json"
 
 
-def legacy_ledger_path():
+def legacy_ledger_paths():
     # Where the ledger lived before it moved beside the work file:
-    # the box working folder. A first run after the move adopts
-    # it, so the counted history is not reseeded away.
+    # the box working folder, state/box/tools/x-silence/. The box
+    # run finds it as its own working folder; my mind's refresh,
+    # running from my home, finds it under the state folder both
+    # callers share. Checking only the working folder would let a
+    # mind-first refresh seed the shared ledger fresh and strand
+    # the counted history in the box folder, so every run checks
+    # both places until the shared ledger records the adoption.
     if os.environ.get("X_SILENCE_DIR"):
-        return None
-    legacy = own_dir() / "alarms.json"
-    return legacy if legacy != ledger_path() else None
+        return []
+    state = os.environ.get("TEENY_STATE")
+    if state:
+        state_dir = Path(state)
+    elif os.environ.get("TEENY_CLI"):
+        state_dir = Path(os.environ["TEENY_CLI"]).resolve().parent.parent / "state"
+    else:
+        state_dir = Path(__file__).resolve().parents[3] / "state"
+    paths = [own_dir() / "alarms.json",
+             state_dir / "box" / "tools" / "x-silence" / "alarms.json"]
+    seen = []
+    for path in paths:
+        if path != ledger_path() and path not in seen:
+            seen.append(path)
+    return seen
 
 
 def work_file():
@@ -315,7 +334,7 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None, {}, 0, {}, {}, set()
+        return None, None, {}, 0, {}, {}, set(), set(), True
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
@@ -323,6 +342,8 @@ def read_pulse():
     days = []
     identities = {}
     settled_marks = set()
+    best_marks = set()
+    engaged_rows = {"posts": 0, "replies": 0}
     kinds = {}
     buckets = {}
     named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
@@ -342,6 +363,10 @@ def read_pulse():
             rows = part.get(key)
             if not isinstance(rows, list):
                 continue
+            if key == "best":
+                engaged_rows["posts"] += len(rows)
+            elif key == "answered_back_examples":
+                engaged_rows["replies"] += len(rows)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -359,9 +384,20 @@ def read_pulse():
                     identities[mark] = day
                     if key in ("drew_nobody_examples", "no_answer_examples"):
                         settled_marks.add(mark)
+                    if key in ("best", "answered_back_examples"):
+                        best_marks.add(mark)
+    # Pulse caps its example rows (three `best`), so an engaged
+    # post can stand in the drew_people bucket without ever being
+    # named. The engaged buckets are fully named only while every
+    # engaged landing fits in the rows pulse returned; that is
+    # what lets a newly named settled post prove it was unnamed
+    # rather than an engaged post the cap had hidden.
+    best_complete = (buckets.get("drew_people", 0) <= engaged_rows["posts"]
+                     and buckets.get("answered_back", 0) <= engaged_rows["replies"])
     if count == 0:
-        return None, None, {}, 0, {}, {}, set()
-    return count, (max(days) if days else None), identities, unnamed, kinds, buckets, settled_marks
+        return None, None, {}, 0, {}, {}, set(), set(), True
+    return (count, (max(days) if days else None), identities, unnamed,
+            kinds, buckets, settled_marks, best_marks, best_complete)
 
 
 def day_end(day):
@@ -373,9 +409,9 @@ def load_alarms(path):
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {"silences": {}, "seen": None}, False
+        return {"silences": {}, "seen": None, "legacy_adopted": False}, False
     except (OSError, UnicodeDecodeError):
-        return {"silences": {}, "seen": None}, True
+        return {"silences": {}, "seen": None, "legacy_adopted": False}, True
     try:
         value = json.loads(raw)
         silences = value["silences"]
@@ -407,12 +443,21 @@ def load_alarms(path):
                         key in held and (type(held[key]) is not int or held[key] < 0)
                         for key in keys):
                     raise ValueError("bad seen counts")
+            best_examples = seen.get("best_examples", [])
+            if not isinstance(best_examples, list) or not all(
+                    isinstance(mark, str) for mark in best_examples):
+                raise ValueError("bad seen best examples")
+            best_complete = seen.get("best_complete", False)
+            if not isinstance(best_complete, bool):
+                raise ValueError("bad seen best completeness")
             seen = {"count": seen["count"], "last_landed_at": seen["last_landed_at"],
                     "examples": examples, "unnamed": unnamed,
-                    "kinds": kinds, "buckets": buckets}
-        return {"silences": silences, "seen": seen}, False
+                    "kinds": kinds, "buckets": buckets,
+                    "best_examples": best_examples, "best_complete": best_complete}
+        return {"silences": silences, "seen": seen,
+                "legacy_adopted": value.get("legacy_adopted") is True}, False
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
-        return {"silences": {}, "seen": None}, True
+        return {"silences": {}, "seen": None, "legacy_adopted": False}, True
 
 
 def save_json(path, value):
@@ -562,39 +607,70 @@ def check(at):
     work = work_file()
     previous = load_previous(work)
 
-    lock = folder / ".x-silence.lock"
+    # One check at a time, held with flock so the claim is atomic
+    # and the system releases it if its holder dies. A second run
+    # waits for the holder instead of answering from the state the
+    # holder is about to replace: the refresh in my playbook must
+    # read the silence as it stands after the in-flight check, not
+    # before it. When the holder wrote a fresh state, that state
+    # is the answer; when it died without writing, this run
+    # checks itself.
+    import fcntl
+    lock_fd = None
     try:
-        age = at.timestamp() - lock.stat().st_mtime
-        if age < LOCK_FRESH.total_seconds():
-            emit(previous if previous else {"checked_at": fmt_time(at), "silent": None,
-                                            "last_landed_at": None, "silent_hours": None,
-                                            "silence_id": None, "issue": None})
-            return 0
+        lock_fd = os.open(folder / ".x-silence.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            fresh = load_previous(work)
+            if fresh.get("checked_at") != previous.get("checked_at"):
+                emit(fresh)
+                return 0
+            previous = fresh
     except OSError:
         pass
-    try:
-        lock.write_text(fmt_time(at) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-
     try:
         return run_check(at, folder, work, previous)
     finally:
-        try:
-            lock.unlink()
-        except OSError:
-            pass
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def run_check(at, folder, work, previous):
     alarms_path = ledger_path()
-    # Adopt the pre-move ledger on the first run that finds the
-    # shared one missing; saves always land on the shared path.
-    read_path = alarms_path
-    legacy = legacy_ledger_path()
-    if legacy is not None and not alarms_path.exists() and legacy.exists():
-        read_path = legacy
-    ledger, corrupt = load_alarms(read_path)
+    # Adopt the pre-move ledger until the shared one records the
+    # adoption: a refresh that ran first after the move may have
+    # seeded the shared ledger without the box history, and that
+    # seed must not strand the counted history. The legacy ledger
+    # outranks such a seed when it carries history the shared one
+    # lacks; saves always land on the shared path.
+    ledger, corrupt = load_alarms(alarms_path)
+    legacy_paths = [path for path in legacy_ledger_paths() if path.exists()]
+    if not ledger.get("legacy_adopted"):
+        for legacy_path in legacy_paths:
+            legacy, legacy_corrupt = load_alarms(legacy_path)
+            if legacy_corrupt:
+                continue
+            legacy_seen = legacy["seen"]
+            shared_seen = ledger["seen"]
+            # A shared ledger that already adopted the legacy one
+            # (saves land on the shared path, the legacy file stays
+            # behind) holds every legacy silence and newer counts;
+            # only a seed taken without the legacy history lacks
+            # its silences, or stands empty-handed before it.
+            carries_history = legacy_seen is not None and (
+                corrupt or shared_seen is None
+                or set(legacy["silences"]) - set(ledger["silences"])
+                or (not ledger["silences"]
+                    and legacy_seen["last_landed_at"] < shared_seen["last_landed_at"]))
+            if carries_history:
+                ledger, corrupt = legacy, False
+            break
+        ledger["legacy_adopted"] = True
     silences = ledger["silences"]
     seen = ledger["seen"]
 
@@ -624,11 +700,11 @@ def run_check(at, folder, work, previous):
             recovered_id = kept_id
 
     try:
-        count, newest_day, identities, unnamed, kinds, buckets, settled_marks = read_pulse()
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, unreadable = \
-            None, None, {}, 0, {}, {}, set(), True
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete, unreadable = \
+            None, None, {}, 0, {}, {}, set(), set(), True, True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -707,25 +783,34 @@ def run_check(at, folder, work, previous):
             # drew_people to drew_nobody with no new landing. That
             # move raises the settling bucket and lowers the engaged
             # one by the same step, so growth the engaged decline
-            # fully explains proves nothing — unless pulse names
-            # the settled post with an identity I have not seen: a
-            # post that was unnamed was never named, so a newly
-            # named settled post is the one that settled, and the
-            # unnamed that stayed is its replacement. A settled
-            # post pulse does not name (its example lists are
-            # capped) netted against an engagement loss stays
-            # indistinguishable; pulse gives me nothing finer.
+            # fully explains proves nothing on its own. A newly
+            # named settled post only breaks the tie while the
+            # engaged buckets were fully named on both reads: pulse
+            # caps `best` at three, so with more engaged posts than
+            # rows, an engaged post the cap hid can lose its
+            # engagement and surface in drew_nobody_examples with
+            # an identity I have never seen — the same shape as a
+            # settled unnamed post whose replacement stayed. While
+            # every engaged post fits in the rows pulse returned, a
+            # settled post pulse names now and never named among
+            # the engaged rows was unnamed, so it is the one that
+            # settled and the unnamed that stayed is its
+            # replacement. A settled mark I already saw among the
+            # engaged rows is an engagement loss, never a proof.
             settled_gain = sum(max(0, buckets.get(key, 0) - seen_buckets[key])
                                for key in ("drew_nobody", "no_answer")
                                if key in seen_buckets)
             engaged_loss = sum(max(0, seen_buckets[key] - buckets.get(key, 0))
                                for key in ("drew_people", "answered_back")
                                if key in seen_buckets)
-            newly_named_settled = any(mark not in seen["examples"]
-                                      for mark in settled_marks)
+            seen_best = set(seen.get("best_examples") or [])
+            newly_named_settled = any(
+                mark not in seen["examples"] and mark not in seen_best
+                for mark in settled_marks)
+            engaged_fully_named = bool(seen.get("best_complete")) and best_complete
             settled_grew = (unnamed >= seen["unnamed"] and settled_gain > 0
                             and (settled_gain > engaged_loss
-                                 or newly_named_settled))
+                                 or (newly_named_settled and engaged_fully_named)))
             if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a
@@ -759,7 +844,9 @@ def run_check(at, folder, work, previous):
                       "examples": sorted(identities) if count is not None else [],
                       "unnamed": unnamed if count is not None else 0,
                       "kinds": kinds if count is not None else {},
-                      "buckets": buckets if count is not None else {}}
+                      "buckets": buckets if count is not None else {},
+                      "best_examples": sorted(best_marks) if count is not None else [],
+                      "best_complete": best_complete if count is not None else False}
 
     silent_for = at - last_landed
     silent = silent_for > SILENCE_AFTER

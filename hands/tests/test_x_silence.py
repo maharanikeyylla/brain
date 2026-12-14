@@ -89,7 +89,7 @@ exit 9
 
 
 def pulse_with(posts=0, replies=0, day=None, examples=None, unsettled_posts=0,
-               unsettled_replies=0, answered=0, people_posts=0):
+               unsettled_replies=0, answered=0, people_posts=0, best=None):
     """A pulse answer shaped like the producer's: `made` counts every
     landing, the named counts only the ones pulse can name (drawn
     people or settled), and the rest are unnamed."""
@@ -97,7 +97,7 @@ def pulse_with(posts=0, replies=0, day=None, examples=None, unsettled_posts=0,
         examples = ([{"at": day, "text": "x", "replies": 0, "people": 0}] if day is not None else [])
     section = {"posts": {"made": posts, "drew_people": people_posts, "drew_replies": 0,
                          "drew_nobody": posts - unsettled_posts - people_posts,
-                         "best": [], "drew_nobody_examples": examples},
+                         "best": best or [], "drew_nobody_examples": examples},
                "replies": {"made": replies, "answered_back": answered,
                            "no_answer": replies - answered - unsettled_replies,
                            "answered_back_examples": [], "no_answer_examples": []}}
@@ -344,13 +344,15 @@ class XSilenceTest(unittest.TestCase):
         the end of 2026-12-13."""
         import hashlib
         mark = hashlib.sha256(b"posts|2026-12-13|x").hexdigest()[:16]
+        engaged = hashlib.sha256(b"posts|2026-12-13|y").hexdigest()[:16]
         sid = "2026-12-13T23:59:59Z"
         ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
                                      "opened_at": "2026-12-14T07:30:00Z"}},
-                  "seen": {"count": 4, "last_landed_at": sid, "examples": [mark],
+                  "seen": {"count": 4, "last_landed_at": sid, "examples": [mark, engaged],
                            "unnamed": 1, "kinds": {"posts": 4, "replies": 0},
                            "buckets": {"drew_people": 1, "drew_nobody": 2,
-                                       "answered_back": 0, "no_answer": 0}}}
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [engaged], "best_complete": True}}
         (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
         self.work.parent.mkdir(parents=True, exist_ok=True)
         self.work.write_text(json.dumps(
@@ -364,8 +366,11 @@ class XSilenceTest(unittest.TestCase):
         # drew_nobody while the drew_people post ages out and a
         # fresh landing holds the unnamed count level nets every
         # total. Pulse names the settled post with an identity I
-        # have not seen — it was unnamed, so it was never named —
-        # and the unnamed that stayed is its replacement.
+        # have not seen, and the engaged bucket was fully named on
+        # both reads (one engaged post, named in `best`), so the
+        # settled post was unnamed, never an engaged post the
+        # example cap hid — the unnamed that stayed is its
+        # replacement.
         sid = self.craft_open_silence()
         self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
                               examples=[{"at": "2026-12-13", "text": "settled",
@@ -389,6 +394,45 @@ class XSilenceTest(unittest.TestCase):
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def test_engagement_loss_beyond_the_example_cap_ends_nothing(self):
+        # CodeRabbit on #1967: pulse caps `best` at three, so a
+        # fourth engaged post stands in drew_people unnamed. When
+        # it loses its engagement it surfaces in
+        # drew_nobody_examples with an identity never seen — the
+        # same shape as a settled unnamed post. While the engaged
+        # bucket outgrows the rows pulse returns, that identity
+        # proves nothing: the settling growth the engaged decline
+        # explains ends no silence.
+        import hashlib
+        def mark(text):
+            return hashlib.sha256(f"posts|2026-12-13|{text}".encode()).hexdigest()[:16]
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 6, "last_landed_at": sid,
+                           "examples": [mark("a"), mark("b"), mark("c"), mark("x")],
+                           "unnamed": 1, "kinds": {"posts": 6, "replies": 0},
+                           "buckets": {"drew_people": 4, "drew_nobody": 1,
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [mark("a"), mark("b"), mark("c")],
+                           "best_complete": False}}
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        row = lambda text: {"at": "2026-12-13", "text": text, "replies": 0, "people": 0}
+        self.pulse(pulse_with(posts=6, unsettled_posts=1, people_posts=3,
+                              day="2026-12-13",
+                              examples=[row("x"), row("d")],
+                              best=[row("a"), row("b"), row("c")]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"], "the capped-out engaged post lost its engagement; nothing landed")
         self.assertEqual(out["last_landed_at"], sid)
         self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
 
@@ -541,6 +585,69 @@ class XSilenceTest(unittest.TestCase):
         shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
         self.assertEqual(shared["silences"][sid]["state"], "closed")
 
+    def legacy_box_ledger(self):
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 3, "last_landed_at": sid, "examples": [],
+                           "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                           "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                       "answered_back": 0, "no_answer": 0}}}
+        box_ledger = self.dir / "state" / "box" / "tools" / "x-silence" / "alarms.json"
+        box_ledger.parent.mkdir(parents=True)
+        box_ledger.write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        return sid
+
+    def run_from_mindhome(self, now):
+        mindhome = self.dir / "mindhome"
+        mindhome.mkdir(exist_ok=True)
+        env = self.env(now)
+        del env["X_SILENCE_DIR"]
+        proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
+                              capture_output=True, text=True, env=env,
+                              cwd=mindhome, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_a_mind_first_refresh_adopts_the_box_ledger(self):
+        # CodeRabbit on #1967: after the move, my mind's refresh
+        # can run before the scheduled box check. It must find
+        # the legacy ledger in the box folder, not seed the
+        # shared ledger fresh over the counted history.
+        sid = self.legacy_box_ledger()
+        self.pulse(pulse_with(posts=4, day="2026-12-13"))
+        out = self.run_from_mindhome("2026-12-14T08:00:00Z")
+        self.assertFalse(out["silent"], "the adopted ledger sees the count grow")
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][sid]["state"], "closed")
+        self.assertTrue(shared["legacy_adopted"])
+
+    def test_a_shared_seed_without_the_legacy_history_is_replaced(self):
+        # A shared ledger seeded before the adoption was recorded
+        # (empty-handed, standing at its seed moment) must not
+        # strand the legacy history: the legacy ledger outranks
+        # the seed until the adoption is recorded.
+        sid = self.legacy_box_ledger()
+        seed = {"silences": {},
+                "seen": {"count": 4, "last_landed_at": "2026-12-14T08:00:00Z",
+                         "examples": [], "unnamed": 0,
+                         "kinds": {"posts": 4, "replies": 0},
+                         "buckets": {"drew_people": 0, "drew_nobody": 4,
+                                     "answered_back": 0, "no_answer": 0}}}
+        (self.work.parent / "x-silence-alarms.json").write_text(
+            json.dumps(seed), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-13"))
+        out = self.run_from_mindhome("2026-12-14T08:30:00Z")
+        self.assertFalse(out["silent"], "the legacy history sees the count grow")
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][sid]["state"], "closed")
+        self.assertTrue(shared["legacy_adopted"])
+
     def test_an_unwritable_work_file_exits_2(self):
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         blocker = self.dir / "blocker"
@@ -549,19 +656,37 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
-    def test_a_fresh_lock_makes_the_second_run_write_nothing(self):
+    def test_a_second_run_waits_for_the_in_flight_check(self):
+        # CodeRabbit on #1967: the lock claim must be atomic, and
+        # a refresh that finds a check in flight must answer with
+        # the state that check writes, not the stale one it is
+        # about to replace. The holder below flocks the lock file,
+        # writes a fresh state, then releases.
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         self.run_tool("2026-12-14T01:00:00Z")
-        before = self.work.read_text()
-        (self.own / ".x-silence.lock").write_text("held\n")
-        import datetime as dt
-        stamp = dt.datetime(2026, 12, 14, 1, 0, tzinfo=dt.timezone.utc).timestamp()
-        os.utime(self.own / ".x-silence.lock", (stamp, stamp))
-        code, out, _ = self.run_tool("2026-12-14T01:05:00Z")
-        self.assertEqual(code, 0)
-        self.assertEqual(self.work.read_text(), before)
-        self.assertEqual(out["checked_at"], "2026-12-14T01:00:00Z")
-
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, json, sys, time\n"
+             "fd = open(sys.argv[1], 'a+')\n"
+             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+             "time.sleep(1)\n"
+             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': False,"
+             " 'last_landed_at': '2026-12-14T01:05:00Z', 'silent_hours': 0.0,"
+             " 'silence_id': None, 'issue': None, 'probes': 0,"
+             " 'probe_missing': False}\n"
+             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
+             "time.sleep(0.5)\n",
+             str(self.own / ".x-silence.lock"), str(self.work)])
+        try:
+            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
+        finally:
+            holder.wait(timeout=30)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z",
+                         "the refresh answers with the in-flight check's fresh state")
+        self.assertEqual(json.loads(self.work.read_text())["checked_at"],
+                         "2026-12-14T01:05:00Z",
+                         "the waiting run writes nothing over the fresh state")
     def test_a_refused_close_keeps_the_first_ending_time(self):
         self.seed_and_open()
         (self.dir / "gh-refuse-close").write_text("1")
