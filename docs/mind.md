@@ -902,9 +902,15 @@ issue opens, so the probe is made inside those 2 hours, and re-arms
 that wake when it fires with no answer recorded; the playbook
 claims each silence exclusively (one wake probes, an interrupted
 reservation is recovered without a second attempt, and a comment or
-recovery still owed is dispatched even after the silence ends),
-records the queue entry and issue with the probe, and closes the
-entry so a refused or unproven draft is never resent unchanged.
+recovery still owed is dispatched even after the silence ends —
+owed work on an older silence never blocks a newer open silence's
+one probe, the comment runs under its own lease past the probe
+claim, and a stale recovery lease is reclaimed only inside a
+serialized lock that re-validates it), records the queue entry and
+issue with the probe, and closes the entry so a refused or
+unproven draft is never resent unchanged; `post-queue next`
+withholds a reserved entry itself until its owner or recovery
+closes it.
 
 ## Who talks to it
 

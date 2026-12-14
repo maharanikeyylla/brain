@@ -33,6 +33,10 @@ shell and the tests.
   expired, and its ready and retry times have passed. Releases come first,
   then entries expiring within 24 hours (soonest first), then age; priority
   breaks ties. Parked and needs-rewrite entries are never returned.
+  Neither is an entry an x-silent probe reserved in
+  `work/x-probes.jsonl` and has not answered yet: it may already have
+  been sent by a wake that died mid-probe, so it stays withheld until
+  its owner or recovery closes it and records the answer.
 - `refused` records a refusal. `gap` retries in 6 hours. `cap` changes the
   entry to `waiting`, retries at the next UTC midnight and records `carried` with reason
   `no-slot`: a full day never marks the post failed. `voice` marks the

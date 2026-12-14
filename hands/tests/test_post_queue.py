@@ -447,6 +447,59 @@ class PostQueueTest(unittest.TestCase):
         self.assertIsNone(data["entry"])
         self.assertIsNone(data["look_again_at"])
 
+    def write_probes(self, *lines):
+        path = Path(self.tmp.name) / "x-probes.jsonl"
+        path.write_text("".join(line + "\n" for line in lines))
+
+    def test_next_withholds_an_entry_a_probe_reserved_and_never_answered(self):
+        # The x-silent playbook reserves a draft before its one X
+        # attempt; a wake that dies mid-probe leaves the reservation
+        # unfinished and the entry still queued. `next` must not
+        # hand that draft out again — it may already have been
+        # sent — until the owner or recovery closes it and records
+        # the answer.
+        reserved = self.add("notes/draft-reserved.md", "9")
+        other = self.add("notes/draft-other.md", "1")
+        self.write_probes(
+            '{"silence_id": "2026-12-03T00:00:00Z", "at": "2026-12-03T06:30:00Z", '
+            f'"answer": "reserved", "queue_id": "{reserved["id"]}", "issue": 4242}}')
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], other["id"],
+                         "the reserved draft is withheld, the next due entry is returned")
+        self.run_tool("sent", other["id"], "--now", T1)
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertIsNone(data["entry"], "a reserved entry alone is not due")
+        self.assertIsNone(data["look_again_at"],
+                          "no passing time makes a reserved entry selectable")
+
+    def test_an_answered_reservation_releases_the_entry(self):
+        entry = self.add("notes/draft-probed.md", "5")
+        self.write_probes(
+            '{"silence_id": "2026-12-03T00:00:00Z", "at": "2026-12-03T06:30:00Z", '
+            f'"answer": "reserved", "queue_id": "{entry["id"]}", "issue": 4242}}',
+            '{"silence_id": "2026-12-03T00:00:00Z", "at": "2026-12-03T06:31:00Z", '
+            f'"answer": "refused", "queue_id": "{entry["id"]}", "issue": 4242, "next_try": null}}')
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], entry["id"],
+                         "the answer line ends the reservation; the entry's status decides")
+
+    def test_malformed_and_null_reservations_reserve_nothing(self):
+        entry = self.add("notes/draft-free.md", "5")
+        self.write_probes(
+            "{torn",
+            '{"silence_id": "2026-12-03T00:00:00Z", "at": "2026-12-03T06:30:00Z", '
+            '"answer": "reserved", "queue_id": null, "issue": 4242}',
+            '{"silence_id": "2026-12-02T00:00:00Z", "at": "2026-12-02T06:30:00Z", '
+            '"answer": "reserved", "queue_id": "someone-else", "issue": 4241}',
+            '{"silence_id": "2026-12-02T00:00:00Z", "at": "2026-12-02T06:31:00Z", '
+            '"answer": "landed", "queue_id": "someone-else", "issue": 4241, "next_try": null}')
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entry"]["id"], entry["id"])
+
     def test_gap_refusal_sets_one_later_retry_time(self):
         entry = self.add("notes/draft-gap.md", "5")
         code, data = self.run_tool("refused", entry["id"], "--reason", "gap", "--now", T1)

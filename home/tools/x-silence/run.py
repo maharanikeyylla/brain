@@ -60,9 +60,13 @@ a wake would wait half a day for its probe: when an issue opens
 with no probe recorded, this tool schedules one `teeny wake` for
 about an hour later, so the probe lands inside the 2 hours
 `probe_missing` allows, and drops that wake once a probe answer
-exists. A refused wake is retried on the next run; the wake is
-named for the silence, so a second schedule for the same silence
-is refused by the broker and counts as scheduled. A wake that
+exists. A refused wake is retried on the next run. The wake is
+named for the silence; when the broker refuses a schedule
+because that name is already set — a failed one-shot can stay
+listed and never rerun — the listed wake is dropped and the
+replacement scheduled, so `wake_scheduled` is recorded only for
+a wake actually installed; if the replacement is refused too,
+nothing is recorded and the next run retries. A wake that
 fired without an answer being recorded — it found stale state, or
 stopped mid-probe leaving only a reservation — is re-armed on the
 next run: the scheduled time has passed and `probes` is still
@@ -88,9 +92,10 @@ its silence ends, not orphaned. That work-first order holds while
 the new state still names the issue (a fresh open included); when
 the new state would drop an issue the work file names, the ledger
 lands first, and a ledger save that fails while an ended silence
-is being recovered stops the run before the work file is touched,
-so the work file keeps naming the issue its close is still owed
-to. A corrupt alarms.json (unreadable,
+is being recovered stops the run after rewriting the work file
+with `silent: null`, keeping the issue and silence id its close
+is still owed to, so no wake probes on the stale `silent: true`
+the failed save left behind. A corrupt alarms.json (unreadable,
 not UTF-8, or not the ledger's shape) is rebuilt with one line on
 stderr and opens no issue that run; an open silence the work file
 still names is recovered into the rebuilt ledger with the work
@@ -435,11 +440,19 @@ def schedule_probe_wake(silence_id, issue, wake_at):
                      f"comment it on the issue."),
             "at": fmt_time(wake_at)}
     answer = broker_call("wake", body)
-    if answer is None:
-        return False
-    if answer.get("status") == "ok":
+    if answer is not None and answer.get("status") == "ok":
         return True
-    return "already set" in str(answer.get("reason") or "")
+    if answer is not None and "already set" in str(answer.get("reason") or ""):
+        # A wake with this name is listed, but it may be a failed
+        # one-shot that stays listed and never reruns: drop it and
+        # schedule the replacement, so a recorded wake_scheduled
+        # always has an installed wake behind it. If the
+        # replacement is refused too, record nothing and let the
+        # next run retry.
+        drop_probe_wake(silence_id)
+        answer = broker_call("wake", body)
+        return answer is not None and answer.get("status") == "ok"
+    return False
 
 
 def drop_probe_wake(silence_id):
@@ -634,6 +647,25 @@ def run_check(at, folder, work, previous):
             entry["issue"] = prev_issue
             entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
 
+    def invalidate_probe_eligibility():
+        # A ledger save failed after a landing ended the silence
+        # the work file still calls silent: publish silent: null,
+        # keeping the issue and silence id the next run adopts
+        # for recovery, so no wake probes on stale eligibility.
+        # Best effort: an unwritable work file keeps the old
+        # state and the next run retries.
+        state = {"checked_at": fmt_time(at), "silent": None,
+                 "last_landed_at": fmt_time(last_landed),
+                 "silent_hours": None,
+                 "silence_id": prev_id if isinstance(prev_id, str) else None,
+                 "issue": prev_issue if type(prev_issue) is int else None,
+                 "probes": read_probes(prev_id if isinstance(prev_id, str) else None),
+                 "probe_missing": False}
+        try:
+            save_json(work, state)
+        except OSError:
+            pass
+
     # A landing newer than a tracked silence ends it. The first
     # landing that ends it is kept as its end, the length comment
     # is posted and recorded before the close, and a refused close
@@ -654,8 +686,10 @@ def run_check(at, folder, work, previous):
             if not save_ledger():
                 # The work file may be the only durable record of
                 # this issue (adopted above after an earlier save
-                # failed). Stop before the final write erases it;
+                # failed). Stop before the final write erases it,
+                # after invalidating the stale probe eligibility;
                 # the next run adopts it again and retries.
+                invalidate_probe_eligibility()
                 return 2
         if not entry.get("close_commented"):
             if not post_close_comment(entry["issue"], sid, ended):
@@ -664,10 +698,12 @@ def run_check(at, folder, work, previous):
             if not save_ledger():
                 # The comment landed but its record did not. Close
                 # anyway — closing is the point — then stop with
-                # the work file untouched, so the issue stays
+                # the work file still naming the issue (its probe
+                # eligibility invalidated), so the issue stays
                 # tracked for the retry.
                 if close_issue_only(entry["issue"]):
                     entry["state"] = "closed"
+                invalidate_probe_eligibility()
                 return 2
         if close_issue_only(entry["issue"]):
             entry["state"] = "closed"
@@ -739,9 +775,10 @@ def run_check(at, folder, work, previous):
     # save then fails, the next run adopts the issue number
     # recorded here instead of opening a second issue for the same
     # silence. When the new state drops that issue, the ledger
-    # lands first: if it cannot, the work file keeps naming the
-    # issue its close is still owed to, instead of the final write
-    # erasing the only durable record of it.
+    # lands first: if it cannot, the work file is rewritten with
+    # silent: null instead, keeping the issue and silence id its
+    # close is still owed to, so the stale silent: true cannot
+    # start a probe for a silence that already ended.
     erases_issue = (isinstance(prev_id, str) and type(prev_issue) is int
                     and not (silence_id == prev_id and issue == prev_issue))
     try:
@@ -752,6 +789,11 @@ def run_check(at, folder, work, previous):
             save_json(work, state)
             save_json(alarms_path, ledger)
     except OSError:
+        # A live silence's work file already holds the right
+        # eligibility when its write landed; only a silence that
+        # ended can leave a stale silent: true behind.
+        if not silent:
+            invalidate_probe_eligibility()
         return 2
     emit(state)
     return 0

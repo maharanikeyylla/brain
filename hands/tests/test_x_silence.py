@@ -59,6 +59,7 @@ if [ "$1" = wake ]; then
     exit 0
   fi
   if [ -f "$FAKE_DIR/wake-refuse" ]; then echo '{"status": "refused", "reason": "the wake cap refused"}'; exit 0; fi
+  if [ -f "$FAKE_DIR/wake-already" ]; then echo '{"status": "refused", "reason": "a wake named x-probe is already set: drop it first"}'; exit 0; fi
   echo '{"status": "ok", "wake": "x-probe", "job": {}}'
   exit 0
 fi
@@ -68,6 +69,7 @@ if [ "$1" = drop-wake ]; then
     echo '{"status": "refused", "reason": "name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or digit"}'
     exit 0
   fi
+  if [ ! -f "$FAKE_DIR/wake-drop-fails" ]; then rm -f "$FAKE_DIR/wake-already"; fi
   echo '{"status": "ok"}'
   exit 0
 fi
@@ -508,6 +510,37 @@ class XSilenceTest(unittest.TestCase):
         entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
         self.assertEqual(entry["wake_scheduled"], "2026-12-14T08:30:00Z")
 
+    def test_an_already_set_wake_is_dropped_and_replaced(self):
+        # A failed one-shot stays listed under the probe's name and
+        # the broker refuses a second schedule for it: recording
+        # wake_scheduled then would leave a future time with no
+        # installed wake behind it. The listed wake is dropped and
+        # the replacement scheduled instead.
+        (self.dir / "wake-already").write_text("1")
+        self.seed_and_open()
+        calls = self.wake_calls()
+        self.assertEqual([c.split(" ")[0] for c in calls],
+                         ["wake", "drop-wake", "wake"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["wake_scheduled"], "2026-12-14T08:30:00Z",
+                         "the recorded time is the replacement wake's")
+
+    def test_a_refused_replacement_records_no_wake_time(self):
+        (self.dir / "wake-already").write_text("1")
+        (self.dir / "wake-drop-fails").write_text("1")
+        self.seed_and_open()
+        calls = self.wake_calls()
+        self.assertEqual([c.split(" ")[0] for c in calls],
+                         ["wake", "drop-wake", "wake"])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertNotIn("wake_scheduled", entry,
+                         "no installed wake, no recorded time: the next run retries")
+        (self.dir / "wake-drop-fails").unlink()
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["wake_scheduled"], "2026-12-14T08:30:00Z")
+
     def test_a_fired_wake_with_no_answer_is_rearmed(self):
         self.seed_and_open()
         code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
@@ -558,6 +591,8 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(work["issue"], 4242,
                          "the work file still names the issue its close is owed to")
         self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        self.assertIsNone(work["silent"],
+                          "the ended silence leaves no stale probe eligibility")
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
                          "alarm_pending", "the failed save persisted nothing")
         closes = [c for c in self.gh_calls() if "close-issue" in c or c.startswith("comment")]
@@ -568,6 +603,35 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(entry["state"], "closed")
         self.assertEqual(entry["issue"], 4242,
                          "the preserved issue is closed on the retry, not orphaned")
+
+    def test_a_failed_final_ledger_save_invalidates_probe_eligibility(self):
+        # The ended silence's ending and close comment are already
+        # recorded, so the run's first ledger save is the final
+        # ledger-first one. Its failure must not leave the work
+        # file's silent: true usable for a probe: the file is
+        # rewritten silent: null, keeping the issue and silence id
+        # the retry adopts.
+        self.seed_and_open()
+        ledger = self.alarms()
+        entry = ledger["silences"]["2026-12-13T23:59:59Z"]
+        entry["ended_at"] = "2026-12-14T08:30:00Z"
+        entry["close_commented"] = True
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        os.chmod(self.own, 0o500)
+        try:
+            code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        finally:
+            os.chmod(self.own, 0o700)
+        self.assertEqual(code, 2)
+        work = json.loads(self.work.read_text())
+        self.assertIsNone(work["silent"],
+                          "stale probe eligibility is invalidated, not left true")
+        self.assertEqual(work["issue"], 4242)
+        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"], "closed")
 
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()
@@ -660,14 +724,22 @@ class XSilenceTest(unittest.TestCase):
                       "owed comments and recoveries dispatch after the silence ends")
         self.assertIn("before the inbox pass selects a staged draft", playbook,
                       "a reserved draft is never re-selected while its reservation is unfinished")
+        self.assertIn("does not stop comment-only work", playbook,
+                      "an answered probe's existing claim never blocks its owed comment")
+        self.assertIn("comment lease", playbook,
+                      "comment-only retries run past the probe claim under their own lease")
+        self.assertIn("fcntl.flock", playbook,
+                      "a stale lease is reclaimed only inside a serialized lock")
+        self.assertIn("withholds an entry whose reservation is unfinished", playbook,
+                      "post-queue next itself keeps reserved drafts unselected")
         mind = (REPO / "brain" / "agents" / "mind.md").read_text()
         self.assertIn("`work/x-probes.jsonl` first, whatever `x-silence.json` says: an answer with "
-                      "no `commented` line owes its comment; a reservation with no answer is an "
-                      "interrupted probe. Follow `x-silent` for either — comment/recovery only, "
-                      "never a new probe, recovering before the inbox pass picks a draft, never "
-                      "retaking a reserved one. Else `silent: true`, no answer for its "
-                      "`silence_id`: follow `x-silent` once (woken within the hour). Silence open: "
-                      "no X retry, nothing else to X.", mind)
+                      "no `commented` line owes a comment; a reservation with no answer is "
+                      "interrupted. Follow `x-silent` for either: comment/recovery only, "
+                      "never a new probe for it, recovering before the inbox picks one, never "
+                      "retaking a reserved one; owed work blocks no new silence: `silent: true`, "
+                      "no answer for its `silence_id` still gets its one probe now (woken in "
+                      "the hour). Silence open: no X retry, nothing else.", mind)
 
     def test_the_job_and_playbook_are_named_with_their_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()

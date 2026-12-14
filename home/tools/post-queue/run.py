@@ -35,7 +35,11 @@ Rules (issue #839):
   An entry is due when it is active, not expired, and its ready and retry
   times have passed. Releases come first, then entries expiring within 24
   hours (soonest first), then age; priority breaks ties. Parked and
-  needs-rewrite entries are never returned.
+  needs-rewrite entries are never returned. Neither is an entry an
+  x-silent probe reserved in work/x-probes.jsonl and has not answered
+  yet: it may already have been sent by a wake that died mid-probe, so
+  it stays withheld until its owner or recovery closes it and records
+  the answer, after which its own status decides.
 - `refused` records a refusal. `gap` and `cap` set one later retry time
   (6 hours for a minimum-gap refusal, the next UTC midnight for a daily-cap
   refusal). A cap refusal becomes `waiting`
@@ -70,6 +74,7 @@ REASONS = ("gap", "cap", "voice", "other")
 KINDS = ("release", "show", "news", "thought")
 RESULTS = ("posted", "carried", "expired", "refused")
 ACTIVE_STATUSES = ("queued", "waiting")
+PROBE_ANSWERS = ("landed", "paused", "402", "refused", "error", "nothing_staged")
 _ASCII_POS_INT = re.compile(r"[0-9]+")
 _ASCII_SIGNED_INT = re.compile(r"-?[0-9]+")
 
@@ -125,6 +130,51 @@ def default_queue_path():
     else:
         base = "work"
     return os.path.join(base, "post-queue.jsonl")
+
+
+def probes_path(queue_path):
+    configured = os.environ.get("POST_QUEUE_PROBES_FILE")
+    if configured:
+        return configured
+    parent = os.path.dirname(queue_path)
+    return os.path.join(parent, "x-probes.jsonl") if parent else "x-probes.jsonl"
+
+
+def reserved_queue_ids(queue_path):
+    """Queue ids an x-silent probe reserved and has not answered yet.
+
+    work/x-probes.jsonl records a reservation ({"answer": "reserved",
+    "queue_id": ...}) before the probe's one X attempt and an answer
+    line for the same silence_id after it. While no answer line has
+    followed, the entry may already have been sent by a wake that
+    died mid-probe, so `next` must not hand it out again: its owner
+    or recovery closes the entry and records the answer, which ends
+    the reservation. A missing probes file reserves nothing; a
+    malformed line is skipped, as x-silence skips it.
+    """
+    try:
+        with open(probes_path(queue_path), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    reserved = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("silence_id"), str):
+            continue
+        answer = row.get("answer")
+        if answer == "reserved":
+            queue_id = row.get("queue_id")
+            if isinstance(queue_id, str):
+                reserved[row["silence_id"]] = queue_id
+        elif answer in PROBE_ANSWERS:
+            reserved.pop(row["silence_id"], None)
+    return set(reserved.values())
 
 
 def _unique_object(pairs):
@@ -409,11 +459,15 @@ def cmd_next(flags, pos, at):
     entries = load_queue(path)
     if close_expired(entries, when):
         save_queue(path, entries)
-    due = [e for e in entries if is_due(e, when)]
+    # A reserved entry is withheld, not due: its owner or recovery
+    # closes it and records the probe answer, so no passing time
+    # makes it selectable and it sets no look-again time either.
+    reserved = reserved_queue_ids(path)
+    due = [e for e in entries if is_due(e, when) and e.get("id") not in reserved]
     due.sort(key=lambda e: next_score(e, when))
     future = []
     for e in entries:
-        if e.get("status") not in ACTIVE_STATUSES:
+        if e.get("status") not in ACTIVE_STATUSES or e.get("id") in reserved:
             continue
         expires = parse_time(e.get("expires"))
         if expires is not None and expires <= when:
