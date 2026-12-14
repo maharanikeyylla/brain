@@ -667,6 +667,45 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
                          "closed")
 
+    def test_a_failed_final_save_invalidates_a_replaced_silence_without_an_issue(self):
+        # The same replacement as above, except the work file
+        # records no issue for silence A (its opening was still
+        # pending when the file was written), so no issue is
+        # being dropped and the save used to run work-first:
+        # its failure left the stale silent: true naming A in
+        # place while the run reported the new silence B. The
+        # previous silence's id alone decides: it ended, so the
+        # failed save invalidates its eligibility.
+        self.seed_and_open()
+        ledger = self.alarms()
+        entry = ledger["silences"]["2026-12-13T23:59:59Z"]
+        entry["ended_at"] = "2026-12-14T23:59:59Z"
+        entry["close_commented"] = True
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        work = json.loads(self.work.read_text())
+        work["issue"] = None
+        self.work.write_text(json.dumps(work))
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        os.chmod(self.own, 0o500)
+        try:
+            code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
+        finally:
+            os.chmod(self.own, 0o700)
+        self.assertEqual(code, 2)
+        work = json.loads(self.work.read_text())
+        self.assertIsNone(work["silent"],
+                          "the replaced silence leaves no stale probe eligibility")
+        self.assertIsNone(work["issue"],
+                          "no issue was recorded for it, so none is invented")
+        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        code, out, _ = self.run_tool("2026-12-15T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertEqual(out["silence_id"], "2026-12-14T23:59:59Z",
+                         "the retry names the replacement silence")
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
+                         "closed")
+
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()
         self.pulse(pulse_with(posts=4, day="2026-12-14"))

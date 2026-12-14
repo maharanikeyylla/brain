@@ -781,8 +781,16 @@ def run_check(at, folder, work, previous):
     # start a probe for a silence that already ended.
     erases_issue = (isinstance(prev_id, str) and type(prev_issue) is int
                     and not (silence_id == prev_id and issue == prev_issue))
+    # Whether the silence the work file names ended or was
+    # replaced, judged by its id alone: a later-day landing can
+    # end it while the new silence is already old enough that
+    # silent stays true, and the work file may record no issue
+    # for it (its opening still pending when the file was
+    # written), so neither the new silent value nor the issue
+    # being dropped can stand in for this check.
+    prev_ended = isinstance(prev_id, str) and prev_id != silence_id
     try:
-        if erases_issue:
+        if erases_issue or prev_ended:
             save_json(alarms_path, ledger)
             save_json(work, state)
         else:
@@ -798,7 +806,7 @@ def run_check(at, folder, work, previous):
         # for recovery. The same silence still active needs no
         # invalidation: its write landed, or the state already
         # on disk names it correctly.
-        if erases_issue or not silent:
+        if erases_issue or prev_ended or not silent:
             invalidate_probe_eligibility()
         return 2
     emit(state)
