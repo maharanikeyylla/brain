@@ -196,6 +196,81 @@ def head(parts: tuple[str, ...], name: str, most: int = HEAD_BYTES) -> str | Non
         os.close(folder)
 
 
+#: The most `read_text` reads whole: a record the hands mirror is a few
+#: hundred bytes, so this is room for padding, not for a second file.
+READ_TEXT_LIMIT = 4 * 1024 * 1024
+
+
+def read_text(parts: tuple[str, ...], name: str, limit: int = READ_TEXT_LIMIT) -> str | None:
+    """The complete text of a plain file state/home/<parts...>/NAME; None
+    when it is not there or not a plain file. Never through a link, and
+    a FIFO left there opens at once and is refused. Unlike `head`, the
+    whole file is read: a caller that judges the file's contents (a
+    pause record padded past `HEAD_BYTES`) must not mistake a truncated
+    prefix for a corrupt file. A file past LIMIT raises HomeError
+    instead of returning a prefix, so the caller can leave it for a
+    reader that takes the file whole rather than set it aside."""
+    if name in ("", ".", "..") or "/" in name:
+        return None
+    try:
+        folder = _folder(parts)
+    except OSError:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        os.close(folder)
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        left = limit + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        if left == 0:
+            raise HomeError(f"{name} in the mind's home is larger than {limit} bytes")
+        return b"".join(chunks).decode("utf-8", "replace")
+    except HomeError:
+        raise
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+        os.close(folder)
+
+
+def rename(parts: tuple[str, ...], name: str, new_name: str) -> bool:
+    """Renames the plain file NAME to NEW_NAME inside
+    state/home/<parts...>, through the folder's descriptor: a link
+    swapped in for the folder after an earlier read cannot carry the
+    rename outside the mind's home, the way a rename by path could.
+    False when there is no plain file to rename."""
+    for one in (name, new_name):
+        if one in ("", ".", "..") or "/" in one:
+            raise HomeError(f"not a file name: {one!r}")
+    folder = _open(parts)
+    try:
+        try:
+            found = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(found.st_mode):
+            return False
+        os.rename(name, new_name, src_dir_fd=folder, dst_dir_fd=folder)
+        return True
+    except HomeError:
+        raise
+    except OSError as exc:
+        raise HomeError(f"could not rename {name} in the mind's home ({exc.strerror})") from None
+    finally:
+        os.close(folder)
+
+
 def move(src: tuple[str, ...], dst: tuple[str, ...], name: str) -> bool:
     """Moves the plain file NAME from state/home/<src...> to <dst...>, never
     through a link and never over a file already there. False when there

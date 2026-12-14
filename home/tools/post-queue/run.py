@@ -253,7 +253,8 @@ def load_pause(path):
     if raw["paused"]:
         if (_bad_deadline(raw.get("next_try"))
                 or _bad_deadline(raw.get("credit_until"))
-                or _bad_deadline(raw.get("gap_until"))):
+                or _bad_deadline(raw.get("gap_until"))
+                or raw.get("hold_rule") not in (None, "x_paused", "gap")):
             return None, True
     return raw, False
 
@@ -320,22 +321,28 @@ def pause_locked(path):
 
 
 def pause_deadlines(data):
-    """(credit_until, gap_until, indefinite) a pause record carries. A
-    record written before the two deadlines were kept apart holds one
-    `next_try` under its rule; that deadline is the one it names. A
-    paused record with no deadline at all pauses indefinitely."""
+    """(credit_until, gap_until, indefinite, hold_rule) a pause record
+    carries. A record written before the two deadlines were kept apart
+    holds one `next_try` under its rule; that deadline is the one it
+    names. A paused record with no deadline at all pauses
+    indefinitely. A deadline-free hold standing beside a deadline
+    keeps its rule in `hold_rule`, so publishing the deadline does not
+    drop the hold: it governs again once the deadline passes."""
     if not data or not data.get("paused"):
-        return None, None, False
+        return None, None, False, None
     credit, gap = data.get("credit_until"), data.get("gap_until")
     if credit is None and gap is None:
         nxt = data.get("next_try")
         if nxt is None:
-            return None, None, True
+            return None, None, True, data.get("hold_rule") or data.get("rule")
         if data.get("rule") == "gap":
             gap = nxt
         else:
             credit = nxt
-    return credit, gap, False
+    hold = data.get("hold_rule")
+    if hold in ("x_paused", "gap"):
+        return credit, gap, True, hold
+    return credit, gap, False, None
 
 
 def pause_record(credit_until, gap_until, at, source=None, indefinite=False,
@@ -348,7 +355,11 @@ def pause_record(credit_until, gap_until, at, source=None, indefinite=False,
     gap keeps the gap's deadline instead of replacing it. A
     deadline-free hold keeps the rule it already carried: rewriting it
     with no rule would turn a named gap hold into an anonymous pause
-    the drain reports as `x_paused`."""
+    the drain reports as `x_paused`. A hold standing beside a deadline
+    is stored in `hold_rule`, apart from the governing `rule`: credit
+    governs while it stands, and the hold governs again once the
+    deadline passes, so a 402 publishing its deadline over a
+    deadline-free gap hold does not end the hold."""
     if credit_until is not None:
         rule, next_try = "x_paused", credit_until
     elif gap_until is not None:
@@ -360,7 +371,8 @@ def pause_record(credit_until, gap_until, at, source=None, indefinite=False,
     return {"paused": bool(indefinite or credit_until is not None or gap_until is not None),
             "next_try": next_try, "seen_at": at.timestamp(), "rule": rule,
             "source": source if rule is not None else None,
-            "credit_until": credit_until, "gap_until": gap_until}
+            "credit_until": credit_until, "gap_until": gap_until,
+            "hold_rule": indefinite_rule if indefinite and indefinite_rule in ("x_paused", "gap") else None}
 
 
 def pause_state(data, at):
@@ -368,14 +380,14 @@ def pause_state(data, at):
     from the record's two deadlines. Credit governs until its deadline
     (the probe is due then), the gap governs staged posts after it,
     and a deadline-free paused record governs indefinitely."""
-    credit, gap, indefinite = pause_deadlines(data)
+    credit, gap, indefinite, hold_rule = pause_deadlines(data)
     now = at.timestamp()
     if credit is not None and credit > now:
         return True, credit, "x_paused"
     if gap is not None and gap > now:
         return True, gap, "gap"
     if indefinite:
-        return True, None, (data.get("rule") if data else None)
+        return True, None, hold_rule or (data.get("rule") if data else None)
     return False, None, None
 
 
@@ -398,12 +410,12 @@ def refresh_pause(pause_file, at):
             return None, True
         if data is None:
             return None, False
-        credit, gap, indefinite = pause_deadlines(data)
+        credit, gap, indefinite, hold_rule = pause_deadlines(data)
         now = at.timestamp()
         live_credit = credit if credit is not None and credit > now else None
         live_gap = gap if gap is not None and gap > now else None
         settled = pause_record(live_credit, live_gap, at,
-                               data.get("source"), indefinite, data.get("rule"))
+                               data.get("source"), indefinite, hold_rule)
         # Rewrite only when a deadline or the governing fields changed:
         # seen_at alone is not a change worth a write (a rehearsal run
         # must leave the file byte for byte as it found it).
@@ -427,10 +439,10 @@ def settle_pause_after_send(pause_file, at):
             data = None
         if pause_active(data, at):
             return True, data, corrupt
-        credit, gap, indefinite = pause_deadlines(data)
+        credit, gap, indefinite, hold_rule = pause_deadlines(data)
         record = pause_record(credit, gap, at,
                               data.get("source") if indefinite and data else None,
-                              indefinite, data.get("rule") if data else None)
+                              indefinite, hold_rule)
         return write_pause(pause_file, record), record, corrupt
 
 
@@ -444,7 +456,7 @@ def record_refusal_pause(pause_file, rule, next_try, source, at):
         if corrupt:
             set_aside_pause(pause_file)
             data = None
-        credit, gap, indefinite = pause_deadlines(data)
+        credit, gap, indefinite, hold_rule = pause_deadlines(data)
         if rule == "x_paused":
             credit = max(next_try, credit) if credit is not None else next_try
             governing_source = source
@@ -454,7 +466,7 @@ def record_refusal_pause(pause_file, rule, next_try, source, at):
             if credit is not None and credit > at.timestamp():
                 governing_source = (data.get("source") if data else None) or "hand"
         record = pause_record(credit, gap, at, governing_source, indefinite,
-                              data.get("rule") if data else None)
+                              hold_rule)
         return write_pause(pause_file, record), record, corrupt
 
 

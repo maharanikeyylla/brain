@@ -934,6 +934,36 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(data["sent"], 1)
 
+    def test_an_indefinite_gap_hold_outlives_the_credit_deadline(self):
+        # A deadline-free gap hold standing beside a credit deadline:
+        # credit governs until its deadline, then the hold governs
+        # again — publishing the deadline did not end it, so the
+        # staged post stays held after credit recovers.
+        self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(json.dumps({
+            "paused": True, "next_try": epoch(T1) + 900, "seen_at": epoch(T0),
+            "rule": "x_paused", "source": "hand",
+            "credit_until": epoch(T1) + 900, "gap_until": None,
+            "hold_rule": "gap"}),
+            encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertEqual(data["sent"], 0)
+        code, data = self.drain(now="2026-12-03T07:30:00Z")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["skipped"], "gap",
+                         "the credit deadline passed; the gap hold still governs")
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(self.broker_calls(), [])
+        stored = json.loads(Path(self.pause).read_text(encoding="utf-8"))
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(stored["hold_rule"], "gap")
+        self.assertIsNone(stored["next_try"])
+        self.assertIsNone(stored["credit_until"])
+
     def test_a_fifo_pause_file_is_unreadable_without_blocking(self):
         # A named pipe at the pause path: open() would wait for a
         # writer. The drain and pause-status treat it as corrupt,
@@ -987,7 +1017,8 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(data, {"paused": False, "next_try": None, "seen_at": epoch(T1),
                                 "rule": None, "source": None,
-                                "credit_until": None, "gap_until": None})
+                                "credit_until": None, "gap_until": None,
+                                "hold_rule": None})
         self.write_pause(True, epoch(T2), source="interval")
         code, data = self.run_tool("pause-status", "--now", T1)
         self.assertEqual(code, 0)

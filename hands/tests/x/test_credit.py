@@ -150,7 +150,8 @@ class CreditTest(Scratch):
         stored = self.pause_file()
         self.assertEqual(stored, {"paused": True, "next_try": T0 + 900,
                                   "seen_at": T0, "rule": "x_paused", "source": "hand",
-                                  "credit_until": T0 + 900, "gap_until": None})
+                                  "credit_until": T0 + 900, "gap_until": None,
+                                  "hold_rule": None})
 
     def test_a_doubled_wait_rewrites_the_mirror_and_a_good_probe_clears_it(self):
         self.refused()
@@ -305,6 +306,72 @@ class CreditTest(Scratch):
         self.assertTrue(stored["paused"])
         self.assertEqual(stored["rule"], "gap")
         self.assertIsNone(stored["next_try"])
+
+    def test_a_402_over_a_deadline_free_gap_hold_keeps_the_hold(self):
+        # CodeRabbit on #1354: publishing a credit deadline over a
+        # deadline-free gap hold replaced it with a plain credit
+        # record, so the hold was gone once the credit deadline
+        # passed and the drain could dispatch what the hold blocks.
+        # The hold keeps its rule in hold_rule, apart from the
+        # governing credit deadline, and governs again after it.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"paused": True, "rule": "gap", "source": "refusal"},
+            sort_keys=True) + "\n", encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["rule"], "x_paused", "credit governs while it stands")
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertEqual(stored["hold_rule"], "gap")
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"], "credit recovered; the gap hold still stands")
+        self.assertEqual(stored["rule"], "gap")
+        self.assertEqual(stored["hold_rule"], "gap")
+        self.assertIsNone(stored["next_try"])
+        self.assertIsNone(stored["credit_until"])
+
+    def test_a_padded_valid_pause_record_is_not_quarantined(self):
+        # CodeRabbit on #1354: the mirror read took only the first
+        # 4096 bytes, so a valid record padded past that prefix
+        # failed to decode, was set aside as corrupt, and lost its
+        # gap deadline. The complete record is read before it is
+        # judged, the way the drain reads it.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"paused": True, "next_try": T0 + 6 * 3600, "seen_at": T0,
+                  "rule": "gap", "source": "refusal"}
+        path.write_text(" " * 4096 + json.dumps(record, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertEqual(stored["gap_until"], T0 + 6 * 3600,
+                         "the padded record's gap deadline survives the publish")
+        self.assertFalse(path.with_name("x-pause.json.bad").exists(),
+                         "a valid record is not set aside")
+
+    def test_setting_a_corrupt_mirror_aside_never_follows_a_work_link(self):
+        # CodeRabbit on #1354: the corrupt mirror was renamed by
+        # path, so a link swapped in for work/ after the corrupt
+        # read could carry the rename to a file outside the mind's
+        # home. The rename goes through the folder's descriptor.
+        outside = self.root / "outside"
+        outside.mkdir(parents=True)
+        (outside / "x-pause.json").write_text("{not json", encoding="utf-8")
+        work = self.root / "state" / "home" / "work"
+        work.parent.mkdir(parents=True, exist_ok=True)
+        if work.is_dir() and not work.is_symlink():
+            import shutil
+            shutil.rmtree(work)
+        os.symlink(outside, work)
+        credit._set_aside_pause_file()
+        self.assertTrue((outside / "x-pause.json").exists(),
+                        "the file outside the home is not renamed")
+        self.assertFalse((outside / "x-pause.json.bad").exists())
 
     def test_an_active_credit_pause_replaces_a_corrupt_mirror(self):
         # CodeRabbit on #1354: a 402 heard while x-pause.json held
