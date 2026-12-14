@@ -883,6 +883,15 @@ the guard wherever it runs. Those change only by a pull request a person
 merges, until the keys sit behind something that enforces the guard for
 them.
 
+One tool watches the X lane itself: `x-silence` runs every 30 minutes,
+reads what pulse says landed, and writes `work/x-silence.json` — whether
+the newest landed X post is more than 6 hours old, when it landed, and
+the issue it opened about it. One silence gets one `X silent since
+<last_landed_at>` issue on tiny-terminal/brain, opened and closed through
+the broker's GitHub verbs; a landing closes it with the silence's length.
+It reads outcomes, not the credit-pause row, so a lane that stays dead
+between short pauses is still noticed.
+
 ## Who talks to it
 
 - **The operator**: `deploy/tell.sh --mind "..."` leaves

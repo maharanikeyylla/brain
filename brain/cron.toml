@@ -500,3 +500,16 @@ catch_up = true
 schedule = "30 9 * * *"
 tz = "UTC"
 command = "bin/box originals-count days=7 until=yesterday log"
+
+# Whether anything of mine has landed on X lately (home/tools/x-silence),
+# every 30 minutes. It reads pulse's landed counts, writes
+# state/home/work/x-silence.json for my mind, and opens one
+# `X silent since <last_landed_at>` issue when the newest landed post is
+# more than 6 hours old, closing it when a post lands again. My X lane
+# was dark for five days once with nothing saying so; the pause alarm
+# reads the pause row and misses a lane that stays dead between short
+# pauses, so this one reads outcomes.
+[jobs.x-silence]
+schedule = "*/30 * * * *"
+tz = "UTC"
+command = "bin/box x-silence check"
