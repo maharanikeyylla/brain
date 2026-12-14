@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -648,6 +649,29 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(shared["silences"][sid]["state"], "closed")
         self.assertTrue(shared["legacy_adopted"])
 
+    def test_both_legacy_ledgers_keep_their_outstanding_issues(self):
+        # CodeRabbit on #1967: when both legacy ledgers exist, the
+        # box ledger can retain an ended silence whose close was
+        # refused while a separately seeded mind ledger lacks it.
+        # Merging only the first legacy ledger would strand that
+        # issue open with no tracked closure retry.
+        sid = self.legacy_box_ledger()
+        mindhome = self.dir / "mindhome"
+        mindhome.mkdir(exist_ok=True)
+        mind_ledger = {"silences": {},
+                       "seen": {"count": 3, "last_landed_at": sid, "examples": [],
+                                "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                                "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                            "answered_back": 0, "no_answer": 0}}}
+        (mindhome / "alarms.json").write_text(json.dumps(mind_ledger), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-13"))
+        out = self.run_from_mindhome("2026-12-14T08:00:00Z")
+        self.assertFalse(out["silent"], "the merged legacy history sees the count grow")
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][sid]["state"], "closed",
+                         "the box ledger's outstanding silence is adopted and closed")
+        self.assertTrue(shared["legacy_adopted"])
+
     def test_an_unwritable_work_file_exits_2(self):
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         blocker = self.dir / "blocker"
@@ -664,11 +688,13 @@ class XSilenceTest(unittest.TestCase):
         # writes a fresh state, then releases.
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         self.run_tool("2026-12-14T01:00:00Z")
+        ready = self.dir / "holder-ready"
         holder = subprocess.Popen(
             [sys.executable, "-c",
              "import fcntl, json, sys, time\n"
              "fd = open(sys.argv[1], 'a+')\n"
              "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+             "open(sys.argv[3], 'w').write('ready')\n"
              "time.sleep(1)\n"
              "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': False,"
              " 'last_landed_at': '2026-12-14T01:05:00Z', 'silent_hours': 0.0,"
@@ -676,8 +702,16 @@ class XSilenceTest(unittest.TestCase):
              " 'probe_missing': False}\n"
              "open(sys.argv[2], 'w').write(json.dumps(state))\n"
              "time.sleep(0.5)\n",
-             str(self.own / ".x-silence.lock"), str(self.work)])
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready)])
         try:
+            # Popen alone does not prove the child reached flock:
+            # wait for its readiness signal so the checker cannot
+            # win the lock first and answer with its own state.
+            deadline = time.time() + 30
+            while not ready.exists():
+                if holder.poll() is not None or time.time() > deadline:
+                    self.fail("the lock holder never signalled readiness")
+                time.sleep(0.05)
             code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
         finally:
             holder.wait(timeout=30)

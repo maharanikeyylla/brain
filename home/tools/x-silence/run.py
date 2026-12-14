@@ -662,14 +662,29 @@ def run_check(at, folder, work, previous):
             # behind) holds every legacy silence and newer counts;
             # only a seed taken without the legacy history lacks
             # its silences, or stands empty-handed before it.
+            # Every legacy ledger is merged, not just the first:
+            # the box ledger can retain an ended silence whose
+            # close was refused while a separately seeded mind
+            # ledger lacks it, and stopping at the mind ledger
+            # would strand that issue open with no tracked retry.
+            def outstanding(entry):
+                return entry.get("state") != "closed" or type(entry.get("issue")) is int
             carries_history = legacy_seen is not None and (
                 corrupt or shared_seen is None
                 or set(legacy["silences"]) - set(ledger["silences"])
+                or any(outstanding(entry) and not outstanding(ledger["silences"].get(sid, {}))
+                       for sid, entry in legacy["silences"].items())
                 or (not ledger["silences"]
                     and legacy_seen["last_landed_at"] < shared_seen["last_landed_at"]))
             if carries_history:
-                ledger, corrupt = legacy, False
-            break
+                for sid, entry in legacy["silences"].items():
+                    current = ledger["silences"].get(sid)
+                    if current is None or (outstanding(entry) and not outstanding(current)):
+                        ledger["silences"][sid] = entry
+                if corrupt or shared_seen is None or (
+                        not ledger["silences"] or legacy_seen["last_landed_at"] < shared_seen["last_landed_at"]):
+                    ledger["seen"] = legacy_seen
+                corrupt = False
         ledger["legacy_adopted"] = True
     silences = ledger["silences"]
     seen = ledger["seen"]
