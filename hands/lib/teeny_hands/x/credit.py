@@ -182,10 +182,28 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
             try:
                 raw = mind_home.read_text(("work",), "x-pause.json")
             except mind_home.HomeError:
-                # Larger than a record this mirror can take whole: not
-                # proof of corruption, so it is not set aside here.
-                # The drain reads the complete file and judges it.
-                return
+                # Larger than the mirror's usual read: not proof of
+                # corruption, so it is not set aside here. With no
+                # credit deadline to publish there is nothing to
+                # merge, and the drain reads the complete file and
+                # judges it. An active credit deadline, though, must
+                # still be published: a valid oversized record saying
+                # "not paused" would otherwise hide the pause from
+                # the drain until a refused call rewrote it. Read
+                # the record whole, the way the drain reads it, and
+                # fall through to the merge below, so a gap hold the
+                # oversized record carries survives the publish.
+                if credit_until is None:
+                    return
+                try:
+                    raw = mind_home.read_text(("work",), "x-pause.json",
+                                              limit=1 << 62)
+                except mind_home.HomeError:
+                    _set_aside_pause_file()
+                    record = _record(credit_until, None, now, "hand")
+                    mind_home.write(("work",), "x-pause.json",
+                                    json.dumps(record, sort_keys=True) + "\n")
+                    return
             gap_until: float | None = None
             indefinite = False
             indefinite_rule: str | None = None

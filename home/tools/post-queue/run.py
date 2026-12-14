@@ -225,13 +225,28 @@ def _bad_deadline(value):
         return True
 
 
+PAUSE_MIRROR_READ_LIMIT = 4 * 1024 * 1024
+
+
 def load_pause(path):
     """Read the pause file. Returns (data, corrupt): data is None when the
     file is missing, and corrupt is True when it is there but unreadable or
     the wrong shape, so the caller can set it aside. The file is opened
     without blocking and must be a regular file: a named pipe at the pause
     path would otherwise wait for a writer before any validation could
-    run, and block the drain and pause-status alike."""
+    run, and block the drain and pause-status alike.
+
+    A record larger than the hand mirror's read limit
+    (PAUSE_MIRROR_READ_LIMIT, the hands' READ_TEXT_LIMIT) is judged
+    whole, never by a prefix: one that pauses is honoured as written,
+    gap holds included, but one that says "not paused" is not trusted
+    to clear a pause. Both writers publish compact records, so an
+    oversized "not paused" is not a record either writer made — and
+    while the hand's store holds an active credit deadline, trusting
+    it would report no pause and dispatch into the refusal. It is set
+    aside as corrupt instead: pause-status says so, and a drain that
+    then dispatches is refused by the hand, whose refusal rewrites
+    the file with the real deadline."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -239,7 +254,8 @@ def load_pause(path):
     except OSError:
         return None, True
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             return None, True
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -249,6 +265,8 @@ def load_pause(path):
         # JSON is — the same defect class as thread-walk #975.
         return None, True
     if not isinstance(raw, dict) or not isinstance(raw.get("paused"), bool):
+        return None, True
+    if info.st_size > PAUSE_MIRROR_READ_LIMIT and not raw["paused"]:
         return None, True
     if raw["paused"]:
         if (_bad_deadline(raw.get("next_try"))

@@ -354,6 +354,43 @@ class CreditTest(Scratch):
         self.assertFalse(path.with_name("x-pause.json.bad").exists(),
                          "a valid record is not set aside")
 
+    def test_an_oversized_not_paused_record_cannot_hide_a_credit_pause(self):
+        # CodeRabbit on #1354: a valid record padded past the mirror's
+        # 4 MiB read limit made _publish_pause_file return without
+        # writing, so the drain read "not paused" while SQLite held
+        # the credit deadline. The mirror reads the oversized record
+        # whole and publishes the deadline over it.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(" " * (4 * 1024 * 1024 + 1) + '{"paused": false}\n',
+                        encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["rule"], "x_paused")
+        self.assertEqual(stored["credit_until"], T0 + 900,
+                         "the credit deadline is published over the oversized record")
+        self.assertFalse(path.with_name("x-pause.json.bad").exists(),
+                         "a valid oversized record is merged, not set aside")
+
+    def test_an_oversized_gap_hold_survives_a_credit_publish(self):
+        # CodeRabbit on #1354: publishing a credit deadline over an
+        # oversized record must keep the deadline-free gap hold the
+        # record carries, the way a record inside the read limit does.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"paused": True, "next_try": None, "seen_at": T0,
+                  "rule": "gap", "source": "refusal"}
+        path.write_text(" " * (4 * 1024 * 1024 + 1)
+                        + json.dumps(record, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertEqual(stored["hold_rule"], "gap",
+                         "the oversized record's gap hold survives the publish")
+        self.assertFalse(path.with_name("x-pause.json.bad").exists())
+
     def test_setting_a_corrupt_mirror_aside_never_follows_a_work_link(self):
         # CodeRabbit on #1354: the corrupt mirror was renamed by
         # path, so a link swapped in for work/ after the corrupt

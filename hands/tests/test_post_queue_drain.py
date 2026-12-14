@@ -372,6 +372,44 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertTrue(Path(self.pause + ".bad").exists())
         self.assertFalse(self.pause_file()["paused"])
 
+    def test_an_oversized_not_paused_record_is_not_trusted(self):
+        # CodeRabbit on #1354: a valid record padded past the hand
+        # mirror's 4 MiB read limit parsed as "not paused" here while
+        # the hand's store held an active credit deadline, so the
+        # drain dispatched and pause-status reported no pause. An
+        # oversized "not paused" is not a record either writer made:
+        # it is set aside as corrupt, and pause-status says so
+        # instead of reporting no pause.
+        entry = self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(
+            " " * (4 * 1024 * 1024 + 1) + '{"paused": false}\n',
+            encoding="utf-8")
+        code, _ = self.run_tool("pause-status", "--now", T1)
+        self.assertEqual(code, 2,
+                         "pause-status reports the oversized record, not no pause")
+        self.assertTrue(Path(self.pause + ".bad").exists())
+        self.assertFalse(Path(self.pause).exists())
+
+    def test_an_oversized_gap_hold_is_still_honoured(self):
+        # CodeRabbit on #1354: the oversized-record rule must not
+        # drop a valid gap hold. A record past the mirror's read
+        # limit that pauses is judged whole and honoured.
+        self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        record = {"paused": True, "next_try": None, "seen_at": epoch(T0),
+                  "rule": "gap", "source": "refusal"}
+        Path(self.pause).write_text(
+            " " * (4 * 1024 * 1024 + 1) + json.dumps(record) + "\n",
+            encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(data["skipped"], "gap")
+        self.assertFalse(Path(self.pause + ".bad").exists(),
+                         "a valid oversized hold is not quarantined")
+
     def test_deeply_nested_pause_file_is_set_aside_and_the_run_exits_2(self):
         # json recurses per nesting level, so a pause file nested past the
         # interpreter's limit raises RecursionError, not ValueError: the
