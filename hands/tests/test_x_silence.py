@@ -96,11 +96,33 @@ class XSilenceTest(unittest.TestCase):
     def pulse(self, answer):
         (self.dir / "pulse.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
 
-    def run_tool(self, now, *argv, **extra):
-        proc = subprocess.run([sys.executable, "-I", str(TOOL), *(argv or ("check",))],
-                              capture_output=True, text=True, env=self.env(now, **extra), timeout=60)
+    def run_tool(self, now, *argv, user=None, tool=None, **extra):
+        proc = subprocess.run([sys.executable, "-I", str(tool or TOOL), *(argv or ("check",))],
+                              capture_output=True, text=True, env=self.env(now, **extra),
+                              timeout=60, user=user)
         out = json.loads(proc.stdout) if proc.stdout.strip() else None
         return proc.returncode, out, proc.stderr
+
+    def ledger_unwritable(self):
+        """Run as nobody with the ledger folder read-only for it: the
+        ledger still loads, but every save fails. The work folder
+        stays writable, so only the fix keeps the work file intact.
+        The tool runs from a world-readable copy, since nobody may
+        not be able to read the checkout."""
+        self.dir.chmod(0o755)
+        (self.dir / "bin").chmod(0o755)
+        (self.dir / "pulse.json").chmod(0o644)
+        log = self.dir / "gh-calls.log"
+        if log.exists():
+            log.chmod(0o666)
+        self.work.parent.chmod(0o777)
+        self.work.chmod(0o666)
+        (self.own / "alarms.json").chmod(0o644)
+        self.own.chmod(0o755)
+        tool_copy = self.dir / "x-silence-run.py"
+        tool_copy.write_bytes(TOOL.read_bytes())
+        tool_copy.chmod(0o644)
+        return {"user": "nobody", "tool": tool_copy}
 
     def seed_and_open(self):
         """A silence from 2026-12-13, seeded at 07:00 and opened at 07:30."""
@@ -370,6 +392,47 @@ class XSilenceTest(unittest.TestCase):
         calls = self.gh_calls()
         self.assertTrue(any(c.startswith("comment") for c in calls))
         self.assertTrue(any("close-issue" in c for c in calls))
+
+    def test_an_adoption_that_cannot_be_saved_keeps_the_work_file_record(self):
+        self.seed_and_open()
+        ledger = self.alarms()
+        ledger["silences"]["2026-12-13T23:59:59Z"] = {"state": "alarm_pending"}
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        work_before = self.work.read_text()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, stderr = self.run_tool("2026-12-14T09:00:00Z", **self.ledger_unwritable())
+        self.assertEqual(code, 2, out)
+        self.assertIn("could not record", stderr)
+        self.assertEqual(out["silence_id"], "2026-12-13T23:59:59Z")
+        self.assertEqual(out["issue"], 4242)
+        self.assertEqual(self.work.read_text(), work_before,
+                         "the work file stays the recovery record")
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
+                         "alarm_pending", "nothing was recorded, so nothing may close")
+        self.assertEqual([c for c in self.gh_calls() if c.startswith("comment")
+                          or "close-issue" in c], [],
+                         "the ended silence waits for a recorded adoption")
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242, "storage recovered: the issue is closed, not orphaned")
+
+    def test_a_recovery_that_cannot_be_saved_keeps_the_work_file_record(self):
+        self.seed_and_open()
+        (self.own / "alarms.json").write_text("{torn")
+        work_before = self.work.read_text()
+        code, out, stderr = self.run_tool("2026-12-14T08:00:00Z", **self.ledger_unwritable())
+        self.assertEqual(code, 2, out)
+        self.assertIn("could not record", stderr)
+        self.assertEqual(out["issue"], 4242)
+        self.assertEqual(self.work.read_text(), work_before)
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242, "the recovered issue, not a second one")
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "alarmed")
+        self.assertEqual(entry["issue"], 4242)
 
     def test_corrupt_alarms_rebuilds_and_opens_nothing(self):
         (self.own / "alarms.json").write_text("{torn")

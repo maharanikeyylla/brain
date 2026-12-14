@@ -63,7 +63,10 @@ and never stretches the silence with a later landing. The work file
 is written before the ledger, and a run adopts the issue number its
 predecessor recorded there before it processes ended silences, so
 an open that succeeded while the ledger save failed is closed when
-its silence ends, not orphaned. A corrupt alarms.json (unreadable,
+its silence ends, not orphaned. The adoption itself is saved before
+ended silences are processed: if that save fails, the run stops
+with the work file untouched, so the issue stays tracked for the
+next run instead of being marked closed without being closed. A corrupt alarms.json (unreadable,
 not UTF-8, or not the ledger's shape) is rebuilt with one line on
 stderr and opens no issue that run; an open silence the work file
 still names is recovered into the rebuilt ledger with the work
@@ -74,8 +77,10 @@ dropped.
 
 Exit codes: 0 checked (a second run that finds a fresh lock file also
 exits 0, writing nothing); 2 pulse unreadable, timed out after 30s or
-not JSON, or the work file could not be written — the file is then
-rewritten with silent: null and the last known landing kept; 1 usage.
+not JSON, the work file could not be written, or an open issue the
+work file names could not be recorded in the ledger — the work file
+is then kept as the recovery record, with silent: null and the last
+known landing kept; 1 usage.
 No model, no key. It writes only in its working folder and
 state/home/work/.
 """
@@ -379,11 +384,26 @@ def run_check(at, folder, work, previous):
 
     def save_ledger():
         # Best effort mid-run: the final save retries, and the work
-        # file still names the issue if both fail.
+        # file still names the issue if both fail. Callers that
+        # rebuild issue tracking from the work file check the result:
+        # that record may only be replaced once the ledger holds it.
         try:
             save_json(alarms_path, ledger)
         except OSError:
-            pass
+            return False
+        return True
+
+    def stop_unrecorded(kept_id, kept_issue):
+        # The ledger could not take over the issue the work file
+        # names, so this run stops with the work file untouched: it
+        # stays the recovery record and the next run retries.
+        print("x-silence: could not record the open issue in alarms.json; "
+              "keeping the work file record for the next run", file=sys.stderr)
+        emit({"checked_at": fmt_time(at), "silent": None,
+              "last_landed_at": previous.get("last_landed_at"),
+              "silent_hours": None,
+              "silence_id": kept_id, "issue": kept_issue})
+        return 2
     recovered_id = None
     if corrupt:
         print("x-silence: alarms.json was corrupt; rebuilt, opening no issue this run",
@@ -397,6 +417,8 @@ def run_check(at, folder, work, previous):
             silences[kept_id] = {"state": "alarmed", "issue": kept_issue,
                                  "opened_at": previous.get("checked_at") or fmt_time(at)}
             recovered_id = kept_id
+            if not save_ledger():
+                return stop_unrecorded(kept_id, kept_issue)
 
     try:
         count, newest_day, identities, unnamed = read_pulse()
@@ -506,13 +528,23 @@ def run_check(at, folder, work, previous):
     prev_issue = previous.get("issue")
     if isinstance(prev_id, str) and type(prev_issue) is int and parse_time(prev_id) is not None:
         entry = silences.get(prev_id)
+        adopted = False
         if entry is None:
             silences[prev_id] = {"state": "alarmed", "issue": prev_issue,
                                  "opened_at": previous.get("checked_at") or fmt_time(at)}
+            adopted = True
         elif entry["state"] == "alarm_pending":
             entry["state"] = "alarmed"
             entry["issue"] = prev_issue
             entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
+            adopted = True
+        # The adoption has to be durable before this run may end the
+        # silence: an unrecorded adoption leaves the ledger pending,
+        # and the ended-silence pass below would mark it closed
+        # without closing the issue, orphaning it once the work
+        # file is rewritten.
+        if adopted and not save_ledger():
+            return stop_unrecorded(prev_id, prev_issue)
 
     # A landing newer than a tracked silence ends it. The first
     # landing that ends it is kept as its end, the length comment
