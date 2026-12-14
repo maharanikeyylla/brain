@@ -435,8 +435,16 @@ def _listing_proves_absence(listing, omitted, silence_id):
     issue is no newer than the silence holds the alarm if
     one stands. A clipped listing (the broker says how much
     it dropped in `omitted`) and a listing whose ages cannot
-    be read prove nothing; an empty listing is a page with
-    nothing on it at all."""
+    be read prove nothing. Neither does an empty one: the
+    hand drops pull requests after fetching the page, so a
+    page of 100 pull requests filters to an empty list with
+    nothing omitted, and the alarm can stand on the next
+    page. An empty filtered list carries no oldest issue to
+    bound the page's reach, so it is indeterminate — only a
+    listing that reaches back past the silence proves
+    absence. (Proving a genuinely empty page complete needs
+    the raw page's size or reach from the hand, which is
+    frozen; that is asked for in #2287.)"""
     if listing is None or not isinstance(listing.get("issues"), list) or omitted > 0:
         return False
     started = parse_time(silence_id)
@@ -450,7 +458,7 @@ def _listing_proves_absence(listing, omitted, silence_id):
         if created is None:
             return False
         oldest = created if oldest is None else min(oldest, created)
-    return oldest is None or oldest <= started
+    return oldest is not None and oldest <= started
 
 
 def find_alarm_issue(silence_id):

@@ -28,7 +28,7 @@ if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
-    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -900,7 +900,8 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
         (self.dir / "gh-omitted").unlink()
         full = [{"number": 5000 + n, "title": f"other {n}",
-                 "created_at": "2026-12-14T07:00:00Z"} for n in range(100)]
+                 "created_at": "2026-12-14T07:00:00Z",
+                 "labels": ["x-silence"]} for n in range(100)]
         (self.dir / "gh-issues.json").write_text(json.dumps(full))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
@@ -927,7 +928,8 @@ class XSilenceTest(unittest.TestCase):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         short = [{"number": 5000 + n, "title": f"other {n}",
-                  "created_at": "2026-12-14T07:00:00Z"} for n in range(99)]
+                  "created_at": "2026-12-14T07:00:00Z",
+                  "labels": ["x-silence"]} for n in range(99)]
         (self.dir / "gh-issues.json").write_text(json.dumps(short))
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
@@ -935,7 +937,8 @@ class XSilenceTest(unittest.TestCase):
                           "99 issues reaching only past the silence open nothing")
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
         short[98] = {"number": 5098, "title": "older than the silence",
-                     "created_at": "2026-12-13T20:00:00Z"}
+                     "created_at": "2026-12-13T20:00:00Z",
+                     "labels": ["x-silence"]}
         (self.dir / "gh-issues.json").write_text(json.dumps(short))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
@@ -945,6 +948,33 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(len(opens), 1)
         self.assertIn('"x-silence"', opens[0],
                       "the alarm carries the label the lookup searches under")
+
+    def test_an_empty_filtered_listing_is_not_proof_of_absence(self):
+        # CodeRabbit on #1966: the hand drops pull requests after
+        # fetching the page, so a first page of 100 pull requests
+        # filters to an empty list with nothing omitted, and an
+        # older unlabelled alarm can stand on the next page. An
+        # empty list has no oldest issue to bound the page's
+        # reach, so it proves nothing: nothing opens on it, and a
+        # pending alarm does not retire on it either.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-issues.json").write_text("[]")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertIsNone(out["issue"],
+                          "an empty filtered listing opens nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        sid = self.craft_pending_silence()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "an empty listing retires nothing")
+        self.assertNotIn("absent_since", entry,
+                         "an empty listing records no absence")
 
     def craft_capped_settled_silence(self):
         """An open silence with the settled bucket capped: four
@@ -1073,7 +1103,13 @@ class XSilenceTest(unittest.TestCase):
         # absence is recorded; only a second absence a cache
         # span later retires the entry.
         sid = self.craft_pending_silence()
-        (self.dir / "gh-issues.json").write_text("[]")
+        # Absence is proven by reach, not emptiness: the listings
+        # hold an issue older than the silence in each search.
+        (self.dir / "gh-issues.json").write_text(json.dumps([
+            {"number": 1, "title": "an old issue",
+             "created_at": "2020-01-01T00:00:00Z", "labels": []},
+            {"number": 2, "title": "an old alarm",
+             "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]))
         self.pulse(pulse_with(posts=4, day="2026-12-14"))
         code, out, _ = self.run_tool("2026-12-14T07:50:00Z")
         self.assertEqual(code, 0, out)
