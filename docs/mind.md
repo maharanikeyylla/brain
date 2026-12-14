@@ -890,7 +890,13 @@ the issue it opened about it. One silence gets one `X silent since
 <last_landed_at>` issue on tiny-terminal/brain, opened and closed through
 the broker's GitHub verbs; a landing closes it with the silence's length.
 It reads outcomes, not the credit-pause row, so a lane that stays dead
-between short pauses is still noticed.
+between short pauses is still noticed. The `x-silent` playbook answers a
+silence with exactly one probe — the oldest staged draft, sent once, its
+answer (`landed`, `paused`, `402`, `refused`, `error`, or
+`nothing_staged`) recorded in `work/x-probes.jsonl` and commented on the
+silence issue — and then no more knocking for that silence. x-silence
+counts those probe lines and reports `probe_missing` when the issue is
+more than 2 hours old with none recorded.
 
 ## Who talks to it
 

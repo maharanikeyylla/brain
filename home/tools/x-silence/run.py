@@ -29,7 +29,13 @@ Each run writes state/home/work/x-silence.json, which my mind reads as
 work/x-silence.json, and prints the same object:
 
     {"checked_at": "ISO-8601Z", "silent": true, "last_landed_at": ...,
-     "silent_hours": 4.2, "silence_id": ..., "issue": 1234}
+     "silent_hours": 4.2, "silence_id": ..., "issue": 1234,
+     "probes": 0, "probe_missing": false}
+
+The last two fields watch the x-silent playbook: my mind records one
+probe per silence in work/x-probes.jsonl, and `probe_missing` is true
+when the silence issue is more than 2 hours old and no probe line
+names its id, so an ignored probe says so where my mind will see it.
 
 The silence id is the last_landed_at the silence started from. The
 issue is opened and closed through the broker's GitHub verbs
@@ -102,6 +108,40 @@ def work_file():
     cli = os.environ.get("TEENY_CLI")
     base = Path(cli).parent / ".." / "work" if cli else Path("work")
     return base / "x-silence.json"
+
+
+def probes_file():
+    configured = os.environ.get("X_SILENCE_PROBES_FILE")
+    if configured:
+        return Path(configured)
+    return work_file().parent / "x-probes.jsonl"
+
+
+def read_probes(silence_id):
+    """How many probe lines name this silence. A missing file is 0, not
+    an error; a malformed line is skipped and counted on stderr."""
+    if silence_id is None:
+        return 0
+    try:
+        lines = probes_file().read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return 0
+    found, malformed = 0, 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("silence_id"), str):
+                raise ValueError("not a probe line")
+        except (ValueError, RecursionError, json.JSONDecodeError):
+            malformed += 1
+            continue
+        if row["silence_id"] == silence_id:
+            found += 1
+    if malformed:
+        print(f"x-silence: skipped {malformed} malformed line(s) in x-probes.jsonl", file=sys.stderr)
+    return found
 
 
 def cli_path():
@@ -311,11 +351,14 @@ def run_check(at, folder, work, previous):
         count, newest_day, unreadable = None, None, True
 
     if unreadable:
+        kept_id = previous.get("silence_id")
         state = {"checked_at": fmt_time(at), "silent": None,
                  "last_landed_at": previous.get("last_landed_at"),
                  "silent_hours": None,
-                 "silence_id": previous.get("silence_id"),
-                 "issue": previous.get("issue")}
+                 "silence_id": kept_id,
+                 "issue": previous.get("issue"),
+                 "probes": read_probes(kept_id),
+                 "probe_missing": False}
         try:
             save_json(work, state)
         except OSError:
@@ -348,7 +391,8 @@ def run_check(at, folder, work, previous):
     if last_landed is None:
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
-                 "silent_hours": None, "silence_id": None, "issue": None}
+                 "silent_hours": None, "silence_id": None, "issue": None,
+                 "probes": 0, "probe_missing": False}
         try:
             save_json(work, state)
         except OSError:
@@ -386,8 +430,17 @@ def run_check(at, folder, work, previous):
             if number is not None:
                 entry["state"] = "alarmed"
                 entry["issue"] = number
+                entry["opened_at"] = fmt_time(at)
         if entry["state"] == "alarmed":
             issue = entry["issue"]
+
+    # The check that catches the probe being ignored: a silence issue
+    # more than 2 hours old with no probe line for its id.
+    probes = read_probes(silence_id)
+    probe_missing = False
+    if silent and issue is not None and probes == 0:
+        opened = parse_time(silences[silence_id].get("opened_at"))
+        probe_missing = opened is not None and at - opened > dt.timedelta(hours=2)
 
     for sid, entry in list(silences.items()):
         started = parse_time(sid)
@@ -397,7 +450,8 @@ def run_check(at, folder, work, previous):
     state = {"checked_at": fmt_time(at), "silent": silent,
              "last_landed_at": fmt_time(last_landed),
              "silent_hours": round(silent_for.total_seconds() / 3600, 1),
-             "silence_id": silence_id, "issue": issue}
+             "silence_id": silence_id, "issue": issue,
+             "probes": probes, "probe_missing": probe_missing}
     try:
         save_json(alarms_path, ledger)
         save_json(work, state)

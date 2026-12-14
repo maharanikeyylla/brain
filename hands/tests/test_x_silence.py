@@ -203,6 +203,67 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(self.work.read_text(), before)
         self.assertEqual(out["checked_at"], "2026-12-14T01:00:00Z")
 
+    def write_probes(self, *lines):
+        path = self.dir / "work" / "x-probes.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines))
+
+    def test_a_recorded_probe_counts_and_is_not_missing(self):
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        self.write_probes('{"silence_id": "2026-12-13T23:59:59Z", "at": "2026-12-14T08:00:00Z", '
+                          '"answer": "paused", "next_try": "2026-12-14T08:15:00Z"}')
+        code, out, _ = self.run_tool("2026-12-14T10:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 1)
+        self.assertFalse(out["probe_missing"])
+
+    def test_an_issue_three_hours_old_with_no_probe_is_missing(self):
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        code, out, _ = self.run_tool("2026-12-14T10:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 0)
+        self.assertTrue(out["probe_missing"])
+
+    def test_a_missing_probes_file_is_zero_not_an_error(self):
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T07:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 0)
+        self.assertFalse(out["probe_missing"], "the issue is minutes old")
+
+    def test_a_malformed_probe_line_is_skipped_and_counted_on_stderr(self):
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        self.write_probes("{torn",
+                          '{"silence_id": "2026-12-13T23:59:59Z", "at": "2026-12-14T08:00:00Z", '
+                          '"answer": "error", "next_try": null}')
+        code, out, stderr = self.run_tool("2026-12-14T10:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 1)
+        self.assertFalse(out["probe_missing"])
+        self.assertIn("malformed", stderr)
+
+    def test_a_silence_that_ended_owes_no_probe(self):
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T12:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        self.assertFalse(out["probe_missing"])
+
+    def test_the_playbook_and_the_mind_line_are_in_place(self):
+        playbook = (REPO / "brain" / "playbooks" / "x-silent.md").read_text()
+        self.assertIn("one probe per silence", playbook)
+        for answer in ("landed", "paused", "402", "refused", "error", "nothing_staged"):
+            self.assertIn(answer, playbook)
+        mind = (REPO / "brain" / "agents" / "mind.md").read_text()
+        self.assertIn("When `work/x-silence.json` says `silent: true` and its `silence_id` has no line "
+                      "in `work/x-probes.jsonl`, follow `x-silent` once; while that silence is open, "
+                      "arm no X retry and send nothing else to X.", mind)
+
     def test_usage_exits_1(self):
         code, _, stderr = self.run_tool("2026-12-14T01:00:00Z", "bogus")
         self.assertEqual(code, 1)
