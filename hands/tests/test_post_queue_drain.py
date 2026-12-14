@@ -138,6 +138,93 @@ class PostQueueDrainTest(unittest.TestCase):
         self.assertEqual(data["sent"], 0)
         self.assertEqual(self.broker_calls(), [])
 
+    def test_a_deadline_free_gap_hold_keeps_its_rule(self):
+        # CodeRabbit on #1354: refresh rewrote a deadline-free
+        # {"paused": true, "rule": "gap"} hold with rule null, so the
+        # drain reported it as x_paused. The rule stands.
+        self.stage("notes/draft.md")
+        Path(self.pause).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.pause).write_text(json.dumps(
+            {"paused": True, "rule": "gap", "source": "refusal"}), encoding="utf-8")
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["skipped"], "gap")
+        self.assertEqual(self.pause_file()["rule"], "gap")
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_queue_and_pause_paths_naming_one_file_are_refused(self):
+        # CodeRabbit on #1354: --queue and --pause-file naming the
+        # same file make the queue lock and the pause lock one lock,
+        # and the drain waited on itself. Refused before either lock.
+        self.stage("notes/draft.md")
+        code, data = self.run_tool("drain", "--pause-file", self.queue, "--now", T1)
+        self.assertEqual(code, 1)
+        self.assertIsNone(data)
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_a_draft_ref_with_a_nul_is_deferred_not_a_crash(self):
+        # CodeRabbit on #1354: a hand-edited ref with an embedded NUL
+        # passed the plain-path checks and realpath raised ValueError
+        # out of the drain, leaving the entry to be selected again.
+        entry = self.stage("notes/draft.md")
+        entries = post_queue.load_queue(self.queue)
+        entries[0]["ref"] = "notes/\x00draft.md"
+        post_queue.save_queue(self.queue, entries)
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 1)
+        self.assertIsNone(data)
+        kept = self.entry(entry["id"])
+        self.assertEqual(kept["status"], "queued")
+        self.assertIsNotNone(kept["next_try"], "the entry is deferred, not crashed on")
+        self.assertEqual(self.broker_calls(), [])
+
+    def test_an_unauthorised_broker_never_parks_the_draft(self):
+        # CodeRabbit on #1354: the broker's 401 refusal carries its
+        # structured reason at the top level; recorded as `other`,
+        # three runs with mismatched credentials parked the draft and
+        # fixing the credentials did not revive it. Authentication
+        # failures defer like a failed call instead.
+        entry = self.stage("notes/draft.md")
+        self.set_broker({"status": "refused", "reason": "unauthorised"})
+        for now in (T1, "2026-12-03T07:15:01Z", "2026-12-03T07:30:02Z"):
+            code, data = self.drain(now=now)
+            self.assertEqual(code, 1)
+            self.assertIsNone(data)
+        kept = self.entry(entry["id"])
+        self.assertEqual(kept["status"], "queued")
+        self.assertEqual(kept["refusals"], [])
+        self.assertEqual(len(self.broker_calls()), 3)
+
+    def test_a_deliberate_route_refusal_still_counts_as_other(self):
+        entry = self.stage("notes/draft.md")
+        self.set_broker({"status": "refused", "reason": "the studio route is disabled"})
+        code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["refused"], "other")
+        self.assertEqual(self.entry(entry["id"])["refusal_count"], 1)
+
+    def test_a_pause_published_during_draft_read_stops_dispatch(self):
+        # CodeRabbit on #1354: the pause was checked at selection
+        # only, so a credit pause a reply published while the draft
+        # was read still let the broker call through. The pause is
+        # rechecked immediately before dispatch.
+        entry = self.stage("notes/draft.md")
+        real_read = post_queue.read_draft
+
+        def publish_then_read(ref):
+            self.write_pause(True, epoch(T2), source="hand")
+            return real_read(ref)
+
+        with mock.patch.object(post_queue, "read_draft", publish_then_read):
+            code, data = self.drain(now=T1)
+        self.assertEqual(code, 0)
+        self.assertTrue(data["paused"])
+        self.assertEqual(data["sent"], 0)
+        self.assertEqual(data["skipped"], "x_paused")
+        self.assertEqual(self.broker_calls(), [])
+        self.assertEqual(self.entry(entry["id"])["status"], "queued")
+
     def test_a_hand_mirrored_credit_pause_blocks_the_drain(self):
         # CodeRabbit on #1354: the hand mirrors its SQLite credit pause into
         # work/x-pause.json (hands/lib/teeny_hands/x/credit.py), so a 402 a

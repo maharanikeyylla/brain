@@ -266,13 +266,81 @@ class CreditTest(Scratch):
 
         @contextlib.contextmanager
         def failing_transaction(conn):
-            yield conn
+            # The fake must transact like hand.transaction does: the
+            # connection runs with isolation_level=None, so a bare
+            # yield would let the probe's DELETE commit before the
+            # injected failure, and the test would pass over a deleted
+            # row. Begin, roll back, then fail the commit.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("ROLLBACK")
             raise sqlite3.Error("commit failed")
 
         with mock.patch.object(hand, "transaction", failing_transaction):
             credit.probed(token, 200)
+        kept = row()
+        self.assertIsNotNone(kept, "the failed commit leaves the pause row in SQLite")
+        self.assertEqual(kept["until"], T0 + 900)
         self.assertEqual(self.pause_file(), before,
                          "the mirror still says what the database says")
+
+    def test_a_good_probe_keeps_the_rule_on_a_deadline_free_gap_hold(self):
+        # CodeRabbit on #1354: a deadline-free {"paused": true,
+        # "rule": "gap"} record was republished by a successful probe
+        # with rule null, so the drain reported the hold as x_paused
+        # instead of gap. The rule the hold already carries stands.
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.write_text(json.dumps(
+            {"paused": True, "rule": "gap", "source": "refusal"},
+            sort_keys=True) + "\n", encoding="utf-8")
+        self.read.status, self.read.body = 200, {"data": {"id": "5"}}
+        self.at(T0 + 15 * MINUTE)
+        self.assertEqual(self.call()["data"]["id"], "5")
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["rule"], "gap")
+        self.assertIsNone(stored["next_try"])
+
+    def test_an_active_credit_pause_replaces_a_corrupt_mirror(self):
+        # CodeRabbit on #1354: a 402 heard while x-pause.json held
+        # malformed JSON committed the pause but left the corrupt
+        # mirror; the next empty-queue drain set it aside and reported
+        # no pause for the rest of the wait. Publishing over a corrupt
+        # record sets it aside and writes the credit deadline.
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.write_text("{not json", encoding="utf-8")
+        credit._publish_pause_file()
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["rule"], "x_paused")
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        bad = path.with_name("x-pause.json.bad")
+        self.assertEqual(bad.read_text(encoding="utf-8"), "{not json")
+
+    def test_the_broken_store_fallback_never_shortens_the_mirror(self):
+        # CodeRabbit on #1354: with SQLite unavailable, ran_out
+        # published its 15-minute fallback over a mirrored pause that
+        # ran longer, so the drain could call the broker before the
+        # longer pause ended. The fallback keeps the later deadline;
+        # a database-backed publish still clears it.
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        longer = {"paused": True, "next_try": T0 + 3600, "seen_at": T0,
+                  "rule": "x_paused", "source": "hand",
+                  "credit_until": T0 + 3600, "gap_until": None}
+        path.write_text(json.dumps(longer, sort_keys=True) + "\n", encoding="utf-8")
+        credit._publish_pause_file(T0 + 900)
+        self.assertEqual(self.pause_file()["credit_until"], T0 + 3600)
+        shorter = dict(longer, next_try=T0 + 300, credit_until=T0 + 300)
+        path.write_text(json.dumps(shorter, sort_keys=True) + "\n", encoding="utf-8")
+        credit._publish_pause_file(T0 + 900)
+        self.assertEqual(self.pause_file()["credit_until"], T0 + 900)
 
     def test_the_pause_lock_is_exclusive(self):
         # The hand and the drain hold the same lock file for every

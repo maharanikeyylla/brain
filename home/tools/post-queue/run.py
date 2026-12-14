@@ -73,7 +73,12 @@ Rules (issue #839):
   refusals go through the `refused` handling unchanged, any other
   refusal is recorded as `other` — including a refusal the broker made
   before any hand ran, which carries its reason at the top level with
-  no result. A `filed` answer — the broker filed
+  no result. The one exception is the broker rejecting its credentials
+  (its structured `unauthorised` reason): that is the drain's failure,
+  not the post's, so the entry is deferred like a failed call instead
+  of counting toward parking. The pause is rechecked at dispatch, not
+  only at selection, so a pause published while the draft is read
+  still stops the broker call. A `filed` answer — the broker filed
   the post's words as a studio pitch instead of posting them, while
   the studio owns original posts — closes the entry as pitched, so it
   is never offered again; a rehearsal leaves the entry queued
@@ -125,6 +130,12 @@ DO_TIMEOUT_SECS = 120
 #: A hand refusal's `rule` to the queue reason `refused` records
 #: (`daily_cap`, not `cap`, for the daily cap; an unknown rule is `other`).
 HAND_REFUSAL_TO_QUEUE = {"gap": "gap", "daily_cap": "cap", "quote_cap": "cap", "voice": "voice"}
+#: The broker's structured reason when it rejects the caller's
+#: credentials (HTTP 401, bin/lib/broker.py). Matched on the reason
+#: field itself, never on error prose: an authentication failure is
+#: the drain's failure, not the draft's, so it defers instead of
+#: counting toward parking the way a deliberate route refusal does.
+AUTH_REFUSAL_REASONS = ("unauthorised",)
 KINDS = ("release", "show", "news", "thought")
 RESULTS = ("posted", "pitched", "carried", "expired", "refused")
 ACTIVE_STATUSES = ("queued", "waiting")
@@ -327,17 +338,23 @@ def pause_deadlines(data):
     return credit, gap, False
 
 
-def pause_record(credit_until, gap_until, at, source=None, indefinite=False):
+def pause_record(credit_until, gap_until, at, source=None, indefinite=False,
+                 indefinite_rule=None):
     """The pause record both writers keep: the two deadlines, and the
     governing pause derived from them for readers that only look at
     `rule` and `next_try` (the mind). Credit governs while it stands —
     its deadline is when the probe is due — and the gap governs staged
     posts after credit recovers, so a credit pause that starts during a
-    gap keeps the gap's deadline instead of replacing it."""
+    gap keeps the gap's deadline instead of replacing it. A
+    deadline-free hold keeps the rule it already carried: rewriting it
+    with no rule would turn a named gap hold into an anonymous pause
+    the drain reports as `x_paused`."""
     if credit_until is not None:
         rule, next_try = "x_paused", credit_until
     elif gap_until is not None:
         rule, next_try = "gap", gap_until
+    elif indefinite and indefinite_rule in ("x_paused", "gap"):
+        rule, next_try = indefinite_rule, None
     else:
         rule, next_try = None, None
     return {"paused": bool(indefinite or credit_until is not None or gap_until is not None),
@@ -386,7 +403,7 @@ def refresh_pause(pause_file, at):
         live_credit = credit if credit is not None and credit > now else None
         live_gap = gap if gap is not None and gap > now else None
         settled = pause_record(live_credit, live_gap, at,
-                               data.get("source"), indefinite)
+                               data.get("source"), indefinite, data.get("rule"))
         # Rewrite only when a deadline or the governing fields changed:
         # seen_at alone is not a change worth a write (a rehearsal run
         # must leave the file byte for byte as it found it).
@@ -411,7 +428,9 @@ def settle_pause_after_send(pause_file, at):
         if pause_active(data, at):
             return True, data, corrupt
         credit, gap, indefinite = pause_deadlines(data)
-        record = pause_record(credit, gap, at, None, indefinite)
+        record = pause_record(credit, gap, at,
+                              data.get("source") if indefinite and data else None,
+                              indefinite, data.get("rule") if data else None)
         return write_pause(pause_file, record), record, corrupt
 
 
@@ -434,7 +453,8 @@ def record_refusal_pause(pause_file, rule, next_try, source, at):
             governing_source = source
             if credit is not None and credit > at.timestamp():
                 governing_source = (data.get("source") if data else None) or "hand"
-        record = pause_record(credit, gap, at, governing_source, indefinite)
+        record = pause_record(credit, gap, at, governing_source, indefinite,
+                              data.get("rule") if data else None)
         return write_pause(pause_file, record), record, corrupt
 
 
@@ -975,10 +995,17 @@ def read_draft(ref):
     """The staged post's text: the file the ref names in the mind's home.
     Returns (text, error); a ref that is not a plain path under the home is
     an error, never a read outside it."""
-    if not ref or os.path.isabs(ref) or ".." in ref.split("/"):
+    if not ref or "\x00" in ref or os.path.isabs(ref) or ".." in ref.split("/"):
+        # A NUL passes the plain-path checks above but realpath raises
+        # ValueError on it: rejected here, it stays a draft-read error
+        # the drain defers, not an exception that escapes the run and
+        # leaves the same entry to be selected again.
         return None, f"draft ref {ref!r} is not a plain path under the home"
     home = os.path.realpath(home_dir())
-    path = os.path.realpath(os.path.join(home, ref))
+    try:
+        path = os.path.realpath(os.path.join(home, ref))
+    except ValueError:
+        return None, f"draft ref {ref!r} is not a plain path under the home"
     try:
         inside = os.path.commonpath([home, path]) == home
     except ValueError:
@@ -1087,6 +1114,18 @@ def _drain(flags, at):
     queue_path = flags.get("queue") or os.environ.get("POST_QUEUE_FILE") or default_queue_path()
     pause_file = pause_path(flags)
     corrupt = False
+    # The queue lock and the pause lock are `<path>.lock` files: when
+    # --queue and --pause-file resolve to the same file they are one
+    # lock, and the drain would wait on its own queue lock forever
+    # (a direct invocation has no watchdog to stop it). Refused
+    # before either lock is taken; distinct overrides still work.
+    try:
+        same_lock = os.path.realpath(queue_path) == os.path.realpath(pause_file)
+    except ValueError:
+        same_lock = False
+    if same_lock:
+        return fail("--queue and --pause-file name the same file, so the drain "
+                    "would wait on its own lock")
 
     def done(code):
         return 2 if corrupt else code
@@ -1128,6 +1167,21 @@ def _drain(flags, at):
             if changed:
                 save_queue(queue_path, entries)
             return done(1)
+        # The pause is rechecked at dispatch, not only at selection: a
+        # reply can publish a credit pause while the draft is being
+        # read, and the hand refusing the post afterwards does not
+        # undo the broker call. The pause lock is not held across the
+        # call — the hand may need it to publish its own pause.
+        pause, recheck_corrupt = refresh_pause(pause_file, at)
+        corrupt = corrupt or recheck_corrupt
+        active, next_try, rule = pause_state(pause, at)
+        if active:
+            if changed:
+                save_queue(queue_path, entries)
+            print(json.dumps({"ok": True, "sent": 0, "refused": None, "paused": True,
+                              "next_try": next_try, "left": active_left(entries),
+                              "skipped": rule or "x_paused"}, sort_keys=True))
+            return done(0)
         kind, detail = call_broker(cli, text)
         if kind == "ok":
             mark_sent(entry, at)
@@ -1167,6 +1221,19 @@ def _drain(flags, at):
                               "rehearsed": True}, sort_keys=True))
             return done(0)
         if kind == "refused":
+            if isinstance(detail, dict) and (
+                    detail.get("reason") in AUTH_REFUSAL_REASONS
+                    or detail.get("rule") in AUTH_REFUSAL_REASONS):
+                # The broker rejected its credentials: three runs with
+                # mismatched credentials would park the draft as
+                # `other`, and fixing the credentials would not make
+                # it eligible again. Kept on the failure path instead:
+                # deferred, never counted against the post.
+                print("post-queue: drain: the broker refused its credentials "
+                      "(unauthorised); deferring the entry", file=sys.stderr)
+                defer_entry(entry, at)
+                save_queue(queue_path, entries)
+                return done(1)
             rule = detail.get("rule") if isinstance(detail, dict) else None
             if rule in ("x_paused", "gap"):
                 # A gap refusal is queue-wide, like a credit pause: the

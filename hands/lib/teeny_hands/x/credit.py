@@ -38,6 +38,8 @@ pointless calls, and X still says no by itself.
 from __future__ import annotations
 
 import json
+import math
+import os
 import secrets
 import sqlite3
 import sys
@@ -101,17 +103,31 @@ def _deadlines(data: Any) -> tuple[float | None, float | None, bool]:
     return credit, gap, False
 
 
+def _usable_deadline(value: Any) -> bool:
+    """Whether a deadline field holds a time the readers can compare."""
+    try:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value))
+    except OverflowError:
+        return False
+
+
 def _record(credit_until: float | None, gap_until: float | None, now: float,
-            source: str | None, indefinite: bool = False) -> dict[str, Any]:
+            source: str | None, indefinite: bool = False,
+            indefinite_rule: str | None = None) -> dict[str, Any]:
     """The pause record both writers keep: the two deadlines, and the
     governing pause derived from them for readers that only look at
     `rule` and `next_try` (the mind). Credit governs while it stands —
     its deadline is when the probe is due — and the gap governs staged
-    posts after credit recovers."""
+    posts after credit recovers. A deadline-free hold keeps the rule it
+    already carried: republishing it with no rule would turn a named
+    gap hold into an anonymous pause the drain reports as `x_paused`."""
     if credit_until is not None:
         rule, next_try = RULE, credit_until
     elif gap_until is not None:
         rule, next_try = "gap", gap_until
+    elif indefinite and indefinite_rule in (RULE, "gap"):
+        rule, next_try = indefinite_rule, None
     else:
         rule, next_try = None, None
     return {"paused": bool(indefinite or credit_until is not None or gap_until is not None),
@@ -133,10 +149,12 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
     itself is broken and the mirror is the last signal left. The drain's
     gap deadline in the file is kept, and the whole read-merge-write
     holds the pause lock the drain also takes. A record that cannot be
-    read is left for the drain to quarantine. A home that cannot be
+    read is left for the drain to quarantine, unless an active credit
+    pause must be published over it (below). A home that cannot be
     written never stops a call: the SQLite pause still refuses it."""
     now = hand.now()
-    if credit_until is _FROM_DB:
+    fallback = credit_until is not _FROM_DB
+    if not fallback:
         try:
             conn = open_db(SCHEMA)
             try:
@@ -152,19 +170,60 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
             raw = mind_home.head(("work",), "x-pause.json")
             gap_until: float | None = None
             indefinite = False
+            indefinite_rule: str | None = None
             source: str | None = "hand" if credit_until is not None else "refusal"
             if raw:
                 try:
                     data = json.loads(raw)
                 except (ValueError, RecursionError):
+                    data = None
+                if (not isinstance(data, dict) or not isinstance(data.get("paused"), bool)
+                        or (data.get("paused") and any(
+                            data.get(key) is not None and not _usable_deadline(data.get(key))
+                            for key in ("next_try", "credit_until", "gap_until")))):
+                    # A record that cannot be read is left for the drain
+                    # to quarantine — unless the database supplies an
+                    # active credit pause, which the drain cannot know
+                    # about: an empty-queue drain would set the corrupt
+                    # file aside and report no pause for the rest of the
+                    # wait. Then the corrupt record is set aside here,
+                    # under the same lock, and the credit deadline is
+                    # published in its place.
+                    if credit_until is None:
+                        return
+                    _set_aside_pause_file()
+                    record = _record(credit_until, None, now, "hand")
+                    mind_home.write(("work",), "x-pause.json",
+                                    json.dumps(record, sort_keys=True) + "\n")
                     return
-                if not isinstance(data, dict) or not isinstance(data.get("paused"), bool):
-                    return
-                _, gap_until, indefinite = _deadlines(data)
-                if credit_until is None and data.get("rule") == "gap":
+                existing_credit, gap_until, indefinite = _deadlines(data)
+                if fallback and _usable_deadline(existing_credit) \
+                        and existing_credit > credit_until:
+                    # The store is broken and this deadline is only a
+                    # fallback wait: it never established that a longer
+                    # mirrored pause ended, so the later deadline stands.
+                    # A database-backed publish still clears or moves the
+                    # deadline, because the row is the truth.
+                    credit_until = existing_credit
+                if indefinite:
+                    indefinite_rule = data.get("rule")
+                    source = data.get("source") or source
+                elif credit_until is None and data.get("rule") == "gap":
                     source = data.get("source") or "refusal"
-            record = _record(credit_until, gap_until, now, source, indefinite)
+            record = _record(credit_until, gap_until, now, source, indefinite,
+                             indefinite_rule)
             mind_home.write(("work",), "x-pause.json", json.dumps(record, sort_keys=True) + "\n")
+    except OSError as exc:
+        _warn(exc)
+
+
+def _set_aside_pause_file() -> None:
+    """Rename a corrupt pause mirror to `x-pause.json.bad`, the way the
+    drain sets one aside. Best effort: publishing the credit deadline
+    matters more than keeping the corrupt bytes."""
+    try:
+        path = mind_home.home() / "work" / "x-pause.json"
+        os.replace(path, path.with_name("x-pause.json.bad"))
     except OSError as exc:
         _warn(exc)
 
