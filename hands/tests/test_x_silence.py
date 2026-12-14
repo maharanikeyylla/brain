@@ -28,9 +28,7 @@ if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
-    issues=$(cat "$FAKE_DIR/gh-issues.json" 2>/dev/null || echo '[]')
-    omitted=$(cat "$FAKE_DIR/gh-omitted" 2>/dev/null || echo 0)
-    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"issues\\": $issues}, \\"omitted\\": $omitted}"
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -41,8 +39,7 @@ if [ "$1" = gh ]; then
     opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
     opens=$((opens + 1))
     echo "$opens" > "$FAKE_DIR/gh-open-count"
-    title=$(printf %s "$3" | sed -n 's/.*"title": "\\([^"]*\\)".*/\\1/p')
-    TITLE="$title" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; items.append({"number": int(os.environ["NUM"]), "title": os.environ["TITLE"], "created_at": "2026-12-14T07:30:00Z"}); json.dump(items, open(p, "w"))'
+    BODY="$3" NUM="$((4241 + opens))" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; body=json.loads(os.environ["BODY"]); items.append({"number": int(os.environ["NUM"]), "title": body.get("title"), "created_at": "2026-12-14T07:30:00Z", "labels": body.get("labels") or []}); json.dump(items, open(p, "w"))'
     if [ -f "$FAKE_DIR/gh-open-lost" ]; then echo '{"status": "error"}'; exit 0; fi
     echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
@@ -411,17 +408,22 @@ class XSilenceTest(unittest.TestCase):
         import hashlib
         mark = hashlib.sha256(b"posts|2026-12-13|x").hexdigest()[:16]
         settled = hashlib.sha256(b"posts|2026-12-13|w").hexdigest()[:16]
+        # read_pulse names the engaged rows among the examples
+        # too, so a ledger it wrote carries every best mark in
+        # examples as well; a fixture that omits them stands in
+        # a state the reader never produces.
+        best = [hashlib.sha256(
+            f"posts|2026-12-13|{text}".encode()).hexdigest()[:16]
+            for text in best_texts]
         sid = "2026-12-13T23:59:59Z"
         ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
                                      "opened_at": "2026-12-14T07:30:00Z"}},
                   "seen": {"count": 4, "last_landed_at": sid,
-                           "examples": [mark, settled],
+                           "examples": [mark, settled] + best,
                            "unnamed": 1, "kinds": {"posts": 4, "replies": 0},
                            "buckets": {"drew_people": 1, "drew_nobody": 2,
                                        "answered_back": 0, "no_answer": 0},
-                           "best_examples": [hashlib.sha256(
-                               f"posts|2026-12-13|{text}".encode()).hexdigest()[:16]
-                               for text in best_texts],
+                           "best_examples": best,
                            "best_complete": best_complete,
                            "settled_complete": True}}
         (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
@@ -460,7 +462,8 @@ class XSilenceTest(unittest.TestCase):
         # The settled examples name all three settled posts —
         # x and w unchanged, engaged newly settled — so both
         # buckets read fully named and only the identity check
-        # (engaged was already named among the engaged rows)
+        # (engaged was already named, among the examples and
+        # the engaged rows alike, as read_pulse leaves them)
         # keeps this from counting as a landing. A fixture with
         # a settled row missing would leave the settled bucket
         # capped and pass even with the identity check gone.
@@ -911,6 +914,38 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(out["issue"], 4242, "a match in a full page is still adopted")
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
 
+    def test_a_page_shortened_by_a_pull_request_is_not_proof_of_absence(self):
+        # CodeRabbit on #1966: the hand drops pull requests
+        # from the page it fetched, so a full page of 100 with
+        # one pull request on it comes back as 99 issues and
+        # reads as "not full" — the alarm can stand past it.
+        # What proves absence is the page's reach: it holds
+        # every open item created after its oldest item, and
+        # an alarm was created after the silence began. A page
+        # of 99 that reaches only to after the silence proves
+        # nothing; the same page reaching back past it does.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        short = [{"number": 5000 + n, "title": f"other {n}",
+                  "created_at": "2026-12-14T07:00:00Z"} for n in range(99)]
+        (self.dir / "gh-issues.json").write_text(json.dumps(short))
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "99 issues reaching only past the silence open nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        short[98] = {"number": 5098, "title": "older than the silence",
+                     "created_at": "2026-12-13T20:00:00Z"}
+        (self.dir / "gh-issues.json").write_text(json.dumps(short))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a page reaching past the silence proves absence, so it opens")
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 1)
+        self.assertIn('"x-silence"', opens[0],
+                      "the alarm carries the label the lookup searches under")
+
     def craft_capped_settled_silence(self):
         """An open silence with the settled bucket capped: four
         settled posts stand in the ledger but only three example
@@ -971,6 +1006,46 @@ class XSilenceTest(unittest.TestCase):
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"], "an old post lost its engagement; nothing landed")
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def test_a_capped_settled_bucket_ignores_a_known_watermark_day_loss(self):
+        # The watermark-day tie-break's other exclusion: the
+        # newly named settled post stands on the watermark day
+        # itself, so the day rule cannot tell it from the
+        # settling landing — but pulse already named it among
+        # the engaged rows, in the examples and the best rows
+        # alike as read_pulse leaves them. It lost its
+        # engagement; nothing landed. With the identity
+        # exclusions gone this reads as the capped landing
+        # above and ends the silence.
+        import hashlib
+        def mark(text, day="2026-12-13"):
+            return hashlib.sha256(f"posts|{day}|{text}".encode()).hexdigest()[:16]
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 6, "last_landed_at": sid,
+                           "examples": [mark("s1"), mark("s2"), mark("s3"),
+                                        mark("e1")],
+                           "unnamed": 1, "kinds": {"posts": 6, "replies": 0},
+                           "buckets": {"drew_people": 1, "drew_nobody": 4,
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [mark("e1")],
+                           "best_complete": True, "settled_complete": False}}
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242}), encoding="utf-8")
+        row = lambda text: {"at": "2026-12-13", "text": text, "replies": 0, "people": 0}
+        self.pulse(pulse_with(posts=6, unsettled_posts=1, day="2026-12-13",
+                              examples=[row("s1"), row("s2"), row("e1")]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"],
+                        "a known post on the watermark day lost its engagement")
         self.assertEqual(out["last_landed_at"], sid)
         self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
 
