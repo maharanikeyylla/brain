@@ -652,14 +652,26 @@ def run_check(at, folder, work, previous):
         # the work file still calls silent: publish silent: null,
         # keeping the issue and silence id the next run adopts
         # for recovery, so no wake probes on stale eligibility.
-        # Best effort: an unwritable work file keeps the old
-        # state and the next run retries.
+        # When this run already holds an issue for the silence
+        # now in force — opened above, or carried in the ledger —
+        # that silence is the one named: the ended silence's
+        # record reached the ledger before its close was
+        # attempted (a failed save there stops the run earlier,
+        # naming the ended silence), so naming the live silence
+        # loses nothing and keeps its issue from being opened a
+        # second time on the retry. Best effort: an unwritable
+        # work file keeps the old state and the next run retries.
+        if issue is not None and silence_id is not None:
+            keep_id, keep_issue = silence_id, issue
+        else:
+            keep_id = prev_id if isinstance(prev_id, str) else None
+            keep_issue = prev_issue if type(prev_issue) is int else None
         state = {"checked_at": fmt_time(at), "silent": None,
                  "last_landed_at": fmt_time(last_landed),
                  "silent_hours": None,
-                 "silence_id": prev_id if isinstance(prev_id, str) else None,
-                 "issue": prev_issue if type(prev_issue) is int else None,
-                 "probes": read_probes(prev_id if isinstance(prev_id, str) else None),
+                 "silence_id": keep_id,
+                 "issue": keep_issue,
+                 "probes": read_probes(keep_id),
                  "probe_missing": False}
         try:
             save_json(work, state)

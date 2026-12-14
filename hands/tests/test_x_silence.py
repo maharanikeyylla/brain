@@ -33,7 +33,10 @@ if [ "$1" = gh ]; then
       echo '{"status": "ok", "result": {"dry_run": true, "would_open_issue": "tiny-terminal/brain"}}'
       exit 0
     fi
-    echo '{"status": "ok", "result": {"opened_issue": "tiny-terminal/brain", "number": 4242}}'
+    opens=$(cat "$FAKE_DIR/gh-open-count" 2>/dev/null || echo 0)
+    opens=$((opens + 1))
+    echo "$opens" > "$FAKE_DIR/gh-open-count"
+    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"opened_issue\\": \\"tiny-terminal/brain\\", \\"number\\": $((4241 + opens))}}"
     exit 0
   fi
   if [ "$2" = comment ]; then
@@ -639,7 +642,11 @@ class XSilenceTest(unittest.TestCase):
         # a new silence B. The final save is ledger-first (the work
         # file's issue is being dropped); its failure must still
         # invalidate A's eligibility, or the stale work file would
-        # authorize a probe for the ended silence A.
+        # authorize a probe for the ended silence A. The same run
+        # opens B's issue before the save fails, so the recovery
+        # state names B and its issue: A's record is already in
+        # the ledger, and naming A would make the retry open a
+        # duplicate issue for B.
         self.seed_and_open()
         ledger = self.alarms()
         entry = ledger["silences"]["2026-12-13T23:59:59Z"]
@@ -656,16 +663,25 @@ class XSilenceTest(unittest.TestCase):
         work = json.loads(self.work.read_text())
         self.assertIsNone(work["silent"],
                           "the replaced silence leaves no stale probe eligibility")
-        self.assertEqual(work["issue"], 4242,
-                         "the previous silence's issue is kept for recovery")
-        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        self.assertEqual(work["silence_id"], "2026-12-14T23:59:59Z",
+                         "the recovery state names the live silence")
+        self.assertEqual(work["issue"], 4243,
+                         "the replacement's issue, opened this run, is kept")
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 2, "one open per silence so far")
         code, out, _ = self.run_tool("2026-12-15T08:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
         self.assertEqual(out["silence_id"], "2026-12-14T23:59:59Z",
                          "the retry names the replacement silence")
-        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
-                         "closed")
+        self.assertEqual(out["issue"], 4243,
+                         "the retry adopts the preserved issue")
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 2,
+                         "the retry opens no duplicate issue for the replacement")
+        silences = self.alarms()["silences"]
+        self.assertEqual(silences["2026-12-13T23:59:59Z"]["state"], "closed")
+        self.assertEqual(silences["2026-12-14T23:59:59Z"]["issue"], 4243)
 
     def test_a_failed_final_save_invalidates_a_replaced_silence_without_an_issue(self):
         # The same replacement as above, except the work file
@@ -695,16 +711,23 @@ class XSilenceTest(unittest.TestCase):
         work = json.loads(self.work.read_text())
         self.assertIsNone(work["silent"],
                           "the replaced silence leaves no stale probe eligibility")
-        self.assertIsNone(work["issue"],
-                          "no issue was recorded for it, so none is invented")
-        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        self.assertEqual(work["silence_id"], "2026-12-14T23:59:59Z",
+                         "the recovery state names the live silence")
+        self.assertEqual(work["issue"], 4243,
+                         "the replacement's issue, opened this run, is kept")
         code, out, _ = self.run_tool("2026-12-15T08:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
         self.assertEqual(out["silence_id"], "2026-12-14T23:59:59Z",
                          "the retry names the replacement silence")
-        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
-                         "closed")
+        self.assertEqual(out["issue"], 4243,
+                         "the retry adopts the preserved issue")
+        opens = [c for c in self.gh_calls() if "open-issue" in c]
+        self.assertEqual(len(opens), 2,
+                         "the retry opens no duplicate issue for the replacement")
+        silences = self.alarms()["silences"]
+        self.assertEqual(silences["2026-12-13T23:59:59Z"]["state"], "closed")
+        self.assertEqual(silences["2026-12-14T23:59:59Z"]["issue"], 4243)
 
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()
