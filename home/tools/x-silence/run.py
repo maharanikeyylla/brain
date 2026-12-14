@@ -25,9 +25,14 @@ whose parent pulse cannot see), a hash of each example row pulse
 named, and the moment the last landing stands at. A landing moves
 that moment when the count grows, when the unnamed count grows (a
 new landing the sliding window netted against an old post ageing
-out), or when an example row appears that no earlier run saw (a
-landing pulse can finally name, bounded by its day's end: late,
-never a false alarm). A landing that is unnamed, nets the count,
+out), or when an example row from a later day than the moment
+stands on appears: pulse ranks its `best` examples by engagement
+and keeps three, so a row can surface days after it landed when
+engagement arrives, and discovery is not a landing. A row from a
+later day proves a landing after the known one (bounded by its
+day's end: late, never a false alarm); a same-day row proves only
+that something landed that day, which the count signals cover
+when they move. A landing that is unnamed, nets the count,
 and never reaches an example row can still be missed until a named
 landing ends the silence; pulse gives me nothing finer to read.
 
@@ -49,7 +54,15 @@ probe per silence in work/x-probes.jsonl, and `probe_missing` is true
 when the silence issue is more than 2 hours old and no probe answer
 line names its id, so an ignored probe says so where my mind will
 see it. Reservation and comment lines in that file are the
-playbook's own bookkeeping and do not count as probes.
+playbook's own bookkeeping and do not count as probes. My mind
+wakes on its own 12-hour floor, so a silence that opens just after
+a wake would wait half a day for its probe: when an issue opens
+with no probe recorded, this tool schedules one `teeny wake` for
+about an hour later, so the probe lands inside the 2 hours
+`probe_missing` allows, and drops that wake once a probe answer
+exists. A refused wake is retried on the next run; the wake is
+named for the silence, so a second schedule for the same silence
+is refused by the broker and counts as scheduled.
 
 The silence id is the last_landed_at the silence started from. The
 issue is opened and closed through the broker's GitHub verbs
@@ -57,14 +70,23 @@ issue is opened and closed through the broker's GitHub verbs
 hold it as they hold my mind. Only a broker answer with status ok
 counts, and the issue number is read from its result; a refused or
 dry-run answer leaves the silence alarm_pending (or the issue open)
-for the next run to retry. The work file is written before the
-ledger, and a run adopts the issue number its predecessor recorded
-there, so an open that succeeded while the ledger save failed is
-not repeated. A corrupt alarms.json (unreadable, not UTF-8, or not
-the ledger's shape) is rebuilt with one line on stderr and opens no
-issue that run; an open silence the work file still names is
-recovered into the rebuilt ledger, so a torn file can never cause
-a duplicate either. Closed entries older than 30 days are dropped.
+for the next run to retry. Closing is two calls, the length comment
+first and the close after it, because the broker's close-issue posts
+its comment before it closes: a close refused after the comment
+landed would repost it on retry. The ledger records the comment and
+the first landing that ended the silence, so a retry closes alone
+and never stretches the silence with a later landing. The work file
+is written before the ledger, and a run adopts the issue number its
+predecessor recorded there before it processes ended silences, so
+an open that succeeded while the ledger save failed is closed when
+its silence ends, not orphaned. A corrupt alarms.json (unreadable,
+not UTF-8, or not the ledger's shape) is rebuilt with one line on
+stderr and opens no issue that run; an open silence the work file
+still names is recovered into the rebuilt ledger with the work
+file's last landing kept as the baseline, so reseeding from pulse
+cannot end the recovered silence by itself — only a landing on a
+later day ends it that run. Closed entries older than 30 days are
+dropped.
 
 Exit codes: 0 checked (a second run that finds a fresh lock file also
 exits 0, writing nothing); 2 pulse unreadable, timed out after 30s or
@@ -355,13 +377,56 @@ def open_alarm(silence_id, hours, landed_in_window):
     return number if type(number) is int else None
 
 
-def close_alarm(issue, silence_id, ended_at):
+def post_close_comment(issue, silence_id, ended_at):
     started = parse_time(silence_id)
     hours = (ended_at - started).total_seconds() / 3600 if started else 0
     comment = (f"A post landed again at {fmt_time(ended_at)}. This silence lasted "
                f"{hours:.1f} hours, from {silence_id}.")
-    result = gh_call("close-issue", {"repo": REPO, "number": issue, "comment": comment})
+    result = gh_call("comment", {"repo": REPO, "number": issue, "body": comment})
+    return result is not None and not result.get("dry_run") and "commented" in result
+
+
+def close_issue_only(issue):
+    result = gh_call("close-issue", {"repo": REPO, "number": issue})
     return result is not None and not result.get("dry_run") and "closed_issue" in result
+
+
+def broker_call(command, body):
+    """One broker command that is not a gh verb; its answer dict, or
+    None when the broker did not answer parseably."""
+    try:
+        proc = subprocess.run([cli_path(), command, json.dumps(body)],
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        answer = json.loads(proc.stdout)
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def wake_name(silence_id):
+    return "x-probe-" + silence_id
+
+
+def schedule_probe_wake(silence_id, issue, wake_at):
+    body = {"name": wake_name(silence_id),
+            "note": (f"X silence {silence_id} (issue #{issue}) has no probe yet: follow the "
+                     f"x-silent playbook now — one bounded probe, record its answer, and "
+                     f"comment it on the issue."),
+            "at": fmt_time(wake_at)}
+    answer = broker_call("wake", body)
+    if answer is None:
+        return False
+    if answer.get("status") == "ok":
+        return True
+    return "already set" in str(answer.get("reason") or "")
+
+
+def drop_probe_wake(silence_id):
+    try:
+        subprocess.run([cli_path(), "drop-wake", wake_name(silence_id)],
+                       capture_output=True, text=True, encoding="utf-8", timeout=60)
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
+        pass
 
 
 def emit(state):
@@ -403,6 +468,15 @@ def run_check(at, folder, work, previous):
     ledger, corrupt = load_alarms(alarms_path)
     silences = ledger["silences"]
     seen = ledger["seen"]
+
+    def save_ledger():
+        # Best effort mid-run: the final save retries, and the work
+        # file still names the issue if both fail.
+        try:
+            save_json(alarms_path, ledger)
+        except OSError:
+            pass
+    recovered_id = None
     if corrupt:
         print("x-silence: alarms.json was corrupt; rebuilt, opening no issue this run",
               file=sys.stderr)
@@ -414,6 +488,7 @@ def run_check(at, folder, work, previous):
         if isinstance(kept_id, str) and type(kept_issue) is int and parse_time(kept_id) is not None:
             silences[kept_id] = {"state": "alarmed", "issue": kept_issue,
                                  "opened_at": previous.get("checked_at") or fmt_time(at)}
+            recovered_id = kept_id
 
     try:
         count, newest_day, identities, unnamed = read_pulse()
@@ -451,22 +526,46 @@ def run_check(at, folder, work, previous):
     else:
         landed_in_window = count
         if seen is None:
-            # Unnamed landings may be younger than the settle window,
-            # so the seed cannot prove silence yet: it stands at now.
-            # With every landing named, the newest example day's end
-            # (never past now) is the latest the last one can stand.
-            last_landed = at if unnamed > 0 or newest_day is None else min(at, day_end(newest_day))
+            # A rebuilt ledger keeps the work file's landing as its
+            # baseline: reseeding from pulse would let an unchanged
+            # unnamed landing stand at now and end the recovered
+            # silence by itself. Only a landing on a later day than
+            # the baseline ends it on the recovery run; count growth
+            # is unknowable without the lost ledger, and the rebuilt
+            # one catches it from the next run.
+            # The baseline also covers a lost ledger file, which
+            # loads as a first run: whenever the work file still
+            # knows a landing, it outranks a fresh seed.
+            baseline = parse_time(previous.get("last_landed_at")) or parse_time(recovered_id)
+            if baseline is not None:
+                last_landed = baseline
+                for day in identities.values():
+                    if day > baseline.date():
+                        last_landed = max(last_landed, min(at, day_end(day)))
+                if newest_day is not None and newest_day > last_landed.date():
+                    last_landed = max(last_landed, min(at, day_end(newest_day)))
+            else:
+                # Unnamed landings may be younger than the settle
+                # window, so the seed cannot prove silence yet: it
+                # stands at now. With every landing named, the newest
+                # example day's end (never past now) is the latest
+                # the last one can stand.
+                last_landed = at if unnamed > 0 or newest_day is None else min(at, day_end(newest_day))
         else:
             last_landed = parse_time(seen["last_landed_at"])
+            base_day = last_landed.date()
             if count > seen["count"] or unnamed > seen["unnamed"]:
                 last_landed = at
-            # An example row no earlier run saw is a landing pulse
-            # can finally name; its day's end, never past now, is
-            # the latest it can have landed: late, never a false
-            # alarm. The newest named day bounds it the same way
-            # when the example rows were capped.
+            # A newly listed example row is discovery, not a
+            # landing: pulse ranks `best` by engagement, so an old
+            # post surfaces when engagement arrives. Only a row
+            # from a later day than the clock stands on proves a
+            # landing after the known one; its day's end, never
+            # past now, is the latest it can have landed: late,
+            # never a false alarm. The newest named day bounds it
+            # the same way when the example rows were capped.
             for mark, day in identities.items():
-                if mark not in seen["examples"]:
+                if mark not in seen["examples"] and day > base_day:
                     last_landed = max(last_landed, min(at, day_end(day)))
             if newest_day is not None and newest_day > last_landed.date():
                 last_landed = max(last_landed, min(at, day_end(newest_day)))
@@ -493,37 +592,63 @@ def run_check(at, folder, work, previous):
     silence_id = fmt_time(last_landed) if silent else None
     issue = None
 
-    # A landing newer than a tracked silence ends it.
+    # An earlier run may have opened an issue and recorded it in
+    # the work file while its ledger save failed. Adopt that number
+    # before ended silences are processed: adopted only while the
+    # silence is still active, the issue would be marked closed
+    # here without being closed and then forgotten.
+    prev_id = previous.get("silence_id")
+    prev_issue = previous.get("issue")
+    if isinstance(prev_id, str) and type(prev_issue) is int and parse_time(prev_id) is not None:
+        entry = silences.get(prev_id)
+        if entry is None:
+            silences[prev_id] = {"state": "alarmed", "issue": prev_issue,
+                                 "opened_at": previous.get("checked_at") or fmt_time(at)}
+        elif entry["state"] == "alarm_pending":
+            entry["state"] = "alarmed"
+            entry["issue"] = prev_issue
+            entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
+
+    # A landing newer than a tracked silence ends it. The first
+    # landing that ends it is kept as its end, the length comment
+    # is posted and recorded before the close, and a refused close
+    # retries the close alone.
     for sid, entry in list(silences.items()):
         started = parse_time(sid)
         if started is None or last_landed <= started:
             continue
-        if entry["state"] == "alarmed":
-            if close_alarm(entry["issue"], sid, last_landed):
-                entry["state"] = "closed"
-        elif entry["state"] == "alarm_pending":
+        if entry["state"] == "alarm_pending":
             entry["state"] = "closed"
+            continue
+        if entry["state"] != "alarmed":
+            continue
+        ended = parse_time(entry.get("ended_at"))
+        if ended is None or ended <= started:
+            ended = last_landed
+            entry["ended_at"] = fmt_time(ended)
+            save_ledger()
+        if not entry.get("close_commented"):
+            if not post_close_comment(entry["issue"], sid, ended):
+                continue
+            entry["close_commented"] = True
+            save_ledger()
+        if close_issue_only(entry["issue"]):
+            entry["state"] = "closed"
+            if entry.get("wake_scheduled") and not entry.get("wake_dropped"):
+                drop_probe_wake(sid)
+                entry["wake_dropped"] = True
 
     if silent:
         entry = silences.get(silence_id)
         if entry is None:
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
-        if entry["state"] == "alarm_pending":
-            # An earlier run may have opened this issue and recorded
-            # it in the work file while its ledger save failed; that
-            # number is this silence's issue, not a reason to open
-            # another.
-            if previous.get("silence_id") == silence_id and type(previous.get("issue")) is int:
+        if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
+            number = open_alarm(silence_id, silent_for.total_seconds() / 3600, landed_in_window)
+            if number is not None:
                 entry["state"] = "alarmed"
-                entry["issue"] = previous["issue"]
-                entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
-            elif not corrupt and not seed_run:
-                number = open_alarm(silence_id, silent_for.total_seconds() / 3600, landed_in_window)
-                if number is not None:
-                    entry["state"] = "alarmed"
-                    entry["issue"] = number
-                    entry["opened_at"] = fmt_time(at)
+                entry["issue"] = number
+                entry["opened_at"] = fmt_time(at)
         if entry["state"] == "alarmed":
             issue = entry["issue"]
 
@@ -534,6 +659,25 @@ def run_check(at, folder, work, previous):
     if silent and issue is not None and probes == 0:
         opened = parse_time(silences[silence_id].get("opened_at"))
         probe_missing = opened is not None and at - opened > dt.timedelta(hours=2)
+
+    # The mind's own wakes are 12 hours apart, so an open silence
+    # with no probe gets one wake of its own, about an hour after
+    # the issue opened: the probe is due inside 2 hours, not at
+    # the next floor wake. Once a probe answer exists the wake is
+    # dropped again; a wake that already fired costs one wake that
+    # finds the probe done.
+    if silent and issue is not None:
+        entry = silences[silence_id]
+        if probes == 0 and not entry.get("wake_scheduled"):
+            opened = parse_time(entry.get("opened_at")) or at
+            wake_at = opened + dt.timedelta(hours=1)
+            if wake_at <= at + dt.timedelta(minutes=5):
+                wake_at = at + dt.timedelta(minutes=10)
+            if schedule_probe_wake(silence_id, issue, wake_at):
+                entry["wake_scheduled"] = fmt_time(wake_at)
+        elif probes > 0 and entry.get("wake_scheduled") and not entry.get("wake_dropped"):
+            drop_probe_wake(silence_id)
+            entry["wake_dropped"] = True
 
     for sid, entry in list(silences.items()):
         started = parse_time(sid)

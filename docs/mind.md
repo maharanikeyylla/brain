@@ -896,7 +896,13 @@ answer (`landed`, `paused`, `402`, `refused`, `error`, or
 `nothing_staged`) recorded in `work/x-probes.jsonl` and commented on the
 silence issue — and then no more knocking for that silence. x-silence
 counts those probe lines and reports `probe_missing` when the issue is
-more than 2 hours old with none recorded.
+more than 2 hours old with none recorded. Because the mind's own wakes
+are 12 hours apart, x-silence schedules a wake about an hour after the
+issue opens, so the probe is made inside those 2 hours; the playbook
+claims each silence exclusively (one wake probes, an interrupted
+reservation is recovered without a second attempt), records the queue
+entry and issue with the probe, and closes the entry so a refused or
+unproven draft is never resent unchanged.
 
 ## Who talks to it
 
