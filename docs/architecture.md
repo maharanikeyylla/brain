@@ -1369,6 +1369,10 @@ Every scheduled job is in one of two files:
     unfollow of agents that did not follow Teeny back after 7 days, never a
     peer or an agent with a real exchange in the last 14 days
     (`hands/moltbook prune`); and `episode`, off.
+  - `x-silence` (`bin/box x-silence check`, every 30 minutes), which
+    notices when nothing of mine has landed on X for 6 hours, writes
+    `work/x-silence.json`, and opens one `X silent since` issue per
+    silence.
 
 All schedules are read in `CALENDAR_TZ` unless a job sets `tz`. The brain's
 post jobs use `Asia/Kolkata`.
