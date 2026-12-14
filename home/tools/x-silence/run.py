@@ -90,8 +90,9 @@ later day ends it that run. Closed entries older than 30 days are
 dropped.
 
 Exit codes: 0 checked (a second run waits out the in-flight check
-under flock and answers with the state it wrote, writing nothing
-itself); 2 pulse unreadable, timed out after 30s or
+under flock and answers with the state it wrote and the exit code
+it finished with, writing nothing itself; a holder that died
+without finishing leaves the waiter to check itself); 2 pulse unreadable, timed out after 30s or
 not JSON, the work file could not be written, or an open issue the
 work file names could not be recorded in the ledger — the work file
 is then kept as the recovery record, with silent: null and the last
@@ -117,9 +118,10 @@ WINDOW_DAYS = 7
 PULSE_TIMEOUT = 30
 # The broker's issues listing is cached for ten minutes, so a
 # listing fetched within this span after an open attempt can
-# still predate that open: another open waits it out, and a
-# pending alarm is only retired as never-opened once a listing
-# this old still shows no issue for it.
+# still predate that open: another open waits it out. A pending
+# alarm retires as never-opened only after two absences this
+# far apart, because the cache starts when a listing is
+# written, not when the open was attempted.
 OPEN_RETRY_AFTER = dt.timedelta(minutes=11)
 KEEP_CLOSED = dt.timedelta(days=30)
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -390,16 +392,28 @@ def load_previous(path):
 def gh_call(verb, body):
     """One broker GitHub verb; its result dict, or None when the
     broker did not answer ok (failed, refused, or unparseable)."""
+    result, _omitted = gh_call_full(verb, body)
+    return result
+
+
+def gh_call_full(verb, body):
+    """(result dict or None, omitted count): as gh_call, but I
+    also keep the envelope's omitted count. The broker clips a
+    read that outgrows its budget and says in `omitted` how
+    much it dropped, so a listing that arrives clipped is a
+    partial listing, not the whole of it."""
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
                               capture_output=True, text=True, encoding="utf-8", timeout=60)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
-        return None
+        return None, 0
     if not isinstance(answer, dict) or answer.get("status") != "ok":
-        return None
+        return None, 0
     result = answer.get("result")
-    return result if isinstance(result, dict) else None
+    omitted = answer.get("omitted")
+    return (result if isinstance(result, dict) else None,
+            omitted if type(omitted) is int and omitted > 0 else 0)
 
 
 def find_alarm_issue(silence_id):
@@ -411,13 +425,21 @@ def find_alarm_issue(silence_id):
     issue stands once the listing is older than any open it
     might predate (OPEN_RETRY_AFTER)."""
     title = f"X silent since {silence_id}"
-    listing = gh_call("issues", {"repo": REPO, "max": 100})
+    listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
     if listing is None or not isinstance(listing.get("issues"), list):
         return "unreadable", None, None
     for item in listing["issues"]:
         if isinstance(item, dict) and item.get("title") == title \
                 and type(item.get("number")) is int:
             return "found", item["number"], item.get("created_at")
+    # No match in a partial listing proves nothing: the broker
+    # clips a listing that outgrows its budget (it says how
+    # much in `omitted`), and the listing itself stops at the
+    # 100 I asked for, so a full page can hide the issue on a
+    # page I never read. Only a complete listing — nothing
+    # omitted and room to spare — may call the issue absent.
+    if omitted > 0 or len(listing["issues"]) >= 100:
+        return "unreadable", None, None
     return "absent", None, None
 
 
@@ -485,28 +507,52 @@ def check(at):
     # One check at a time, held with flock so the claim is atomic
     # and the system releases it if its holder dies. A second run
     # waits for the holder instead of answering from the state the
-    # holder is about to replace: when the holder wrote a fresh
-    # state, that state is the answer; when it died without
-    # writing, this run checks itself. The lock file is never
+    # holder is about to replace. The holder leaves a completion
+    # record beside the lock — the checked_at it wrote and the
+    # exit code it finished with — before it lets go: a fresh
+    # state alone does not say whether the check behind it
+    # succeeded, and a holder that failed (pulse unreadable, the
+    # ledger unwritable) must not be answered as a success. A
+    # waiter answers with the holder's state only when the
+    # completion record matches that state, and returns the
+    # holder's exit code; a holder that died without completing
+    # leaves the waiter to check itself. The lock file is never
     # unlinked while held, so a waiter can never flock a fresh
     # inode beside the holder's.
     import fcntl
     lock_fd = None
+    waited = False
     try:
         lock_fd = os.open(folder / ".x-silence.lock", os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            fresh = load_previous(work)
-            if fresh.get("checked_at") != previous.get("checked_at"):
-                emit(fresh)
-                return 0
-            previous = fresh
+            waited = True
     except OSError:
         pass
     try:
-        return run_check(at, folder, work, previous)
+        if waited:
+            fresh = load_previous(work)
+            done = load_previous(folder / ".x-silence.done")
+            if fresh.get("checked_at") != previous.get("checked_at") \
+                    and done.get("checked_at") == fresh.get("checked_at") \
+                    and type(done.get("exit")) is int:
+                emit(fresh)
+                return done["exit"]
+        # The state I read before flocking can already be stale:
+        # a holder that finished and let go between my read and
+        # my flock wrote a newer landing than the one I hold,
+        # and checking from the stale read could write the older
+        # landing back over it. Under the lock, I read again.
+        previous = load_previous(work)
+        code = run_check(at, folder, work, previous)
+        try:
+            save_json(folder / ".x-silence.done",
+                      {"checked_at": fmt_time(at), "exit": code})
+        except OSError:
+            pass
+        return code
     finally:
         if lock_fd is not None:
             try:
@@ -670,10 +716,39 @@ def run_check(at, folder, work, previous):
                 for mark in settled_marks)
             engaged_fully_named = bool(seen.get("best_complete")) and best_complete
             settled_fully_named = bool(seen.get("settled_complete")) and settled_complete
+            # The settled cap can hide the tie-breaker the other
+            # way too: with more settled posts than example rows,
+            # a landing can settle, its replacement hold the
+            # unnamed count level, and the settled bucket grow —
+            # while settled_fully_named stays false and the tie
+            # above reads it as engagement loss. A newly named
+            # settled post whose day is the watermark day (the
+            # day the last landing stands on) breaks that tie
+            # without the settled completeness the cap denies me,
+            # while the engaged rows stay fully named: a post
+            # that only lost its engagement landed on an older
+            # day, or pulse already named it among the engaged
+            # rows, and either way it is not this. The tie also
+            # holds while a settled post I already knew gains
+            # engagement and moves into the engaged rows: that
+            # shuffle frees a settled example row, and a settled
+            # post the cap hid can surface in it with a watermark
+            # day and an identity I have never seen, though
+            # nothing landed. A post from a later day needs no
+            # tie-break; the day rule below already moves the
+            # landing for it.
+            seen_settled = set(seen["examples"]) - seen_best
+            settled_gained_engagement = any(mark in best_marks for mark in seen_settled)
+            fresh_settled_on_watermark = (
+                engaged_fully_named and not settled_gained_engagement
+                and any(mark not in seen["examples"] and mark not in seen_best
+                        and identities.get(mark) == base_day
+                        for mark in settled_marks))
             settled_grew = (unnamed >= seen["unnamed"] and settled_gain > 0
                             and (settled_gain > engaged_loss
                                  or (newly_named_settled and engaged_fully_named
-                                     and settled_fully_named)))
+                                     and settled_fully_named)
+                                 or fresh_settled_on_watermark))
             if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a
@@ -752,6 +827,16 @@ def run_check(at, folder, work, previous):
         if started is None or last_landed <= started:
             continue
         if entry["state"] == "alarm_pending":
+            # The first landing that ends this silence is its
+            # end, recorded before anything can defer the
+            # reconciliation: an unreadable listing keeps the
+            # entry pending, and without the record a later
+            # landing would stretch the silence the close
+            # comment reports.
+            ended = parse_time(entry.get("ended_at"))
+            if ended is None or ended <= started:
+                entry["ended_at"] = fmt_time(last_landed)
+                save_ledger()
             attempted = parse_time(entry.get("open_attempted_at"))
             if attempted is None:
                 entry["state"] = "closed"
@@ -759,9 +844,16 @@ def run_check(at, folder, work, previous):
             # An open may have been accepted while its answer was
             # lost, leaving no number anywhere: reconcile before
             # retiring the entry, or that issue stands open and
-            # untracked. An unreadable listing, or an absence the
-            # ten-minute listing cache cannot yet prove, keeps the
-            # entry pending for the next run.
+            # untracked. An unreadable listing keeps the entry
+            # pending for the next run. An absence retires it
+            # only once a second absence, a full cache span
+            # later, agrees: the listing cache starts when a
+            # listing is written, not when my open was attempted,
+            # so one absence can still be a listing fetched
+            # before the open landed, however old the attempt is.
+            # The second absence is served by a listing fetched
+            # after the first absence was seen — after any open
+            # the attempt could still have been completing.
             found, number, opened_at = find_alarm_issue(sid)
             if found == "found":
                 entry["state"] = "alarmed"
@@ -771,6 +863,13 @@ def run_check(at, folder, work, previous):
                 if not save_ledger():
                     return stop_unrecorded(sid, number)
             elif found == "absent" and at - attempted >= OPEN_RETRY_AFTER:
+                absent_since = parse_time(entry.get("absent_since"))
+                if absent_since is None:
+                    entry["absent_since"] = fmt_time(at)
+                    save_ledger()
+                    continue
+                if at - absent_since < OPEN_RETRY_AFTER:
+                    continue
                 entry["state"] = "closed"
                 continue
             else:
@@ -812,6 +911,7 @@ def run_check(at, folder, work, previous):
                 # trusting a stale listing. An unrecorded attempt
                 # must not open at all.
                 entry["open_attempted_at"] = fmt_time(at)
+                entry.pop("absent_since", None)
                 if not save_ledger():
                     return stop_unrecorded(silence_id, None)
                 number, opened_at = open_alarm(silence_id, silent_for.total_seconds() / 3600,

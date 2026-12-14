@@ -29,7 +29,8 @@ if [ "$1" = gh ]; then
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
     issues=$(cat "$FAKE_DIR/gh-issues.json" 2>/dev/null || echo '[]')
-    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"issues\\": $issues}}"
+    omitted=$(cat "$FAKE_DIR/gh-omitted" 2>/dev/null || echo 0)
+    echo "{\\"status\\": \\"ok\\", \\"result\\": {\\"issues\\": $issues}, \\"omitted\\": $omitted}"
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -456,9 +457,16 @@ class XSilenceTest(unittest.TestCase):
         # or close the alarm: the newly settled mark is one pulse
         # already named among the engaged rows.
         sid = self.craft_open_silence(best_complete=True, best_texts=("engaged",))
+        # The settled examples name all three settled posts —
+        # x and w unchanged, engaged newly settled — so both
+        # buckets read fully named and only the identity check
+        # (engaged was already named among the engaged rows)
+        # keeps this from counting as a landing. A fixture with
+        # a settled row missing would leave the settled bucket
+        # capped and pass even with the identity check gone.
+        row = lambda text: {"at": "2026-12-13", "text": text, "replies": 0, "people": 0}
         self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
-                              examples=[{"at": "2026-12-13", "text": "x", "replies": 0, "people": 0},
-                                        {"at": "2026-12-13", "text": "engaged", "replies": 0, "people": 0}]))
+                              examples=[row("x"), row("w"), row("engaged")]))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
@@ -734,44 +742,305 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
-    def test_a_second_run_waits_for_the_in_flight_check(self):
-        # CodeRabbit on #1966: the lock claim must be atomic, and
-        # a second run must answer with the state the in-flight
-        # check writes, not the stale one it is about to replace.
-        # The holder below flocks the lock file, signals that it
-        # holds it, writes a fresh state, then releases.
+    def run_behind_holder(self, state, completion_exit, waiter_now):
+        """Run the tool while a holder flocks the lock file.
+
+        The holder signals that it holds the lock, then waits —
+        bounded — until /proc/locks shows the tool blocked on
+        the flock, so the waiter is provably waiting before the
+        holder writes its state (and, unless completion_exit is
+        None, the completion record a finished check leaves) and
+        lets go. Fixed sleeps cannot prove that: the holder
+        could finish before the waiter ever tried the lock."""
         import time
-        self.pulse(pulse_with(posts=1, day="2026-12-14"))
-        self.run_tool("2026-12-14T01:00:00Z")
         ready = self.dir / "holder-ready"
+        saw_waiter = self.dir / "holder-saw-waiter"
         holder = subprocess.Popen(
             [sys.executable, "-c",
-             "import fcntl, json, sys, time\n"
-             "fd = open(sys.argv[1], 'a+')\n"
+             "import fcntl, json, os, sys, time\n"
+             "lock, work, ready, saw = sys.argv[1:5]\n"
+             "state = json.loads(sys.argv[5])\n"
+             "fd = open(lock, 'a+')\n"
              "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-             "open(sys.argv[3], 'w').write('ready')\n"
-             "time.sleep(1)\n"
-             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': False,"
-             " 'last_landed_at': '2026-12-14T01:05:00Z', 'silent_hours': 0.0,"
-             " 'silence_id': None, 'issue': None}\n"
-             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
-             "time.sleep(0.5)\n",
-             str(self.own / ".x-silence.lock"), str(self.work), str(ready)])
+             "open(ready, 'w').write('ready')\n"
+             "inode = str(os.stat(lock).st_ino)\n"
+             "deadline = time.time() + 25\n"
+             "while time.time() < deadline:\n"
+             "    try:\n"
+             "        locks = open('/proc/locks').read()\n"
+             "    except OSError:\n"
+             "        locks = ''\n"
+             "    if any('->' in line and ':' + inode + ' ' in line\n"
+             "           for line in locks.splitlines()):\n"
+             "        open(saw, 'w').write('waiting')\n"
+             "        break\n"
+             "    time.sleep(0.02)\n"
+             "open(work, 'w').write(json.dumps(state))\n"
+             "if sys.argv[6] != 'none':\n"
+             "    done = os.path.join(os.path.dirname(lock), '.x-silence.done')\n"
+             "    open(done, 'w').write(json.dumps(\n"
+             "        {'checked_at': state['checked_at'], 'exit': int(sys.argv[6])}))\n",
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
+             str(saw_waiter), json.dumps(state),
+             "none" if completion_exit is None else str(completion_exit)])
         try:
             deadline = time.time() + 30
             while not ready.exists():
                 if holder.poll() is not None or time.time() > deadline:
                     self.fail("the lock holder never signalled readiness")
                 time.sleep(0.05)
-            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
+            result = self.run_tool(waiter_now)
         finally:
             holder.wait(timeout=30)
+        self.assertTrue(saw_waiter.exists(),
+                        "the holder released only after the waiter tried the lock")
+        return result
+
+    def test_a_second_run_waits_for_the_in_flight_check(self):
+        # CodeRabbit on #1966: the lock claim must be atomic, and
+        # a second run must answer with the state the in-flight
+        # check writes, not the stale one it is about to replace.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        state = {"checked_at": "2026-12-14T01:05:00Z", "silent": False,
+                 "last_landed_at": "2026-12-14T01:05:00Z", "silent_hours": 0.0,
+                 "silence_id": None, "issue": None}
+        code, out, _ = self.run_behind_holder(state, 0, "2026-12-14T01:06:00Z")
         self.assertEqual(code, 0, out)
         self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z",
                          "the second run answers with the in-flight check's fresh state")
         self.assertEqual(json.loads(self.work.read_text())["checked_at"],
                          "2026-12-14T01:05:00Z",
                          "the waiting run writes nothing over the fresh state")
+
+    def test_a_waiter_returns_the_failed_holders_exit_code(self):
+        # CodeRabbit on #1966: a holder whose check failed wrote
+        # a fresh state with silent: null and exited 2. The
+        # waiter answered that state with exit 0, reporting a
+        # failed check as a good one. The holder's completion
+        # record carries its exit code, and the waiter returns
+        # it.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        state = {"checked_at": "2026-12-14T01:05:00Z", "silent": None,
+                 "last_landed_at": "2026-12-14T01:00:00Z", "silent_hours": None,
+                 "silence_id": None, "issue": None}
+        code, out, _ = self.run_behind_holder(state, 2, "2026-12-14T01:06:00Z")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z")
+        self.assertIsNone(out["silent"])
+
+    def test_a_waiter_checks_itself_when_the_holder_never_completed(self):
+        # A holder that wrote a state but died before its
+        # completion record leaves nothing trustworthy to answer
+        # with: the waiter runs its own check from the holder's
+        # state (its last landing stands), instead of blessing
+        # the unfinished check with exit 0.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        state = {"checked_at": "2026-12-14T01:05:00Z", "silent": False,
+                 "last_landed_at": "2026-12-14T01:05:00Z", "silent_hours": 0.0,
+                 "silence_id": None, "issue": None}
+        self.pulse("not json")
+        code, out, _ = self.run_behind_holder(state, None, "2026-12-14T01:06:00Z")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:06:00Z",
+                         "the waiter checked itself")
+        self.assertEqual(out["last_landed_at"], "2026-12-14T01:05:00Z",
+                         "from the holder's landing, not its own stale read")
+
+    def test_the_check_reloads_the_work_file_under_the_lock(self):
+        # CodeRabbit on #1966: check() read the work file before
+        # flocking and, when the flock came free at once, checked
+        # from that read. A holder finishing between the read
+        # and the flock left a newer landing in the file than
+        # the one the check held, and a failed pulse then wrote
+        # the older landing back over it. The work file is read
+        # again under the lock.
+        import datetime as dt
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("x_silence_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        stale = {"checked_at": "2026-12-14T01:00:00Z",
+                 "last_landed_at": "2026-12-14T01:00:00Z"}
+        fresh = {"checked_at": "2026-12-14T01:05:00Z",
+                 "last_landed_at": "2026-12-14T01:05:00Z"}
+        reads = iter([stale, fresh])
+        seen = {}
+        module.load_previous = lambda path: next(reads)
+        module.run_check = lambda at, folder, work, previous: seen.update(previous) or 0
+        os.environ["X_SILENCE_DIR"] = str(self.own)
+        try:
+            code = module.check(dt.datetime(2026, 12, 14, 1, 6, tzinfo=dt.timezone.utc))
+        finally:
+            del os.environ["X_SILENCE_DIR"]
+        self.assertEqual(code, 0)
+        self.assertEqual(seen.get("last_landed_at"), "2026-12-14T01:05:00Z",
+                         "the check ran from the state under the lock")
+
+    def test_a_partial_issue_listing_is_not_proof_of_absence(self):
+        # CodeRabbit on #1966: the broker clips a listing that
+        # outgrows its budget and reports the drop in the
+        # envelope's omitted count, which the tool discarded,
+        # and a full page of 100 can hide the alarm issue past
+        # the page. Either way a no-match read as "absent" and
+        # the tool opened a duplicate. A partial listing is
+        # unreadable; a match in one is still adopted.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-omitted").write_text("3")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"])
+        self.assertIsNone(out["issue"], "a clipped listing opens nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        (self.dir / "gh-omitted").unlink()
+        full = [{"number": 5000 + n, "title": f"other {n}",
+                 "created_at": "2026-12-14T07:00:00Z"} for n in range(100)]
+        (self.dir / "gh-issues.json").write_text(json.dumps(full))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"], "a full page opens nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        full[99] = {"number": 4242, "title": "X silent since 2026-12-13T23:59:59Z",
+                    "created_at": "2026-12-14T07:30:00Z"}
+        (self.dir / "gh-issues.json").write_text(json.dumps(full))
+        code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242, "a match in a full page is still adopted")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+
+    def craft_capped_settled_silence(self):
+        """An open silence with the settled bucket capped: four
+        settled posts stand in the ledger but only three example
+        rows name them, one engaged post, one unnamed, last
+        landed at the end of 2026-12-13."""
+        import hashlib
+        def mark(text, day="2026-12-13"):
+            return hashlib.sha256(f"posts|{day}|{text}".encode()).hexdigest()[:16]
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 6, "last_landed_at": sid,
+                           "examples": [mark("s1"), mark("s2"), mark("s3"),
+                                        mark("e1", "2026-12-12")],
+                           "unnamed": 1, "kinds": {"posts": 6, "replies": 0},
+                           "buckets": {"drew_people": 1, "drew_nobody": 4,
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [mark("e1", "2026-12-12")],
+                           "best_complete": True, "settled_complete": False}}
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242}), encoding="utf-8")
+        return sid
+
+    def test_a_capped_settled_bucket_still_sees_a_watermark_day_landing(self):
+        # CodeRabbit on #1966: the engaged post ages out, the
+        # unnamed post settles, and a fresh landing holds the
+        # unnamed count level — the total is flat and the
+        # settled bucket grows 4 to 5, but its example rows are
+        # capped at three, so the completeness the tie-break
+        # asked for is false and the landing was missed. The
+        # newly named settled post landed on the watermark day:
+        # it was the unnamed one, and the unnamed that stayed
+        # is a landing.
+        sid = self.craft_capped_settled_silence()
+        row = lambda text, day="2026-12-13": {"at": day, "text": text, "replies": 0, "people": 0}
+        self.pulse(pulse_with(posts=6, unsettled_posts=1, day="2026-12-13",
+                              examples=[row("s1"), row("s2"), row("settled-new")]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"])
+        self.assertEqual(out["last_landed_at"], "2026-12-14T08:00:00Z")
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "closed")
+
+    def test_a_capped_settled_bucket_ignores_an_old_engagement_loss(self):
+        # The same capped shape, but the newly named settled
+        # post is an old one (2026-12-11, before the watermark
+        # day) that lost its engagement: the settled bucket
+        # grows on engagement loss alone, nothing landed, and
+        # the watermark-day tie-break must not fire for it.
+        sid = self.craft_capped_settled_silence()
+        row = lambda text, day="2026-12-13": {"at": day, "text": text, "replies": 0, "people": 0}
+        self.pulse(pulse_with(posts=6, unsettled_posts=1, day="2026-12-13",
+                              examples=[row("s1"), row("s2"), row("old-loss", "2026-12-11")]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"], "an old post lost its engagement; nothing landed")
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def craft_pending_silence(self):
+        """A pending alarm whose open was attempted at 07:30 and
+        whose answer was lost, with the work file naming no
+        issue for it."""
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        ledger = self.alarms()
+        ledger["silences"][sid] = {"state": "alarm_pending",
+                                   "open_attempted_at": "2026-12-14T07:30:00Z"}
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": None}))
+        return sid
+
+    def test_a_pending_alarm_retires_only_after_two_absences(self):
+        # CodeRabbit on #1966: the retirement gate ran from the
+        # open attempt, but the listing cache starts when a
+        # listing is written, so one absence could still be a
+        # listing fetched before the open landed. The first
+        # absence is recorded; only a second absence a cache
+        # span later retires the entry.
+        sid = self.craft_pending_silence()
+        (self.dir / "gh-issues.json").write_text("[]")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T07:50:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "one absence, however old the attempt, retires nothing")
+        self.assertEqual(entry["absent_since"], "2026-12-14T07:50:00Z")
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarm_pending",
+                         "a second absence inside the cache span still proves nothing")
+        code, out, _ = self.run_tool("2026-12-14T08:05:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "closed",
+                         "two absences a cache span apart retire the alarm")
+
+    def test_a_pending_alarm_keeps_the_first_ending_landing(self):
+        # CodeRabbit on #1966: a landing ended a pending alarm
+        # while the listing was unreadable, and the entry kept
+        # no end time; the next landing then stretched the
+        # silence the close comment reported. The first ending
+        # landing is recorded before the lookup can defer.
+        sid = self.craft_pending_silence()
+        (self.dir / "gh-fail").write_text("1")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarm_pending")
+        self.assertEqual(entry["ended_at"], "2026-12-14T07:35:00Z",
+                         "the first ending landing is kept while reconciliation waits")
+        (self.dir / "gh-fail").unlink()
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242, "the lost open was reconciled")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("7.6 hours", comments[0],
+                      "the silence ended at 07:35, not at the 08:00 reconciliation")
 
     def test_the_job_is_named_with_its_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()
