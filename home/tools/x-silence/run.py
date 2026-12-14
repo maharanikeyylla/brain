@@ -334,7 +334,7 @@ def read_pulse():
     outcomes = answer.get("outcomes")
     section = outcomes.get("x") if isinstance(outcomes, dict) else None
     if section is None:
-        return None, None, {}, 0, {}, {}, set(), set(), True
+        return None, None, {}, 0, {}, {}, set(), set(), True, True
     if not isinstance(section, dict):
         raise PulseUnreadable("pulse x section is not an object")
     count = 0
@@ -344,6 +344,7 @@ def read_pulse():
     settled_marks = set()
     best_marks = set()
     engaged_rows = {"posts": 0, "replies": 0}
+    settled_rows = {"posts": 0, "replies": 0}
     kinds = {}
     buckets = {}
     named_keys = {"posts": ("drew_people", "drew_nobody"), "replies": ("answered_back", "no_answer")}
@@ -367,6 +368,10 @@ def read_pulse():
                 engaged_rows["posts"] += len(rows)
             elif key == "answered_back_examples":
                 engaged_rows["replies"] += len(rows)
+            elif key == "drew_nobody_examples":
+                settled_rows["posts"] += len(rows)
+            elif key == "no_answer_examples":
+                settled_rows["replies"] += len(rows)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -391,13 +396,21 @@ def read_pulse():
     # named. The engaged buckets are fully named only while every
     # engaged landing fits in the rows pulse returned; that is
     # what lets a newly named settled post prove it was unnamed
-    # rather than an engaged post the cap had hidden.
+    # rather than an engaged post the cap had hidden. The settled
+    # example rows are capped the same way, so a settled post can
+    # likewise stand in drew_nobody unnamed and surface later
+    # with an identity never seen; the settled buckets are fully
+    # named only while every settled landing fits in the rows
+    # pulse returned.
     best_complete = (buckets.get("drew_people", 0) <= engaged_rows["posts"]
                      and buckets.get("answered_back", 0) <= engaged_rows["replies"])
+    settled_complete = (buckets.get("drew_nobody", 0) <= settled_rows["posts"]
+                        and buckets.get("no_answer", 0) <= settled_rows["replies"])
     if count == 0:
-        return None, None, {}, 0, {}, {}, set(), set(), True
+        return None, None, {}, 0, {}, {}, set(), set(), True, True
     return (count, (max(days) if days else None), identities, unnamed,
-            kinds, buckets, settled_marks, best_marks, best_complete)
+            kinds, buckets, settled_marks, best_marks, best_complete,
+            settled_complete)
 
 
 def day_end(day):
@@ -450,10 +463,14 @@ def load_alarms(path):
             best_complete = seen.get("best_complete", False)
             if not isinstance(best_complete, bool):
                 raise ValueError("bad seen best completeness")
+            settled_complete = seen.get("settled_complete", False)
+            if not isinstance(settled_complete, bool):
+                raise ValueError("bad seen settled completeness")
             seen = {"count": seen["count"], "last_landed_at": seen["last_landed_at"],
                     "examples": examples, "unnamed": unnamed,
                     "kinds": kinds, "buckets": buckets,
-                    "best_examples": best_examples, "best_complete": best_complete}
+                    "best_examples": best_examples, "best_complete": best_complete,
+                    "settled_complete": settled_complete}
         return {"silences": silences, "seen": seen,
                 "legacy_adopted": value.get("legacy_adopted") is True}, False
     except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
@@ -715,11 +732,11 @@ def run_check(at, folder, work, previous):
             recovered_id = kept_id
 
     try:
-        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete = read_pulse()
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete, settled_complete = read_pulse()
         unreadable = False
     except PulseUnreadable:
-        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete, unreadable = \
-            None, None, {}, 0, {}, {}, set(), set(), True, True
+        count, newest_day, identities, unnamed, kinds, buckets, settled_marks, best_marks, best_complete, settled_complete, unreadable = \
+            None, None, {}, 0, {}, {}, set(), set(), True, True, True
 
     if unreadable:
         kept_id = previous.get("silence_id")
@@ -812,6 +829,13 @@ def run_check(at, folder, work, previous):
             # settled and the unnamed that stayed is its
             # replacement. A settled mark I already saw among the
             # engaged rows is an engagement loss, never a proof.
+            # The settled example rows are capped too, so the tie
+            # also needs the settled buckets fully named on both
+            # reads: with more settled posts than rows, one the cap
+            # hid can surface in drew_nobody_examples when the
+            # buckets shuffle — engaged posts losing engagement
+            # while a settled post gains it — with an identity I
+            # have never seen, though nothing landed.
             settled_gain = sum(max(0, buckets.get(key, 0) - seen_buckets[key])
                                for key in ("drew_nobody", "no_answer")
                                if key in seen_buckets)
@@ -823,9 +847,11 @@ def run_check(at, folder, work, previous):
                 mark not in seen["examples"] and mark not in seen_best
                 for mark in settled_marks)
             engaged_fully_named = bool(seen.get("best_complete")) and best_complete
+            settled_fully_named = bool(seen.get("settled_complete")) and settled_complete
             settled_grew = (unnamed >= seen["unnamed"] and settled_gain > 0
                             and (settled_gain > engaged_loss
-                                 or (newly_named_settled and engaged_fully_named)))
+                                 or (newly_named_settled and engaged_fully_named
+                                     and settled_fully_named)))
             if count > seen["count"] or unnamed > seen["unnamed"] or kind_grew or settled_grew:
                 last_landed = at
             # A newly listed example row is discovery, not a
@@ -861,7 +887,8 @@ def run_check(at, folder, work, previous):
                       "kinds": kinds if count is not None else {},
                       "buckets": buckets if count is not None else {},
                       "best_examples": sorted(best_marks) if count is not None else [],
-                      "best_complete": best_complete if count is not None else False}
+                      "best_complete": best_complete if count is not None else False,
+                      "settled_complete": settled_complete if count is not None else False}
 
     silent_for = at - last_landed
     silent = silent_for > SILENCE_AFTER

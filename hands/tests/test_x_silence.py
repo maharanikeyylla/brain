@@ -345,15 +345,18 @@ class XSilenceTest(unittest.TestCase):
         the end of 2026-12-13."""
         import hashlib
         mark = hashlib.sha256(b"posts|2026-12-13|x").hexdigest()[:16]
+        settled = hashlib.sha256(b"posts|2026-12-13|w").hexdigest()[:16]
         engaged = hashlib.sha256(b"posts|2026-12-13|y").hexdigest()[:16]
         sid = "2026-12-13T23:59:59Z"
         ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
                                      "opened_at": "2026-12-14T07:30:00Z"}},
-                  "seen": {"count": 4, "last_landed_at": sid, "examples": [mark, engaged],
+                  "seen": {"count": 4, "last_landed_at": sid,
+                           "examples": [mark, settled, engaged],
                            "unnamed": 1, "kinds": {"posts": 4, "replies": 0},
                            "buckets": {"drew_people": 1, "drew_nobody": 2,
                                        "answered_back": 0, "no_answer": 0},
-                           "best_examples": [engaged], "best_complete": True}}
+                           "best_examples": [engaged], "best_complete": True,
+                           "settled_complete": True}}
         (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
         self.work.parent.mkdir(parents=True, exist_ok=True)
         self.work.write_text(json.dumps(
@@ -367,15 +370,16 @@ class XSilenceTest(unittest.TestCase):
         # drew_nobody while the drew_people post ages out and a
         # fresh landing holds the unnamed count level nets every
         # total. Pulse names the settled post with an identity I
-        # have not seen, and the engaged bucket was fully named on
-        # both reads (one engaged post, named in `best`), so the
-        # settled post was unnamed, never an engaged post the
+        # have not seen, and the engaged and settled buckets were
+        # fully named on both reads (one engaged post named in
+        # `best`, every settled post named in the settled rows),
+        # so the settled post was unnamed, never a post either
         # example cap hid — the unnamed that stayed is its
         # replacement.
         sid = self.craft_open_silence()
+        row = lambda text: {"at": "2026-12-13", "text": text, "replies": 0, "people": 0}
         self.pulse(pulse_with(posts=4, unsettled_posts=1, day="2026-12-13",
-                              examples=[{"at": "2026-12-13", "text": "settled",
-                                         "replies": 0, "people": 0}]))
+                              examples=[row("x"), row("w"), row("settled")]))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertFalse(out["silent"])
@@ -434,6 +438,48 @@ class XSilenceTest(unittest.TestCase):
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"], "the capped-out engaged post lost its engagement; nothing landed")
+        self.assertEqual(out["last_landed_at"], sid)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def test_a_hidden_settled_post_surfacing_ends_nothing(self):
+        # CodeRabbit on #1967: pulse caps the settled example
+        # rows at three too. Two engaged posts and four settled
+        # posts stand in the ledger, the fourth settled post
+        # hidden by the cap. Both engaged posts lose their
+        # engagement while one settled post gains it: nothing
+        # lands, the settled count rises by one and the engaged
+        # count falls by one, and the hidden settled post
+        # surfaces in drew_nobody_examples with an identity never
+        # seen. While the settled bucket outgrows the rows pulse
+        # returns, that identity proves nothing.
+        import hashlib
+        def mark(text):
+            return hashlib.sha256(f"posts|2026-12-13|{text}".encode()).hexdigest()[:16]
+        sid = "2026-12-13T23:59:59Z"
+        ledger = {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                     "opened_at": "2026-12-14T07:30:00Z"}},
+                  "seen": {"count": 7, "last_landed_at": sid,
+                           "examples": [mark("s1"), mark("s2"), mark("s3"),
+                                        mark("e1"), mark("e2")],
+                           "unnamed": 1, "kinds": {"posts": 7, "replies": 0},
+                           "buckets": {"drew_people": 2, "drew_nobody": 4,
+                                       "answered_back": 0, "no_answer": 0},
+                           "best_examples": [mark("e1"), mark("e2")],
+                           "best_complete": True, "settled_complete": False}}
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": 4242, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        row = lambda text: {"at": "2026-12-13", "text": text, "replies": 0, "people": 0}
+        self.pulse(pulse_with(posts=7, unsettled_posts=1, people_posts=1,
+                              day="2026-12-13",
+                              examples=[row("s1"), row("s2"), row("s4")],
+                              best=[row("s3")]))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["silent"], "the capped-out settled post surfaced; nothing landed")
         self.assertEqual(out["last_landed_at"], sid)
         self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
 
