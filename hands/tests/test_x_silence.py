@@ -96,19 +96,43 @@ class XSilenceTest(unittest.TestCase):
     def pulse(self, answer):
         (self.dir / "pulse.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
 
-    def run_tool(self, now, *argv, user=None, tool=None, **extra):
-        proc = subprocess.run([sys.executable, "-I", str(tool or TOOL), *(argv or ("check",))],
-                              capture_output=True, text=True, env=self.env(now, **extra),
-                              timeout=60, user=user)
+    def run_tool(self, now, *argv, user=None, tool=None, restore=None, **extra):
+        try:
+            proc = subprocess.run([sys.executable, "-I", str(tool or TOOL), *(argv or ("check",))],
+                                  capture_output=True, text=True, env=self.env(now, **extra),
+                                  timeout=60, user=user)
+        finally:
+            if restore is not None:
+                restore()
         out = json.loads(proc.stdout) if proc.stdout.strip() else None
         return proc.returncode, out, proc.stderr
 
     def ledger_unwritable(self):
-        """Run as nobody with the ledger folder read-only for it: the
+        """Make the ledger folder unwritable for the tool's run: the
         ledger still loads, but every save fails. The work folder
         stays writable, so only the fix keeps the work file intact.
-        The tool runs from a world-readable copy, since nobody may
-        not be able to read the checkout."""
+
+        As root, the tool runs as nobody against a folder nobody
+        cannot write, from a world-readable copy, since nobody may
+        not be able to read the checkout. As anyone else the folder
+        and ledger go read-only for the owner instead: switching
+        user would need root and raise before the tool starts. The
+        permissions come back when the run ends, so the recovery
+        run that follows can save again."""
+        if getattr(os, "geteuid", lambda: -1)() != 0:
+            ledger = self.own / "alarms.json"
+            ledger.chmod(0o444)
+            self.own.chmod(0o555)
+
+            def restore():
+                for path, mode in ((self.own, 0o755), (ledger, 0o644)):
+                    try:
+                        path.chmod(mode)
+                    except FileNotFoundError:
+                        pass  # tearDown already removed the tree
+
+            self.addCleanup(restore)
+            return {"restore": restore}
         self.dir.chmod(0o755)
         (self.dir / "bin").chmod(0o755)
         (self.dir / "pulse.json").chmod(0o644)
