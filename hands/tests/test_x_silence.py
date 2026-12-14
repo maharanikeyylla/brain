@@ -9,6 +9,7 @@ nothing, so most tests run once to seed and again to open.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,12 +53,21 @@ if [ "$1" = gh ]; then
 fi
 if [ "$1" = wake ]; then
   echo "wake $2" >> "$FAKE_DIR/gh-calls.log"
+  name=$(printf %s "$2" | cut -d'"' -f4)
+  if ! printf %s "$name" | grep -Eq '^[a-z0-9][a-z0-9-]{0,31}$'; then
+    echo '{"status": "refused", "reason": "name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or digit"}'
+    exit 0
+  fi
   if [ -f "$FAKE_DIR/wake-refuse" ]; then echo '{"status": "refused", "reason": "the wake cap refused"}'; exit 0; fi
   echo '{"status": "ok", "wake": "x-probe", "job": {}}'
   exit 0
 fi
 if [ "$1" = drop-wake ]; then
   echo "drop-wake $2" >> "$FAKE_DIR/gh-calls.log"
+  if ! printf %s "$2" | grep -Eq '^[a-z0-9][a-z0-9-]{0,31}$'; then
+    echo '{"status": "refused", "reason": "name is 1 to 32 lowercase letters, digits and dashes, starting with a letter or digit"}'
+    exit 0
+  fi
   echo '{"status": "ok"}'
   exit 0
 fi
@@ -458,7 +468,11 @@ class XSilenceTest(unittest.TestCase):
         wakes = self.wake_calls()
         self.assertEqual(len(wakes), 1)
         self.assertIn("2026-12-14T08:30:00Z", wakes[0], "an hour after the issue opened")
-        self.assertIn("x-probe-2026-12-13T23:59:59Z", wakes[0])
+        name = json.loads(wakes[0][len("wake "):])["name"]
+        self.assertEqual(name, "x-probe-20261213-235959",
+                         "the timestamp encoded as a broker-valid slug, not the raw id")
+        self.assertIsNotNone(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name),
+                             "the fake broker refuses any other name, as the real one does")
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.wake_calls()), 1, "the wake is scheduled once")
@@ -474,6 +488,8 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         drops = [c for c in self.wake_calls() if c.startswith("drop-wake")]
         self.assertEqual(len(drops), 1)
+        self.assertIn("x-probe-20261213-235959", drops[0],
+                      "removal uses the same slug the wake was scheduled under")
         code, out, _ = self.run_tool("2026-12-14T08:30:00Z")
         self.assertEqual(code, 0, out)
         drops = [c for c in self.wake_calls() if c.startswith("drop-wake")]
@@ -491,6 +507,67 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(len(self.wake_calls()), 2)
         entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
         self.assertEqual(entry["wake_scheduled"], "2026-12-14T08:30:00Z")
+
+    def test_a_fired_wake_with_no_answer_is_rearmed(self):
+        self.seed_and_open()
+        code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        wakes = [c for c in self.wake_calls() if c.startswith("wake ")]
+        self.assertEqual(len(wakes), 2,
+                         "the 08:30 wake fired with no answer recorded: re-arm, do not suppress")
+        self.assertIn("2026-12-14T09:10:00Z", wakes[1])
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["wake_scheduled"], "2026-12-14T09:10:00Z")
+        code, out, _ = self.run_tool("2026-12-14T09:05:00Z")
+        self.assertEqual(code, 0, out)
+        wakes = [c for c in self.wake_calls() if c.startswith("wake ")]
+        self.assertEqual(len(wakes), 2, "a wake still in the future is not re-armed early")
+        self.write_probes('{"silence_id": "2026-12-13T23:59:59Z", "at": "2026-12-14T09:10:00Z", '
+                          '"answer": "reserved", "queue_id": "q1", "issue": 4242}')
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 0, "a reservation alone is not an answer")
+        wakes = [c for c in self.wake_calls() if c.startswith("wake ")]
+        self.assertEqual(len(wakes), 3, "an interrupted reservation re-arms the recovery wake")
+        self.assertIn("2026-12-14T09:40:00Z", wakes[2])
+        self.write_probes('{"silence_id": "2026-12-13T23:59:59Z", "at": "2026-12-14T09:10:00Z", '
+                          '"answer": "reserved", "queue_id": "q1", "issue": 4242}',
+                          '{"silence_id": "2026-12-13T23:59:59Z", "at": "2026-12-14T09:41:00Z", '
+                          '"answer": "error", "queue_id": "q1", "issue": 4242, "next_try": null}')
+        code, out, _ = self.run_tool("2026-12-14T10:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["probes"], 1)
+        wakes = [c for c in self.wake_calls() if c.startswith("wake ")]
+        self.assertEqual(len(wakes), 3, "an answered probe is not re-armed")
+        drops = [c for c in self.wake_calls() if c.startswith("drop-wake")]
+        self.assertEqual(len(drops), 1, "the answered probe drops its wake instead")
+
+    def test_a_failed_ledger_save_keeps_the_work_file_issue_for_closure_recovery(self):
+        self.seed_and_open()
+        ledger = self.alarms()
+        ledger["silences"]["2026-12-13T23:59:59Z"] = {"state": "alarm_pending"}
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        os.chmod(self.own, 0o500)
+        try:
+            code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
+        finally:
+            os.chmod(self.own, 0o700)
+        self.assertEqual(code, 2, "the failed recovery save stops the run")
+        work = json.loads(self.work.read_text())
+        self.assertEqual(work["issue"], 4242,
+                         "the work file still names the issue its close is owed to")
+        self.assertEqual(work["silence_id"], "2026-12-13T23:59:59Z")
+        self.assertEqual(self.alarms()["silences"]["2026-12-13T23:59:59Z"]["state"],
+                         "alarm_pending", "the failed save persisted nothing")
+        closes = [c for c in self.gh_calls() if "close-issue" in c or c.startswith("comment")]
+        self.assertEqual(closes, [], "no close is attempted on a record that cannot persist")
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-13T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4242,
+                         "the preserved issue is closed on the retry, not orphaned")
 
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()
@@ -573,12 +650,24 @@ class XSilenceTest(unittest.TestCase):
         self.assertIn("exclusively", playbook, "one wake claims the silence, the rest stand down")
         self.assertIn("stored on the answer line", playbook, "the comment retry keeps its issue")
         self.assertIn("within two hours", playbook, "the probe is due inside two hours")
+        self.assertIn("mkdir -p work/x-probe-claims", playbook,
+                      "the claim directory is created before the exclusive claim")
+        self.assertIn("reclaims it", playbook,
+                      "a stale recovery claim is a lease a later wake reclaims")
+        self.assertIn("only while the answer line is still missing", playbook,
+                      "recovery re-checks for an answer before acting")
+        self.assertIn("whatever `work/x-silence.json` now says", playbook,
+                      "owed comments and recoveries dispatch after the silence ends")
+        self.assertIn("before the inbox pass selects a staged draft", playbook,
+                      "a reserved draft is never re-selected while its reservation is unfinished")
         mind = (REPO / "brain" / "agents" / "mind.md").read_text()
-        self.assertIn("`silent: true` in `work/x-silence.json`, no answer line for its `silence_id` "
-                      "in `work/x-probes.jsonl` (a reservation alone is an interrupted probe): follow "
-                      "`x-silent` once — x-silence wakes you within the hour. An answer with no "
-                      "`commented` line still owes its comment. While a silence is open: no X retry, "
-                      "nothing else to X.", mind)
+        self.assertIn("`work/x-probes.jsonl` first, whatever `x-silence.json` says: an answer with "
+                      "no `commented` line owes its comment; a reservation with no answer is an "
+                      "interrupted probe. Follow `x-silent` for either — comment/recovery only, "
+                      "never a new probe, recovering before the inbox pass picks a draft, never "
+                      "retaking a reserved one. Else `silent: true`, no answer for its "
+                      "`silence_id`: follow `x-silent` once (woken within the hour). Silence open: "
+                      "no X retry, nothing else to X.", mind)
 
     def test_the_job_and_playbook_are_named_with_their_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()

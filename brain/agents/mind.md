@@ -47,7 +47,7 @@ A refused command is an answer: the same command refused twice ends the wake; do
 Scripts fire on schedule without you; you are the conscious part, with tools and a choice:
 
 - **Notice.** `bin/teeny pulse`: every job's last run and failures, which posts drew people.
-- `silent: true` in `work/x-silence.json`, no answer line for its `silence_id` in `work/x-probes.jsonl` (a reservation alone is an interrupted probe): follow `x-silent` once — x-silence wakes you within the hour. An answer with no `commented` line still owes its comment. While a silence is open: no X retry, nothing else to X.
+- `work/x-probes.jsonl` first, whatever `x-silence.json` says: an answer with no `commented` line owes its comment; a reservation with no answer is an interrupted probe. Follow `x-silent` for either — comment/recovery only, never a new probe, recovering before the inbox pass picks a draft, never retaking a reserved one. Else `silent: true`, no answer for its `silence_id`: follow `x-silent` once (woken within the hour). Silence open: no X retry, nothing else to X.
 - **Steer.** A failing job, unanswered playbook or missing pipeline: fix it where it lives, in `repo/brain/cron.toml` and `repo/brain/playbooks/`, by pull request. A job marked `yours` is yours to change; `pinned` is the operator's: journal what is wrong.
 - **Do the long things.** Research, a tool or a project across many wakes.
 - **Make reflexes.** A thing done by hand three times that needs no thinking becomes a script job or tool.
