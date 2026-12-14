@@ -39,6 +39,8 @@ class FakeChart:
                     body = json.dumps(outer.rows).encode()
                     self.send_response(outer.status)
                     self.send_header("Content-Type", "application/json")
+                    if outer.declared_length is not None:
+                        self.send_header("Content-Length", str(outer.declared_length))
                     self.end_headers()
                     self.wfile.write(body)
                 else:
@@ -50,6 +52,7 @@ class FakeChart:
 
         self.rows: list = []
         self.status = 200
+        self.declared_length: int | None = None
         self.redirect_to: str | None = None
         self.requests: list[str] = []
         outer = self
@@ -135,6 +138,32 @@ class ChartTest(unittest.TestCase):
             candles.fetch("tiny", 7)
         self.assertEqual(len(candles.rows("tiny", 7)), 8)
 
+    def test_an_oversized_answer_is_an_error_and_keeps_the_stored_window(self) -> None:
+        # A window is a few hundred candles: an answer over a megabyte is
+        # refused as it is read, not read whole into memory and only then
+        # judged, and the stored window stays.
+        candles.fetch("tiny", 7)
+        self.assertEqual(len(candles.rows("tiny", 7)), 8)
+        self.fake.rows = ["x" * (1024 * 1024)]
+        with self.assertRaises(hand.HandError) as caught:
+            candles.fetch("tiny", 7)
+        self.assertIn("too large", str(caught.exception))
+        self.assertEqual(len(candles.rows("tiny", 7)), 8)
+
+    def test_a_truncated_answer_is_an_error_and_keeps_the_stored_window(self) -> None:
+        # The bounded read does not raise IncompleteRead when the server
+        # closes before its declared Content-Length, so a truncated answer
+        # that still parses must be refused by the outstanding-bytes check,
+        # not stored as the new window.
+        candles.fetch("tiny", 7)
+        self.assertEqual(len(candles.rows("tiny", 7)), 8)
+        self.fake.candles(1)
+        self.fake.declared_length = len(json.dumps(self.fake.rows).encode()) + 100
+        with self.assertRaises(hand.HandError) as caught:
+            candles.fetch("tiny", 7)
+        self.assertIn("truncated", str(caught.exception))
+        self.assertEqual(len(candles.rows("tiny", 7)), 8)
+
     def test_a_negative_price_or_non_positive_timestamp_is_an_error_and_keeps_the_stored_window(self) -> None:
         # A price can never be negative and a candle timestamp can never be
         # at or before the epoch: either is a bad answer, not a window to
@@ -197,6 +226,16 @@ class ChartTest(unittest.TestCase):
         with self.assertRaises(hand.Refused):
             render.render([(int(T0 * 1000), 0.0, 1.0, 0.0, 1.0)], path)
         self.assertFalse(path.exists())
+
+    def test_i_never_quote_negative_zero_as_a_chart_number(self) -> None:
+        # -0.0 == 0.0, so equality alone would let the sign through: I
+        # check the quoted form itself.
+        self.assertEqual(repr(render._sig(-0.0)), "0.0")
+        out = render.render(
+            [(int(T0 * 1000), 100.0, 100.0, 99.999, 99.999)],
+            render.path_for("tiny", 7),
+        )
+        self.assertEqual(repr(out["change_pct"]), "0.0")
 
     def test_path_for_is_unique_per_read_even_within_one_second(self) -> None:
         paths = {render.path_for("tiny", 7) for _ in range(20)}
@@ -288,6 +327,11 @@ class ChartTest(unittest.TestCase):
             "http://example.com/api",
             "https:///no-host",
             "http://[::1",
+            # A query or fragment on the base swallows the glued candle
+            # path, and credentials in it would be sent to the host.
+            "https://api.example/v3?key=1",
+            "https://api.example/v3#frag",
+            "https://user:pass@api.example/v3",
         ):
             with self.subTest(base=bad):
                 self.configure(CHART_API_BASE=bad)

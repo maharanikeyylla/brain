@@ -45,10 +45,10 @@ Json = dict[str, Any]
 
 COMPONENTS = ("attention", "tiny", "money", "capability", "shipped", "world")
 STATS_SOURCES = ("x", "moltbook", "github")
-_METRIC = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
-_KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
-_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_METRIC = re.compile(r"^[a-z][a-z0-9_]{0,39}\Z")
+_KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")
+_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}\Z")
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 USDC_MICRO = 1_000_000
 MAX_AMOUNT = 1_000_000_000
 
@@ -208,7 +208,12 @@ def stimuli_seen(kind: str, surface: str | None, since: float, until: float) -> 
 
 
 def _finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False  # an int too large for a float, either sign
 
 
 def _amount(params: Mapping[str, Any], key: str, whole: bool = False) -> float:
@@ -242,7 +247,10 @@ def _stats_params(p: Mapping[str, Any]) -> Json:
 def _pr_params(p: Mapping[str, Any]) -> Json:
     out = {"repo": _pattern(p, "repo", _REPO, "OWNER/REPO")}
     if p.get("author") is not None:
-        out["author"] = _pattern(p, "author", _LOGIN, "a GitHub login").lstrip("@")
+        author = p["author"]
+        if isinstance(author, str):
+            author = author.removeprefix("@")
+        out["author"] = _pattern({"author": author}, "author", _LOGIN, "a GitHub login")
     return out
 
 

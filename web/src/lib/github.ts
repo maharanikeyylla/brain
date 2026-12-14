@@ -35,9 +35,10 @@ export async function raw(repo: string, path: string, revalidate: number): Promi
 }
 
 /**
- * The paths under `dir` on the branch (relative to it), through the git trees
- * API: `missing` when the directory does not exist, `unavailable` when GitHub
- * did not answer.
+ * The file paths under `dir` on the branch (relative to it), through the git
+ * trees API: `missing` when the directory does not exist, `unavailable` when
+ * GitHub did not answer. Only regular-file blobs are files: a directory,
+ * submodule, or symlink that happens to be named like one is not a file to read.
  */
 export async function listTree(
   repo: string,
@@ -65,11 +66,32 @@ export async function listTree(
       return { status: 'unavailable' }
     }
     const paths: string[] = []
+    const seen = new Set<string>()
     for (const entry of body.tree) {
-      if (!entry || typeof entry !== 'object' || typeof (entry as { path?: unknown }).path !== 'string') {
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        typeof (entry as { path?: unknown }).path !== 'string' ||
+        typeof (entry as { type?: unknown }).type !== 'string' ||
+        typeof (entry as { mode?: unknown }).mode !== 'string'
+      ) {
         return { status: 'unavailable' }
       }
-      paths.push((entry as { path: string }).path)
+      // A tree or commit entry named like a file (a receipts day file, say)
+      // would be read as one, 404, and stop the tally at that gap. A symlink
+      // is a blob too (mode 120000), so the mode is what tells a regular
+      // file (100644, or 100755 when executable) from a link to one.
+      const { type, mode } = entry as { type: string; mode: string }
+      // A tree names each path once. The same path twice is a malformed
+      // answer, not two files: read as two, a repeated day file would
+      // take two slots in the newest-days window and push a real day
+      // out of the tally.
+      const path = (entry as { path: string }).path
+      if (seen.has(path)) return { status: 'unavailable' }
+      seen.add(path)
+      if (type === 'blob' && (mode === '100644' || mode === '100755')) {
+        paths.push((entry as { path: string }).path)
+      }
     }
     return { status: 'ok', paths }
   } catch {

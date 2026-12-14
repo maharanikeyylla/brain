@@ -179,7 +179,7 @@ def _cached(conn: sqlite3.Connection, kind: str, needle: str) -> list[Any]:
                           (kind, needle)):
         try:
             out.append(json.loads(value))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return out
 
@@ -199,19 +199,26 @@ def _known_comment(conn: sqlite3.Connection, cid: str) -> tuple[bool, str | None
         known = True
         try:
             post_id = json.loads(payload or "{}").get("post_id")
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             post_id = None
         if isinstance(post_id, str) and post_id:
             return True, post_id
     for got in _cached(conn, "comments", cid):
         if not isinstance(got, Mapping):
             continue
-        for node, _ in _walk(got.get("comments")):
-            if str(node.get("id")) == cid:
-                known = True
-                post_id = node.get("post_id") or got.get("post_id")
-                if isinstance(post_id, str) and post_id:
-                    return True, post_id
+        try:
+            for node, _ in _walk(got.get("comments")):
+                if str(node.get("id")) == cid:
+                    known = True
+                    post_id = node.get("post_id") or got.get("post_id")
+                    if isinstance(post_id, str) and post_id:
+                        return True, post_id
+        except RecursionError:
+            # A cached answer nested past the recursion limit parses (the
+            # JSON scanner recurses deeper than Python) but its tree cannot
+            # be walked: skip it and keep checking the remaining answers,
+            # like any other unreadable one.
+            continue
     return known, None
 
 
@@ -227,7 +234,7 @@ def _known_post(conn: sqlite3.Connection, pid: str) -> bool:
         try:
             if json.loads(payload or "{}").get("post_id") == pid:
                 return True
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, RecursionError):
             continue
     for got in _cached(conn, "comments", pid):
         if isinstance(got, Mapping) and got.get("post_id") == pid:

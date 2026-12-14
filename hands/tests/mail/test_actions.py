@@ -148,6 +148,8 @@ class LabelTest(Scratch):
             actions.label({"message_id": "<m1@x>"})
         with self.assertRaises(hand.HandError):
             actions.label({"message_id": "<m1@x>", "add": ["Bad Label"]})
+        with self.assertRaises(hand.HandError):
+            actions.label({"message_id": "<m1@x>", "add": ["done\n"]})
         self.configure(DRY_RUN="1")
         self.assertEqual(actions.label({"message_id": "<m1@x>", "add": ["x"]})["would_label"], "<m1@x>")
         self.assertEqual(len(self.am.requests("PATCH")), 1)

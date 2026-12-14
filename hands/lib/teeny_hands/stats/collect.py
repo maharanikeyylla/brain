@@ -65,10 +65,20 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _pick(raw: Mapping[str, Any], names: Mapping[str, str]) -> dict[str, float]:
+def _whole(value: Any, *, signed: bool = False) -> float | None:
+    """A count as the ledger may hold it: whole, and non-negative unless it
+    is karma, which is whole but can be negative. Anything else is a
+    malformed answer and is left out, never stored."""
+    number = _number(value)
+    if number is None or not number.is_integer() or (number < 0 and not signed):
+        return None
+    return number
+
+
+def _pick(raw: Mapping[str, Any], names: Mapping[str, str], signed: tuple[str, ...] = ()) -> dict[str, float]:
     out = {}
     for metric, key in names.items():
-        value = _number(raw.get(key))
+        value = _whole(raw.get(key), signed=metric in signed)
         if value is not None:
             out[metric] = value
     return out
@@ -107,6 +117,7 @@ def moltbook_metrics() -> dict[str, float]:
     return _pick(
         agent,
         {"karma": "karma", "followers": "follower_count", "following": "following_count", "posts": "posts_count", "comments": "comments_count"},
+        signed=("karma",),
     )
 
 
@@ -142,7 +153,7 @@ def reddit_metrics() -> dict[str, float] | None:
     # the total only when both were, never a zero for the missing half.
     out = {}
     for metric, key in (("karma_post", "karma_post"), ("karma_comment", "karma_comment")):
-        value = _number(row[key])
+        value = _whole(row[key], signed=True)
         if value is not None:
             out[metric] = value
     if not out:
@@ -167,10 +178,11 @@ def github_metrics() -> dict[str, float]:
         repos = repos if isinstance(repos, list) else []
         for repo in repos:
             if isinstance(repo, Mapping) and not repo.get("fork"):
-                # A count that is not a finite, float-sized number is left
-                # out, like every other metric _number reads: int(inf) and
-                # float(10**400) would otherwise abort the whole snapshot.
-                count = _number(repo.get("stargazers_count"))
+                # A count that is not a whole, non-negative, float-sized
+                # number is left out, like every other count _whole reads:
+                # int(inf) and float(10**400) would otherwise abort the
+                # whole snapshot, and a negative one would eat real stars.
+                count = _whole(repo.get("stargazers_count"))
                 if count is not None:
                     stars += count
         if len(repos) < 100:

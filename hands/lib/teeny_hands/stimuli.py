@@ -130,6 +130,10 @@ def add(surface: str, kind: str, ref: str, text: str, who: str | None = None,
             raise hand.HandError(f"a stimulus needs a {name}")
     if not isinstance(text, str) or not text.strip():
         raise hand.HandError("a stimulus needs text")
+    # The columns below are stored stripped, so the id is too: a padded
+    # kind or ref is the same event, and has() must find it under the
+    # clean spelling instead of the inbox filing it twice.
+    kind, ref = kind.strip(), ref.strip()
     now = hand.now()
     # `at` can be a stranger's timestamp (hands/hn passes an item's time
     # through): keep it only when it is a usable finite number, otherwise
@@ -148,7 +152,7 @@ def add(surface: str, kind: str, ref: str, text: str, who: str | None = None,
         cur = conn.execute(
             "INSERT OR IGNORE INTO stimuli (id, surface, kind, ref, who, text, payload, at, status, updated_at)"
             " VALUES (?,?,?,?,?,?,?,?,?, ?)",
-            (f"{surface}:{kind}:{ref}", surface, kind.strip(), ref.strip(), who,
+            (f"{surface}:{kind}:{ref}", surface, kind, ref, who,
              _clip(text, NUDGE_TEXT_CHARS if surface == "nudge" else MAX_TEXT_CHARS),
              json.dumps(dict(payload or {}), ensure_ascii=False), when,
              "filed" if surface in FILED_SURFACES else "pending", now),
@@ -159,7 +163,7 @@ def add(surface: str, kind: str, ref: str, text: str, who: str | None = None,
 def has(surface: str, kind: str, ref: str) -> bool:
     """Whether the inbox already holds this event, whatever its status: a
     caller that pays to screen an event (hands/hn) asks first."""
-    row = db().execute("SELECT 1 FROM stimuli WHERE id = ?", (f"{surface}:{kind}:{ref.strip()}",)).fetchone()
+    row = db().execute("SELECT 1 FROM stimuli WHERE id = ?", (f"{surface}:{kind.strip()}:{ref.strip()}",)).fetchone()
     return row is not None
 
 
@@ -174,7 +178,7 @@ def again(surface: str, kind: str, ref: str, payload: Mapping[str, Any]) -> bool
         cur = conn.execute(
             "UPDATE stimuli SET status = 'pending', tick = NULL, taken_at = NULL, payload = ?, updated_at = ?"
             " WHERE id = ? AND status = 'done'",
-            (json.dumps(dict(payload), ensure_ascii=False), now, f"{surface}:{kind}:{ref}"),
+            (json.dumps(dict(payload), ensure_ascii=False), now, f"{surface}:{kind.strip()}:{ref.strip()}"),
         )
     return cur.rowcount == 1
 
@@ -226,7 +230,7 @@ def close(surface: str, ref: str) -> int:
     with hand.transaction(conn):
         cur = conn.execute(
             "UPDATE stimuli SET status = 'done', updated_at = ? WHERE status = 'pending' AND surface = ? AND ref = ?",
-            (now, surface, ref),
+            (now, surface, ref.strip()),
         )
     return cur.rowcount
 

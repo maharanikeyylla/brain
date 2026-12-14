@@ -234,11 +234,19 @@ def story(cluster: str, most: int) -> Json:
         if len(out) >= most:
             break
     head: Json = {"cluster": cluster}
-    for key, name in (("clusterUrlId", "id"), ("title", "title"), ("topic", "topic"), ("url", "link"),
-                      ("count", "sources")):
-        if meta.get(key) not in (None, ""):
-            head[name] = meta[key]
-    if isinstance(head.get("title"), str) and not _screened(head["title"]):
-        head.pop("title")
-        dropped += 1
+    # The head is Digg's meta, strangers' words like a leaderboard row's:
+    # cleaned and clipped the same way, and title and topic screened. A
+    # title that is not a string used to skip the screen and reach the
+    # writer as a list; the topic was never screened at all.
+    for key, name, limit in (("clusterUrlId", "id", 40), ("title", "title", 300),
+                             ("topic", "topic", 40), ("url", "link", 200)):
+        cleaned = _clean(meta.get(key), limit)
+        if cleaned:
+            head[name] = cleaned
+    if isinstance(meta.get("count"), int) and not isinstance(meta.get("count"), bool):
+        head["sources"] = meta["count"]
+    for name in ("title", "topic"):
+        if name in head and not _screened(head[name]):
+            head.pop(name)
+            dropped += 1
     return {"story": head, "posts": out, "dropped_by_screen": dropped}

@@ -584,6 +584,28 @@ class Unjudged(ScoreCase):
         self.assertEqual(got["ties"], 1)
         self.assertEqual(got["decided"], 0)
 
+    def test_a_judged_line_naming_no_pair_is_unmeasured_not_a_crash(self):
+        # A judged line that parses as an object but names no
+        # (task, sample) pair: the pair it cannot name is unjudged,
+        # not a crash, while the pair whose verdict survived still
+        # scores as a tie.
+        base = [drafted("task-00", 1), drafted("task-01", 1)]
+        cand = [drafted("task-00", 1), drafted("task-01", 1)]
+        for name, rows in (("base", base), ("cand", cand)):
+            (self.dir / f"{name}.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows))
+        good = {"task": "task-00", "sample": 1,
+                "first": verdict("tie"), "second": verdict("tie")}
+        (self.dir / "judged.jsonl").write_text(
+            json.dumps(good) + "\n" + json.dumps({"note": "x"}) + "\n"
+        )
+        got = evals.score(self.dir / "base.jsonl", self.dir / "cand.jsonl",
+                         self.dir / "judged.jsonl", THRESHOLD, MIN_PAIRS)
+        self.assertEqual(got["unjudged"], [{"task": "task-01", "sample": 1}])
+        self.assertEqual(len(got["pairs"]), 1)
+        self.assertEqual(got["ties"], 1)
+        self.assertEqual(got["decided"], 0)
+
     def test_a_missing_judged_file_still_raises(self):
         # No judged file at all is not a torn line: the judge never ran,
         # so score() still fails closed instead of silently unmeasuring
@@ -1051,6 +1073,34 @@ class ReadJsonl(unittest.TestCase):
             )
             self.assertEqual(
                 sorted(evals._drafts(path)), [("task-00", 0), ("task-01", 0)]
+            )
+
+    def test_a_line_naming_no_pair_is_skipped_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drafts.jsonl"
+            lines = [
+                json.dumps(drafted("task-00", 0)),
+                json.dumps({"note": "stray"}),
+                json.dumps({}),
+                json.dumps({"task": "task-01"}),
+                json.dumps(drafted("task-02", 0)),
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(
+                sorted(evals._drafts(path)), [("task-00", 0), ("task-02", 0)]
+            )
+
+    def test_a_line_with_a_string_sample_is_skipped_not_a_phantom_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drafts.jsonl"
+            lines = [
+                json.dumps(drafted("task-00", 0)),
+                json.dumps({"task": "task-01", "sample": "1"}),
+                json.dumps(drafted("task-02", 0)),
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(
+                sorted(evals._drafts(path)), [("task-00", 0), ("task-02", 0)]
             )
 
     def test_a_line_with_a_real_replacement_character_still_reads(self):

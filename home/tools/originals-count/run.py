@@ -79,6 +79,20 @@ class SourceError(Exception):
     pass
 
 
+def _unique_object(pairs):
+    """A JSON object that names a key twice has no one meaning: keeping
+    the last would let a torn head or receipt line publish a seq (or a
+    kind, or a post id) its first value never said."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key appears twice")
+    return out
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_unique_object)
+
+
 # --- arguments -------------------------------------------------------------------------------------------
 
 
@@ -170,7 +184,7 @@ def read_cli(cli: str, rel: str) -> str | None:
     except OSError as exc:
         raise SourceError(f"{rel}: {exc}") from None
     try:
-        got = json.loads(p.stdout)
+        got = _loads(p.stdout)
     except RecursionError:
         # A broker answer nested deeper than this interpreter can parse
         # (3.11's json scanner recurses per level; 600-deep fails there)
@@ -247,7 +261,7 @@ def read_head(read) -> int:
     if head_text is None:
         raise SourceError("head.json is missing: the receipts are not published")
     try:
-        seq = json.loads(head_text)["seq"]
+        seq = _loads(head_text)["seq"]
     except RecursionError:
         raise SourceError("head.json is nested too deeply") from None
     except (ValueError, TypeError, KeyError):
@@ -271,7 +285,7 @@ def load(read, first: dt.date, last: dt.date, skip: set[str] = frozenset()) -> l
             if not raw.strip():
                 continue
             try:
-                row = json.loads(raw)
+                row = _loads(raw)
             except RecursionError:
                 raise SourceError(f"{rel} line {n} is nested too deeply") from None
             except ValueError:
@@ -317,6 +331,7 @@ def quoted_days(lines: list[dict], start: dt.date, end: dt.date, first: dt.date)
 def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dict:
     skipped = 0
     seen: set[str] = set()
+    seen_seqs: set[int] = set()  # one receipt per seq: a seq read twice is one receipt
     mine: set[str] = set()  # every X post id of mine, any kind, to spot self-quotes
     posts: list[tuple[dt.datetime, str, str, str | None]] = []  # (when, id, kind, quote_of)
     newest: dt.datetime | None = None
@@ -330,9 +345,28 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
             continue
         if seq > head_seq:
             continue  # written but not yet published: neither counted nor coverage
+        if seq in seen_seqs:
+            # The chain gives each receipt one seq, so a second line with
+            # a seq already read is that receipt again, whatever post id
+            # it names: it neither counts a second original nor extends
+            # coverage past the day it claims. Its id is still one of
+            # mine, though, so a later quote of it stays a self-quote.
+            ref = row.get("ref") if isinstance(row.get("ref"), dict) else {}
+            post_id = ref.get("id")
+            if kind in ("x.post", "x.quote", "x.reply", "x.thread") \
+                    and not isinstance(post_id, bool) \
+                    and isinstance(post_id, (str, int)) and str(post_id).strip():
+                mine.add(str(post_id).strip())
+            continue
         if newest is None or when > newest:
             newest = when
-        if not kind.startswith("x."):
+        if kind not in ("x.post", "x.quote", "x.reply", "x.thread"):
+            # Only those four kinds are posts of mine. Another x.* receipt
+            # (x.like carries the liked post's id in ref.id) is coverage
+            # like any other kind: it must not claim that id in `seen`,
+            # or liking my own post, read before the post's own receipt,
+            # would swallow the original.
+            seen_seqs.add(seq)
             continue
         ref = row.get("ref") if isinstance(row.get("ref"), dict) else {}
         post_id = ref.get("id")
@@ -359,6 +393,9 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
             # later in the log must still count.
             skipped += 1
             continue
+        # Only a usable receipt claims its seq, like the post id below:
+        # a malformed line above must not block a usable one with its seq.
+        seen_seqs.add(seq)
         if post_id in seen:
             continue
         seen.add(post_id)

@@ -67,20 +67,44 @@ def valid_name(value):
     return value
 
 
-def load_state(path):
+def load_state(path, at):
     try:
         raw = path.read_text(encoding="utf-8")
         if len(raw) > 65536:
             raise ValueError("oversize state")
-        value = json.loads(raw)
+        # A key named twice has no one meaning, and a plain load keeps
+        # only the last value: a state naming next_at twice could keep
+        # a due check silent on the second value alone. The writer
+        # never does that, so such a state is corrupt, and corrupt is due.
+        def unique(pairs):
+            out = dict(pairs)
+            if len(out) != len(pairs):
+                raise ValueError("a key appears twice")
+            return out
+
+        value = json.loads(raw, object_pairs_hook=unique)
         if not isinstance(value, dict):
             raise ValueError("state is not an object")
         digest = value.get("hash")
         gap_seconds = value.get("gap_seconds")
-        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None or parse_time(value.get("next_at")) is None:
+        last_at = parse_time(value.get("last_at"))
+        next_at = parse_time(value.get("next_at"))
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None or last_at is None or next_at is None:
             raise ValueError("incomplete state")
         if type(gap_seconds) is not int or not 0 < gap_seconds <= int(MAX_GAP.total_seconds()):
             raise ValueError("bad gap")
+        # The writer always sets next_at to last_at plus the gap, so a
+        # state that says otherwise is torn or corrupt, however well
+        # formed each field is alone: trusting its next_at could keep a
+        # check silent far past the twelve-hour cap. Corrupt is due.
+        if next_at - last_at != dt.timedelta(seconds=gap_seconds):
+            raise ValueError("inconsistent state")
+        # Shifting both times out together keeps that arithmetic, but the
+        # writer only ever stamps a look that already happened, so a
+        # last_at still in the future is torn or corrupt too: trusting
+        # its next_at would keep the check silent far past the cap.
+        if last_at > at:
+            raise ValueError("future state")
         return value
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, json.JSONDecodeError):
         return None
@@ -119,7 +143,7 @@ def emit(**values):
 
 def command_due(directory, name, at):
     directory.mkdir(parents=True, exist_ok=True)
-    state = load_state(directory / f"{name}.json")
+    state = load_state(directory / f"{name}.json", at)
     due = state is None or at >= parse_time(state["next_at"])
     next_at = state["next_at"] if state else None
     append_log(directory, {"at": fmt_time(at), "name": name, "kind": "due", "due": due})
@@ -137,7 +161,7 @@ def command_read(directory, name, flags, at):
     digest = hashlib.sha256(raw).hexdigest()
     path = directory / f"{name}.json"
     with locked(directory, name):
-        previous = load_state(path)
+        previous = load_state(path, at)
         changed = previous is None or previous["hash"] != digest
         if changed:
             gap = min(minimum, MAX_GAP)
@@ -150,9 +174,12 @@ def command_read(directory, name, flags, at):
             raise ValueError("next_at time out of range") from None
         state = {"hash": digest, "gap_seconds": int(gap.total_seconds()),
                  "last_at": fmt_time(at), "next_at": fmt_time(next_at)}
-        save_state(directory, name, state)
+        # Log before saving: if the log append fails, nothing is recorded, so
+        # a retry still sees the read as changed instead of doubling the
+        # backoff for an answer that was never delivered.
         append_log(directory, {"at": fmt_time(at), "name": name, "kind": "read",
-                               "changed": changed, "next_at": state["next_at"]})
+                        "changed": changed, "next_at": state["next_at"]})
+        save_state(directory, name, state)
         emit(name=name, changed=changed, result="changed" if changed else "unchanged",
              next_at=state["next_at"], gap_seconds=state["gap_seconds"])
     return 0

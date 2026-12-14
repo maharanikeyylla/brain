@@ -415,7 +415,7 @@ class VoteTest(Scratch):
 
     def test_choice_reads_a_number_first(self):
         for text, want in (("2", 2), ("@tinyterminal_ 3!", 3), ("vote #1 please", 1), ("#2", 2), ("i like 2", None),
-                           ("12", None), ("4", None), ("@a @b, 1", 1)):
+                           ("12", None), ("4", None), ("@a @b, 1", 1), ("2.5", None), ("2,5 stars", None), ("2.", 2), ("@a1, 2.5", None), ("@a1 2", 2)):
             self.assertEqual(self.votes.choice(text, 3), want, text)
 
     def test_one_account_one_vote_counted_by_code(self):

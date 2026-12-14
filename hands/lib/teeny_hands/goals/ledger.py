@@ -47,7 +47,7 @@ INCOME_KIND = "wallet_inflow"
 #: many days back, whatever became of it.
 RECENT_DAYS = 30
 MIN_DEADLINE_DAYS, MAX_DEADLINE_DAYS = 1, 30
-_FAMILY = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
+_FAMILY = re.compile(r"^[a-z][a-z0-9-]{1,39}\Z")
 FIELDS = ("instruction", "component", "channel", "family", "deadline_days", "check")
 OPTIONAL = ("step", "first", "why")
 

@@ -156,6 +156,31 @@ class StatsTest(unittest.TestCase):
         out = collect.snapshot()
         self.assertEqual(out["written"]["github"], {"public_repos": 3.0})
 
+    def test_a_count_that_is_not_a_whole_non_negative_number_is_left_out(self):
+        # Followers, posts and stars are counts: a negative or fractional
+        # one is a malformed answer, not a number to store and quote (the
+        # published snapshot only ever carries whole non-negative counts).
+        # Karma is whole too, but it can be negative, so it still lands.
+        self.fake.route("GET", "/2/users/by/username/teenydroid",
+                        {"data": {"id": "1", "username": "teenydroid",
+                                  "public_metrics": {"followers_count": -3, "following_count": 30.5,
+                                                     "tweet_count": 400}}})
+        self.fake.route("GET", "/agents/me",
+                        {"success": True, "agent": {"name": "teenydroid", "karma": -5,
+                                                    "follower_count": 7.5, "posts_count": 12}})
+        self.fake.route("GET", "/users/tiny-terminal",
+                        {"login": "tiny-terminal", "followers": 9, "public_repos": -1})
+        self.fake.route("GET", "/users/tiny-terminal/repos",
+                        [{"stargazers_count": 5}, {"stargazers_count": -2},
+                         {"stargazers_count": 1.5}, {"stargazers_count": 2}])
+        out = collect.snapshot()
+        self.assertEqual(out["written"]["x"], {"posts": 400.0})
+        self.assertEqual(out["written"]["moltbook"], {"karma": -5.0, "posts": 12.0})
+        self.assertEqual(out["written"]["github"], {"followers": 9.0, "stars": 7.0})
+        stored = {(r[1], r[2]) for r in self.rows()}
+        self.assertNotIn(("x", "followers"), stored)
+        self.assertNotIn(("github", "public_repos"), stored)
+
     def test_report_and_get(self):
         collect.snapshot()
         os.environ["TEENY_NOW"] = str(T0 + 7 * DAY)

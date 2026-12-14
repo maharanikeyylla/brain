@@ -26,7 +26,11 @@ GITHUB_GIT_BASE = "https://github.com"
 #: because a push this hand cannot read is a push it cannot vouch for.
 MAX_SCAN_BYTES = 2 * 1024 * 1024
 
-_BRANCH = re.compile(r"^(?!-)(?!/)(?!.*\.\.)(?!.*//)(?!.*@\{)(?!.*\.lock$)(?!.*/$)[A-Za-z0-9._/-]{1,200}$")
+# \Z, not $: $ also matches before a final newline, which git refuses in a
+# ref. The lookaheads are git's own rules (check-ref-format): no component
+# starting with a dot or ending in .lock, no trailing dot or slash.
+_BRANCH = re.compile(r"^(?!-)(?!/)(?!.*\.\.)(?!.*//)(?!.*@\{)(?!.*\.lock(?:/|\Z))"
+                     r"(?!.*/\Z)(?!\.)(?!.*/\.)(?!.*\.\Z)[A-Za-z0-9._/-]{1,200}\Z")
 
 
 def workbench() -> Path:

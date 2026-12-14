@@ -82,7 +82,9 @@ def archive() -> dict[str, Json]:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 record = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                # A line nested too deeply is one torn line, like a line that
+                # is not JSON: skip it, never lose every generation to it.
                 continue
             if isinstance(record, dict) and isinstance(record.get("id"), str):
                 entries[record["id"]] = {**entries.get(record["id"], {}), **record}

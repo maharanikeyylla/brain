@@ -151,6 +151,24 @@ class PrMergedTest(Scratch):
             ledger.check()
         search.assert_called_once_with("tiny-terminal/brain", "tiny-terminal", T0)
 
+    def test_an_author_written_with_an_at_sign_is_the_login_without_it(self):
+        # The params reader strips a leading "@" (checks._pr_params), so a
+        # goal naming "@someone" must be accepted and searched as "someone",
+        # not refused as a bad login before the strip can happen.
+        self.propose_pr(author="@someone")
+        with mock.patch.object(checks, "merged_prs", return_value=[pr("2026-09-15T00:00:00Z")]) as search:
+            moved = ledger.check()["moved"]
+        search.assert_called_once_with("tinyhumansai/openhuman", "someone", T0)
+        self.assertEqual([(m["id"], m["status"]) for m in moved], [(1, "solved")])
+
+    def test_an_author_with_a_trailing_newline_is_refused(self):
+        # "$" in the login pattern also matches before a final newline, so
+        # "@someone\n" used to be stored as "someone\n" and never match the
+        # merged PR's author. The pattern must anchor at the very end.
+        for author in ("@someone\n", "someone\n"):
+            with self.assertRaises(checks.BadParams):
+                checks._pr_params({"repo": "tinyhumansai/openhuman", "author": author})
+
     def test_a_pr_merged_before_the_goal_or_elsewhere_does_not_count(self):
         self.propose_pr(author="someone")
         stale = [pr("2026-09-13T00:00:00Z"), pr("2026-09-15T00:00:00Z", repo="other/repo")]
@@ -297,10 +315,34 @@ class ProposeRefusalTest(Scratch):
         self.refused("check_params", check={"kind": "stimuli_count", "params": {"kind": "mention", "at_least": 1.5}})
         self.refused("check_params", check={"kind": "stats_delta", "code": "x", "params": {}})
 
+    def test_a_metric_kind_or_repo_with_a_trailing_newline_is_refused(self):
+        # "$" in these patterns also matches before a final newline, so
+        # "followers\n" used to be stored as-is and never match a stats row,
+        # a stimulus kind or a GitHub repo: the goal could only fail at its
+        # deadline instead of being refused at proposal.
+        self.refused("check_params", check={"kind": "stats_delta",
+                                            "params": {"source": "x", "metric": "followers\n", "at_least": 10}})
+        self.refused("check_params", check={"kind": "stimuli_count",
+                                            "params": {"kind": "mention\n", "at_least": 1}})
+        self.refused("check_params", check={"kind": "pr_merged",
+                                            "params": {"repo": "tiny-terminal/brain\n"}})
+        self.assertEqual(ledger.all_goals(), [])
+    def test_an_amount_no_float_can_hold_is_refused_not_a_crash(self):
+        # math.isfinite() raises OverflowError on an int too large for a
+        # float, so a threshold written with 400 digits crashed propose
+        # instead of the check_params refusal a bad value gets. The same
+        # helper reads the world report, where such a component is simply
+        # not a value.
+        for at_least in (10**400, -(10**400)):
+            self.refused("check_params", check={"kind": "stats_delta", "params": {
+                "source": "x", "metric": "followers", "at_least": at_least}})
+        self.assertEqual(checks.parse_world({"W": {"money": 10**400}}), {})
+
     def test_bad_goal_fields_are_refused(self):
         self.refused("invalid", component="fame")
         self.refused("invalid", channel="tiktok")
         self.refused("invalid", family="Has Spaces")
+        self.refused("invalid", family="x-followers\n")
         self.refused("invalid", deadline_days=0)
         self.refused("invalid", deadline_days=90)
         self.refused("invalid", step="hype")

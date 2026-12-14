@@ -747,7 +747,7 @@ def verdict(answer: str) -> dict:
 
 def _read_jsonl(path: Path) -> list[dict]:
     """My drafts or judged verdicts, one dict per line. A line nested too
-    deeply, torn by a partial write, or not an object is skipped: one bad
+    deeply, torn by a partial write, or not an object naming a (task, sample) pair is skipped: one bad
     line must not take a whole comparison down, the same degrade-not-crash
     rule as evolve.read_jsonl and wants._read_jsonl. I decode each line
     inside the handler, so a bad byte is skipped like any other broken
@@ -760,7 +760,12 @@ def _read_jsonl(path: Path) -> list[dict]:
                 value = json.loads(raw.decode("utf-8"))
             except (ValueError, RecursionError):
                 continue
-            if isinstance(value, dict):
+            # A dict that names no (task, sample) pair is no draft or verdict:
+            # every reader keys its rows by those two, so it is skipped like
+            # any other broken line, not a crash out of the whole comparison.
+            if (isinstance(value, dict) and isinstance(value.get("task"), str)
+                    and isinstance(value.get("sample"), int)
+                    and not isinstance(value.get("sample"), bool)):
                 out.append(value)
     return out
 

@@ -18,7 +18,10 @@ def names(relative: str, parse: Callable[[str], str]) -> tuple[list[str], list[s
     line into a name or raises `hand.HandError`. No file is no peers."""
     path = hand.root() / relative
     try:
-        lines = path.read_bytes().decode(errors="replace").splitlines()
+        # utf-8-sig: a BOM is how some editors save the file, not part of
+        # the first name; undecodable lines still come through as
+        # replacement characters and are skipped like any other non-name.
+        lines = path.read_bytes().decode("utf-8-sig", errors="replace").splitlines()
     except FileNotFoundError:
         return [], []
     kept: list[str] = []

@@ -131,6 +131,57 @@ class ChangedSinceTest(unittest.TestCase):
             self.assertEqual(result["reason"], "missing_or_corrupt_state")
             self.assertTrue(self.read(T0)["changed"])
 
+    def test_state_whose_next_at_is_not_last_at_plus_its_gap_is_corrupt(self):
+        # The writer sets next_at to last_at plus the gap. A state that
+        # says otherwise -- a next look a year out on a two-hour gap, a
+        # last look that is not a time, a next look before the last --
+        # is corrupt, and corrupt is due: trusting its next_at would
+        # keep the check silent far past the twelve-hour cap.
+        self.read(T0)
+        path = Path(self.directory, "queue.json")
+        original = json.loads(path.read_text())
+        for changes in ({"next_at": "2027-12-03T08:00:00Z"}, {"last_at": "whenever"},
+                        {"next_at": "2026-12-03T05:00:00Z"}):
+            path.write_text(json.dumps(dict(original, **changes)), encoding="utf-8")
+            result = self.due("2026-12-03T06:01:00Z")
+            self.assertTrue(result["due"])
+            self.assertEqual(result["reason"], "missing_or_corrupt_state")
+            self.assertTrue(self.read(T0)["changed"])
+
+    def test_state_whose_last_look_is_in_the_future_is_corrupt(self):
+        # Shifting both times a year out keeps next_at at last_at plus
+        # the gap, but the writer only ever stamps a look that already
+        # happened: trusting it would keep the check silent for a year,
+        # far past the twelve-hour cap. Corrupt is due.
+        self.read(T0)
+        path = Path(self.directory, "queue.json")
+        original = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(
+            original, last_at="2027-12-03T06:00:00Z", next_at="2027-12-03T08:00:00Z",
+        )), encoding="utf-8")
+        result = self.due("2026-12-03T06:01:00Z")
+        self.assertTrue(result["due"])
+        self.assertEqual(result["reason"], "missing_or_corrupt_state")
+        self.assertTrue(self.read(T0)["changed"])
+
+    def test_state_that_names_a_key_twice_is_corrupt(self):
+        # JSON lets a key appear twice and a plain load keeps only the
+        # last value, so a state naming next_at twice -- first the look
+        # already due, then a later one -- was trusted as not due. The
+        # writer never names a key twice: such a state is corrupt, and
+        # corrupt is due.
+        self.read(T0)
+        path = Path(self.directory, "queue.json")
+        original = json.loads(path.read_text())
+        raw = json.dumps(original)
+        path.write_text(
+            raw[:-1] + f', "next_at": "{original["next_at"]}"}}',
+            encoding="utf-8")
+        result = self.due("2026-12-03T06:01:00Z")
+        self.assertTrue(result["due"])
+        self.assertEqual(result["reason"], "missing_or_corrupt_state")
+        self.assertTrue(self.read(T0)["changed"])
+
     def test_out_of_range_offset_time_is_unusable_not_a_crash(self):
         for bad in ("9999-12-31T23:59:59-14:00", "0001-01-01T00:00:00+14:00"):
             self.assertIsNone(changed_since.parse_time(bad))
@@ -156,6 +207,21 @@ class ChangedSinceTest(unittest.TestCase):
                 code, payload, error = self.call("stats", "--hours", bad, "--now", T1)
                 self.assertEqual((code, payload), (2, None))
                 self.assertIn("hours must be between 1 and 8784", error)
+
+    def test_a_read_that_cannot_be_logged_does_not_advance_the_backoff(self):
+        # If the log append fails, the read delivers no result, so it must
+        # record nothing either: saving first would make the retry report
+        # the same answer unchanged and double the gap for it.
+        os.makedirs(Path(self.directory, "log.jsonl"))
+        code, result, error = self.call("queue", "--min-gap", "2h", "--now", T0)
+        self.assertEqual((code, result), (2, None))
+        self.assertIn("changed-since:", error)
+        self.assertFalse(Path(self.directory, "queue.json").exists())
+        Path(self.directory, "log.jsonl").rmdir()
+        result = self.read("2026-12-03T06:05:00Z")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["gap_seconds"], 7200)
+        self.assertEqual(result["next_at"], "2026-12-03T08:05:00Z")
 
     def test_stats_calls_are_logged(self):
         self.read(T0)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from unittest import mock
 
 from guard.support import FakeCore, result
@@ -1154,3 +1155,72 @@ class PostSlotTest(Scratch):
         rules.set_failures(conn, rules.LOCKOUT_AFTER)
         conn.commit()
         self.assertIn("verification_lockout", rules.post_slot()["why"])
+
+
+class DeepLookupTest(Scratch):
+    """A cached answer or a stimulus payload nested too deeply is unknown, not a crash."""
+
+    DEEP = "[" * 20000 + "]" * 20000
+
+    def cache(self, value: str) -> sqlite3.Connection:
+        conn = hand.open_db(rules.SCHEMA)
+        conn.execute(reads.CACHE.schema)
+        conn.execute(
+            "INSERT INTO moltbook_cache (key, kind, value, expires_at) VALUES (?,?,?,?)",
+            ("comments:x", "comments", value, 9999999999.0),
+        )
+        conn.commit()
+        return conn
+
+    def stimulus(self, row_id: str, payload: str) -> None:
+        from teeny_hands import stimuli
+
+        inbox = stimuli.db()
+        inbox.executescript(stimuli.SCHEMA)
+        inbox.execute(
+            "INSERT INTO stimuli (id, surface, kind, ref, who, text, payload, at, status, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (row_id, "moltbook", "comment", row_id.split(":")[-1], None, "t",
+             payload, 1.0, "pending", 1.0),
+        )
+        inbox.commit()
+
+    def test_a_cached_answer_nested_too_deeply_is_skipped_not_a_crash(self):
+        conn = self.cache(self.DEEP)
+        self.assertEqual(actions._cached(conn, "comments", "["), [])
+
+    def test_a_stimulus_payload_nested_too_deeply_reads_as_unknown_not_a_crash(self):
+        conn = hand.open_db(rules.SCHEMA)
+        self.stimulus("moltbook:comment:cid1", self.DEEP)
+        self.assertEqual(actions._known_comment(conn, "cid1"), (True, None))
+
+    def test_a_stimulus_payload_nested_too_deeply_is_not_its_post_not_a_crash(self):
+        conn = hand.open_db(rules.SCHEMA)
+        self.stimulus("moltbook:comment:pid1", "[" * 20000 + '"pid1"' + "]" * 20000)
+        self.assertFalse(actions._known_post(conn, "pid1"))
+
+    def deep_answer(self, cid: str) -> dict:
+        # A replies tree 3000 deep, built in memory: as JSON text it may
+        # already fail json.loads on some Pythons (3.11's scanner), so the
+        # cached answers are handed over parsed, in order, to be sure the
+        # walk itself is what the lookup survives.
+        node: dict = {"id": cid, "post_id": "post-1", "text": cid}
+        for i in reversed(range(3000)):
+            node = {"id": f"c{i}", "text": "n", "replies": [node]}
+        return {"comments": [node]}
+
+    def test_a_cached_tree_nested_too_deeply_to_walk_reads_as_unknown_not_a_crash(self):
+        cid = "cid-deep-tree"
+        conn = hand.open_db(rules.SCHEMA)
+        with mock.patch.object(actions, "_cached", return_value=[self.deep_answer(cid)]):
+            self.assertEqual(actions._known_comment(conn, cid), (False, None))
+
+    def test_a_cached_tree_too_deep_to_walk_does_not_hide_a_later_answer(self):
+        # The deep answer mentions cid (its innermost node) but cannot be
+        # walked; the later, walkable answer still names cid's post.
+        cid = "cid-deep-tree"
+        later = {"comments": [{"id": cid, "post_id": "post-2", "text": cid}]}
+        conn = hand.open_db(rules.SCHEMA)
+        with mock.patch.object(actions, "_cached", return_value=[self.deep_answer(cid), later]):
+            self.assertEqual(actions._known_comment(conn, cid), (True, "post-2"))
+

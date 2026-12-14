@@ -36,6 +36,25 @@ describe("receiptFiles", () => {
       "receipts/2026/10/2026-10-31.jsonl",
     ])
   })
+
+  it("leaves out a day file dated after today, which cannot have been published yet", () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date("2026-11-12T12:00:00Z"))
+    try {
+      const tree = [
+        "2027/01/2027-01-01.jsonl",
+        "2026/11/2026-11-13.jsonl",
+        "2026/11/2026-11-12.jsonl",
+        "2026/11/2026-11-11.jsonl",
+      ]
+      expect(receiptFiles(tree)).toEqual([
+        "receipts/2026/11/2026-11-12.jsonl",
+        "receipts/2026/11/2026-11-11.jsonl",
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe("parseReceipts", () => {
@@ -123,8 +142,8 @@ describe("loadReceipts", () => {
         return new Response(
           JSON.stringify({
             tree: [
-              { path: "2026/11/2026-11-12.jsonl" },
-              { path: "2026/11/2026-11-11.jsonl" },
+              { path: "2026/11/2026-11-12.jsonl", type: "blob", mode: "100644" },
+              { path: "2026/11/2026-11-11.jsonl", type: "blob", mode: "100644" },
             ],
             truncated: false,
           }),
@@ -204,7 +223,7 @@ describe("loadReceipts", () => {
       "fetch",
       async (url: string) => {
         if (url.includes("head.json")) return Response.json({ seq: 5 })
-        return Response.json({ tree: [{ path: "2026/11/2026-11-11.jsonl" }], truncated: true })
+        return Response.json({ tree: [{ path: "2026/11/2026-11-11.jsonl", type: "blob", mode: "100644" }], truncated: true })
       },
     )
     const result = await loadReceipts()

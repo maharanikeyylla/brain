@@ -64,6 +64,19 @@ class DripsplanTest(unittest.TestCase):
         self.assertEqual(got["recipient"], "teeny")
         self.assertEqual(got["note"], "funding my own repos")
 
+    def test_a_yaml_list_item_at_a_second_indent_is_refused_not_flattened(self):
+        for text in (
+                "entries:\n  - a/b\n      - c/d\nweights: [50, 50]\n",
+                "entries:\n    - a/b\n  - c/d\nweights: [50, 50]\n",
+                "entries: [a/b, c/d]\nweights:\n  - 50\n      - 50\n"):
+            with self.assertRaises(config.ConfigError, msg=text) as ctx:
+                config.read_text(text)
+            self.assertIn("share one indent", ctx.exception.issues[0])
+        got = config.validate(config.read_text(
+            "entries:\n  - a/b\n  - c/d\nweights:\n    - 50\n    - 50\n"))
+        self.assertEqual(got["entries"], ["a/b", "c/d"])
+        self.assertEqual(got["weights"], [50, 50])
+
     def test_a_yaml_comment_needs_whitespace_and_an_apostrophe_is_text(self):
         # "issue#1" is text, not a comment; the apostrophe in "don't" does
         # not open a quote and swallow the comment after it; a quoted '#'
@@ -253,7 +266,8 @@ class DripsplanTest(unittest.TestCase):
         self.assertIn("sum is 110", joined)
 
     def test_a_slug_github_cannot_have_is_refused(self):
-        for entry in ("../..", "./.", "a/..", "-/-", "üser/repo"):
+        for entry in ("../..", "./.", "a/..", "-/-", "üser/repo",
+                      "a--b/c", "a---b/c"):
             with self.assertRaises(config.ConfigError) as ctx:
                 config.validate({"entries": [entry], "weights": [100]})
             self.assertIn("not a repo slug", "\n".join(ctx.exception.issues))
@@ -276,7 +290,7 @@ class DripsplanTest(unittest.TestCase):
                 config.validate({"entries": [entry], "weights": [100]})
 
     def test_real_slugs_still_pass(self):
-        for entry in ("owner/.github", "a/b", "a-b/c.d_e", "A/B", "a--b/c",
+        for entry in ("owner/.github", "a/b", "a-b/c.d_e", "A/B", "a-b-c/d",
                       "a" * 39 + "/r", "a/" + "r" * 100, "a/x.git.txt"):
             config.validate({"entries": [entry], "weights": [100]})
 
@@ -405,6 +419,15 @@ class DripsplanTest(unittest.TestCase):
         got = config.validate(config.read(path), path)
         self.assertEqual(got["weights"], [70, 30])
 
+    def test_a_flow_list_may_end_in_a_trailing_comma(self):
+        # YAML allows "[70, 30,]"; the comma ends the list, it is not a
+        # third, empty entry the weights then fail to match.
+        path = self.write("trailing.yaml",
+                          "entries: [a/one, c/two,]\nweights: [70, 30,]\n")
+        got = config.validate(config.read(path), path)
+        self.assertEqual(got["entries"], ["a/one", "c/two"])
+        self.assertEqual(got["weights"], [70, 30])
+
     def test_a_list_item_after_a_top_level_key_is_refused(self):
         # `- c/two` belongs to no list once `note:` has begun a new key;
         # it must not be silently appended to `entries`.
@@ -433,6 +456,22 @@ class DripsplanTest(unittest.TestCase):
                 path = self.write(name, text)
                 got = config.validate(config.read(path), path)
                 self.assertEqual(got["weights"], [70, 30])
+
+    def test_a_quoted_yaml_key_is_the_key_it_names(self):
+        # YAML lets a mapping key be quoted, as JSON always does: the
+        # quotes are spelling, not part of the name. Reading them as part
+        # of it refused a good config for an unknown key "\"entries\"".
+        for text in ('"entries": [a/b]\n"weights": [100]\n',
+                     "'entries': [a/b]\n'weights': [100]\n",
+                     '"entries":\n  - a/b\nweights: [100]\n'):
+            with self.subTest(text=text):
+                got = config.validate(config.read_text(text))
+                self.assertEqual(got["entries"], ["a/b"])
+                self.assertEqual(got["weights"], [100])
+        # A quoted spelling of a key already given is still a duplicate.
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.read_text('entries: [a/b]\n"entries": [c/d]\nweights: [100]\n')
+        self.assertIn("line 2: 'entries' given twice", ctx.exception.issues[0])
 
     def test_a_duplicate_json_key_is_refused(self):
         # json.loads keeps the last value silently; a config must not.

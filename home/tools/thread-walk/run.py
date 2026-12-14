@@ -29,7 +29,7 @@ claims are void and the run exits nonzero, so a scheduled check cannot look
 successful through a broker outage. Writes the full flatten to --json when
 given. All data goes through "$TEENY_CLI" call; the tool holds no key.
 """
-import json, os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time, unicodedata
 
 ME = "teenydroid"
 PAGE_CAP = 20
@@ -38,6 +38,20 @@ UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE)
 CALL_TIMEOUT = 60
+
+
+def _unique_object(pairs):
+    """A JSON object that names a key twice has no one meaning: keeping
+    the last would silently drop the first value with no sign it was
+    there. A torn broker answer naming `status` twice (error, then ok) would walk a thread the broker refused."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key appears twice")
+    return out
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_unique_object)
 
 
 def config_path():
@@ -79,7 +93,7 @@ def call(path, query=None):
         # nonzero — the same as a timeout, not a traceback.
         return {"status": "error", "raw": f"cannot run {cli}: {exc}"}
     try:
-        return json.loads(p.stdout)
+        return _loads(p.stdout)
     except RecursionError:
         # A broker answer nested deeper than this interpreter can parse
         # (3.11's json scanner recurses per level; 600-deep fails there
@@ -159,7 +173,14 @@ def walk(post_id, sort="new"):
                     # One comment, one row: a reply met again (under
                     # another parent, or as a top-level comment on a
                     # later page) is the same comment, not a second one.
+                    # But the replies it carries this time may be new --
+                    # a page that overlaps an earlier one can carry a
+                    # reply the first sighting did not -- so walk them
+                    # even when the row itself is already counted, or
+                    # that reply reads as missing and its parent as
+                    # unanswered.
                     if r["id"] in seen:
+                        rec(r.get("replies") or [], dep + 1, r["id"])
                         continue
                     seen.add(r["id"])
                     rows.append({
@@ -190,6 +211,17 @@ def walk(post_id, sort="new"):
             return rows, f"page-cap-{PAGE_CAP}", errs
 
 
+def _one_line(value):
+    # A comment's content, its author and a find label are untrusted
+    # text printed into a line-shaped report: a newline in one forges
+    # the next report line (a FOUND that never happened), and an escape
+    # sequence drives the terminal reading it. One short line, with
+    # every control/format character read as a space.
+    text = "".join(" " if unicodedata.category(ch).startswith("C") else ch
+                   for ch in str(value))
+    return " ".join(text.split())
+
+
 def summarize(post_id, rows, meta, errors, targets):
     mine = [r for r in rows if r["mine"]]
     parents = {r["parent"] for r in rows if r["parent"]}
@@ -212,28 +244,28 @@ def summarize(post_id, rows, meta, errors, targets):
         print(f"   {meta} | {len(rows)} rows | "
               f"depth hist {dict(sorted(hist.items()))}")
     print(f"   top-level authors ({len(top_authors)}): "
-          f"{', '.join(top_authors)}")
+          f"{', '.join(_one_line(a) for a in top_authors)}")
     print(f"   mine: {len(mine)} rows, {len(answered)} answered, "
           f"{len(mine) - len(answered)} unanswered")
     for r in [x for x in mine if x["id"] not in parents]:
-        print(f"     UNANSWERED-MINE d{r['depth']} {r['id']} "
-              f"{r['created_at']} :: {r['content'][:60]}")
+        print(f"     UNANSWERED-MINE d{r['depth']} {_one_line(r['id'])} "
+              f"{_one_line(r['created_at'])} :: {_one_line(r['content'])[:60]}")
     for label, prefix in targets:
         if hits := [r for r in rows if r["id"].lower().startswith(prefix)]:
             for h in hits:
-                print(f"   FOUND {label}: id={h['id']} parent={h['parent']} "
-                      f"author={h['author']} at={h['created_at']} "
-                      f"mine={h['mine']} status={h['status']}"
-                      f" :: {h['content'][:50]}")
+                print(f"   FOUND {_one_line(label)}: id={_one_line(h['id'])} parent={_one_line(h['parent'])} "
+                      f"author={_one_line(h['author'])} at={_one_line(h['created_at'])} "
+                      f"mine={h['mine']} status={_one_line(h['status'])}"
+                      f" :: {_one_line(h['content'])[:50]}")
         elif as_parent := [r for r in rows
                            if (r["parent"] or "").lower().startswith(prefix)]:
             for h in as_parent:
-                print(f"   FOUND(parent) {label}: child={h['id']} "
-                      f"at={h['created_at']} author={h['author']}")
+                print(f"   FOUND(parent) {_one_line(label)}: child={_one_line(h['id'])} "
+                      f"at={_one_line(h['created_at'])} author={_one_line(h['author'])}")
         elif errors:
-            print(f"   UNKNOWN {label} ({prefix}): rows are partial")
+            print(f"   UNKNOWN {_one_line(label)} ({prefix}): rows are partial")
         else:
-            print(f"   MISSING {label} ({prefix})")
+            print(f"   MISSING {_one_line(label)} ({prefix})")
 
 
 def _load_config(path):
@@ -252,6 +284,15 @@ def main():
     sort_from_cli = False
     cfg = None
     i = 0
+    seen = set()
+    def once(flag, slot=None):
+        # A single-value flag named twice has no one value: refuse it
+        # instead of silently keeping the last. --find repeats by
+        # design and --quiet is idempotent, so neither goes here.
+        slot = slot or flag
+        if slot in seen:
+            sys.exit(f"{flag} given twice")
+        seen.add(slot)
     def need_value(flag):
         # A flag at the end of the line has no value: say so, instead of
         # crashing on args[i + 1] (an IndexError traceback).
@@ -262,6 +303,7 @@ def main():
     while i < len(args):
         a = args[i]
         if a == "--sort":
+            once(a)
             sort = need_value(a)
             if not sort:
                 sys.exit("--sort needs a value")
@@ -273,11 +315,19 @@ def main():
             prefix, label = value.split(",", 1)
             targets.append((label, prefix)); i += 2
         elif a == "--json":
-            out = need_value(a); i += 2
+            once(a)
+            out = need_value(a)
+            if not out:
+                sys.exit("--json needs a value")
+            i += 2
         elif a == "--quiet":
             quiet = True; i += 1
         elif a == "--config":
-            cfg = need_value(a); i += 2
+            once(a)
+            cfg = need_value(a)
+            if not cfg:
+                sys.exit("--config needs a value")
+            i += 2
         elif a.startswith("-"):
             sys.exit(__doc__)
         elif "=" in a:
@@ -289,6 +339,7 @@ def main():
                 prefix, label = val.split(",", 1)
                 targets.append((label, prefix))
             elif key == "sort":
+                once("sort=", "--sort")
                 if not val:
                     sys.exit("sort= needs a value")
                 sort = val
@@ -324,13 +375,24 @@ def main():
         cfg_find = [] if c.get("find") is None else c.get("find")
         cfg_sort = c.get("sort")
         cfg_quiet = False if c.get("quiet") is None else c.get("quiet")
+        # A key the tool does not read is a typo for one it does
+        # (`thread` for `threads`, `finds` for `find`): ignoring it
+        # would walk the shipped defaults and report on threads the
+        # config never named. And an empty `json` path is the CLI's
+        # refused `--json ""` in config form: silently writing no
+        # flatten is not what naming the key asked for.
+        unknown = sorted(set(c) - {"threads", "find", "sort", "json", "quiet"})
+        if unknown:
+            sys.exit(f"config {cfg}: unknown key(s) {', '.join(unknown)} "
+                     f"(allowed: threads, find, sort, json, quiet); fix the file")
         if (not isinstance(cfg_threads, list)
                 or not all(isinstance(t, str) for t in cfg_threads)
                 or not isinstance(cfg_find, list)
                 or not all(isinstance(x, (list, tuple)) and len(x) == 2
                            and all(isinstance(v, str) for v in x)
                            for x in cfg_find)
-                or not isinstance(c.get("json"), (str, type(None)))
+                or not (c.get("json") is None
+                        or (isinstance(c.get("json"), str) and c.get("json")))
                 or (cfg_sort is not None and (not isinstance(cfg_sort, str) or not cfg_sort))
                 or not isinstance(cfg_quiet, bool)):
             sys.exit(f"config {cfg}: threads must be a list of ids, find a list "
@@ -350,7 +412,9 @@ def main():
     # A uuid is case-insensitive, so an uppercase one is a full uuid,
     # not a short id; lower it so the API path and the row matching
     # below see the one spelling the rows carry.
-    threads = [t.lower() for t in threads if t not in bad]
+    # UUIDs are case-insensitive: the same thread named twice (in any
+    # case) is walked once, not once per spelling.
+    threads = list(dict.fromkeys(t.lower() for t in threads if t not in bad))
     if not threads:
         sys.exit(f"no walkable thread ids"
                  + (f" ({len(bad)} short id(s) skipped)" if bad else "")
@@ -360,7 +424,8 @@ def main():
         if not UUID_RE.match(prefix):
             print(f"SHORT-ID {label} ({prefix}): not a full uuid; full ids "
                   f"come only from a fresh live listing, never from memory")
-    targets = [(l, p.lower()) for l, p in targets if UUID_RE.match(p)]
+    # A find target named by both --find and the config is reported once.
+    targets = list(dict.fromkeys((l, p.lower()) for l, p in targets if UUID_RE.match(p)))
     if not threads and not targets:
         sys.exit(1)
     blob, failed = {}, False

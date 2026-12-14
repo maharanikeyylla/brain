@@ -48,6 +48,14 @@ class InboxTest(Scratch):
         self.assertFalse(stimuli.add("x", "mention", "111", "gm teeny again", who="ana"))
         self.assertEqual(stimuli.counts()["pending"], 1)
 
+    def test_a_padded_kind_or_ref_is_the_same_event(self):
+        self.assertTrue(stimuli.add("x", " mention ", " 111 ", "gm teeny", who="ana"))
+        self.assertTrue(stimuli.has("x", "mention", "111"))
+        self.assertFalse(stimuli.add("x", "mention", "111", "gm teeny again", who="ana"))
+        self.assertEqual(stimuli.counts()["pending"], 1)
+        self.assertEqual(stimuli.close("x", " 111 "), 1)
+        self.assertTrue(stimuli.again("x", " mention ", "111", {}))
+
     def test_the_health_check_is_a_surface(self):
         self.assertTrue(stimuli.add("health", "alarm", "outage:1", "your model is not answering"))
 
@@ -261,6 +269,25 @@ class CliTest(Scratch):
         code, got = self.hand("follow-up", body={"in_hours": 2, "about": "check the pr"})
         self.assertEqual(code, 0)
         self.assertEqual(got["due_at"], T0 + 7200)
+
+    def test_a_field_that_is_not_its_type_is_refused_not_stored_as_its_repr(self):
+        # The body is a model's JSON: a list kind or an object ref used to be
+        # stored under str(value), so the event landed under an id no later
+        # has()/close() would ever name; a bool in_hours read as one hour, a
+        # huge one crashed float() raw, and a list about was kept as its repr.
+        for verb, body in (
+            ("add", {"surface": "x", "kind": ["mention"], "ref": "1", "text": "gm"}),
+            ("add", {"surface": "x", "kind": "mention", "ref": {"a": 1}, "text": "gm"}),
+            ("add", {"surface": ["x"], "kind": "mention", "ref": "1", "text": "gm"}),
+            ("follow-up", {"in_hours": True, "about": "check the pr"}),
+            ("follow-up", {"in_hours": 10**400, "about": "check the pr"}),
+            ("follow-up", {"in_hours": 2, "about": ["check", "the pr"]}),
+        ):
+            code, got = self.hand(verb, body=body)
+            self.assertNotEqual(code, 0, (verb, body))
+            self.assertFalse(got and got.get("ok"), (verb, body, got))
+        self.assertEqual(stimuli.counts()["pending"], 0)
+        self.assertEqual(stimuli.follow_ups()["follow_ups"], [])
 
     def test_drop_follow_up_through_the_hand(self):
         _, got = self.hand("follow-up", body={"in_hours": 2, "about": "check the pr", "ref": "tiny-terminal/brain#4"})

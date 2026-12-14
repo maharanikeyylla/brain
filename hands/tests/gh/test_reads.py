@@ -50,7 +50,8 @@ class ClientTest(Scratch):
         self.assertIn("GITHUB_TOKEN is not set", str(caught.exception))
 
     def test_only_repositories_reach_a_path(self):
-        for bad in ("a", "a/b/c", "../b", "a/..", "a/b.git", "-a/b", "a/b c", 5):
+        for bad in ("a", "a/b/c", "../b", "a/..", "a/b.git", "-a/b", "a/b c", 5,
+                    "a\n/b", "a/b\n", "a/b.git\n", "a--b/c", "a-/c"):
             with self.assertRaises(Exception, msg=bad):
                 split_repo(bad)
         self.assertEqual(split_repo("tinyhumansai/openhuman"), ("tinyhumansai", "openhuman"))

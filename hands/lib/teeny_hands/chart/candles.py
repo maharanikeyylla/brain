@@ -16,6 +16,10 @@ from .. import hand
 
 _LOCAL = ("127.0.0.1", "localhost", "::1")
 _MAX_SQLITE_INT = 2**63 - 1
+#: The most of an answer I read: a window is a few hundred candles, so a
+#: megabyte is already far more than a real one. A bigger answer is a bad
+#: answer, not a reason to read it all into memory first.
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 Row = tuple
 
@@ -43,7 +47,8 @@ CREATE TABLE IF NOT EXISTS chart_candles (
 """
 
 
-def _validate_url(url: str, *, label: str, allow_local_http: bool = True) -> urllib.parse.SplitResult:
+def _validate_url(url: str, *, label: str, allow_local_http: bool = True,
+                  base: bool = False) -> urllib.parse.SplitResult:
     try:
         parts = urllib.parse.urlsplit(url)
         _ = parts.port
@@ -52,6 +57,13 @@ def _validate_url(url: str, *, label: str, allow_local_http: bool = True) -> url
     host = (parts.hostname or "").lower()
     is_local_http = allow_local_http and parts.scheme == "http" and host in _LOCAL
     if not host or (parts.scheme != "https" and not is_local_http):
+        raise hand.HandError(f"chart: {label} must be https")
+    # Credentials in a URL are sent to its host and read back out of any
+    # error that quotes it; a base is also glued to the candle path, so a
+    # query or fragment on it would swallow that path (`.../api?k=1/coins`)
+    # and fetch somewhere else entirely. A redirect target may carry a
+    # query (that is its own address), never credentials.
+    if parts.username or parts.password or (base and (parts.query or parts.fragment)):
         raise hand.HandError(f"chart: {label} must be https")
     return parts
 
@@ -68,7 +80,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _api_base() -> str:
     value = (hand.setting("CHART_API_BASE") or "https://api.coingecko.com/api/v3").strip()
-    _validate_url(value, label="CHART_API_BASE", allow_local_http=True)
+    _validate_url(value, label="CHART_API_BASE", allow_local_http=True, base=True)
     return value.rstrip("/")
 
 
@@ -79,10 +91,10 @@ def open_db() -> sqlite3.Connection:
 def fetch(coin: str, days: int) -> dict[str, Any]:
     """Fetch `days` of OHLC candles for `coin` and replace the stored window.
 
-    Returns `{"coin", "days", "candles"}`. A bad answer (not a list, an
-    empty list, or a row that is not a five-tuple of numbers, has a
-    non-positive timestamp, or has a negative price) raises
-    HandError and stores nothing.
+    Returns `{"coin", "days", "candles"}`. A bad answer (over a megabyte, truncated,
+    not a list, an empty list, or a row that is not a five-tuple of
+    numbers, has a non-positive timestamp, or has a negative price)
+    raises HandError and stores nothing.
     """
     coin, days = _validate_coin_days(coin, days)
     base = _api_base()
@@ -93,7 +105,16 @@ def fetch(coin: str, days: int) -> dict[str, Any]:
     opener = urllib.request.build_opener(_SafeRedirectHandler(allow_local_http=allow_local_http))
     try:
         with opener.open(request, timeout=30) as response:
-            payload = json.loads(response.read() or b"[]")
+            body = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(body) > _MAX_RESPONSE_BYTES:
+                raise hand.HandError("chart: answer too large from the endpoint")
+            if getattr(response, "length", None):
+                # The bounded read does not raise IncompleteRead the way a
+                # whole read did: bytes still outstanding mean the server
+                # closed before its declared Content-Length, so what
+                # arrived is a truncated answer, not a window to store.
+                raise hand.HandError("chart: truncated answer from the endpoint")
+            payload = json.loads(body or b"[]")
     except hand.HandError:
         raise
     except Exception as exc:

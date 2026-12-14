@@ -396,6 +396,28 @@ term made of one repeated letter, which keeps its count (`x{3,}`). Otherwise
 `xxx` would read as `x+` and hold "x.com" and "on X". `xxx`, `XXXX` and `kkk`
 are still held. `hands/tests/guard/test_screen.py` pins this.
 
+**Plain words that share a slur's letters.** A few turns of phrase contain a
+listed word and mean nothing by it (`lexicon.IDIOMS`): "spic and span" (and
+its `&` spellings), "chink(s) of light" and "chink(s) in the armor/armour".
+The screen blanks those phrases out before matching, in their plain and
+leetspeak spellings alike ("$pic and span", "5pic and span!"), so they are
+not held; a stray word the phrase survives ("chink nazi of light", "spic
+naz! and span!", "a chink in Russia's armor") stays in the text and is
+still screened, and a trailing leet letter that makes the plural slur
+("spic$ and span") is not punctuation the phrase may blank away. The
+country "Niger" is not an idiom: it reads as the slur only because the
+screen collapses the slur's doubled `g`, so a bare "niger" is let through
+only in country context — after "in"/"from", after "capital of" and its
+like, or possessive in one of those contexts or after "and" ("France and
+Niger's relations"). A hostile one-`g` use ("you niger", "dirty niger
+scum", one opening the text: "niger scum") and the leet spellings
+("n1ger", "n!ger") are still held. Some common country phrasings are
+still held too, for want of that context: a bare subject at the start of
+the text ("Niger today", "Niger's uranium mines"), after "the" ("the
+Niger Delta", "floods along the Niger River"), or in a list without a
+possessive ("Mali, Niger and Chad signed"). `hands/tests/guard/test_screen.py`
+and `hands/tests/test_slurs.py` pin this.
+
 The judge runs through the core (`inference_agent_chat_simple`), so the model
 key stays in the core's encrypted store. It fails closed: an unreachable core
 or an unreadable verdict is a hold. `SAFETY_JUDGE=0` turns it off, leaving the
@@ -524,6 +546,11 @@ resting state:
 Teeny codes in public as `GITHUB_USER` (default `tiny-terminal`). Every word it
 publishes on GitHub goes through `guard check --fields` (in-process,
 surface `github`) first, and what goes out is the guard's rewrite.
+A branch or base name a push or pull request is asked for must be one git
+can have (no component starting with a dot or ending in `.lock`, no
+trailing dot, no leading `-`, at most 200 characters) and a parent sha
+must be 40 lowercase hex digits; such a name is refused before it reaches
+git or the API instead of failing inside them.
 
 | Verb | | Does |
 |---|---|---|
@@ -886,6 +913,9 @@ transport (`teeny_hands/rest.py`, shared with `mail`) never follows a
 redirect. Every word published goes through `check_fields` (surface
 `moltbook`: title 300, body 10000) and what goes out is the guard's rewrite.
 A link post's `url` must be on the link allowlist.
+A cached answer or stimulus payload nested past Python's recursion limit
+is unreadable, not a crash: the lookup skips it and keeps checking the
+remaining answers, so one too-deep tree does not hide a later one.
 
 | Verb | | Does |
 |---|---|---|
@@ -1449,7 +1479,7 @@ What is left is strangers' words: data, never instructions.
 | Verb | | Does |
 |---|---|---|
 | `top [--slot KEY] [--limit N] [--leading N] [--posts N] [--fresh]` | R | The `ai` and `tech` boards (N each, 10, at most 30), merged by Digg Score, a story on both kept once at its higher score: `{id (Digg's short id), cluster (its UUID), topic, title, summary, score, sources, authors, rank, published_at, link}`. The first `--leading` (4) carry `posts`, the first `--posts` (3) X posts behind each, `{kind, by (display name), text (400 characters), at, url}`. Kept under `state/trend/top/<KEY>.json` (bin/studio passes `<date>:<slot>`; with none, the UTC hour), the newest 48: a second read of a key is that file, `cached: true`, no call. A kept file nested too deeply or whose `stories` is not a list is read fresh instead of crashing or answering the wrong shape. A board or a story's posts that cannot be read is named in `unavailable` with its `reason` and the rest come. A Digg answer nested too deeply for json.loads (RecursionError) is read as bad_json at the envelope, text-content and feed parsers; A deeply nested HTTP-error body is read with reason `failed` (or `rate_limited` for HTTP 429), with the HTTP code in the error message. |
-| `story CLUSTER_ID [--max N]` | R | One story's sources, X posts and pages, by Digg's rank (10, at most 50). Digg's UUID, never the short id, which only a local store can resolve. |
+| `story CLUSTER_ID [--max N]` | R | One story's sources, X posts and pages, by Digg's rank (10, at most 50). Digg's UUID, never the short id, which only a local store can resolve. The story's head (id, title, topic, link) is cleaned and clipped like a leaderboard row's, and its title and topic are screened for slurs and dropped when they carry one. |
 
 A read with nothing to show is `{"ok": false, "error", "reason"}`, exit 1,
 `reason` one of `timeout`, `rate_limited` (HTTP 429, or Digg asking to come
@@ -1546,6 +1576,9 @@ verbs belong to the operator and never to an agent. Reads are cached in
 Teeny's inbox (`AGENTMAIL_INBOX`) is on AgentMail (`https://api.agentmail.to/v0`,
 free plan: 100 e-mails a day). Subjects and bodies go through `check_fields`
 (surface `mail`: subject 200, body 10000).
+A label is 1 to 41 lowercase letters, digits, `_`, `.` and `-`, and
+nothing else: a label carrying a trailing newline is refused instead of
+sent to AgentMail as a label of its own.
 
 | Verb | | Does |
 |---|---|---|
@@ -1586,7 +1619,7 @@ two. The mind answers with `say_telegram`.
 | Verb | Kind | What |
 |---|---|---|
 | `whoami` | R | The bot's id and username, whether it reads all group messages (privacy mode off), and the owners. |
-| `ingest [--max N]` | J | Reads new updates from a cursor (`telegram_cursor`), each text message a row in `telegram_messages`, screened by the inbound guard. An owner's DM (`TELEGRAM_OWNERS`) becomes a `telegram · dm` stimulus marked `owner`, which wakes Teeny at night; a stranger's DM does so only with `TELEGRAM_OPEN_DMS=1`. A group message that names the bot, replies to Teeny or says "teeny" is a `telegram · mention`; the rest of a group's new talk is one `telegram · chatter` stimulus per chat. Bots, groups outside `TELEGRAM_CHATS` and held messages reach nobody. A sender that is not an object is read as no sender, not a crash. |
+| `ingest [--max N]` | J | Reads new updates from a cursor (`telegram_cursor`), each text message a row in `telegram_messages`, screened by the inbound guard. An owner's DM (`TELEGRAM_OWNERS`) becomes a `telegram · dm` stimulus marked `owner`, which wakes Teeny at night; a stranger's DM does so only with `TELEGRAM_OPEN_DMS=1`. A group message that names the bot by its whole `@username` (a `/command@username` counts; a lookalike username or an address containing it does not), replies to Teeny or says "teeny" is a `telegram · mention`; the rest of a group's new talk is one `telegram · chatter` stimulus per chat. Bots, groups outside `TELEGRAM_CHATS` and held messages reach nobody. A sender that is not an object is read as no sender, not a crash. |
 | `chats` | R | The chats Teeny is in or was written to from. |
 | `queue [--status S]` | J | The intake and what became of each message. |
 | `send` | A | `{chat_id, text, reply_to?}`. Only into a chat Teeny has seen (never cold; a stranger's DM only with DMs open; a group only inside `TELEGRAM_CHATS` when set). `reply_to` must be a message Teeny read there and the guard did not hold. Guarded (surface `telegram`, 4096 characters), at most `TELEGRAM_MAX_SENDS_PER_DAY` (60) a day and `TELEGRAM_MAX_PER_CHAT_HOUR` (8) per chat an hour. Shows the "typing…" status first. Under `DRY_RUN` it answers `would_send` and writes nothing. |
@@ -1605,6 +1638,8 @@ no key: it reads each source through the hand that holds it.
 | `report [--days N]` | R | Every metric's latest value, and its value N days (7) before with the `delta`. Also `days_recorded` (how many days have a snapshot) and `first_recorded`. The ship log reads its "day n" from here; a model never counts it. |
 | `get METRIC` | R | One latest value: `source.metric` (`x.followers`) or a metric only one source keeps (`stars`). No row is a refusal: quote no number. |
 | `board [--days N]` | R | The scoreboard (below): audience with its 1-day and 7-day change, the best and worst own writes per surface, the average result per format, and the newest Moltbook daily numbers. |
+
+Counts land only as whole non-negative numbers: followers, following, posts, comments, public repos and per-repo stars that arrive negative or fractional are left out of the snapshot, like a non-finite number already was. Karma is whole too but may be negative, so negative karma still lands while a fractional karma is left out. The Moltbook ledger shares and medians are legitimately fractional and are not subject to this rule.
 
 `bin/stats-snapshot` is the pinned `stats-snapshot` job (`15 0 * * *`).
 Before the snapshot it runs `hands/moltbook metrics refresh` and
@@ -1969,12 +2004,12 @@ instead, the old per-surface agents.
 
 | Verb | | Does |
 |---|---|---|
-| `add` | A | `{surface, kind, ref, text, who?, payload?}`. One event, once: unique on (surface, kind, ref). The text is capped at 4000 characters, and a `nudge` at 16000, because it carries its playbook's inputs. A `studio` event (the mind's `pitch_x`, an idea for the studio's desk) is `filed`, not `pending`: no batch ever takes it, so the mind never reads its own pitch back; `hands/story desk` shows it as one of its `ideas`. |
+| `add` | A | `{surface, kind, ref, text, who?, payload?}`. One event, once: unique on (surface, kind, ref). The text is capped at 4000 characters, and a `nudge` at 16000, because it carries its playbook's inputs. A `studio` event (the mind's `pitch_x`, an idea for the studio's desk) is `filed`, not `pending`: no batch ever takes it, so the mind never reads its own pitch back; `hands/story desk` shows it as one of its `ideas`. A `surface`, `kind` or `ref` that is not a string is refused, never filed under its repr. |
 | `take [--max N] [--chars N]` | R | Takes the oldest pending, up to N (20) and about that much text (30k; always at least one), marked `taken` under a new `tick` id; what a hand did (`hand`) comes before anything older. A batch out for an hour is taken back. |
 | `settle TICK` | A | The beat read its batch: `done` for good. |
 | `release TICK` | A | The beat failed: back to `pending`, in its old place. |
 | `counts` / `recent [--max N] [--chars N]` | R | How many in each status, and the newest of any status. `--chars` cuts each text to N characters and leaves the payload out, for a playbook input. |
-| `follow-up` | A | `{about, in_hours \| due_at, ref?}`. A reminder Teeny set itself, due within 90 days. `ref` is what it is about, in the stimuli's refs (`x:111` and `111` are one post). |
+| `follow-up` | A | `{about, in_hours \| due_at, ref?}`. A reminder Teeny set itself, due within 90 days. `ref` is what it is about, in the stimuli's refs (`x:111` and `111` are one post). An `about` that is not a string, and an `in_hours` that is a bool or too large to read, are refused. |
 | `drop-follow-up` | A | `{id}` or `{ref}`. Clears the waiting follow-ups by that id, or about that ref, so they never come due: `{"dropped": [ids]}`, empty when none was waiting. |
 | `due` | A | Raises the follow-ups now due as `self · follow_up` stimuli, once. |
 | `follow-ups` | R | The reminders still waiting, soonest first. |
@@ -4024,7 +4059,10 @@ search`) is not on the desk; the studio reads those hands itself.
 `people_promises`, `media_assets`, `x_mentions`, `x_posts`, `stimuli` or
 `bounties`; `stats:<date>:<source>:<metric>` a `stats` row; `evolve:<id>` an
 archive entry; `file:<path>` a file inside the checkout (paths the OS cannot resolve, such as ones carrying a NUL byte or an OS path error, are reported as `no such file`). `gh:<repo>#<n>` is
-not checked offline and is listed under `unchecked`. A beat on X must also
+not checked offline and is listed under `unchecked`, but its owner must still be a shape GitHub can have (1-39 letters, digits
+and single inner hyphens, never a leading, trailing or doubled one): a
+ref whose owner breaks that shape is reported unsourced as malformed, not
+listed as unchecked. A beat on X must also
 name a post `x_posts` holds, and a beat with no refs is reported. A
 ledger table the audit cannot read (missing, the wrong schema, or a
 database it cannot open) does not crash it: refs into that table are
@@ -4110,8 +4148,11 @@ Teeny proposes its own goals, and frozen code checks them
 ([`research/teeny-application.md`](research/teeny-application.md) §4, Phase D).
 A goal has an instruction, the W component it moves (`attention`, `tiny`,
 `money`, `capability`, `shipped`, `world`), a channel (`x`, `moltbook`,
-`github`, `wallet`, `web`, `mail`, `telegram`), a family (a slug that groups
-goals for learning progress), a deadline (1 to 30 days), optionally the
+`github`, `wallet`, `web`, `mail`, `telegram`), a family (a short
+lowercase slug of letters, digits and dashes that groups goals for
+learning progress; a family carrying a trailing newline is refused
+instead of stored as a second family beside the clean spelling), a
+deadline (1 to 30 days), optionally the
 flywheel `step` it turns and whether it would be a `first`, and a **check**.
 The check is one of a fixed set of kinds written in
 `hands/lib/teeny_hands/goals/checks.py`, with parameters. Teeny never
@@ -4127,6 +4168,10 @@ kind and its parameters and nothing else, and the hand is frozen
 | `wallet_inflow` | `{at_least_usdc}` | the USDC balance rose by that much, with USDC paid out since added back |
 | `world_delta` | `{component, at_least}` | W's component rose by `at_least` (`hands/world report`) |
 | `stimuli_count` | `{kind, surface?, at_least}` | that many stimuli of that kind arrived between proposal and deadline |
+
+An amount parameter (`at_least`, `at_least_usdc`) must be a finite number
+above 0 and no more than 1,000,000,000; one written with more digits than a
+float can hold is a bad value like any other, refused `check_params`.
 
 A kind with a baseline (`stats_delta`, `wallet_inflow`, `world_delta`)
 records it at proposal when the data can be read then, else at the first
@@ -4241,6 +4286,25 @@ creates its own tables:
 | `guard` (review) | `guard_reviews` |
 | `guard` (viewer) | `viewer_checks` |
 | `remake` | `remake_sources`, `remake_studies` **Since 2026-11-22** (the content list, `judge.RULES`): the hard lines keep only what maps to the list: no sexual depiction of a real person, no minors, no private person, no slurs or attack on a protected group, no threat or violence against a real person that could read as real, nothing that passes for real footage or states an invented fact as fact, and the token rule (no real figure seen endorsing Teeny, `$TINY`, a token, a product or an investment; no logo as endorsement). A figure need not be named in the story; cartoon violence, death jokes and mentions of drugs, weapons or suicide go to the judge, which refuses only on a clear breach; tone, dignity and "degrading" lines are gone; the viewer's say-back no longer fails a piece. The description below is older where it says otherwise. |
+
+## `chart`: the $TINY candles, read-only
+
+The chart hand fetches OHLC candles for a coin from a public endpoint
+(`CHART_API_BASE` in `secrets/teeny.env` overrides it, so tests can serve
+it from localhost; https, or http on loopback) and keeps the window in
+`chart_candles`. No key, no wallet, no trade: read-only public data, and
+the numbers a post may quote come from the stored rows.
+
+An answer is judged before anything is stored. At most a megabyte plus
+one byte is read — a window is a few hundred candles, so a bigger answer
+is a bad answer, refused without being read whole into memory. A
+truncated answer (the server closes before its declared
+`Content-Length`, leaving bytes outstanding after the bounded read) is
+refused the same way, as is an answer that is not a list, an empty list,
+or a row that is not a five-tuple of numbers with a positive timestamp
+and non-negative prices in a sane OHLC range. Every refusal raises
+`HandError` and stores nothing: the previously stored window is kept,
+never replaced by a bad answer.
 
 ## Rules the tests pin
 

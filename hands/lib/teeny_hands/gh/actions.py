@@ -73,7 +73,8 @@ CREATE INDEX IF NOT EXISTS gh_actions_verb_at ON gh_actions (verb, at);
 
 Json = dict[str, Any]
 
-_REPO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+# `\Z`, not `$`: "hello.git\n" is not a plain repository name either.
+_REPO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}\Z")
 
 
 # --- the body ------------------------------------------------------------------------------
@@ -397,7 +398,7 @@ def open_pr(body: Any, gh: GitHubApi | None = None, *, draft: bool = False, labe
 #: The commit statuses Teeny sets, and on what: only its own repositories,
 #: only a `teeny/...` context (bin/evolve's `teeny/eval`).
 STATUS_STATES = ("success", "failure", "pending", "error")
-_SHA = re.compile(r"^[0-9a-f]{40}$")
+_SHA = re.compile(r"^[0-9a-f]{40}\Z")  # \Z, not $: a trailing newline is not a sha
 
 
 def set_status(body: Any, gh: GitHubApi | None = None) -> Json:

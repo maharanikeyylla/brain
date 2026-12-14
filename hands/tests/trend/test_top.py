@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import unittest.mock
 
 from .support import Scratch, cluster, post, row
 from teeny_hands import hand
@@ -179,6 +180,23 @@ class StoryTest(Scratch):
         got = top.story(cluster(7), 10)
         self.assertEqual(got["story"]["id"], "s7")
         self.assertEqual([p["kind"] for p in got["posts"]], ["x", "webpage"])
+
+    def test_a_story_head_is_cleaned_and_screened_like_a_leaderboard_row(self):
+        # Digg's meta is strangers' words too: a title that is not a string
+        # used to pass the screen untouched (only a string was screened) and
+        # reach the writer as a list, and the topic was never screened at all.
+        meta = {"clusterUrlId": "s7", "title": ["founder calls his rivals retards"],
+                "topic": "retards on stage", "url": "https://digg.com/ai/s7", "count": 0}
+        with unittest.mock.patch.object(digg, "posts", return_value=(meta, [])):
+            got = top.story(cluster(7), 10)
+        self.assertNotIn("title", got["story"])
+        self.assertNotIn("topic", got["story"])
+        self.assertEqual(got["dropped_by_screen"], 1)
+        meta = {"clusterUrlId": "s7", "title": "word " * 200, "topic": "ai",
+                "url": "https://digg.com/ai/s7", "count": 0}
+        with unittest.mock.patch.object(digg, "posts", return_value=(meta, [])):
+            got = top.story(cluster(7), 10)
+        self.assertLessEqual(len(got["story"]["title"]), 300)
 
     def test_a_story_is_named_by_its_uuid(self):
         with self.assertRaises(hand.HandError):

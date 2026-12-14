@@ -44,8 +44,12 @@ MAX_LOG_CHUNKS = 50
 
 Json = dict[str, Any]
 
-_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$")
-_OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+# GitHub's shapes: an owner is 1-39 ASCII letters, digits and single inner
+# hyphens (never a leading, trailing or doubled one); a repo name starts
+# alphanumeric. `\Z`, not `$`, so a trailing newline does not slip by --
+# "a/b.git\n" would otherwise pass the `.git` check below as well.
+_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})\Z")
+_OWNER = re.compile(r"(?=[A-Za-z0-9-]{1,39}\Z)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\Z")
 
 
 def user() -> str:

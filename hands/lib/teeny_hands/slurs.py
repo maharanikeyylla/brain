@@ -10,14 +10,14 @@ import functools
 import re
 
 from .guard.lexicon import LEXICON
-from .guard.screen import normalise_for_screen, term_pattern
+from .guard.screen import normalise_for_screen, term_matches, term_pattern
 
 CATEGORY = "hate"
 
 
 @functools.lru_cache(maxsize=1)
-def _patterns() -> tuple[re.Pattern[str], ...]:
-    return tuple(term_pattern(term, False) for entry in LEXICON if entry.category == CATEGORY
+def _patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    return tuple((term, term_pattern(term, False)) for entry in LEXICON if entry.category == CATEGORY
                  for term in entry.terms)
 
 
@@ -28,6 +28,7 @@ def hateful(*texts: str) -> bool:
         if not isinstance(text, str) or not text.strip():
             continue
         plain, leet = normalise_for_screen(text, True)
-        if any(p.search(plain) or p.search(leet) for p in _patterns()):
+        if any(term_matches(term, pattern, plain, leet)
+               for term, pattern in _patterns()):
             return True
     return False

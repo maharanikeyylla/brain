@@ -17,7 +17,7 @@ _TEXT_CHARS = 8000
 
 _ADDRESS = re.compile(r"<([^<>@\s]+@[^<>@\s]+)>")
 _BARE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
-_LABEL = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,40}$")
+_LABEL = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,40}\Z")  # \Z, not $: a trailing newline is not part of a label
 
 Json = dict[str, Any]
 

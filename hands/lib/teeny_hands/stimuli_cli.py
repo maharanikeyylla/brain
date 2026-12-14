@@ -47,7 +47,11 @@ def _add(_: argparse.Namespace, body: Any) -> Mapping[str, Any]:
     payload = b.get("payload")
     if payload is not None and not isinstance(payload, Mapping):
         raise hand.HandError("payload is an object")
-    added = stimuli.add(str(b.get("surface", "")), str(b.get("kind", "")), str(b.get("ref", "")),
+    # A field that is not a string is no field: str() of a list or object
+    # would file the event under an id no has()/close() ever names.
+    added = stimuli.add(b.get("surface") if isinstance(b.get("surface"), str) else "",
+                        b.get("kind") if isinstance(b.get("kind"), str) else "",
+                        b.get("ref") if isinstance(b.get("ref"), str) else "",
                         b.get("text") if isinstance(b.get("text"), str) else "",
                         who=b.get("who") if isinstance(b.get("who"), str) else None, payload=payload)
     return {"added": added}
@@ -57,12 +61,15 @@ def _follow_up(_: argparse.Namespace, body: Any) -> Mapping[str, Any]:
     b = _body(body)
     if "due_at" in b:
         due = b["due_at"]
-    elif isinstance(b.get("in_hours"), (int, float)):
-        due = hand.now() + float(b["in_hours"]) * 3600
+    elif isinstance(b.get("in_hours"), (int, float)) and not isinstance(b.get("in_hours"), bool):
+        try:
+            due = hand.now() + float(b["in_hours"]) * 3600
+        except OverflowError:
+            raise hand.HandError("a follow-up needs in_hours or due_at") from None
     else:
         raise hand.HandError("a follow-up needs in_hours or due_at")
     ref = b.get("ref") if isinstance(b.get("ref"), str) else None
-    return stimuli.follow_up(due, str(b.get("about", "")), ref=ref)
+    return stimuli.follow_up(due, b.get("about") if isinstance(b.get("about"), str) else "", ref=ref)
 
 
 def _close(_: argparse.Namespace, body: Any) -> Mapping[str, Any]:

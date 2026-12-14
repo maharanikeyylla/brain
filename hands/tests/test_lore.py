@@ -119,6 +119,15 @@ class EventsTest(LoreScratch):
         self.assertEqual([(e["kind"], e.get("gen", e.get("bounty_id"))) for e in out["events"]],
                          [("generation", 1), ("bounty_paid", 1)])
 
+    def test_an_archive_line_nested_too_deeply_is_skipped_not_a_lost_source(self):
+        self.archive({"id": "g1c1", "gen": 1, "merged_at": iso(T0 - 60)})
+        path = self.root / "state" / "evolve" / "archive.jsonl"
+        with path.open("a") as fh:
+            fh.write("[" * 10000 + "]" * 10000 + "\n")
+        out = events.recent(1)
+        self.assertNotIn("unavailable", out)
+        self.assertEqual([(e["kind"], e["gen"]) for e in out["events"]], [("generation", 1)])
+
     def test_an_unreadable_source_is_named_and_the_others_still_answer(self):
         self.configure(GITHUB_TOKEN=None)
         self.archive({"id": "g1c1", "gen": 1, "merged_at": iso(T0 - 60)})
