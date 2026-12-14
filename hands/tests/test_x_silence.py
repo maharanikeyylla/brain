@@ -718,6 +718,98 @@ class XSilenceTest(unittest.TestCase):
                          "the box ledger's outstanding silence is adopted and closed")
         self.assertTrue(shared["legacy_adopted"])
 
+    def test_a_legacy_issue_bearing_entry_supersedes_a_pending_one(self):
+        # CodeRabbit on #1967: the shared ledger can hold a
+        # silence as alarm_pending while the box ledger holds the
+        # same silence alarmed with its issue number. Both count
+        # as outstanding, so a merge that only prefers an
+        # outstanding entry over a settled one keeps the pending
+        # entry; when the silence then ends, the pending entry is
+        # retired as closed and the standing issue is orphaned.
+        sid = "2026-12-13T23:59:59Z"
+        seen = {"count": 3, "last_landed_at": sid, "examples": [],
+                "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                "buckets": {"drew_people": 0, "drew_nobody": 3,
+                            "answered_back": 0, "no_answer": 0}}
+        box_ledger = self.dir / "state" / "box" / "tools" / "x-silence" / "alarms.json"
+        box_ledger.parent.mkdir(parents=True)
+        box_ledger.write_text(json.dumps(
+            {"silences": {sid: {"state": "alarmed", "issue": 4242,
+                                "opened_at": "2026-12-14T07:30:00Z"}},
+             "seen": seen}), encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        (self.work.parent / "x-silence-alarms.json").write_text(json.dumps(
+            {"silences": {sid: {"state": "alarm_pending",
+                                "open_attempted_at": "2026-12-14T07:30:00Z"}},
+             "seen": seen}), encoding="utf-8")
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T07:30:00Z", "silent": True,
+             "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
+             "issue": None, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        self.pulse(pulse_with(posts=4, day="2026-12-13"))
+        out = self.run_from_mindhome("2026-12-14T08:00:00Z")
+        self.assertFalse(out["silent"], "the count grew, so the silence ended")
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        entry = shared["silences"][sid]
+        self.assertEqual(entry.get("issue"), 4242,
+                         "the issue-bearing entry superseded the pending one")
+        self.assertEqual(entry["state"], "closed")
+        self.assertTrue(any("close-issue" in call and '"number": 4242' in call
+                            for call in self.gh_calls()),
+                        "the standing issue was closed, not orphaned")
+
+    def test_importing_a_legacy_issue_keeps_the_confirmed_snapshot(self):
+        # CodeRabbit on #1967: the shared ledger knows a landing
+        # at 08:00 (count 3, silence B standing) while the older
+        # box ledger (count 2, baseline 01:00) holds an
+        # outstanding silence A the shared one lacks. Importing A
+        # must not replace the confirmed 08:00 snapshot with the
+        # older one: pulse still reports 3, and the older count
+        # would stand as a landing at the check time, ending B
+        # although nothing new landed.
+        earlier = "2026-12-14T01:00:00Z"
+        later = "2026-12-14T08:00:00Z"
+        box_ledger = self.dir / "state" / "box" / "tools" / "x-silence" / "alarms.json"
+        box_ledger.parent.mkdir(parents=True)
+        box_ledger.write_text(json.dumps(
+            {"silences": {earlier: {"state": "alarmed", "issue": 4242,
+                                    "opened_at": "2026-12-14T07:00:00Z"}},
+             "seen": {"count": 2, "last_landed_at": earlier, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 2, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 2,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        self.work.parent.mkdir(parents=True, exist_ok=True)
+        (self.work.parent / "x-silence-alarms.json").write_text(json.dumps(
+            {"silences": {later: {"state": "alarmed", "issue": 7777,
+                                  "opened_at": "2026-12-14T14:30:00Z"}},
+             "seen": {"count": 3, "last_landed_at": later, "examples": [],
+                      "unnamed": 0, "kinds": {"posts": 3, "replies": 0},
+                      "buckets": {"drew_people": 0, "drew_nobody": 3,
+                                  "answered_back": 0, "no_answer": 0}}}),
+            encoding="utf-8")
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T14:30:00Z", "silent": True,
+             "last_landed_at": later, "silent_hours": 6.5, "silence_id": later,
+             "issue": 7777, "probes": 0, "probe_missing": False}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        out = self.run_from_mindhome("2026-12-14T15:00:00Z")
+        self.assertTrue(out["silent"], "nothing new landed, so B still stands")
+        self.assertEqual(out["last_landed_at"], later,
+                         "the confirmed 08:00 landing is retained")
+        self.assertEqual(out["issue"], 7777)
+        shared = json.loads((self.work.parent / "x-silence-alarms.json").read_text())
+        self.assertEqual(shared["silences"][later]["state"], "alarmed",
+                         "B was not ended by a manufactured landing")
+        self.assertEqual(shared["silences"][earlier]["state"], "closed",
+                         "A was imported and ended by the 08:00 landing")
+        self.assertEqual(shared["silences"][earlier].get("ended_at"), later)
+        self.assertTrue(any("close-issue" in call and '"number": 4242' in call
+                            for call in self.gh_calls()))
+        self.assertFalse(any("close-issue" in call and '"number": 7777' in call
+                             for call in self.gh_calls()),
+                         "B's issue was not closed")
+
     def test_an_unwritable_work_file_exits_2(self):
         self.pulse(pulse_with(posts=1, day="2026-12-14"))
         blocker = self.dir / "blocker"
@@ -747,8 +839,11 @@ class XSilenceTest(unittest.TestCase):
              " 'silence_id': None, 'issue': None, 'probes': 0,"
              " 'probe_missing': False}\n"
              "open(sys.argv[2], 'w').write(json.dumps(state))\n"
+             "open(sys.argv[4], 'w').write(json.dumps("
+             "{'checked_at': '2026-12-14T01:05:00Z', 'exit': 0}))\n"
              "time.sleep(0.5)\n",
-             str(self.own / ".x-silence.lock"), str(self.work), str(ready)])
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
+             str(self.own / ".x-silence.done")])
         try:
             # Popen alone does not prove the child reached flock:
             # wait for its readiness signal so the checker cannot
@@ -767,6 +862,48 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(json.loads(self.work.read_text())["checked_at"],
                          "2026-12-14T01:05:00Z",
                          "the waiting run writes nothing over the fresh state")
+
+    def test_a_waiting_run_returns_the_completed_checks_exit(self):
+        # A check that fails writes a state too (silent: null)
+        # and exits 2. A newer checked_at alone must not turn
+        # that failure into the waiter's success: the waiter
+        # answers with the completed check's state and exit.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        self.run_tool("2026-12-14T01:00:00Z")
+        ready = self.dir / "holder-ready"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, json, sys, time\n"
+             "fd = open(sys.argv[1], 'a+')\n"
+             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+             "open(sys.argv[3], 'w').write('ready')\n"
+             "time.sleep(1)\n"
+             "state = {'checked_at': '2026-12-14T01:05:00Z', 'silent': None,"
+             " 'last_landed_at': '2026-12-14T01:00:00Z', 'silent_hours': None,"
+             " 'silence_id': None, 'issue': None, 'probes': 0,"
+             " 'probe_missing': False}\n"
+             "open(sys.argv[2], 'w').write(json.dumps(state))\n"
+             "open(sys.argv[4], 'w').write(json.dumps("
+             "{'checked_at': '2026-12-14T01:05:00Z', 'exit': 2}))\n"
+             "time.sleep(0.5)\n",
+             str(self.own / ".x-silence.lock"), str(self.work), str(ready),
+             str(self.own / ".x-silence.done")])
+        try:
+            deadline = time.time() + 30
+            while not ready.exists():
+                if holder.poll() is not None or time.time() > deadline:
+                    self.fail("the lock holder never signalled readiness")
+                time.sleep(0.05)
+            code, out, _ = self.run_tool("2026-12-14T01:06:00Z")
+        finally:
+            holder.wait(timeout=30)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["checked_at"], "2026-12-14T01:05:00Z")
+        self.assertIsNone(out["silent"])
+        self.assertEqual(json.loads(self.work.read_text())["checked_at"],
+                         "2026-12-14T01:05:00Z",
+                         "the waiting run writes nothing over the fresh state")
+
     def test_a_refused_close_keeps_the_first_ending_time(self):
         self.seed_and_open()
         (self.dir / "gh-refuse-close").write_text("1")

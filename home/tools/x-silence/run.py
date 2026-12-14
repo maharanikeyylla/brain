@@ -629,26 +629,45 @@ def check(at):
     # waits for the holder instead of answering from the state the
     # holder is about to replace: the refresh in my playbook must
     # read the silence as it stands after the in-flight check, not
-    # before it. When the holder wrote a fresh state, that state
-    # is the answer; when it died without writing, this run
-    # checks itself.
+    # before it. The holder leaves a completion record beside the
+    # lock — the checked_at it wrote and the exit it returned —
+    # so the waiter can answer with that state and that exit: a
+    # newer checked_at alone is not proof the check succeeded,
+    # since a failed check writes a state too. Without a matching
+    # completion record the waiter checks itself. The state read
+    # before the lock only detects the holder's write; the check
+    # itself always runs on the state as it stands under the
+    # lock, so a run that wins the lock just after another
+    # released it cannot write an older landing back over the
+    # newer one.
     import fcntl
+    done_path = folder / ".x-silence.done"
     lock_fd = None
     try:
         lock_fd = os.open(folder / ".x-silence.lock", os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            previous = load_previous(work)
         except BlockingIOError:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             fresh = load_previous(work)
-            if fresh.get("checked_at") != previous.get("checked_at"):
+            done = load_previous(done_path)
+            if (fresh.get("checked_at") != previous.get("checked_at")
+                    and done.get("checked_at") == fresh.get("checked_at")
+                    and done.get("exit") in (0, 2)):
                 emit(fresh)
-                return 0
+                return done["exit"]
             previous = fresh
     except OSError:
         pass
     try:
-        return run_check(at, folder, work, previous)
+        code = run_check(at, folder, work, previous)
+        try:
+            save_json(done_path, {"checked_at": load_previous(work).get("checked_at"),
+                                  "exit": code})
+        except OSError:
+            pass
+        return code
     finally:
         if lock_fd is not None:
             try:
@@ -686,20 +705,47 @@ def run_check(at, folder, work, previous):
             # would strand that issue open with no tracked retry.
             def outstanding(entry):
                 return entry.get("state") != "closed" or type(entry.get("issue")) is int
+
+            def issue_bearing(entry):
+                return entry.get("state") == "alarmed" and type(entry.get("issue")) is int
+
+            def supersedes(entry, current):
+                # An entry that bears its issue number outranks one
+                # still waiting for its open to be answered: both
+                # count as outstanding, so outstanding alone would
+                # keep the pending entry and strand the issue it
+                # never recorded. A successfully closed entry (its
+                # length comment landed, then the close did) stays
+                # closed whatever the legacy ledger still holds.
+                if current is None:
+                    return True
+                if current.get("state") == "closed" and current.get("close_commented"):
+                    return False
+                if issue_bearing(entry) and not issue_bearing(current):
+                    return True
+                return outstanding(entry) and not outstanding(current)
+
+            shared_had_silences = bool(ledger["silences"])
             carries_history = legacy_seen is not None and (
                 corrupt or shared_seen is None
                 or set(legacy["silences"]) - set(ledger["silences"])
-                or any(outstanding(entry) and not outstanding(ledger["silences"].get(sid, {}))
+                or any(supersedes(entry, ledger["silences"].get(sid))
                        for sid, entry in legacy["silences"].items())
-                or (not ledger["silences"]
+                or (not shared_had_silences
                     and legacy_seen["last_landed_at"] < shared_seen["last_landed_at"]))
             if carries_history:
                 for sid, entry in legacy["silences"].items():
-                    current = ledger["silences"].get(sid)
-                    if current is None or (outstanding(entry) and not outstanding(current)):
+                    if supersedes(entry, ledger["silences"].get(sid)):
                         ledger["silences"][sid] = entry
-                if corrupt or shared_seen is None or (
-                        not ledger["silences"] or legacy_seen["last_landed_at"] < shared_seen["last_landed_at"]):
+                # The issue records merge on their own; the landing
+                # snapshot does not follow them. A shared ledger
+                # already tracking silences holds a confirmed
+                # snapshot, and an older legacy snapshot replacing
+                # it would let an unchanged pulse count stand as a
+                # landing that never happened. Only a shared seed
+                # with no silence of its own, an unreadable ledger,
+                # or no snapshot at all takes the legacy one.
+                if corrupt or shared_seen is None or not shared_had_silences:
                     ledger["seen"] = legacy_seen
                 corrupt = False
         ledger["legacy_adopted"] = True
