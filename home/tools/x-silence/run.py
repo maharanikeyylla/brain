@@ -1047,6 +1047,12 @@ def run_check(at, folder, work, previous):
             if entry is not None and entry.get("ended_at") == pending_ends[sid]:
                 del pending_ends[sid]
 
+    # Silences whose carried end this check defers as
+    # future-dated. The silence now in force owes no probe
+    # while its end stands deferred, so the publication
+    # withholds eligibility for it below.
+    deferred_future_ends = set()
+
     def restore_pending_ends():
         # The earliest carried end is the first end: restore
         # it over any later one before landings are
@@ -1069,6 +1075,9 @@ def run_check(at, folder, work, previous):
                 # A clock correction can make a recorded end
                 # look future; defer it rather than closing
                 # against a landing that has not happened.
+                # The end stays in pending_ends for the run
+                # whose clock catches up with it.
+                deferred_future_ends.add(sid)
                 continue
             entry = silences.get(sid)
             if entry is None:
@@ -1379,6 +1388,16 @@ def run_check(at, folder, work, previous):
     silent = silent_for > SILENCE_AFTER
     silence_id = fmt_time(last_landed) if silent else None
     issue = None
+    # A future-dated carried end for the silence now in
+    # force was deferred above: a landing that ended it
+    # is on record, so it owes no probe while the clock
+    # still reads before its end. Publishing silent: true
+    # from the older baseline would authorize one anyway
+    # when the pulse window reads empty, so eligibility
+    # is withheld — silent: null, as a failed save
+    # publishes — and the end stays carried.
+    probe_withheld = silence_id is not None \
+        and silence_id in deferred_future_ends
 
     # An earlier run may have opened an issue and recorded it in
     # the work file while its ledger save failed. Adopt that number
@@ -1542,7 +1561,7 @@ def run_check(at, folder, work, previous):
                 drop_probe_wake(sid)
                 entry["wake_dropped"] = True
 
-    if silent:
+    if silent and not probe_withheld:
         entry = silences.get(silence_id)
         if entry is None:
             entry = {"state": "alarm_pending"}
@@ -1622,11 +1641,20 @@ def run_check(at, folder, work, previous):
         if entry["state"] == "alarmed":
             issue = entry["issue"]
 
+    if probe_withheld:
+        # Name the standing issue the deferred end still
+        # owes its close to, so recovery keeps it; open
+        # nothing and schedule no probe for a silence a
+        # recorded landing already ended.
+        entry = silences.get(silence_id)
+        if entry is not None and entry["state"] == "alarmed":
+            issue = entry["issue"]
+
     # The check that catches the probe being ignored: a silence issue
     # more than 2 hours old with no probe answer for its id.
     probes = read_probes(silence_id)
     probe_missing = False
-    if silent and issue is not None and probes == 0:
+    if silent and not probe_withheld and issue is not None and probes == 0:
         opened = parse_time(silences[silence_id].get("opened_at"))
         probe_missing = opened is not None and at - opened > dt.timedelta(hours=2)
 
@@ -1636,7 +1664,7 @@ def run_check(at, folder, work, previous):
     # the next floor wake. Once a probe answer exists the wake is
     # dropped again; a wake that already fired costs one wake that
     # finds the probe done.
-    if silent and issue is not None:
+    if silent and not probe_withheld and issue is not None:
         entry = silences[silence_id]
         scheduled = parse_time(entry.get("wake_scheduled"))
         if probes == 0 and (scheduled is None or scheduled <= at):
@@ -1662,9 +1690,11 @@ def run_check(at, folder, work, previous):
         if entry["state"] == "closed" and started is not None and at - started > KEEP_CLOSED:
             del silences[sid]
 
-    state = {"checked_at": fmt_time(at), "silent": silent,
+    state = {"checked_at": fmt_time(at),
+             "silent": None if probe_withheld else silent,
              "last_landed_at": fmt_time(last_landed),
-             "silent_hours": round(silent_for.total_seconds() / 3600, 1),
+             "silent_hours": None if probe_withheld else
+             round(silent_for.total_seconds() / 3600, 1),
              "silence_id": silence_id, "issue": issue,
              "ended_recovery": dict(pending_ends),
              "probes": probes, "probe_missing": probe_missing,

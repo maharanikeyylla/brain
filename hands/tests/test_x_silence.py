@@ -2292,6 +2292,41 @@ class XSilenceTest(unittest.TestCase):
         self.assertFalse(out["silent"])
         self.assertFalse(out["probe_missing"])
 
+    def test_a_deferred_future_end_withholds_probe_eligibility(self):
+        # CodeRabbit on #1967: a carried end later than
+        # the check is deferred, but the live silence kept
+        # its older baseline — with the pulse X section
+        # unreadable the check published silent: true for
+        # a silence a recorded landing already ended, and
+        # the playbook would probe it. While the end
+        # stands deferred the check publishes silent: null
+        # and keeps the end carried for reconciliation.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        published = json.loads(self.work.read_text())
+        published["ended_recovery"] = {sid: "2026-12-14T20:00:00Z"}
+        self.work.write_text(json.dumps(published))
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["silent"],
+                          "a deferred end withholds probe eligibility")
+        self.assertEqual(out["silence_id"], sid,
+                         "the standing silence is still named")
+        self.assertEqual(out["issue"], 4242,
+                         "the issue its close is owed to is kept")
+        self.assertFalse(out["probe_missing"],
+                         "no probe is owed, so none is missing")
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarmed",
+                         "the issue is not closed against a future end")
+        self.assertNotIn("ended_at", entry)
+        self.assertEqual([c for c in self.gh_calls() if "close-issue" in c], [])
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"],
+                         {sid: "2026-12-14T20:00:00Z"},
+                         "the future end stays carried, not dropped")
+
     def test_the_playbook_and_the_mind_line_are_in_place(self):
         playbook = (REPO / "brain" / "playbooks" / "x-silent.md").read_text()
         self.assertIn("one probe per silence", playbook)
