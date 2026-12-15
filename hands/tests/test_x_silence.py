@@ -57,7 +57,7 @@ if [ "$1" = gh ]; then
       echo '{"status": "refused", "reason": "the guard refused"}'
       exit 0
     fi
-    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; number=json.loads(os.environ["BODY"]).get("number"); items=[i for i in items if i.get("number") != number]; json.dump(items, open(p, "w"))'
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else []; number=json.loads(os.environ["BODY"]).get("number"); items=[i for i in items if i.get("number") != number]; json.dump(items, open(p, "w"))' || { echo '{"status": "error"}'; exit 0; }
     echo '{"status": "ok", "result": {"closed_issue": "tiny-terminal/brain", "number": 4242}}'
     exit 0
   fi
@@ -158,6 +158,13 @@ class XSilenceTest(unittest.TestCase):
         log = self.dir / "gh-calls.log"
         if log.exists():
             log.chmod(0o666)
+        # The fake issue store must stay writable to nobody, or
+        # a close during the ledger failure cannot land and
+        # the retry masks that the close was never exercised.
+        for name in ("gh-issues.json", "gh-open-count"):
+            store = self.dir / name
+            if store.exists():
+                store.chmod(0o666)
         self.work.parent.chmod(0o777)
         self.work.chmod(0o666)
         (self.own / "alarms.json").chmod(0o644)
@@ -1427,6 +1434,9 @@ class XSilenceTest(unittest.TestCase):
         recovery = self.work.parent / ".x-silence.ended-recovery.json"
         self.assertEqual(json.loads(recovery.read_text())[sid],
                          "2026-12-14T07:35:00Z")
+        store = json.loads((self.dir / "gh-issues.json").read_text())
+        self.assertNotIn(4242, [i["number"] for i in store],
+                         "the first check closed the issue while the ledger could not save")
         self.pulse(pulse_with(posts=5, day="2026-12-14"))
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
@@ -1437,6 +1447,69 @@ class XSilenceTest(unittest.TestCase):
         self.assertIn("7.6 hours", comments[-1],
                       "the silence ended at 07:35, not at the 08:00 retry")
         self.assertFalse(recovery.exists())
+
+    def test_first_end_rides_the_work_file_when_both_fallbacks_fail(self):
+        # CodeRabbit on #1966: with the ledger folder
+        # unwritable and the recovery path blocked, neither
+        # fallback saved the first end, yet the work file
+        # still advanced last_landed_at. The end now rides in
+        # that same work-file publication.
+        sid = self.craft_pending_silence()
+        (self.dir / "gh-fail").write_text("1")
+        (self.work.parent / ".x-silence.ended-recovery.json").mkdir()
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z",
+                                     **self.ledger_unwritable())
+        self.assertEqual(code, 2, out)
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["last_landed_at"], "2026-12-14T07:35:00Z")
+        self.assertEqual(published["ended_recovery"][sid],
+                         "2026-12-14T07:35:00Z",
+                         "the first end rides the publication that advances the landing")
+        (self.dir / "gh-fail").unlink()
+        (self.work.parent / ".x-silence.ended-recovery.json").rmdir()
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T07:35:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("7.6 hours", comments[0],
+                      "the silence ended at 07:35, not at the 08:00 landing")
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {},
+                         "the carried end is dropped once the ledger holds it")
+
+    def test_a_deeply_nested_recovery_record_is_malformed_not_fatal(self):
+        # CodeRabbit on #1966: excessive JSON nesting raised
+        # RecursionError past the recovery read's handler and
+        # blocked every later check.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        nested = '{"x": ' + "[" * 5000 + "]" * 5000 + "}"
+        (self.work.parent / ".x-silence.ended-recovery.json").write_text(nested)
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, stderr = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "alarmed")
+
+    def test_a_recovery_timestamp_that_cannot_convert_to_utc_is_skipped(self):
+        # CodeRabbit on #1966: 0001-01-01T00:30+01:00 parses
+        # but its UTC conversion overflows; the check must
+        # skip that record, not abort.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.work.parent / ".x-silence.ended-recovery.json").write_text(
+            json.dumps({sid: "0001-01-01T00:30:00+01:00"}))
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, stderr = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, stderr)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarmed")
+        self.assertNotIn("ended_at", entry,
+                         "an unconvertible recovery end records nothing")
 
     def test_the_job_is_named_with_its_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()

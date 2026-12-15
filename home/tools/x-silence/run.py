@@ -139,11 +139,16 @@ def parse_time(value):
         return None
     try:
         parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        # Conversion stays inside the boundary: a timestamp at
+        # the edge of the calendar (0001-01-01T00:30+01:00)
+        # parses but cannot convert to UTC, and recovery
+        # records carrying one must be skipped, not abort
+        # the check.
+        return parsed.astimezone(dt.timezone.utc)
     except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def fmt_time(value):
@@ -730,12 +735,42 @@ def run_check(at, folder, work, previous):
     def load_ended_record(path):
         try:
             data = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # Excessive nesting is a malformed record, like any
+            # other unparseable one: it must not block a check
+            # whose ledger is valid.
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        # Only string ends are records: a nested value is
+        # malformed, and carrying it would fail again when
+        # the record is written back.
+        return {sid: when for sid, when in data.items()
+                if isinstance(sid, str) and isinstance(when, str)}
+
+    # First ends the ledger has not recorded yet. They ride in
+    # every work-file publication below, in the same atomic
+    # write that advances last_landed_at: the sidecar shares
+    # the ledger's folder and the recovery file is a separate
+    # write, so a folder that refuses both (unwritable ledger
+    # folder, recovery path blocked) would otherwise lose the
+    # end in the very run that publishes the landing.
+    pending_ends = {}
+    carried = previous.get("ended_recovery")
+    if isinstance(carried, dict):
+        for sid, when in carried.items():
+            if parse_time(sid) is not None and parse_time(when) is not None:
+                pending_ends[sid] = when
+
+    def prune_pending_ends():
+        for sid in list(pending_ends):
+            entry = silences.get(sid)
+            if entry is None or entry.get("ended_at") == pending_ends[sid]:
+                del pending_ends[sid]
 
     def settle_ended_records():
         # Drop recorded ends the ledger now records itself.
+        prune_pending_ends()
         for path in (ended_sidecar, ended_recovery):
             record = load_ended_record(path)
             kept = {sid: when for sid, when in record.items()
@@ -756,7 +791,7 @@ def run_check(at, folder, work, previous):
         recovery = load_ended_record(ended_recovery)
         for sid, entry in silences.items():
             kept = [parse_time(record.get(sid))
-                    for record in (sidecar, recovery)]
+                    for record in (sidecar, recovery, pending_ends)]
             kept = [when for when in kept if when is not None]
             if not kept:
                 continue
@@ -767,11 +802,15 @@ def run_check(at, folder, work, previous):
 
     def record_ended(sid, entry, ended):
         # The first end must survive a failed ledger save: keep
-        # it in the sidecar and in the shared-work recovery
-        # record until a save records it, or a later landing
-        # would replace the true end and stretch the silence
-        # the close comment reports.
+        # it in the sidecar, in the shared-work recovery
+        # record, and in the work file's next publication
+        # until a save records it, or a later landing would
+        # replace the true end and stretch the silence the
+        # close comment reports.
         entry["ended_at"] = fmt_time(ended)
+        kept = parse_time(pending_ends.get(sid))
+        if kept is None or ended < kept:
+            pending_ends[sid] = entry["ended_at"]
         if save_ledger():
             settle_ended_records()
         else:
@@ -785,6 +824,10 @@ def run_check(at, folder, work, previous):
                 except OSError:
                     pass
 
+    # Ends the ledger file already records need no carrying;
+    # prune before restore writes them onto entries in
+    # memory, which must not count as recorded.
+    prune_pending_ends()
     restore_ended()
 
     listings_box = []
@@ -802,8 +845,17 @@ def run_check(at, folder, work, previous):
 
     def stop_unrecorded(kept_id, kept_issue):
         # The ledger could not take over the issue the work file
-        # names, so this run stops with the work file untouched: it
-        # stays the recovery record and the next run retries.
+        # names, so this run stops with the work file's issue
+        # record untouched: it stays the recovery record and
+        # the next run retries. First ends recorded this run
+        # still join that record, or stopping here would lose
+        # an end the sidecar and recovery writes also refused.
+        if pending_ends:
+            try:
+                save_json(work, {**previous,
+                                 "ended_recovery": dict(pending_ends)})
+            except OSError:
+                pass
         print("x-silence: could not record the open issue in alarms.json; "
               "keeping the work file record for the next run", file=sys.stderr)
         emit({"checked_at": fmt_time(at), "silent": None,
@@ -842,6 +894,7 @@ def run_check(at, folder, work, previous):
                  "silent_hours": None,
                  "silence_id": kept_id,
                  "issue": previous.get("issue"),
+                 "ended_recovery": dict(pending_ends),
                  "publication": new_publication()}
         try:
             save_json(work, state)
@@ -994,6 +1047,7 @@ def run_check(at, folder, work, previous):
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
                  "silent_hours": None, "silence_id": None, "issue": None,
+                 "ended_recovery": dict(pending_ends),
                  "publication": new_publication()}
         try:
             save_json(work, state)
@@ -1161,14 +1215,24 @@ def run_check(at, folder, work, previous):
              "last_landed_at": fmt_time(last_landed),
              "silent_hours": round(silent_for.total_seconds() / 3600, 1),
              "silence_id": silence_id, "issue": issue,
+             "ended_recovery": dict(pending_ends),
              "publication": new_publication()}
     try:
         # Work file first: if the ledger save then fails, the next
         # run adopts the issue number recorded here instead of
-        # opening a second issue for the same silence.
+        # opening a second issue for the same silence. The same
+        # write carries any first end the ledger has not
+        # recorded, so advancing last_landed_at here can never
+        # orphan that end.
         save_json(work, state)
         save_json(alarms_path, ledger)
         settle_ended_records()
+        if state["ended_recovery"] != pending_ends:
+            state["ended_recovery"] = dict(pending_ends)
+            try:
+                save_json(work, state)
+            except OSError:
+                pass
     except OSError:
         return 2
     emit(state)
