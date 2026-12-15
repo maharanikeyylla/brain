@@ -97,6 +97,28 @@ class ReadsTest(Scratch):
         query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
         self.assertEqual((query["labels"], query["per_page"], query["state"]), ("good first issue", "5", "open"))
 
+    def test_issues_carry_the_raw_pages_completeness(self):
+        # The filtered list alone cannot say whether the raw
+        # page was full: pull requests are dropped from it.
+        # The page's own size rides along, counted before
+        # that filter, so a caller proving an issue absent
+        # needs no count read separately at another moment.
+        self.gh.route(
+            "GET",
+            "/repos/a/b/issues",
+            [
+                {"number": 1, "title": "bug"},
+                {"number": 2, "title": "a pr", "pull_request": {}},
+            ],
+        )
+        page = reads.issues("a/b", None, 5)
+        self.assertEqual((page["raw"], page["complete"]), (2, True),
+                         "a page short of the size asked for is complete")
+        full = reads.issues("a/b", None, 2)
+        self.assertEqual((full["raw"], full["complete"]), (2, False),
+                         "a page that fills the size asked for may "
+                         "have more behind it, pull request or not")
+
     def test_pr(self):
         self.gh.route(
             "GET",

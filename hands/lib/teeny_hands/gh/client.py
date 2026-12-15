@@ -220,11 +220,29 @@ class GitHubApi:
         return to_repo(got)
 
     def issues(self, owner: str, name: str, label: str | None, max_results: int) -> list[Json]:
+        return self.issues_page(owner, name, label, max_results)["issues"]
+
+    def issues_page(self, owner: str, name: str, label: str | None, max_results: int) -> Json:
+        """One page of open issues with the raw page's own size.
+
+        Pull requests are dropped from the page GitHub sent, so
+        the filtered list alone cannot say whether the page was
+        full: 99 issues and one pull request read as "not full"
+        with the alarm possibly past the page. `raw` counts the
+        items on the page before that filter, and `complete`
+        says the page came back short of the size asked for, so
+        it holds every open item there is. A caller proving an
+        issue absent needs that same-page fact, never a count
+        read separately that can describe a different moment.
+        """
         query = [("state", "open"), ("per_page", str(max_results))]
         if label:
             query.append(("labels", label))
         got = self.call("GET", self._path("repos", owner, name, "issues"), query)
-        return [to_issue(item) for item in (got if isinstance(got, list) else []) if "pull_request" not in item]
+        items = got if isinstance(got, list) else []
+        return {"issues": [to_issue(item) for item in items if "pull_request" not in item],
+                "raw": len(items),
+                "complete": isinstance(got, list) and len(items) < max_results}
 
     def pr(self, owner: str, name: str, number: int) -> Json | None:
         try:

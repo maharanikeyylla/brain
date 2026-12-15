@@ -541,7 +541,7 @@ ALARM_LABEL = "x-silence"
 OPEN_RETRY_AFTER = dt.timedelta(minutes=11)
 
 
-def _listing_proves_absence(listing, omitted, silence_id, open_count=None):
+def _listing_proves_absence(listing, omitted, silence_id):
     """Whether a no-match listing proves no alarm stands.
 
     The hand reads one page of open issues newest first and
@@ -556,22 +556,26 @@ def _listing_proves_absence(listing, omitted, silence_id, open_count=None):
     after the silence began, so a page whose oldest returned
     issue is no newer than the silence holds the alarm if
     one stands. A listing whose ages cannot be read proves
-    nothing. Neither does an empty one: the hand drops pull
-    requests after fetching the page, so a page of 100 pull
-    requests filters to an empty list with nothing omitted,
-    and the alarm can stand on the next page. An empty
-    filtered list carries no oldest issue to bound the
-    page's reach, so it is indeterminate on reach alone.
-    Completeness is the other proof: the repo read's
-    open_issues_count counts open pull requests as well as
-    issues, so an unclipped listing holding exactly that
-    many issues holds every open issue there is — no pull
-    request hides in it and no page overflow stands behind
-    it — and a repository with no open issue at all proves
-    absence the same way (zero of zero). A filtered-empty
-    page against a positive count proves nothing, as
-    before. (The raw page's own size from the hand would
-    prove this directly; that is asked for in #2287.)
+    nothing. Neither does an empty one on reach alone: the
+    hand drops pull requests after fetching the page, so a
+    page of 100 pull requests filters to an empty list with
+    nothing omitted, and the alarm can stand on the next
+    page. An empty filtered list carries no oldest issue to
+    bound the page's reach.
+
+    Completeness is the other proof, and it must come from
+    the same raw page, before the pull requests were
+    filtered out: the hand reports the raw page's size and
+    whether it came back short of the size asked for. A
+    short raw page holds every open item there is, so an
+    unclipped listing from one holds every open issue — a
+    repository with no open item at all proves absence the
+    same way (zero raw, zero issues). A separate repository
+    count proves nothing: the count and the page are read
+    and cached apart and can describe different sets of
+    open items, so their equality once let a page that
+    missed the alarm read as complete and opened a
+    duplicate.
 
     A clipped listing is a prefix, not a hole: the broker
     brings a read inside its budget by cutting lists from
@@ -585,11 +589,15 @@ def _listing_proves_absence(listing, omitted, silence_id, open_count=None):
     prefix, and a clipped listing that reaches the silence
     proves absence even though the broker dropped the
     older tail. A clipped prefix that does not reach the
-    silence proves nothing, as before."""
+    silence proves nothing, as before, and clipping voids
+    the completeness proof too: the dropped tail is part
+    of the page the proof stands on."""
     if listing is None or not isinstance(listing.get("issues"), list):
         return False
-    if (not omitted and type(open_count) is int
-            and len(listing["issues"]) == open_count):
+    raw = listing.get("raw")
+    if (not omitted and listing.get("complete") is True
+            and type(raw) is int and len(listing["issues"]) <= raw
+            and all(isinstance(item, dict) for item in listing["issues"])):
         return True
     started = parse_time(silence_id)
     if started is None:
@@ -615,12 +623,13 @@ def fetch_listings():
     labelled, labelled_omitted = gh_call_full(
         "issues", {"repo": REPO, "label": ALARM_LABEL, "max": 100})
     listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
-    repo = gh_call("repo", {"repo": REPO})
-    open_count = None
-    if isinstance(repo, dict) and isinstance(repo.get("repo"), dict):
-        count = repo["repo"].get("open_issues_count")
-        open_count = count if type(count) is int and count >= 0 else None
-    return labelled, labelled_omitted, listing, omitted, open_count
+    # No repository read follows: its open count could only
+    # describe a different moment than the pages above, and
+    # the read cost up to a minute of the check's deadline
+    # even when a listing already held the alarm or proved
+    # absence by age. Each page now carries its own raw
+    # completeness (see _listing_proves_absence).
+    return labelled, labelled_omitted, listing, omitted
 
 
 def find_alarm_issue(silence_id, listings):
@@ -646,7 +655,7 @@ def find_alarm_issue(silence_id, listings):
     stands once the listing is older than any open it might
     predate (OPEN_RETRY_AFTER)."""
     title = f"X silent since {silence_id}"
-    labelled, labelled_omitted, listing, omitted, open_count = listings
+    labelled, labelled_omitted, listing, omitted = listings
     for candidate in (labelled, listing):
         if candidate is None or not isinstance(candidate.get("issues"), list):
             continue
@@ -654,7 +663,7 @@ def find_alarm_issue(silence_id, listings):
             if isinstance(item, dict) and item.get("title") == title \
                     and type(item.get("number")) is int:
                 return "found", item["number"], item.get("created_at")
-    if _listing_proves_absence(listing, omitted, silence_id, open_count):
+    if _listing_proves_absence(listing, omitted, silence_id):
         return "absent", None, None
     return "unreadable", None, None
 
@@ -874,6 +883,7 @@ def check(at):
 
 def run_check(at, folder, work, previous):
     alarms_path = ledger_path()
+    attempt_path = work.parent / ".x-silence.attempt.json"
     # Adopt the pre-move ledger until the shared one records the
     # adoption: a refresh that ran first after the move may have
     # seeded the shared ledger without the box history, and that
@@ -1002,6 +1012,30 @@ def run_check(at, folder, work, previous):
         saved_publication = state.get("publication")
         return True
 
+    def settle_attempt_record():
+        # The attempt sidecar stands until the ledger itself
+        # records what it carries — the attempt time, an
+        # adopted issue, or the silence's closing. Only a
+        # ledger save that just landed calls this: dropping
+        # the fallback earlier could strand a create whose
+        # answer was lost, and keeping it past the ledger's
+        # own record could resurrect a settled silence.
+        record = load_previous(attempt_path)
+        sid = record.get("silence_id")
+        entry = silences.get(sid) if isinstance(sid, str) else None
+        if entry is None:
+            return
+        recorded = parse_time(entry.get("open_attempted_at"))
+        carried = parse_time(record.get("open_attempted_at"))
+        if (entry["state"] == "closed"
+                or (entry["state"] == "alarmed" and type(entry.get("issue")) is int)
+                or (recorded is not None and carried is not None
+                    and recorded >= carried)):
+            try:
+                attempt_path.unlink()
+            except OSError:
+                pass
+
     def save_ledger():
         # Mid-run saves record recovery progress (an ended
         # silence's first ending, its landed close comment). A
@@ -1012,6 +1046,7 @@ def run_check(at, folder, work, previous):
             save_json(alarms_path, ledger)
         except OSError:
             return False
+        settle_attempt_record()
         return True
 
     listings_box = []
@@ -1219,6 +1254,32 @@ def run_check(at, folder, work, previous):
             entry["issue"] = prev_issue
             entry["opened_at"] = previous.get("checked_at") or fmt_time(at)
 
+    # The attempt sidecar is read before ended silences are
+    # processed, not only while its silence is still the
+    # active one. A replacement silence whose ledger save
+    # failed lives only in that record: GitHub may hold its
+    # issue from a create whose answer was lost, and a
+    # landing that ends the replacement before storage
+    # recovers must still reconcile that issue — adopted
+    # and closed below — instead of stranding it open and
+    # untracked. A silence the ledger already settled
+    # (alarmed with its issue, or closed) is left alone;
+    # the sidecar is dropped once a ledger save records
+    # the attempt (see settle_attempt_record).
+    attempt_record = load_previous(attempt_path)
+    attempt_id = attempt_record.get("silence_id")
+    attempt_at = parse_time(attempt_record.get("open_attempted_at"))
+    if (isinstance(attempt_id, str) and attempt_at is not None
+            and parse_time(attempt_id) is not None):
+        entry = silences.get(attempt_id)
+        if entry is None:
+            silences[attempt_id] = {"state": "alarm_pending",
+                                    "open_attempted_at": fmt_time(attempt_at)}
+        elif entry["state"] == "alarm_pending":
+            current = parse_time(entry.get("open_attempted_at"))
+            if current is None or attempt_at > current:
+                entry["open_attempted_at"] = fmt_time(attempt_at)
+
     def invalidate_probe_eligibility():
         # A ledger save failed after a landing ended the silence
         # the work file still calls silent: publish silent: null,
@@ -1359,21 +1420,17 @@ def run_check(at, folder, work, previous):
                 if save_ledger():
                     return True
                 try:
-                    save_json(work.parent / ".x-silence.attempt.json",
+                    save_json(attempt_path,
                               {"silence_id": silence_id,
                                "open_attempted_at": attempted_at})
                 except OSError:
                     return False
                 return True
 
-            attempt_record = load_previous(
-                work.parent / ".x-silence.attempt.json")
-            if attempt_record.get("silence_id") == silence_id:
-                recorded = parse_time(attempt_record.get("open_attempted_at"))
-                current = parse_time(entry.get("open_attempted_at"))
-                if recorded is not None and (current is None or recorded > current):
-                    entry["open_attempted_at"] = fmt_time(recorded)
-
+            # An attempt the sidecar carried for this silence
+            # was already restored into the entry before ended
+            # silences were processed, so the retry clock
+            # below reads it from the entry itself.
             number, opened_at = open_alarm(
                 silence_id, silent_for.total_seconds() / 3600,
                 landed_in_window, alarm_listings(),
@@ -1455,12 +1512,14 @@ def run_check(at, folder, work, previous):
     try:
         if erases_issue or prev_ended:
             save_json(alarms_path, ledger)
+            settle_attempt_record()
             if not publish(state):
                 raise OSError("the work file could not be written")
         else:
             if not publish(state):
                 raise OSError("the work file could not be written")
             save_json(alarms_path, ledger)
+            settle_attempt_record()
     except OSError:
         # The work file still authorizes the previous silence
         # unless this run's write landed for that same silence.

@@ -30,11 +30,7 @@ if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
-    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
-    exit 0
-  fi
-  if [ "$2" = repo ]; then
-    python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1}, {"number": 2}]; q=os.environ["FAKE_DIR"]+"/gh-open-total"; total=int(open(q).read()) if os.path.exists(q) else len(items); print(json.dumps({"status":"ok","result":{"repo":{"open_issues_count":total}}}))'
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; r=os.environ["FAKE_DIR"]+"/gh-raw-page"; raw=int(open(r).read()) if os.path.exists(r) else len(items); print(json.dumps({"status":"ok","result":{"issues":items,"raw":raw,"complete":raw<100},"omitted":omitted}))'
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -96,6 +92,35 @@ exit 9
 """
 
 
+TOOL_DRIVER = '''import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("x_silence_run", os.environ["X_SILENCE_TOOL"])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+real_save = mod.save_json
+fake_dir = os.environ["FAKE_DIR"]
+
+def save_json(path, value):
+    # Fault injection at save time only: a ledger read or the
+    # check lock is never blocked, and the failure does not
+    # depend on filesystem permissions a privileged runner
+    # could override. The control files live in FAKE_DIR.
+    name = str(path)
+    if name.endswith("alarms.json") and os.path.exists(
+            os.path.join(fake_dir, "fail-ledger-save")):
+        raise OSError("injected ledger save failure")
+    counter = os.path.join(fake_dir, "fail-work-saves")
+    if name.endswith("x-silence.json") and os.path.exists(counter):
+        left = int(open(counter).read() or 0)
+        if left > 0:
+            open(counter, "w").write(str(left - 1))
+            raise OSError("injected work save failure")
+    return real_save(path, value)
+
+mod.save_json = save_json
+raise SystemExit(mod.main())
+'''
+
+
 def pulse_with(posts=0, replies=0, day=None, examples=None, unsettled_posts=0,
                unsettled_replies=0, answered=0, people_posts=0, best=None):
     """A pulse answer shaped like the producer's: `made` counts every
@@ -121,6 +146,8 @@ class XSilenceTest(unittest.TestCase):
         cli.write_text(FAKE_CLI)
         cli.chmod(0o755)
         self.cli = cli
+        self.driver = self.dir / "run-tool.py"
+        self.driver.write_text(TOOL_DRIVER)
         self.own = self.dir / "tool"
         self.own.mkdir()
         self.work = self.dir / "work" / "x-silence.json"
@@ -130,7 +157,7 @@ class XSilenceTest(unittest.TestCase):
 
     def env(self, now, **extra):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TEENY_CLI": str(self.cli),
-               "FAKE_DIR": str(self.dir), "X_SILENCE_DIR": str(self.own),
+               "FAKE_DIR": str(self.dir), "X_SILENCE_TOOL": str(TOOL), "X_SILENCE_DIR": str(self.own),
                "X_SILENCE_WORK_FILE": str(self.work), "X_SILENCE_NOW": now}
         env.update(extra)
         return env
@@ -139,7 +166,7 @@ class XSilenceTest(unittest.TestCase):
         (self.dir / "pulse.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
 
     def run_tool(self, now, *argv, **extra):
-        proc = subprocess.run([sys.executable, "-I", str(TOOL), *(argv or ("check",))],
+        proc = subprocess.run([sys.executable, "-I", str(self.driver), *(argv or ("check",))],
                               capture_output=True, text=True, env=self.env(now, **extra), timeout=60)
         out = json.loads(proc.stdout) if proc.stdout.strip() else None
         return proc.returncode, out, proc.stderr
@@ -164,6 +191,15 @@ class XSilenceTest(unittest.TestCase):
 
     def alarms(self):
         return json.loads((self.own / "alarms.json").read_text())
+
+    def fail_ledger_saves(self):
+        # The driver raises at the ledger save itself, so the
+        # ledger read and the check lock before it still work
+        # and no filesystem permission decides the outcome.
+        (self.dir / "fail-ledger-save").write_text("1")
+
+    def heal_ledger_saves(self):
+        (self.dir / "fail-ledger-save").unlink()
 
     def test_seven_hours_silent_opens_exactly_one_issue(self):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
@@ -350,7 +386,7 @@ class XSilenceTest(unittest.TestCase):
                   "created_at": "2026-12-14T07:00:00Z",
                   "labels": ["x-silence"]} for n in range(99)]
         (self.dir / "gh-issues.json").write_text(json.dumps(short))
-        (self.dir / "gh-open-total").write_text("100")
+        (self.dir / "gh-raw-page").write_text("100")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertIsNone(out["issue"],
@@ -380,7 +416,7 @@ class XSilenceTest(unittest.TestCase):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-issues.json").write_text("[]")
-        (self.dir / "gh-open-total").write_text("100")
+        (self.dir / "gh-raw-page").write_text("100")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
@@ -412,10 +448,10 @@ class XSilenceTest(unittest.TestCase):
         # CodeRabbit on #1967: a repository with no open issue
         # at all returned an empty unfiltered listing on every
         # check, and an empty listing proved nothing, so the
-        # first alarm could never open. The repo read's
-        # open_issues_count counts pull requests too: an
-        # unclipped listing holding exactly that many issues
-        # is complete, and zero of zero proves absence.
+        # first alarm could never open. The hand now reports
+        # the raw page's own size: an empty page that came
+        # back short of the size asked for is complete, and
+        # zero raw items prove absence.
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-issues.json").write_text("[]")
@@ -423,6 +459,38 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["issue"], 4242,
                          "a genuinely empty repository lets the alarm open")
+
+    def test_a_full_raw_page_is_not_proved_complete_by_a_separate_count(self):
+        # CodeRabbit on #1967: completeness was proved by
+        # equality with a repository count read and cached
+        # apart from the page. A full raw page of pull
+        # requests and one newer issue filters to that one
+        # issue; the newer items then close, the count falls
+        # to one, and the equal counts read as proof the
+        # older alarm the page missed is absent. The page's
+        # own raw size decides now: a full page that does
+        # not reach the silence proves nothing, and no
+        # repository read is spent on the lookup at all. The
+        # same listing from a short raw page is complete.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 6000, "title": "a newer issue",
+              "created_at": "2026-12-14T07:00:00Z", "labels": []}]))
+        (self.dir / "gh-raw-page").write_text("100")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["issue"],
+                          "a full page short of the silence opens nothing")
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [])
+        log = (self.dir / "gh-calls.log").read_text().splitlines()
+        self.assertEqual([c for c in log if c.startswith("repo ")], [],
+                         "the lookup spends no repository read")
+        (self.dir / "gh-raw-page").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a short raw page is complete, so it opens")
 
     def test_a_check_without_the_lock_runs_nothing(self):
         # CodeRabbit on #1967: when the lock file could not be
@@ -452,11 +520,11 @@ class XSilenceTest(unittest.TestCase):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.work.parent / ".x-silence.attempt.json").mkdir()
-        os.chmod(self.own, 0o500)
+        self.fail_ledger_saves()
         try:
             code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         finally:
-            os.chmod(self.own, 0o700)
+            self.heal_ledger_saves()
         self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [],
                          "no create is sent without a durable attempt")
 
@@ -961,7 +1029,7 @@ class XSilenceTest(unittest.TestCase):
         def run_from(cwd, now):
             env = self.env(now)
             del env["X_SILENCE_DIR"]
-            proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
+            proc = subprocess.run([sys.executable, "-I", str(self.driver), "check"],
                                   capture_output=True, text=True, env=env,
                                   cwd=cwd, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -999,7 +1067,7 @@ class XSilenceTest(unittest.TestCase):
         self.pulse(pulse_with(posts=4, day="2026-12-13"))
         env = self.env("2026-12-14T08:00:00Z")
         del env["X_SILENCE_DIR"]
-        proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
+        proc = subprocess.run([sys.executable, "-I", str(self.driver), "check"],
                               capture_output=True, text=True, env=env,
                               cwd=boxhome, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1032,7 +1100,7 @@ class XSilenceTest(unittest.TestCase):
         mindhome.mkdir(exist_ok=True)
         env = self.env(now)
         del env["X_SILENCE_DIR"]
-        proc = subprocess.run([sys.executable, "-I", str(TOOL), "check"],
+        proc = subprocess.run([sys.executable, "-I", str(self.driver), "check"],
                               capture_output=True, text=True, env=env,
                               cwd=mindhome, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1195,6 +1263,24 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
+    def _reap(self, child):
+        # Cleanup registered the moment a child starts, so a
+        # failure anywhere after it — a Popen that raises, a
+        # readiness wait that times out — still leaves no
+        # process behind. It never raises: a cleanup timeout
+        # must not replace the failure that led here.
+        if child.poll() is not None:
+            return
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
     def _start_lock_holder(self, state, done):
         # A holder standing in for an in-flight check: it flocks
         # the lock file, signals readiness, and only publishes
@@ -1218,12 +1304,10 @@ class XSilenceTest(unittest.TestCase):
              str(self.own / ".x-silence.lock"), str(self.work), str(ready),
              str(self.own / ".x-silence.done"), str(release),
              json.dumps(state), json.dumps(done)])
+        self.addCleanup(self._reap, holder)
         deadline = time.time() + 30
         while not ready.exists():
             if holder.poll() is not None or time.time() > deadline:
-                if holder.poll() is None:
-                    holder.terminate()
-                    holder.wait(timeout=10)
                 self.fail("the lock holder never signalled readiness")
             time.sleep(0.02)
         return holder, release
@@ -1233,14 +1317,13 @@ class XSilenceTest(unittest.TestCase):
         try:
             Path("/proc/locks").read_text()
         except OSError:
-            holder.terminate()
-            holder.wait(timeout=30)
             self.skipTest("/proc/locks is unavailable, so lock "
                           "contention cannot be observed")
         checker = subprocess.Popen(
-            [sys.executable, "-I", str(TOOL), "check"],
+            [sys.executable, "-I", str(self.driver), "check"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=self.env(now))
+        self.addCleanup(self._reap, checker)
         try:
             # The holder publishes only after the checker is
             # seen blocked in flock (/proc/locks names the
@@ -1266,18 +1349,17 @@ class XSilenceTest(unittest.TestCase):
             # Terminate and reap both children without letting
             # a cleanup timeout replace the original failure:
             # the holder otherwise waits out its 60 seconds
-            # for a release that will never come.
-            for child in (checker, holder):
-                if child.poll() is None:
-                    child.terminate()
-            for child in (checker, holder):
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=10)
+            # for a release that will never come. The cleanups
+            # registered at each start reap them again at
+            # teardown; _reap itself never raises.
+            self._reap(checker)
+            self._reap(holder)
             raise
-        holder.wait(timeout=30)
+        try:
+            holder.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self._reap(holder)
+            self.fail("the lock holder did not exit after its release")
         return (checker.returncode,
                 json.loads(out) if out.strip() else None, err)
 
@@ -1349,6 +1431,67 @@ class XSilenceTest(unittest.TestCase):
                          "the waiter ran its own check instead of "
                          "borrowing the other publication's exit")
         self.assertFalse(out["silent"])
+
+    def test_a_failed_save_lends_no_exit_to_the_waiter(self):
+        # CodeRabbit on #1967: a check whose work-file save
+        # fails must not attach its exit to the earlier
+        # publication still on disk. The holder below runs a
+        # real check whose two work saves fail (injected at
+        # save time), so it exits 2, emits no state, and
+        # writes no completion record. The waiter blocked on
+        # its lock finds the earlier publication unchanged
+        # and runs its own check: it answers with its own
+        # fresh state and exit, never the earlier state
+        # under the failed check's exit.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T01:00:00Z")
+        self.assertEqual(code, 0, out)
+        first_publication = out["publication"]
+        done = json.loads((self.own / ".x-silence.done").read_text())
+        self.assertEqual((done["publication"], done["exit"]), (first_publication, 0))
+        (self.dir / "fail-work-saves").write_text("2")
+        (self.dir / "sleep").write_text("3")
+        holder = subprocess.Popen(
+            [sys.executable, "-I", str(self.driver), "check"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env("2026-12-14T01:05:00Z"))
+        self.addCleanup(self._reap, holder)
+        deadline = time.time() + 30
+        while True:
+            if holder.poll() is not None:
+                self.fail("the holder exited before holding the lock")
+            try:
+                locks = Path("/proc/locks").read_text()
+            except OSError:
+                self.skipTest("/proc/locks is unavailable, so lock "
+                              "contention cannot be observed")
+            if f" {holder.pid} " in locks:
+                break
+            if time.time() > deadline:
+                self.fail("the holder never took the lock")
+            time.sleep(0.02)
+        waiter = subprocess.Popen(
+            [sys.executable, "-I", str(self.driver), "check"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env("2026-12-14T01:06:00Z"))
+        self.addCleanup(self._reap, waiter)
+        holder_out, _ = holder.communicate(timeout=60)
+        self.assertEqual(holder.returncode, 2, "the failed save fails the holder")
+        self.assertEqual(holder_out.strip(), "",
+                         "a check that saved nothing emits no state")
+        waiter_out, _ = waiter.communicate(timeout=60)
+        self.assertEqual(waiter.returncode, 0,
+                         "the waiter answers with its own check's exit")
+        waited = json.loads(waiter_out)
+        self.assertEqual(waited["checked_at"], "2026-12-14T01:06:00Z",
+                         "the waiter ran its own check")
+        self.assertNotEqual(waited["publication"], first_publication)
+        done = json.loads((self.own / ".x-silence.done").read_text())
+        self.assertEqual((done["publication"], done["exit"]),
+                         (waited["publication"], 0),
+                         "the completion record names the waiter's own "
+                         "publication, never the failed check's exit "
+                         "on the earlier one")
 
     def test_a_refused_close_keeps_the_first_ending_time(self):
         self.seed_and_open()
@@ -1549,11 +1692,11 @@ class XSilenceTest(unittest.TestCase):
         ledger["silences"]["2026-12-13T23:59:59Z"] = {"state": "alarm_pending"}
         (self.own / "alarms.json").write_text(json.dumps(ledger))
         self.pulse(pulse_with(posts=4, day="2026-12-14"))
-        os.chmod(self.own, 0o500)
+        self.fail_ledger_saves()
         try:
             code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
         finally:
-            os.chmod(self.own, 0o700)
+            self.heal_ledger_saves()
         self.assertEqual(code, 2, "the failed recovery save stops the run")
         work = json.loads(self.work.read_text())
         self.assertEqual(work["issue"], 4242,
@@ -1586,11 +1729,11 @@ class XSilenceTest(unittest.TestCase):
         entry["close_commented"] = True
         (self.own / "alarms.json").write_text(json.dumps(ledger))
         self.pulse(pulse_with(posts=4, day="2026-12-14"))
-        os.chmod(self.own, 0o500)
+        self.fail_ledger_saves()
         try:
             code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
         finally:
-            os.chmod(self.own, 0o700)
+            self.heal_ledger_saves()
         self.assertEqual(code, 2)
         work = json.loads(self.work.read_text())
         self.assertIsNone(work["silent"],
@@ -1619,11 +1762,11 @@ class XSilenceTest(unittest.TestCase):
         entry["close_commented"] = True
         (self.own / "alarms.json").write_text(json.dumps(ledger))
         self.pulse(pulse_with(posts=3, day="2026-12-14"))
-        os.chmod(self.own, 0o500)
+        self.fail_ledger_saves()
         try:
             code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
         finally:
-            os.chmod(self.own, 0o700)
+            self.heal_ledger_saves()
         self.assertEqual(code, 2)
         work = json.loads(self.work.read_text())
         self.assertIsNone(work["silent"],
@@ -1667,11 +1810,11 @@ class XSilenceTest(unittest.TestCase):
         work["issue"] = None
         self.work.write_text(json.dumps(work))
         self.pulse(pulse_with(posts=3, day="2026-12-14"))
-        os.chmod(self.own, 0o500)
+        self.fail_ledger_saves()
         try:
             code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
         finally:
-            os.chmod(self.own, 0o700)
+            self.heal_ledger_saves()
         self.assertEqual(code, 2)
         work = json.loads(self.work.read_text())
         self.assertIsNone(work["silent"],
@@ -1693,6 +1836,58 @@ class XSilenceTest(unittest.TestCase):
         silences = self.alarms()["silences"]
         self.assertEqual(silences["2026-12-13T23:59:59Z"]["state"], "closed")
         self.assertEqual(silences["2026-12-14T23:59:59Z"]["issue"], 4243)
+
+    def test_a_sidecar_attempt_reconciles_a_replacement_that_already_ended(self):
+        # CodeRabbit on #1967: silence B replaces A; B's
+        # ledger save fails but its attempt sidecar lands,
+        # GitHub opens B's issue and the answer is lost, and
+        # the final save fails too, so B exists only in the
+        # sidecar. A landing then ends B before storage
+        # recovers. The sidecar is read before ended
+        # silences are processed, so B's pending entry is
+        # restored even though B is no longer active, and
+        # its issue is adopted and closed instead of staying
+        # open and untracked. Once the ledger records B,
+        # the sidecar is dropped.
+        self.seed_and_open()
+        ledger = self.alarms()
+        entry = ledger["silences"]["2026-12-13T23:59:59Z"]
+        entry["ended_at"] = "2026-12-14T23:59:59Z"
+        entry["close_commented"] = True
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        (self.dir / "gh-open-lost").write_text("1")
+        self.fail_ledger_saves()
+        try:
+            code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
+        finally:
+            self.heal_ledger_saves()
+        self.assertEqual(code, 2)
+        (self.dir / "gh-open-lost").unlink()
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "2",
+                         "B's create reached GitHub; only its answer was lost")
+        sidecar = self.work.parent / ".x-silence.attempt.json"
+        self.assertTrue(sidecar.exists(), "B's attempt stands in the sidecar")
+        self.assertNotIn("2026-12-14T23:59:59Z", self.alarms()["silences"],
+                         "the failed saves left B out of the ledger")
+        self.pulse(pulse_with(posts=4, day="2026-12-15"))
+        code, out, _ = self.run_tool("2026-12-15T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["silent"], "the landing ended B")
+        entry = self.alarms()["silences"]["2026-12-14T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed",
+                         "the restored entry was reconciled, not stranded")
+        self.assertEqual(entry["issue"], 4243, "B's lost-answer issue was adopted")
+        self.assertEqual(entry["ended_at"], "2026-12-15T09:00:00Z")
+        calls = self.gh_calls()
+        self.assertTrue(any(c.startswith("comment") and "2026-12-14T23:59:59Z" in c
+                            for c in calls), "B's length comment was posted")
+        self.assertTrue(any("close-issue" in c and '"number": 4243' in c
+                            for c in calls), "B's issue was closed")
+        self.assertEqual((self.dir / "gh-open-count").read_text().strip(), "2",
+                         "no duplicate issue was opened for B")
+        self.assertFalse(sidecar.exists(),
+                         "the sidecar is dropped once the ledger records B")
 
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()

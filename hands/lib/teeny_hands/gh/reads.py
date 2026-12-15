@@ -31,7 +31,17 @@ def repo(value: str, gh: GitHubApi | None = None) -> Json:
 def issues(value: str, label: str | None, max_results: int, gh: GitHubApi | None = None) -> Json:
     owner, name = split_repo(value)
     key = (owner.lower(), name.lower(), label, max_results)
-    return {"issues": cache.cached("issues", key, lambda: _gh(gh).issues(owner, name, label, max_results))}
+    page = cache.cached("issues", key, lambda: _gh(gh).issues_page(owner, name, label, max_results))
+    if isinstance(page, list):
+        # A page cached before it carried its raw size: the
+        # filtered list stands, but it proves no completeness.
+        return {"issues": page, "raw": None, "complete": False}
+    found = page.get("issues") if isinstance(page, dict) else None
+    raw = page.get("raw") if isinstance(page, dict) else None
+    if not isinstance(found, list) or type(raw) is not int or raw < len(found):
+        return {"issues": found if isinstance(found, list) else [], "raw": None, "complete": False}
+    return {"issues": found, "raw": raw,
+            "complete": page.get("complete") is True and raw < max_results}
 
 
 def pr(value: str, number: int, gh: GitHubApi | None = None) -> Json:
