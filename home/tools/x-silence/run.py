@@ -788,19 +788,52 @@ def run_check(at, folder, work, previous):
             except OSError:
                 pass
 
+    def carried_ends():
+        # Every first end still carried outside the ledger —
+        # the sidecar, the shared-work recovery record, and
+        # the previous publication — earliest per silence:
+        # the first end is the one the close comment must
+        # report, and a later landing must never replace it.
+        ends = {}
+        for record in (load_ended_record(ended_sidecar),
+                       load_ended_record(ended_recovery),
+                       pending_ends):
+            for sid, when in record.items():
+                started = parse_time(sid)
+                ended = parse_time(when)
+                if started is None or ended is None:
+                    continue
+                if sid not in ends or ended < ends[sid]:
+                    ends[sid] = ended
+        return ends
+
+    rebuilt = set()
+
     def restore_ended():
         # The earliest kept end is the first end: restore it
         # over any later one before landings are processed, so
         # neither branch can replace it with a newer landing.
-        sidecar = load_ended_record(ended_sidecar)
-        recovery = load_ended_record(ended_recovery)
-        for sid, entry in silences.items():
-            kept = [parse_time(record.get(sid))
-                    for record in (sidecar, recovery, pending_ends)]
-            kept = [when for when in kept if when is not None]
-            if not kept:
+        # A carried id the ledger no longer holds — the ledger
+        # was lost after the ending publication, whose
+        # silence_id and issue stand null — gets an entry
+        # rebuilt first, as a pending alarm the ending pass
+        # reconciles by title, so the standing issue is
+        # commented and closed with the carried end instead
+        # of staying open untracked. A silence the work file
+        # still names is left to the recovery and adoption
+        # paths below, which rebuild it with its issue number
+        # and save before anything may end it.
+        for sid, first in carried_ends().items():
+            if first <= parse_time(sid):
                 continue
-            first = min(kept)
+            entry = silences.get(sid)
+            if entry is None:
+                if previous.get("silence_id") == sid \
+                        and type(previous.get("issue")) is int:
+                    continue
+                entry = {"state": "alarm_pending"}
+                silences[sid] = entry
+                rebuilt.add(sid)
             current = parse_time(entry.get("ended_at"))
             if current is None or first < current:
                 entry["ended_at"] = fmt_time(first)
@@ -1048,6 +1081,23 @@ def run_check(at, folder, work, previous):
             if newest_day is not None and newest_day > last_landed.date():
                 last_landed = max(last_landed, min(at, day_end(newest_day)))
 
+    # Recovered ending evidence lands before the baseline is
+    # committed and the active silence is chosen. A silence a
+    # carried end already ended must not become the active
+    # one merely because the rebuilt baseline still stands
+    # at its start: the landing that ended it is the last
+    # landing, so the clock runs from that end — a new
+    # silence may start from it once it is old enough, and
+    # the ended one is reconciled below instead of
+    # reactivated.
+    restore_ended()
+    ends = carried_ends()
+    while last_landed is not None:
+        carried_end = ends.get(fmt_time(last_landed))
+        if carried_end is None or carried_end <= last_landed:
+            break
+        last_landed = carried_end
+
     if last_landed is None:
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
@@ -1127,7 +1177,14 @@ def run_check(at, folder, work, previous):
             if ended is None or ended <= started:
                 record_ended(sid, entry, last_landed)
             attempted = parse_time(entry.get("open_attempted_at"))
-            if attempted is None:
+            if attempted is None and sid not in rebuilt:
+                # No attempt was ever recorded for this entry
+                # and its ledger was never lost, so no create
+                # was sent: record_attempt gates every open.
+                # A rebuilt entry is the other case — its
+                # attempt record died with the ledger — so it
+                # reconciles below instead of retiring on an
+                # absence it cannot prove.
                 entry["state"] = "closed"
                 continue
             # An open may have been accepted while its answer was
@@ -1148,10 +1205,12 @@ def run_check(at, folder, work, previous):
                 entry["state"] = "alarmed"
                 entry["issue"] = number
                 entry["opened_at"] = opened_at if parse_time(opened_at) is not None \
-                    else fmt_time(attempted)
+                    else fmt_time(attempted) if attempted is not None else fmt_time(at)
                 if not save_ledger():
                     return stop_unrecorded(sid, number)
-            elif found == "absent" and at - attempted >= OPEN_RETRY_AFTER:
+            elif found == "absent":
+                if attempted is not None and at - attempted < OPEN_RETRY_AFTER:
+                    continue
                 absent_since = parse_time(entry.get("absent_since"))
                 if absent_since is None:
                     entry["absent_since"] = fmt_time(at)
@@ -1233,9 +1292,20 @@ def run_check(at, folder, work, previous):
         save_json(alarms_path, ledger)
         settle_ended_records()
         if state["ended_recovery"] != pending_ends:
-            state["ended_recovery"] = dict(pending_ends)
+            # The ledger now records ends the publication still
+            # carries; republish without them, best effort — a
+            # stale carried end is restored as the same ending
+            # and pruned on the next run. The cleanup snapshot
+            # is its own publication, with a fresh id, and is
+            # emitted only once its write lands: when the
+            # cleanup write fails, the snapshot already saved
+            # is the one this exit names.
+            cleanup = dict(state)
+            cleanup["ended_recovery"] = dict(pending_ends)
+            cleanup["publication"] = new_publication()
             try:
-                save_json(work, state)
+                save_json(work, cleanup)
+                state = cleanup
             except OSError:
                 pass
     except OSError:

@@ -67,6 +67,31 @@ fi
 exit 9
 """
 
+# A driver that runs the tool with save_json wrapped so
+# work-file saves fail after an allowance the test sets in
+# fail-work-saves-after: the only way to fail the cleanup
+# republish without failing the snapshot save before it.
+DRIVER = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location(
+    "x_silence_run", os.environ["X_SILENCE_TOOL"])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+real_save = mod.save_json
+fake_dir = os.environ["FAKE_DIR"]
+def save_json(path, value):
+    after = os.path.join(fake_dir, "fail-work-saves-after")
+    if str(path).endswith("x-silence.json") and os.path.exists(after):
+        done_path = os.path.join(fake_dir, "work-saves-done")
+        done = int(open(done_path).read() or 0) if os.path.exists(done_path) else 0
+        if done >= int(open(after).read() or 0):
+            raise OSError("injected work save failure after the allowed saves")
+        open(done_path, "w").write(str(done + 1))
+    return real_save(path, value)
+mod.save_json = save_json
+raise SystemExit(mod.main(sys.argv[1:]))
+"""
+
 
 def pulse_with(posts=0, replies=0, day=None, examples=None, unsettled_posts=0,
                unsettled_replies=0, answered=0, people_posts=0, best=None):
@@ -1510,6 +1535,98 @@ class XSilenceTest(unittest.TestCase):
         published = json.loads(self.work.read_text())
         self.assertEqual(published["ended_recovery"], {},
                          "the carried end is dropped once the ledger holds it")
+
+    def test_a_carried_end_rebuilds_its_silence_after_the_ledger_is_lost(self):
+        # CodeRabbit on #1966/#1967: an ending publication
+        # whose silence_id and issue stand null carried the
+        # first end, then the ledger was lost. Restoration
+        # visited only entries already in the ledger, so the
+        # standing issue stayed open and untracked, and the
+        # rebuilt baseline at the silence's start made the
+        # ended silence active again. The carried end now
+        # rebuilds a reconcilable entry and lands before
+        # the baseline is committed: the issue is commented
+        # and closed with the carried end, and a new
+        # silence runs from that end.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
+             "last_landed_at": sid, "silent_hours": None,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "publication": "carried-end-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the rebuilt entry was reconciled and closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z",
+                         "the carried end stands, not this run's landing")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0],
+                      "the close reports the carried 09:00 ending")
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()))
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z",
+                         "the new silence runs from the carried end, "
+                         "and the ended one is not reactivated")
+        # The rebuilt ledger's first run only seeds, so the
+        # fresh silence's alarm opens on the next check —
+        # for the new silence, never a second issue for the
+        # ended one.
+        code, out, _ = self.run_tool("2026-12-14T16:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z")
+        self.assertEqual(out["issue"], 4243,
+                         "the fresh silence opened its own alarm")
+
+    def test_a_failed_cleanup_publication_emits_the_saved_snapshot(self):
+        # CodeRabbit on #1967: the cleanup republish reused
+        # the saved snapshot's publication id and emitted
+        # the cleaned state even when its write failed, so
+        # the exit named a snapshot no reader could find on
+        # disk. The cleanup is now its own publication,
+        # emitted only once its write lands; a failed
+        # cleanup emits the snapshot already saved.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        # The carried end is restored onto the entry in
+        # memory and recorded by this run's final ledger
+        # save, so the cleanup republish — dropping the end
+        # the ledger now holds — is the second work write.
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
+             "last_landed_at": sid, "silent_hours": None,
+             "silence_id": sid, "issue": 4242,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "publication": "before-cleanup"}), encoding="utf-8")
+        driver = self.dir / "x-silence-driver.py"
+        driver.write_text(DRIVER)
+        (self.dir / "fail-work-saves-after").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z", tool=driver,
+                                     X_SILENCE_TOOL=str(TOOL))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.alarms()["silences"][sid]["state"], "closed",
+                         "the run did its ending work")
+        on_disk = json.loads(self.work.read_text())
+        self.assertEqual(out["publication"], on_disk["publication"],
+                         "the emitted snapshot is the one saved on disk")
+        self.assertEqual(out["ended_recovery"], on_disk["ended_recovery"],
+                         "a failed cleanup emits the saved snapshot, "
+                         "carried end and all")
+        self.assertNotEqual(on_disk["ended_recovery"], {},
+                            "the cleanup write really was the one that failed")
+        (self.dir / "fail-work-saves-after").unlink()
+        code, out, _ = self.run_tool("2026-12-14T10:00:00Z")
+        self.assertEqual(code, 0, out)
+        on_disk = json.loads(self.work.read_text())
+        self.assertEqual(out["publication"], on_disk["publication"])
+        self.assertEqual(on_disk["ended_recovery"], {},
+                         "with writes landing, the carried end is cleaned up")
 
     def test_a_deeply_nested_recovery_record_is_malformed_not_fatal(self):
         # CodeRabbit on #1966: excessive JSON nesting raised
