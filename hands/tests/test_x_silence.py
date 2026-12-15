@@ -552,7 +552,8 @@ class XSilenceTest(unittest.TestCase):
         (self.own / "alarms.json").unlink()
         self.work.write_text(json.dumps(
             {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
-             "last_landed_at": sid, "silent_hours": None,
+             "last_landed_at": "2026-12-14T09:00:00Z",
+             "silent_hours": None,
              "silence_id": None, "issue": None,
              "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
              "probes": 0, "probe_missing": False,
@@ -1620,13 +1621,18 @@ class XSilenceTest(unittest.TestCase):
         # and turn the wait into a normal check. The gate's
         # own timeout (3600 × 0.1s) outlasts the whole
         # synchronization window below — two 30s polls and
-        # the 60s communicates — so a slow start cannot let
-        # the holder's pulse time out and release it early.
+        # the 60s communicates — and the holder's pulse
+        # timeout is raised to 240s to match: the gate alone
+        # does not override read_pulse()'s default 30s
+        # timeout, so without this a slow waiter start could
+        # let the holder's pulse time out and release the
+        # lock early.
         (self.dir / "pulse-gate").write_text("3600")
         holder = subprocess.Popen(
             [sys.executable, "-I", str(self.driver), "check"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self.env("2026-12-14T01:05:00Z"))
+            env=self.env("2026-12-14T01:05:00Z",
+                         X_SILENCE_PULSE_TIMEOUT="240"))
         self.addCleanup(self._reap, holder)
         deadline = time.time() + 30
         while True:
