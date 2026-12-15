@@ -1065,6 +1065,11 @@ def run_check(at, folder, work, previous):
             started = parse_time(sid)
             if carried is None or started is None or carried <= started:
                 continue
+            if carried > at:
+                # A clock correction can make a recorded end
+                # look future; defer it rather than closing
+                # against a landing that has not happened.
+                continue
             entry = silences.get(sid)
             if entry is None:
                 if previous.get("silence_id") == sid \
@@ -1323,9 +1328,28 @@ def run_check(at, folder, work, previous):
     # from it once it is old enough, and the ended one is
     # reconciled below instead of reactivated.
     restore_pending_ends()
+    # A carried end is a landing that happened, whichever
+    # silence it ended: the latest valid one floors the
+    # baseline before the chain below follows it. Keying
+    # the lookup on the saved baseline alone misses an
+    # ending carried for a later silence — the older
+    # baseline stands, the ended silence stays open, and
+    # the open path can target the older silence. With no
+    # baseline at all, the floor is the last landing
+    # known, so a surviving end still reconciles.
+    carried_floor = None
+    for sid, when in pending_ends.items():
+        started, ended = parse_time(sid), parse_time(when)
+        if started is not None and ended is not None \
+                and started < ended <= at:
+            if carried_floor is None or ended > carried_floor:
+                carried_floor = ended
+    if carried_floor is not None and (last_landed is None
+                                      or carried_floor > last_landed):
+        last_landed = carried_floor
     while last_landed is not None:
         carried_end = parse_time(pending_ends.get(fmt_time(last_landed)))
-        if carried_end is None or carried_end <= last_landed:
+        if carried_end is None or carried_end <= last_landed or carried_end > at:
             break
         last_landed = carried_end
 
@@ -1539,7 +1563,13 @@ def run_check(at, folder, work, previous):
                 # record beside the work file carries the
                 # attempt without touching the work file's
                 # own recovery state. Neither durable, no
-                # create.
+                # create. The timestamp is only this
+                # attempt's once a store takes it: when
+                # neither does, the prior value is restored
+                # below, so the run's final ledger save
+                # cannot persist a retry guard for a create
+                # that was never sent.
+                prior_attempt = entry.get("open_attempted_at")
                 attempted_at = fmt_time(now())
                 entry["open_attempted_at"] = attempted_at
                 if save_ledger():
@@ -1556,6 +1586,10 @@ def run_check(at, folder, work, previous):
                 carried = load_previous(attempt_path)
                 carried_id = carried.get("silence_id")
                 if carried_id is not None and carried_id != silence_id:
+                    if prior_attempt is None:
+                        entry.pop("open_attempted_at", None)
+                    else:
+                        entry["open_attempted_at"] = prior_attempt
                     return False
                 record = {"silence_id": silence_id,
                           "open_attempted_at": attempted_at}
@@ -1564,6 +1598,10 @@ def run_check(at, folder, work, previous):
                 try:
                     save_json(attempt_path, record)
                 except OSError:
+                    if prior_attempt is None:
+                        entry.pop("open_attempted_at", None)
+                    else:
+                        entry["open_attempted_at"] = prior_attempt
                     return False
                 return True
 

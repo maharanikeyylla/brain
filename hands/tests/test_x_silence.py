@@ -109,6 +109,12 @@ def save_json(path, value):
     if name.endswith("alarms.json") and os.path.exists(
             os.path.join(fake_dir, "fail-ledger-save")):
         raise OSError("injected ledger save failure")
+    ledger_counter = os.path.join(fake_dir, "fail-ledger-saves")
+    if name.endswith("alarms.json") and os.path.exists(ledger_counter):
+        left = int(open(ledger_counter).read() or 0)
+        if left > 0:
+            open(ledger_counter, "w").write(str(left - 1))
+            raise OSError("injected ledger save failure")
     counter = os.path.join(fake_dir, "fail-work-saves")
     if name.endswith("x-silence.json") and os.path.exists(counter):
         left = int(open(counter).read() or 0)
@@ -609,6 +615,83 @@ class XSilenceTest(unittest.TestCase):
                          "no create is sent over another silence's sidecar")
         self.assertEqual(json.loads(sidecar.read_text()), carried,
                          "the carried attempt and end stand untouched")
+
+    def test_a_carried_end_for_a_later_silence_floors_the_baseline(self):
+        # CodeRabbit on #1967: the baseline advance looked
+        # up a carried ending only by the saved baseline,
+        # so an ending carried for a later silence was
+        # missed — the older baseline stood, the ended
+        # silence stayed open, and the open path could
+        # target the older silence. The latest valid
+        # carried end now floors the baseline first.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        ledger = self.alarms()
+        ledger["silences"][sid] = {"state": "alarm_pending",
+                                   "open_attempted_at": "2026-12-14T07:30:00Z"}
+        ledger["seen"]["last_landed_at"] = "2026-12-12T23:59:59Z"
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": True,
+             "last_landed_at": "2026-12-12T23:59:59Z",
+             "silent_hours": 33.0,
+             "silence_id": sid, "issue": None,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "probes": 0, "probe_missing": False,
+             "publication": "later-silence-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-12"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["last_landed_at"], "2026-12-14T09:00:00Z",
+                         "the carried ending floors the baseline")
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the later silence was reconciled and closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0])
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()))
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z",
+                         "the open path targets the silence from the "
+                         "carried ending, not the older baseline")
+
+    def test_a_deferred_create_persists_no_retry_timestamp(self):
+        # CodeRabbit on #1967: record_attempt() set
+        # open_attempted_at before either store was tried,
+        # so when the ledger save failed and the sidecar
+        # guard deferred the create, the run's final ledger
+        # save persisted the timestamp anyway — a refresh
+        # five minutes later proved absence and was still
+        # blocked by the 11-minute retry guard for a
+        # create that was never sent. The prior value is
+        # restored on either failure return now.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        sid = "2026-12-13T23:59:59Z"
+        sidecar = self.work.parent / ".x-silence.attempt.json"
+        carried = {"silence_id": "2026-12-14T06:00:00Z",
+                   "open_attempted_at": "2026-12-14T06:30:00Z"}
+        sidecar.write_text(json.dumps(carried), encoding="utf-8")
+        (self.dir / "fail-ledger-saves").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [],
+                         "no create is sent over another silence's sidecar")
+        entry = self.alarms()["silences"][sid]
+        self.assertNotIn("open_attempted_at", entry,
+                         "the deferred create left no retry timestamp")
+        carried_entry = self.alarms()["silences"]["2026-12-14T06:00:00Z"]
+        self.assertEqual(carried_entry["open_attempted_at"],
+                         "2026-12-14T06:30:00Z",
+                         "the other silence's carried attempt settled "
+                         "into the ledger, untouched by the deferral")
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "five minutes later the create is not blocked "
+                         "by a guard for an attempt never sent")
 
     def test_a_failed_cleanup_publication_emits_the_saved_snapshot(self):
         # CodeRabbit on #1967: the cleanup republish reused
