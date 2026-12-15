@@ -767,19 +767,36 @@ def run_check(at, folder, work, previous):
         # An absent entry — a missing or corrupt ledger not
         # yet rebuilt — records nothing, so its carried end
         # stands until recovery rebuilds the entry and a
-        # save records the end on it.
+        # save records the end on it. An end at or before
+        # its silence's start retires itself: it can never
+        # be a first end, and carrying it would shadow
+        # nothing but clutter every publication.
         for sid in list(pending_ends):
+            started, ended = parse_time(sid), parse_time(pending_ends[sid])
+            if started is not None and ended is not None and ended <= started:
+                del pending_ends[sid]
+                continue
             entry = silences.get(sid)
             if entry is not None and entry.get("ended_at") == pending_ends[sid]:
                 del pending_ends[sid]
 
     def settle_ended_records():
         # Drop recorded ends the ledger now records itself.
+        # An end at or before its silence's start can never
+        # be a first end, so its copy is dropped too; a
+        # future end is kept — a clock correction may yet
+        # make it usable, and carried_ends() defers it
+        # until then.
         prune_pending_ends()
         for path in (ended_sidecar, ended_recovery):
             record = load_ended_record(path)
-            kept = {sid: when for sid, when in record.items()
-                    if silences.get(sid, {}).get("ended_at") != when}
+            kept = {}
+            for sid, when in record.items():
+                started, ended = parse_time(sid), parse_time(when)
+                if started is None or ended is None or ended <= started:
+                    continue
+                if silences.get(sid, {}).get("ended_at") != when:
+                    kept[sid] = when
             try:
                 if kept:
                     save_json(path, kept)
@@ -794,6 +811,14 @@ def run_check(at, folder, work, previous):
         # the previous publication — earliest per silence:
         # the first end is the one the close comment must
         # report, and a later landing must never replace it.
+        # Only a usable end competes: one at or before its
+        # silence's start is not an ending, and one later
+        # than this check is deferred — a clock correction
+        # can make a recorded end look future, and using it
+        # would publish a landing that has not happened and
+        # close against it. An unusable earliest copy must
+        # not shadow a valid later one, so validity is
+        # judged before the earliest is chosen.
         ends = {}
         for record in (load_ended_record(ended_sidecar),
                        load_ended_record(ended_recovery),
@@ -803,9 +828,28 @@ def run_check(at, folder, work, previous):
                 ended = parse_time(when)
                 if started is None or ended is None:
                     continue
+                if not started < ended <= at:
+                    continue
                 if sid not in ends or ended < ends[sid]:
                     ends[sid] = ended
         return ends
+
+    def recovery_copies():
+        # Silences some recovery record still carries a
+        # plausible end for, future ends included: while a
+        # copy stands, the ledger entry it would rebuild
+        # must stand too, or pruning the entry lets the
+        # copy resurrect a settled silence next check.
+        sids = set()
+        for record in (load_ended_record(ended_sidecar),
+                       load_ended_record(ended_recovery),
+                       pending_ends):
+            for sid, when in record.items():
+                started, ended = parse_time(sid), parse_time(when)
+                if started is not None and ended is not None \
+                        and started < ended:
+                    sids.add(sid)
+        return sids
 
     def restore_ended():
         # The earliest kept end is the first end: restore it
@@ -1102,6 +1146,15 @@ def run_check(at, folder, work, previous):
             break
         last_landed = carried_end
 
+    if last_landed is None and ends:
+        # No landing baseline survives, but a carried end
+        # is itself a landing that happened: the newest
+        # one is the last landing known. Without it the
+        # no-history exit below would strand the rebuilt
+        # entry and its standing issue on every check,
+        # however long the recovery record survives.
+        last_landed = max(ends.values())
+
     if last_landed is None:
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
@@ -1279,9 +1332,20 @@ def run_check(at, folder, work, previous):
         if entry["state"] == "alarmed":
             issue = entry["issue"]
 
+    # Age pruning waits for settlement: a closed entry a
+    # recovery record still carries an end for stays
+    # until settle_ended_records() below has cleared
+    # every copy against it. Pruning first would delete
+    # the very record settlement compares against, the
+    # copy would stand, and the next check would rebuild
+    # the settled silence as pending and reconcile it
+    # again — for a silence older than the keep window,
+    # forever.
+    carried = recovery_copies()
     for sid, entry in list(silences.items()):
         started = parse_time(sid)
-        if entry["state"] == "closed" and started is not None and at - started > KEEP_CLOSED:
+        if entry["state"] == "closed" and started is not None and at - started > KEEP_CLOSED \
+                and sid not in carried:
             del silences[sid]
 
     state = {"checked_at": fmt_time(at), "silent": silent,

@@ -1721,6 +1721,135 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(on_disk["ended_recovery"], {},
                          "with writes landing, the carried end is cleaned up")
 
+    def test_an_invalid_carried_end_does_not_shadow_a_valid_one(self):
+        # CodeRabbit on #1966: the earliest carried end was
+        # chosen before any validity check, so a copy
+        # recording the silence's own start as its end beat
+        # a valid later end from another record and was
+        # then rejected — the valid copy never rebuilt the
+        # lost entry. Only ends after the start and no
+        # later than the check compete now.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        (self.own / ".x-silence.ended.json").write_text(
+            json.dumps({sid: "2026-12-14T09:00:00Z"}), encoding="utf-8")
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
+             "last_landed_at": "2026-12-14T09:00:00Z",
+             "silent_hours": None,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: sid},
+             "publication": "invalid-end-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the valid carried end rebuilt and reconciled the entry")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0])
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()))
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {},
+                         "the invalid copy is dropped, not carried on")
+
+    def test_a_future_carried_end_is_deferred_not_published(self):
+        # CodeRabbit on #1966: a carried end later than the
+        # check passed validation, so an unchanged pulse
+        # read as a new landing — the monitor published a
+        # future last_landed_at and closed the standing
+        # issue against an ending that has not happened. A
+        # future end is deferred now, kept for a check
+        # whose clock has caught up with it.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        published = json.loads(self.work.read_text())
+        published["ended_recovery"] = {sid: "2026-12-14T20:00:00Z"}
+        self.work.write_text(json.dumps(published))
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["last_landed_at"], sid,
+                         "no future landing is published")
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarmed",
+                         "the standing issue is not closed against a future end")
+        self.assertNotIn("ended_at", entry)
+        self.assertEqual([c for c in self.gh_calls() if "close-issue" in c], [])
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {sid: "2026-12-14T20:00:00Z"},
+                         "the future end is deferred, not dropped")
+
+    def test_a_reconciled_silence_older_than_the_keep_window_stays_settled(self):
+        # CodeRabbit on #1966: age pruning deleted a closed
+        # entry older than the keep window before
+        # settlement cleared its recovery copies, so the
+        # next check rebuilt the settled silence as pending
+        # and reconciled it again, forever. The entry now
+        # stands until every copy is cleared against it.
+        self.pulse(pulse_with(posts=3, day="2026-11-01"))
+        self.run_tool("2026-11-02T07:00:00Z")
+        self.run_tool("2026-11-02T07:30:00Z")
+        sid = "2026-11-01T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-11-02T09:00:00Z", "silent": None,
+             "last_landed_at": "2026-11-02T09:00:00Z",
+             "silent_hours": None,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: "2026-11-02T09:00:00Z"},
+             "publication": "old-carried-end-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-11-01"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the old silence was reconciled and closed")
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {},
+                         "settlement cleared the copy in the same check")
+        code, out, _ = self.run_tool("2026-12-14T16:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(sid, self.alarms()["silences"],
+                         "the settled entry is pruned, not rebuilt as pending")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1,
+                         "the silence is reconciled once, not on every check")
+
+    def test_a_surviving_recovery_end_reconciles_without_a_baseline(self):
+        # CodeRabbit on #1966: with the ledger and the work
+        # file both gone, an empty pulse left no landing
+        # baseline, and the no-history exit stranded the
+        # rebuilt entry in memory — its standing issue
+        # stayed open on every check. A carried end is a
+        # landing that happened, so the newest one now
+        # stands as the baseline the reconciliation runs
+        # from.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        self.work.unlink()
+        (self.work.parent / ".x-silence.ended-recovery.json").write_text(
+            json.dumps({sid: "2026-12-14T09:00:00Z"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=0))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["last_landed_at"], "2026-12-14T09:00:00Z",
+                         "the carried end stands as the last landing known")
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the rebuilt entry was reconciled and closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0])
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()))
+
     def test_a_deeply_nested_recovery_record_is_malformed_not_fatal(self):
         # CodeRabbit on #1966: excessive JSON nesting raised
         # RecursionError past the recovery read's handler and
