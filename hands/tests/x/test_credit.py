@@ -634,6 +634,23 @@ class CreditTest(Scratch):
         self.assertEqual(scanned["gap_until"], 0.0,
                          "a combined magnitude past the range still underflows")
 
+    def test_fractional_zeros_keep_their_place_in_an_oversized_mantissa(self):
+        # CodeRabbit on #1354: the magnitude path concatenated the
+        # integer and fraction significant digits directly, dropping
+        # the fraction's leading zeros: `2.` + 129 zeros + `9e9`
+        # scanned as 2900000000.0 where json.loads reads
+        # 2000000000.0, so the drain would wait 900,000,000 seconds
+        # past the gap deadline the record names.
+        scanned = credit._scan_pause_record(
+            [('{"paused": true, "gap_until": %s}'
+              % ("2." + "0" * 129 + "9e9")).encode("utf-8")])
+        self.assertEqual(scanned["gap_until"], 2000000000.0,
+                         "the fractional zeros keep their place")
+        scanned = credit._scan_pause_record(
+            [b'{"paused": true, "gap_until": 2.0e9}'])
+        self.assertEqual(scanned["gap_until"], 2000000000.0,
+                         "an ordinary short mantissa is unchanged")
+
     def test_archiving_a_sparse_corrupt_mirror_reads_its_data_not_its_holes(self):
         # CodeRabbit on #1354: the set-aside copy read every
         # apparent byte of a sparse mirror, holes included, while

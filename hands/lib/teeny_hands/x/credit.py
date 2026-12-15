@@ -434,7 +434,14 @@ class _PauseScanner:
             return float(text) if is_float else int(text)
         # Valued by magnitude: the first significant digits, scaled.
         if int_sig:
-            significant = int_sig + frac_sig
+            # The fraction's leading zeros sit between the integer
+            # digits and the fraction's first significant digit, so
+            # they belong in the prefix: dropping them reads
+            # `2.` + 129 zeros + `9e9` as 2.9e9 where json.loads
+            # reads 2.0e9. Only the first 20 digits are valued
+            # below, so the zero run is capped there as well.
+            significant = (int_sig + "0" * min(frac_zeros, 20)
+                           + frac_sig)[:20]
             magnitude = int_count - 1 + exponent
         elif frac_sig:
             significant = frac_sig
