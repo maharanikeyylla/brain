@@ -857,6 +857,28 @@ class XSilenceTest(unittest.TestCase):
                 if holder.poll() is not None or time.time() > deadline:
                     self.fail("the lock holder never signalled readiness")
                 time.sleep(0.05)
+            # Probe flock enforcement now, while the holder
+            # provably holds the lock and no waiter exists yet
+            # for it to spot and let go over: a second
+            # exclusive flock must refuse. Where flock is not
+            # enforced, blocking cannot be observed at all and
+            # the skip below is the honest answer; everywhere
+            # else a waiter finishing early is a failure.
+            import fcntl
+            probe = open(self.own / ".x-silence.lock", "a+")
+            try:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flock_enforced = False
+                except BlockingIOError:
+                    flock_enforced = True
+            finally:
+                probe.close()
+            if not flock_enforced:
+                (self.dir / "holder-release").write_text("release")
+                self.skipTest("flock is not enforced on this "
+                              "filesystem, so waiter blocking "
+                              "cannot be observed")
             waiter = subprocess.Popen(
                 [sys.executable, "-I", str(TOOL), "check"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -865,17 +887,22 @@ class XSilenceTest(unittest.TestCase):
             # Blocking proof: /proc/locks when readable, else
             # timing — an unblocked check finishes in well under
             # the grace below, so a waiter still running while
-            # the holder holds the lock is waiting on it.
+            # the holder holds the lock is waiting on it. A
+            # waiter that finishes before the holder lets go is
+            # not an unobservable case: the lock was not honored,
+            # and that is the regression these tests exist to
+            # reject, readable /proc/locks or not.
             grace_end = time.time() + 5
             while time.time() < grace_end and not saw_waiter.exists() \
                     and waiter.poll() is None:
                 time.sleep(0.05)
-            blocked = saw_waiter.exists() or waiter.poll() is None
+            premature = waiter.poll() is not None and not saw_waiter.exists()
             (self.dir / "holder-release").write_text("release")
             stdout, stderr = waiter.communicate(timeout=60)
-            if not blocked:
-                self.skipTest("no /proc/locks and no timing window "
-                              "to observe the waiter blocking")
+            if premature:
+                self.fail("the waiter finished before the holder "
+                          "released the lock: the flock was "
+                          "bypassed or not honored")
             out = json.loads(stdout) if stdout.strip() else None
             result = (waiter.returncode, out, stderr)
         finally:
@@ -1353,6 +1380,63 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("7.6 hours", comments[0],
                       "the silence ended at 07:35, not at the 08:00 reconciliation")
+
+    def test_first_end_survives_an_unwritable_ledger_folder(self):
+        # CodeRabbit on #1966: the ended sidecar shares the
+        # ledger's folder, so an unwritable folder lost both
+        # saves while the work file still advanced
+        # last_landed_at; the next landing then stretched the
+        # silence. The first end is kept in shared work, keyed
+        # by silence id, until a ledger save records it.
+        sid = self.craft_pending_silence()
+        (self.dir / "gh-fail").write_text("1")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z",
+                                     **self.ledger_unwritable())
+        self.assertEqual(code, 2, out)
+        recovery = self.work.parent / ".x-silence.ended-recovery.json"
+        self.assertEqual(json.loads(recovery.read_text())[sid],
+                         "2026-12-14T07:35:00Z",
+                         "the first end survives outside the ledger folder")
+        (self.dir / "gh-fail").unlink()
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T07:35:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("7.6 hours", comments[0],
+                      "the silence ended at 07:35, not at the 08:00 landing")
+        self.assertFalse(recovery.exists(),
+                         "the recovery record is dropped once the ledger holds the end")
+
+    def test_first_end_survives_an_unwritable_ledger_folder_when_alarmed(self):
+        # The already-alarmed branch shares record_ended: the
+        # same unwritable folder must not stretch its end
+        # either. The first run's comment lands but its
+        # recording cannot, so the retry comments again — with
+        # the first end, not the retry's landing.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T07:35:00Z",
+                                     **self.ledger_unwritable())
+        self.assertEqual(code, 2, out)
+        recovery = self.work.parent / ".x-silence.ended-recovery.json"
+        self.assertEqual(json.loads(recovery.read_text())[sid],
+                         "2026-12-14T07:35:00Z")
+        self.pulse(pulse_with(posts=5, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T07:35:00Z")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertIn("7.6 hours", comments[-1],
+                      "the silence ended at 07:35, not at the 08:00 retry")
+        self.assertFalse(recovery.exists())
 
     def test_the_job_is_named_with_its_siblings(self):
         architecture = (REPO / "docs" / "architecture.md").read_text()

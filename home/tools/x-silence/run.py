@@ -717,48 +717,75 @@ def run_check(at, folder, work, previous):
         return True
 
     ended_sidecar = folder / ".x-silence.ended.json"
+    # The sidecar shares the ledger's folder, so an unwritable
+    # folder loses both. The work file's folder is granted
+    # separately and can stay writable while the ledger folder
+    # is not, so the first end is also kept there, keyed by
+    # silence id, until a ledger save records it: without it
+    # the final work-file save would advance last_landed_at
+    # and a later landing would stretch the silence the close
+    # comment reports.
+    ended_recovery = work.parent / ".x-silence.ended-recovery.json"
 
-    def load_ended_sidecar():
+    def load_ended_record(path):
         try:
-            data = json.loads(ended_sidecar.read_text())
+            data = json.loads(path.read_text())
         except (OSError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
-    def settle_ended_sidecar():
-        # Drop sidecar ends the ledger now records itself.
-        sidecar = load_ended_sidecar()
-        kept = {sid: when for sid, when in sidecar.items()
-                if silences.get(sid, {}).get("ended_at") != when}
-        try:
-            if kept:
-                save_json(ended_sidecar, kept)
-            elif sidecar:
-                ended_sidecar.unlink()
-        except OSError:
-            pass
-
-    def record_ended(sid, entry, ended):
-        # The first end must survive a failed ledger save: keep
-        # it in the sidecar until a save records it, or a later
-        # landing would replace the true end and stretch the
-        # silence the close comment reports.
-        entry["ended_at"] = fmt_time(ended)
-        if save_ledger():
-            settle_ended_sidecar()
-        else:
-            sidecar = load_ended_sidecar()
-            sidecar[sid] = entry["ended_at"]
+    def settle_ended_records():
+        # Drop recorded ends the ledger now records itself.
+        for path in (ended_sidecar, ended_recovery):
+            record = load_ended_record(path)
+            kept = {sid: when for sid, when in record.items()
+                    if silences.get(sid, {}).get("ended_at") != when}
             try:
-                save_json(ended_sidecar, sidecar)
+                if kept:
+                    save_json(path, kept)
+                elif record:
+                    path.unlink()
             except OSError:
                 pass
 
-    for sid, entry in silences.items():
-        kept = parse_time(load_ended_sidecar().get(sid))
-        current = parse_time(entry.get("ended_at"))
-        if kept is not None and (current is None or kept < current):
-            entry["ended_at"] = fmt_time(kept)
+    def restore_ended():
+        # The earliest kept end is the first end: restore it
+        # over any later one before landings are processed, so
+        # neither branch can replace it with a newer landing.
+        sidecar = load_ended_record(ended_sidecar)
+        recovery = load_ended_record(ended_recovery)
+        for sid, entry in silences.items():
+            kept = [parse_time(record.get(sid))
+                    for record in (sidecar, recovery)]
+            kept = [when for when in kept if when is not None]
+            if not kept:
+                continue
+            first = min(kept)
+            current = parse_time(entry.get("ended_at"))
+            if current is None or first < current:
+                entry["ended_at"] = fmt_time(first)
+
+    def record_ended(sid, entry, ended):
+        # The first end must survive a failed ledger save: keep
+        # it in the sidecar and in the shared-work recovery
+        # record until a save records it, or a later landing
+        # would replace the true end and stretch the silence
+        # the close comment reports.
+        entry["ended_at"] = fmt_time(ended)
+        if save_ledger():
+            settle_ended_records()
+        else:
+            for path in (ended_sidecar, ended_recovery):
+                record = load_ended_record(path)
+                kept = parse_time(record.get(sid))
+                if kept is None or ended < kept:
+                    record[sid] = entry["ended_at"]
+                try:
+                    save_json(path, record)
+                except OSError:
+                    pass
+
+    restore_ended()
 
     listings_box = []
 
@@ -1017,6 +1044,11 @@ def run_check(at, folder, work, previous):
         if adopted and not save_ledger():
             return stop_unrecorded(prev_id, prev_issue)
 
+    # An adopted entry was rebuilt without its end: restore a
+    # kept first end onto it before the ended pass below can
+    # record this run's later landing as the end instead.
+    restore_ended()
+
     # A landing newer than a tracked silence ends it. The first
     # landing that ends it is kept as its end, the length comment
     # is posted and recorded before the close, and a refused close
@@ -1136,7 +1168,7 @@ def run_check(at, folder, work, previous):
         # opening a second issue for the same silence.
         save_json(work, state)
         save_json(alarms_path, ledger)
-        settle_ended_sidecar()
+        settle_ended_records()
     except OSError:
         return 2
     emit(state)
