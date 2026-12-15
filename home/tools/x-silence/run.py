@@ -763,30 +763,42 @@ def run_check(at, folder, work, previous):
                 pending_ends[sid] = when
 
     def prune_pending_ends():
-        # Only a ledger entry recording the end retires it.
-        # An absent entry — a missing or corrupt ledger not
-        # yet rebuilt — records nothing, so its carried end
-        # stands until recovery rebuilds the entry and a
-        # save records the end on it. An end at or before
-        # its silence's start retires itself: it can never
-        # be a first end, and carrying it would shadow
-        # nothing but clutter every publication.
+        # Only a ledger entry recording an end retires a
+        # carried copy. An absent entry — a missing or
+        # corrupt ledger not yet rebuilt — records nothing,
+        # so its carried end stands until recovery rebuilds
+        # the entry and a save records an end on it. The
+        # entry's end is the durable first end: a copy at
+        # or after it is superseded and retires too, or a
+        # later copy a clock correction made look future
+        # would stand for ever beside the earlier end the
+        # ledger saved. A copy earlier than the durable
+        # end is earlier evidence and stands. An end at or
+        # before its silence's start retires itself: it
+        # can never be a first end, and carrying it would
+        # shadow nothing but clutter every publication.
         for sid in list(pending_ends):
             started, ended = parse_time(sid), parse_time(pending_ends[sid])
             if started is not None and ended is not None and ended <= started:
                 del pending_ends[sid]
                 continue
             entry = silences.get(sid)
-            if entry is not None and entry.get("ended_at") == pending_ends[sid]:
+            durable = parse_time(entry.get("ended_at")) \
+                if entry is not None else None
+            if durable is not None and ended is not None \
+                    and ended >= durable:
                 del pending_ends[sid]
 
     def settle_ended_records():
         # Drop recorded ends the ledger now records itself.
         # An end at or before its silence's start can never
-        # be a first end, so its copy is dropped too; a
-        # future end is kept — a clock correction may yet
-        # make it usable, and carried_ends() defers it
-        # until then.
+        # be a first end, so its copy is dropped too. A
+        # copy at or after the end the ledger saved is
+        # superseded by that durable first end and drops
+        # with it; a future end with no durable earlier
+        # end is kept — a clock correction may yet make
+        # it usable, and carried_ends() defers it until
+        # then.
         prune_pending_ends()
         for path in (ended_sidecar, ended_recovery):
             record = load_ended_record(path)
@@ -795,7 +807,9 @@ def run_check(at, folder, work, previous):
                 started, ended = parse_time(sid), parse_time(when)
                 if started is None or ended is None or ended <= started:
                     continue
-                if silences.get(sid, {}).get("ended_at") != when:
+                durable = parse_time(
+                    silences.get(sid, {}).get("ended_at"))
+                if durable is None or ended < durable:
                     kept[sid] = when
             try:
                 if kept:

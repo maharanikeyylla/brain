@@ -1784,6 +1784,37 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(published["ended_recovery"], {sid: "2026-12-14T20:00:00Z"},
                          "the future end is deferred, not dropped")
 
+    def test_a_superseded_future_end_settles_against_the_saved_end(self):
+        # CodeRabbit on #1966: settlement kept every copy
+        # that differed from the ledger's end, so when a
+        # clock correction deferred a 20:00 copy and the
+        # ledger then saved a 15:30 first end, the 20:00
+        # copies stood for ever and the closed entry
+        # never aged out. A copy at or after the durable
+        # first end is superseded and settles with it.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        published = json.loads(self.work.read_text())
+        published["ended_recovery"] = {sid: "2026-12-14T20:00:00Z"}
+        self.work.write_text(json.dumps(published))
+        (self.work.parent / ".x-silence.ended-recovery.json").write_text(
+            json.dumps({sid: "2026-12-14T20:00:00Z"}))
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the 15:30 landing ended and closed the silence")
+        self.assertLess(entry["ended_at"], "2026-12-14T20:00:00Z",
+                        "the durable first end is earlier than the copy")
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {},
+                         "the superseded 20:00 copy settles against "
+                         "the saved end instead of standing for ever")
+        self.assertFalse(
+            (self.work.parent / ".x-silence.ended-recovery.json").exists(),
+            "the recovery file is cleared with the copy")
+
     def test_a_reconciled_silence_older_than_the_keep_window_stays_settled(self):
         # CodeRabbit on #1966: age pruning deleted a closed
         # entry older than the keep window before
