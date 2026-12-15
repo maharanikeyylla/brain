@@ -22,7 +22,7 @@ TOOL = REPO / "home" / "tools" / "x-silence" / "run.py"
 
 FAKE_CLI = """#!/bin/sh
 if [ "$1" = pulse ]; then
-  if [ -f "$FAKE_DIR/pulse-gate" ]; then n=0; while [ ! -f "$FAKE_DIR/pulse-release" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done; fi
+  if [ -f "$FAKE_DIR/pulse-gate" ]; then cap=$(cat "$FAKE_DIR/pulse-gate"); case $cap in ''|*[!0-9]*) cap=600;; esac; n=0; while [ ! -f "$FAKE_DIR/pulse-release" ] && [ "$n" -lt "$cap" ]; do sleep 0.1; n=$((n + 1)); done; fi
   if [ -f "$FAKE_DIR/sleep" ]; then sleep "$(cat "$FAKE_DIR/sleep")"; fi
   cat "$FAKE_DIR/pulse.json"
   exit 0
@@ -115,6 +115,13 @@ def save_json(path, value):
         if left > 0:
             open(counter, "w").write(str(left - 1))
             raise OSError("injected work save failure")
+    after = os.path.join(fake_dir, "fail-work-saves-after")
+    if name.endswith("x-silence.json") and os.path.exists(after):
+        done_path = os.path.join(fake_dir, "work-saves-done")
+        done = int(open(done_path).read() or 0) if os.path.exists(done_path) else 0
+        if done >= int(open(after).read() or 0):
+            raise OSError("injected work save failure after the allowed saves")
+        open(done_path, "w").write(str(done + 1))
     return real_save(path, value)
 
 mod.save_json = save_json
@@ -499,12 +506,154 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["issue"], 4242,
                          "a full final page is complete, so it opens")
-        (self.dir / "gh-raw-page").write_text("1")
-        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        # The short-page half runs on a fresh silence, not
+        # the alarm above: a landing ends that silence, and
+        # the next one comes due with one recent issue in a
+        # raw page of one. The complete short page must
+        # send the create during that run — reusing the
+        # issue the full-final-page check opened would
+        # prove nothing about the short page.
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T09:00:00Z")
         self.assertEqual(code, 0, out)
-        self.assertEqual(out["issue"], 4242,
-                         "a short raw page is complete, and the "
-                         "alarm it opened still stands")
+        self.assertFalse(out["silent"], "the landing ended the first silence")
+        (self.dir / "gh-issues.json").write_text(json.dumps(
+            [{"number": 6000, "title": "a recent issue",
+              "created_at": "2026-12-14T14:00:00Z", "labels": []}]))
+        (self.dir / "gh-raw-page").write_text("1")
+        opens_before = len([c for c in self.gh_calls() if "open-issue" in c])
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z",
+                         "the fresh silence is the one being alarmed")
+        self.assertEqual(
+            len([c for c in self.gh_calls() if "open-issue" in c]),
+            opens_before + 1,
+            "a short raw page is complete, so this run sends the create")
+        self.assertEqual(out["issue"], 4243,
+                         "the create this run sent opened the fresh alarm")
+
+    def test_a_carried_end_rebuilds_its_silence_after_the_ledger_is_lost(self):
+        # CodeRabbit on #1966/#1967: an ending publication
+        # whose silence_id and issue stand null carried the
+        # first end, then the ledger was lost. Restoration
+        # visited only entries already in the ledger (and
+        # pruning dropped the carried end for the missing
+        # entry), so the standing issue stayed open and
+        # untracked, and the rebuilt baseline at the
+        # silence's start made the ended silence active and
+        # probe-eligible again. The carried end now
+        # rebuilds a reconcilable entry and lands before
+        # the baseline is committed: the issue is commented
+        # and closed with the carried end, and a new
+        # silence runs from that end.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
+             "last_landed_at": sid, "silent_hours": None,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "probes": 0, "probe_missing": False,
+             "publication": "carried-end-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the rebuilt entry was reconciled and closed")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z",
+                         "the carried end stands, not this run's landing")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0],
+                      "the close reports the carried 09:00 ending")
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()))
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z",
+                         "the new silence runs from the carried end, "
+                         "and the ended one is not reactivated")
+        # The rebuilt ledger's first run only seeds, so the
+        # fresh silence's alarm opens on the next check —
+        # for the new silence, never a second issue for the
+        # ended one.
+        code, out, _ = self.run_tool("2026-12-14T16:00:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z")
+        self.assertEqual(out["issue"], 4243,
+                         "the fresh silence opened its own alarm")
+
+    def test_a_new_create_defers_to_another_silences_attempt_sidecar(self):
+        # CodeRabbit on #1967: with the ledger save failing,
+        # a new silence's attempt record overwrote the
+        # sidecar still carrying a different silence's
+        # attempt and first end — that silence's only
+        # durable trace — stranding its issue untracked.
+        # The create now defers while the sidecar names
+        # another silence, and the carried record stands.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        sidecar = self.work.parent / ".x-silence.attempt.json"
+        carried = {"silence_id": "2026-12-12T00:00:00Z",
+                   "open_attempted_at": "2026-12-12T07:00:00Z",
+                   "ended_at": "2026-12-12T08:00:00Z"}
+        sidecar.write_text(json.dumps(carried), encoding="utf-8")
+        self.fail_ledger_saves()
+        try:
+            code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        finally:
+            self.heal_ledger_saves()
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [],
+                         "no create is sent over another silence's sidecar")
+        self.assertEqual(json.loads(sidecar.read_text()), carried,
+                         "the carried attempt and end stand untouched")
+
+    def test_a_failed_cleanup_publication_emits_the_saved_snapshot(self):
+        # CodeRabbit on #1967: the cleanup republish reused
+        # the saved snapshot's publication id and emitted
+        # the cleaned state even when its write failed, so
+        # the exit named a snapshot no reader could find on
+        # disk. The cleanup is now its own publication,
+        # emitted only once its write lands; a failed
+        # cleanup emits the snapshot already saved.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        # The ledger already records the ending; only the
+        # work file still carries it, so the cleanup
+        # republish is the second work write of the run.
+        ledger = self.alarms()
+        ledger["silences"][sid] = {"state": "closed", "issue": 4242,
+                                   "opened_at": "2026-12-14T07:30:00Z",
+                                   "ended_at": "2026-12-14T09:00:00Z",
+                                   "close_commented": True}
+        ledger["seen"]["last_landed_at"] = "2026-12-14T09:00:00Z"
+        (self.own / "alarms.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": False,
+             "last_landed_at": "2026-12-14T09:00:00Z", "silent_hours": 0.0,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "probes": 0, "probe_missing": False,
+             "publication": "before-cleanup"}), encoding="utf-8")
+        (self.dir / "fail-work-saves-after").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T09:30:00Z")
+        self.assertEqual(code, 0, out)
+        on_disk = json.loads(self.work.read_text())
+        self.assertEqual(out["publication"], on_disk["publication"],
+                         "the emitted snapshot is the one saved on disk")
+        self.assertEqual(out["ended_recovery"], on_disk["ended_recovery"],
+                         "a failed cleanup emits the saved snapshot, "
+                         "carried end and all")
+        self.assertNotEqual(on_disk["ended_recovery"], {},
+                            "the cleanup write really was the one that failed")
+        (self.dir / "fail-work-saves-after").unlink()
+        code, out, _ = self.run_tool("2026-12-14T10:00:00Z")
+        self.assertEqual(code, 0, out)
+        on_disk = json.loads(self.work.read_text())
+        self.assertEqual(out["publication"], on_disk["publication"])
+        self.assertEqual(on_disk["ended_recovery"], {},
+                         "with writes landing, the carried end is cleaned up")
 
     def test_a_check_without_the_lock_runs_nothing(self):
         # CodeRabbit on #1967: when the lock file could not be
@@ -1468,8 +1617,12 @@ class XSilenceTest(unittest.TestCase):
         # fixed sleep: the holder is released only once the
         # waiter is seen blocked on the lock, so a delayed
         # waiter start cannot let the holder finish first
-        # and turn the wait into a normal check.
-        (self.dir / "pulse-gate").write_text("1")
+        # and turn the wait into a normal check. The gate's
+        # own timeout (3600 × 0.1s) outlasts the whole
+        # synchronization window below — two 30s polls and
+        # the 60s communicates — so a slow start cannot let
+        # the holder's pulse time out and release it early.
+        (self.dir / "pulse-gate").write_text("3600")
         holder = subprocess.Popen(
             [sys.executable, "-I", str(self.driver), "check"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1503,7 +1656,14 @@ class XSilenceTest(unittest.TestCase):
                 locks = Path("/proc/locks").read_text()
             except OSError:
                 locks = ""
-            if f" {waiter.pid} " in locks:
+            # The waiter's own pid on any lock line is not
+            # contention — it could hold a lock of its own.
+            # Contention is a blocked FLOCK entry (the "->"
+            # lines) naming the waiter against the holder's
+            # lock.
+            if any("->" in line and "FLOCK" in line
+                   and f" {waiter.pid} " in line
+                   for line in locks.splitlines()):
                 break
             if time.time() > deadline:
                 self.fail("the waiter never contended on the lock")

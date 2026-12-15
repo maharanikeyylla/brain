@@ -1036,21 +1036,46 @@ def run_check(at, folder, work, previous):
             pending_ends[sidecar_id] = fmt_time(sidecar_ended)
 
     def prune_pending_ends():
+        # A carried end leaves the recovery record only once
+        # the ledger itself records that same end. A silence
+        # the ledger has lost keeps its carried end until
+        # restore_pending_ends rebuilds its entry: pruning
+        # it for the missing entry would strand the end —
+        # and the issue it still owes a close — for good.
         for sid in list(pending_ends):
             entry = silences.get(sid)
-            if entry is None or entry.get("ended_at") == pending_ends[sid]:
+            if entry is not None and entry.get("ended_at") == pending_ends[sid]:
                 del pending_ends[sid]
 
     def restore_pending_ends():
         # The earliest carried end is the first end: restore
         # it over any later one before landings are
         # processed, so reconciliation cannot replace it
-        # with a newer landing.
-        for sid, entry in silences.items():
-            carried = parse_time(pending_ends.get(sid))
+        # with a newer landing. A carried id the ledger no
+        # longer holds — the ledger was lost after the
+        # ending publication, whose silence_id and issue
+        # stand null — gets a reconcilable entry rebuilt
+        # first, from the work file's issue when it names
+        # this silence and as a pending alarm the ending
+        # pass reconciles by title otherwise, so the
+        # standing issue is commented and closed with the
+        # carried end instead of staying open untracked.
+        for sid, when in pending_ends.items():
+            carried = parse_time(when)
             started = parse_time(sid)
             if carried is None or started is None or carried <= started:
                 continue
+            entry = silences.get(sid)
+            if entry is None:
+                if previous.get("silence_id") == sid \
+                        and type(previous.get("issue")) is int:
+                    entry = {"state": "alarmed",
+                             "issue": previous["issue"],
+                             "opened_at": previous.get("checked_at")
+                             or fmt_time(started)}
+                else:
+                    entry = {"state": "alarm_pending"}
+                silences[sid] = entry
             current = parse_time(entry.get("ended_at"))
             if current is None or carried < current:
                 entry["ended_at"] = fmt_time(carried)
@@ -1288,6 +1313,22 @@ def run_check(at, folder, work, previous):
             if newest_day is not None and newest_day > last_landed.date():
                 last_landed = max(last_landed, min(at, day_end(newest_day)))
 
+    # Recovered ending evidence lands before the baseline
+    # is committed and the active silence is chosen. A
+    # silence a carried end already ended must not become
+    # the active, probe-eligible one merely because the
+    # rebuilt baseline still stands at its start: the
+    # landing that ended it is the last landing, so the
+    # clock runs from that end — a new silence may start
+    # from it once it is old enough, and the ended one is
+    # reconciled below instead of reactivated.
+    restore_pending_ends()
+    while last_landed is not None:
+        carried_end = parse_time(pending_ends.get(fmt_time(last_landed)))
+        if carried_end is None or carried_end <= last_landed:
+            break
+        last_landed = carried_end
+
     if last_landed is None:
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
@@ -1363,7 +1404,6 @@ def run_check(at, folder, work, previous):
     # the ending pass reads the first landing that ended
     # the silence, not this run's. Ends the ledger file
     # already records need no carrying.
-    prune_pending_ends()
     restore_pending_ends()
 
     def invalidate_probe_eligibility():
@@ -1504,10 +1544,25 @@ def run_check(at, folder, work, previous):
                 entry["open_attempted_at"] = attempted_at
                 if save_ledger():
                     return True
+                # The sidecar holds one silence's attempt. A
+                # record still carrying a different silence —
+                # its attempt, or a first end the ledger has
+                # not recorded — is that silence's only
+                # durable trace: overwriting it for this
+                # create would strand its issue untracked.
+                # Defer this create instead; an empty sidecar,
+                # or one already naming this silence, keeps
+                # the fallback, carrying any end it holds.
+                carried = load_previous(attempt_path)
+                carried_id = carried.get("silence_id")
+                if carried_id is not None and carried_id != silence_id:
+                    return False
+                record = {"silence_id": silence_id,
+                          "open_attempted_at": attempted_at}
+                if parse_time(carried.get("ended_at")) is not None:
+                    record["ended_at"] = carried["ended_at"]
                 try:
-                    save_json(attempt_path,
-                              {"silence_id": silence_id,
-                               "open_attempted_at": attempted_at})
+                    save_json(attempt_path, record)
                 except OSError:
                     return False
                 return True
@@ -1623,9 +1678,16 @@ def run_check(at, folder, work, previous):
         # The ledger now records ends the publication still
         # carries; republish without them, best effort — a
         # stale carried end is restored as the same ending
-        # and pruned on the next run.
-        state["ended_recovery"] = dict(pending_ends)
-        publish(state)
+        # and pruned on the next run. The cleanup snapshot
+        # is its own publication, with a fresh id, and is
+        # emitted only once its write lands: when the
+        # cleanup write fails, the snapshot already saved
+        # is the one this exit names.
+        cleanup = dict(state)
+        cleanup["ended_recovery"] = dict(pending_ends)
+        cleanup["publication"] = new_publication()
+        if publish(cleanup):
+            state = cleanup
     emit(state)
     return 0, saved_publication
 
