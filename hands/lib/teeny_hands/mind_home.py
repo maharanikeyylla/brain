@@ -244,6 +244,49 @@ def read_text(parts: tuple[str, ...], name: str, limit: int = READ_TEXT_LIMIT) -
         os.close(folder)
 
 
+#: The most `read_chunks` holds at once: one chunk of the file.
+READ_CHUNK_BYTES = 65536
+
+
+def read_chunks(parts: tuple[str, ...], name: str,
+                chunk_bytes: int = READ_CHUNK_BYTES):
+    """The bytes of a plain file state/home/<parts...>/NAME, yielded a
+    chunk at a time, for a caller that judges the whole file without
+    holding it whole (a pause record padded far past `READ_TEXT_LIMIT`
+    must be read to its end, but its size must not become the reader's
+    memory). Nothing is yielded when the file is not there or not a
+    plain file, the way `read_text` answers None. Never through a
+    link, and a FIFO left there opens at once and is refused. A read
+    that fails partway raises HomeError: the caller has seen only a
+    prefix, and a prefix is not a judgement of the file."""
+    if name in ("", ".", "..") or "/" in name:
+        return
+    try:
+        folder = _folder(parts)
+    except OSError:
+        return
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        os.close(folder)
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        while True:
+            try:
+                chunk = os.read(fd, chunk_bytes)
+            except OSError as exc:
+                raise HomeError(f"{name} in the mind's home could not be read "
+                                f"whole ({exc.strerror or exc})") from None
+            if not chunk:
+                return
+            yield chunk
+    finally:
+        os.close(fd)
+        os.close(folder)
+
+
 def rename(parts: tuple[str, ...], name: str, new_name: str) -> bool:
     """Renames the plain file NAME to NEW_NAME inside
     state/home/<parts...>, through the folder's descriptor: a link

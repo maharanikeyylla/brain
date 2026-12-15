@@ -391,6 +391,74 @@ class CreditTest(Scratch):
                          "the oversized record's gap hold survives the publish")
         self.assertFalse(path.with_name("x-pause.json.bad").exists())
 
+    def test_an_oversized_pause_record_is_read_within_a_memory_budget(self):
+        # CodeRabbit on #1354: the oversized retry read the whole
+        # record into memory (chunks, joined bytes, decoded text), so
+        # a large sparse x-pause.json could raise MemoryError out of
+        # the publish and turn a 402 into an error instead of
+        # XPaused. The record is now scanned whole in bounded memory:
+        # a valid oversized gap hold still survives the publish, and
+        # the scan's peak stays far below the record's size.
+        import tracemalloc
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"paused": True, "next_try": None, "seen_at": T0,
+                  "rule": "gap", "source": "refusal"}
+        padding = 16 * 1024 * 1024
+        path.write_text(" " * padding + json.dumps(record, sort_keys=True) + "\n",
+                        encoding="utf-8")
+        tracemalloc.start()
+        try:
+            self.refused()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, padding // 4,
+                        "the oversized record is scanned, not held whole")
+        stored = self.pause_file()
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertEqual(stored["hold_rule"], "gap",
+                         "the oversized record's gap hold survives the publish")
+        self.assertFalse(path.with_name("x-pause.json.bad").exists())
+
+    def test_a_huge_sparse_pause_record_still_answers_xpaused(self):
+        # CodeRabbit on #1354: a sparse x-pause.json has a large
+        # apparent size and no record in it. The publish must judge
+        # it corrupt without allocating its apparent size, set it
+        # aside, publish the credit deadline, and still let the 402
+        # answer XPaused.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.truncate(64 * 1024 * 1024)
+        why = self.refused()
+        self.assertEqual(why.detail["next_at"], "2026-09-14T07:15:00Z")
+        stored = self.pause_file()
+        self.assertEqual(stored["credit_until"], T0 + 900,
+                         "the credit deadline is published over the sparse record")
+        self.assertTrue(path.with_name("x-pause.json.bad").exists(),
+                        "the sparse record is set aside as corrupt")
+
+    def test_an_oversized_record_is_judged_whole_not_by_its_prefix(self):
+        # CodeRabbit on #1354: bounded memory must not become
+        # prefix-based judgement. A record whose valid opening is
+        # followed, past the padding, by trailing garbage is corrupt
+        # as a whole: it is set aside and the credit deadline is
+        # published, instead of the prefix's gap hold being merged.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"paused": True, "next_try": None, "seen_at": T0,
+                  "rule": "gap", "source": "refusal"}
+        path.write_text(" " * (8 * 1024 * 1024)
+                        + json.dumps(record, sort_keys=True) + " trailing\n",
+                        encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertIsNone(stored["hold_rule"],
+                          "a record corrupt at its tail keeps no gap hold")
+        self.assertTrue(path.with_name("x-pause.json.bad").exists())
+
     def test_setting_a_corrupt_mirror_aside_never_follows_a_work_link(self):
         # CodeRabbit on #1354: the corrupt mirror was renamed by
         # path, so a link swapped in for work/ after the corrupt

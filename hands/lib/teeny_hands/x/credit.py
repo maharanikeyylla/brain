@@ -39,8 +39,11 @@ pointless calls, and X still says no by itself.
 
 from __future__ import annotations
 
+import codecs
+import contextlib
 import json
 import math
+import re
 import secrets
 import sqlite3
 import sys
@@ -151,6 +154,388 @@ def _record(credit_until: float | None, gap_until: float | None, now: float,
 _FROM_DB = object()
 
 
+class _CorruptPause(Exception):
+    """The pause record is not the JSON object both writers keep."""
+
+
+#: The top-level fields the merge below reads from a pause record.
+_PAUSE_FIELDS = frozenset(
+    ("paused", "next_try", "credit_until", "gap_until", "hold_rule", "rule", "source"))
+#: Nesting the scan follows before calling a record corrupt. The scan's
+#: stack is a list, so this bounds its memory the way the drain's
+#: json.load is bounded by the interpreter's recursion limit; a record
+#: nested anywhere near this deep is not one either writer made.
+_PAUSE_MAX_DEPTH = 10000
+#: Raw string characters the scan keeps. A kept string names a rule, a
+#: hold or a source, all a few characters; a longer one is validated
+#: whole and then set aside as _TRUNCATED, never held whole.
+_STRING_KEEP = 8192
+#: Number characters kept for an exact value. A deadline is an epoch
+#: second; a longer token is valued by magnitude instead (below).
+_NUMBER_KEEP = 128
+#: Past this many integer digits json.loads itself refuses the token
+#: (the interpreter's int digit limit), so the scan refuses it too.
+_INT_DIGITS_MAX = 4300
+
+_TRUNCATED = object()
+_COMPOSITE = object()
+
+_WS = re.compile(r"[ \t\r\n]+")
+_STRING_RUN = re.compile(r'[^"\\\x00-\x1f]+')
+_DIGITS = re.compile(r"[0-9]+")
+_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
+
+
+class _PauseScanner:
+    """A JSON scan over byte chunks that holds one chunk, one token's
+    kept prefix, and the nesting stack — never the file. Tokens are
+    validated whole (a string of any length, a number of any length),
+    so a record is judged by all of it, not by a prefix; only the
+    values the pause merge reads are kept."""
+
+    def __init__(self, chunks):
+        self._chunks = iter(chunks)
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._buf = ""
+        self._pos = 0
+        self._eof = False
+        self.seen = False
+
+    def _fill(self) -> None:
+        if self._pos:
+            self._buf = self._buf[self._pos:]
+            self._pos = 0
+        try:
+            chunk = next(self._chunks)
+        except StopIteration:
+            self._buf += self._decoder.decode(b"", final=True)
+            self._eof = True
+            return
+        self._buf += self._decoder.decode(chunk)
+
+    def peek(self) -> str:
+        while self._pos >= len(self._buf) and not self._eof:
+            self._fill()
+        if self._pos < len(self._buf):
+            self.seen = True
+            return self._buf[self._pos]
+        return ""
+
+    def advance(self) -> None:
+        """Consume the character peek() just showed."""
+        self._pos += 1
+
+    def _take(self, count: int) -> str:
+        out = ""
+        while len(out) < count:
+            if not self.peek():
+                break
+            take = min(count - len(out), len(self._buf) - self._pos)
+            out += self._buf[self._pos:self._pos + take]
+            self._pos += take
+        return out
+
+    def skip_ws(self) -> None:
+        while True:
+            match = _WS.match(self._buf, self._pos)
+            if match:
+                self.seen = True
+                self._pos = match.end()
+            if self._pos < len(self._buf) or self._eof:
+                return
+            self._fill()
+
+    def _literal(self, word: str) -> None:
+        if self._take(len(word)) != word:
+            raise _CorruptPause
+
+    def string(self):
+        """Consume one JSON string and answer its value, or _TRUNCATED
+        when it runs past the keep cap. The whole string is validated
+        either way: escapes, control characters, its closing quote."""
+        self._pos += 1  # the opening quote, which the caller saw
+        kept: list[str] = []
+        kept_len = 0
+        truncated = False
+
+        def keep(text: str) -> None:
+            nonlocal kept_len, truncated
+            if truncated:
+                return
+            room = _STRING_KEEP - kept_len
+            if len(text) <= room:
+                kept.append(text)
+                kept_len += len(text)
+            else:
+                if room > 0:
+                    kept.append(text[:room])
+                truncated = True
+
+        while True:
+            match = _STRING_RUN.match(self._buf, self._pos)
+            if match:
+                keep(match.group())
+                self._pos = match.end()
+                if self._pos >= len(self._buf) and not self._eof:
+                    self._fill()
+                    continue
+            char = self.peek()
+            if char == '"':
+                self._pos += 1
+                break
+            if char == "\\":
+                self._pos += 1
+                escape = self._take(1)
+                if escape == "u":
+                    hex4 = self._take(4)
+                    if not _HEX4.fullmatch(hex4):
+                        raise _CorruptPause
+                    keep("\\u" + hex4)
+                elif escape in '"\\/bfnrt':
+                    keep("\\" + escape)
+                else:
+                    raise _CorruptPause
+                continue
+            if char and char >= " ":
+                continue  # the peek refilled the buffer; match the run now
+            raise _CorruptPause  # a control character, or the file ended
+        if truncated:
+            return _TRUNCATED
+        try:
+            return json.loads('"' + "".join(kept) + '"')
+        except ValueError:
+            raise _CorruptPause from None
+
+    def _digit_run(self):
+        """Consume a run of digits. Answers (count, zeros, sig, text):
+        the run's length, its leading zeros, its first 24 significant
+        digits, and the run itself while it fits the number keep cap
+        (else "")."""
+        count = 0
+        zeros = 0
+        sig = ""
+        text = ""
+        text_fits = True
+        while True:
+            match = _DIGITS.match(self._buf, self._pos)
+            if not match:
+                if self._pos >= len(self._buf) and not self._eof:
+                    self._fill()
+                    continue
+                return count, zeros, sig, text if text_fits else ""
+            run = match.group()
+            count += len(run)
+            if not sig:
+                stripped = run.lstrip("0")
+                zeros += len(run) - len(stripped)
+                sig = stripped[:24]
+            elif len(sig) < 24:
+                sig += run[:24 - len(sig)]
+            if text_fits:
+                if len(text) + len(run) <= _NUMBER_KEEP:
+                    text += run
+                else:
+                    text_fits = False
+            self._pos = match.end()
+            if self._pos < len(self._buf) or self._eof:
+                return count, zeros, sig, text
+            self._fill()
+
+    def number(self):
+        """Consume one JSON number (or -Infinity, which json.loads also
+        takes) and answer its value. A token inside the keep cap is
+        valued exactly the way json.loads values it; a longer one is
+        valued by magnitude from its first significant digits, so a
+        deadline field holding a thousand digits still reads as the
+        unusable time it is instead of being held whole."""
+        negative = False
+        if self.peek() == "-":
+            self._pos += 1
+            negative = True
+            if self.peek() == "I":
+                self._literal("Infinity")
+                return -math.inf
+        text = "-" if negative else ""
+        char = self.peek()
+        if char == "0":
+            self._pos += 1
+            int_count, int_sig, int_text = 1, "", "0"
+            if self.peek() in "0123456789":
+                raise _CorruptPause  # a leading zero takes no more digits
+        elif char in "123456789":
+            int_count, _, int_sig, int_text = self._digit_run()
+        else:
+            raise _CorruptPause
+        text += int_text
+        exact = bool(int_text)
+        frac_sig = ""
+        frac_zeros = 0
+        is_float = False
+        if self.peek() == ".":
+            is_float = True
+            self._pos += 1
+            frac_count, frac_zeros, frac_sig, frac_text = self._digit_run()
+            if frac_count == 0:
+                raise _CorruptPause
+            if exact and frac_text:
+                text += "." + frac_text
+            else:
+                exact = False
+        exponent = 0
+        if self.peek() in "eE":
+            is_float = True
+            self._pos += 1
+            exp_negative = False
+            if self.peek() in "+-":
+                exp_negative = self.peek() == "-"
+                self._pos += 1
+            exp_count, _, _, exp_text = self._digit_run()
+            if exp_count == 0:
+                raise _CorruptPause
+            exponent = 1_000_000 if exp_count > 7 else int(exp_text or "0")
+            if exp_negative:
+                exponent = -exponent
+            if exact and exp_text:
+                text += "e" + ("-" if exp_negative else "") + exp_text
+            else:
+                exact = False
+        if not is_float and int_count > _INT_DIGITS_MAX:
+            raise _CorruptPause
+        if exact and len(text) <= _NUMBER_KEEP:
+            return float(text) if is_float else int(text)
+        # Valued by magnitude: the first significant digits, scaled.
+        if int_sig:
+            significant = int_sig + frac_sig
+            magnitude = int_count - 1 + exponent
+        elif frac_sig:
+            significant = frac_sig
+            magnitude = exponent - frac_zeros - 1
+        else:
+            return -0.0 if negative else 0.0
+        if magnitude > 308:
+            return -math.inf if negative else math.inf
+        if magnitude < -324:
+            return -0.0 if negative else 0.0
+        digits = significant[:20]
+        value = float(digits) * 10.0 ** (magnitude - len(digits) + 1)
+        return -value if negative else value
+
+
+def _scan_pause_record(chunks) -> dict[str, Any] | None:
+    """The fields of the pause record in CHUNKS that the merge reads,
+    judged whole in bounded memory: the complete JSON is validated,
+    nested and oversized values included, and only the top-level
+    fields in _PAUSE_FIELDS are kept (a repeated key keeps its last
+    value, the way json.loads reads one). None when there is no
+    record at all (no bytes); _CorruptPause when what is there is not
+    the object both writers keep, trailing garbage included."""
+    scanner = _PauseScanner(chunks)
+    fields: dict[str, Any] = {}
+    stack: list[list[Any]] = []  # [kind, state, key, is_root]
+    root_object = False
+    root_done = False
+
+    def deliver(value: Any) -> None:
+        nonlocal root_done
+        if not stack:
+            root_done = True
+            return
+        frame = stack[-1]
+        if frame[0] == "obj" and frame[3] and frame[2] in _PAUSE_FIELDS:
+            fields[frame[2]] = value
+        frame[1] = "comma"
+
+    while not root_done:
+        scanner.skip_ws()
+        char = scanner.peek()
+        if not char:
+            if not scanner.seen:
+                return None
+            raise _CorruptPause
+        frame = stack[-1] if stack else None
+        if frame is None or frame[1] in ("value", "value_or_end"):
+            if char == "{":
+                if len(stack) >= _PAUSE_MAX_DEPTH:
+                    raise _CorruptPause
+                scanner.advance()
+                root_object = root_object or not stack
+                stack.append(["obj", "key_or_end", None, not stack])
+            elif char == "[":
+                if len(stack) >= _PAUSE_MAX_DEPTH:
+                    raise _CorruptPause
+                scanner.advance()
+                stack.append(["arr", "value_or_end", None, False])
+            elif char == "]" and frame is not None and frame[1] == "value_or_end":
+                scanner.advance()
+                stack.pop()
+                deliver(_COMPOSITE)
+            elif char == '"':
+                deliver(scanner.string())
+            elif char == "-" or char in "0123456789":
+                deliver(scanner.number())
+            elif char == "t":
+                scanner._literal("true")
+                deliver(True)
+            elif char == "f":
+                scanner._literal("false")
+                deliver(False)
+            elif char == "n":
+                scanner._literal("null")
+                deliver(None)
+            elif char == "N":
+                scanner._literal("NaN")
+                deliver(math.nan)
+            elif char == "I":
+                scanner._literal("Infinity")
+                deliver(math.inf)
+            else:
+                raise _CorruptPause
+            continue
+        if frame[0] == "obj":
+            if frame[1] in ("key_or_end", "key"):
+                if char == "}" and frame[1] == "key_or_end":
+                    scanner.advance()
+                    stack.pop()
+                    deliver(_COMPOSITE)
+                elif char == '"':
+                    key = scanner.string()
+                    frame[2] = key if isinstance(key, str) else None
+                    frame[1] = "colon"
+                else:
+                    raise _CorruptPause
+            elif frame[1] == "colon":
+                if char != ":":
+                    raise _CorruptPause
+                scanner.advance()
+                frame[1] = "value"
+            elif char == ",":
+                scanner.advance()
+                frame[1] = "key"
+            elif char == "}":
+                scanner.advance()
+                stack.pop()
+                deliver(_COMPOSITE)
+            else:
+                raise _CorruptPause
+        elif char == ",":
+            scanner.advance()
+            frame[1] = "value"
+        elif char == "]":
+            scanner.advance()
+            stack.pop()
+            deliver(_COMPOSITE)
+        else:
+            raise _CorruptPause
+    scanner.skip_ws()
+    if scanner.peek():
+        raise _CorruptPause  # something stands after the record
+    if not root_object:
+        raise _CorruptPause
+    if not isinstance(fields.get("source"), str):
+        fields.pop("source", None)  # only a source the writers keep is republished
+    return fields
+
+
 def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
     """Mirror the pause into the mind's `work/x-pause.json`, in the shape
     the post-queue drain writes there, so a later wake sees the hand's
@@ -179,41 +564,30 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
         credit_until = row["until"] if row is not None else None
     try:
         with mind_home.locked(("work",), "x-pause.json"):
+            # The record is scanned whole in bounded memory: a record
+            # padded past any size is judged by all of it (a prefix
+            # proves nothing either way), but its size never becomes
+            # this reader's memory, so a sparse oversized file cannot
+            # turn a 402 into a MemoryError instead of XPaused. A
+            # valid oversized record saying "not paused" is merged
+            # like any other, so it cannot hide an active credit
+            # deadline from the drain, and a gap hold it carries
+            # survives the publish below.
             try:
-                raw = mind_home.read_text(("work",), "x-pause.json")
-            except mind_home.HomeError:
-                # Larger than the mirror's usual read: not proof of
-                # corruption, so it is not set aside here. With no
-                # credit deadline to publish there is nothing to
-                # merge, and the drain reads the complete file and
-                # judges it. An active credit deadline, though, must
-                # still be published: a valid oversized record saying
-                # "not paused" would otherwise hide the pause from
-                # the drain until a refused call rewrote it. Read
-                # the record whole, the way the drain reads it, and
-                # fall through to the merge below, so a gap hold the
-                # oversized record carries survives the publish.
-                if credit_until is None:
-                    return
-                try:
-                    raw = mind_home.read_text(("work",), "x-pause.json",
-                                              limit=1 << 62)
-                except mind_home.HomeError:
-                    _set_aside_pause_file()
-                    record = _record(credit_until, None, now, "hand")
-                    mind_home.write(("work",), "x-pause.json",
-                                    json.dumps(record, sort_keys=True) + "\n")
-                    return
+                with contextlib.closing(
+                        mind_home.read_chunks(("work",), "x-pause.json")) as chunks:
+                    data = _scan_pause_record(chunks)
+            except (_CorruptPause, mind_home.HomeError):
+                data = None
+                corrupt = True
+            else:
+                corrupt = False
             gap_until: float | None = None
             indefinite = False
             indefinite_rule: str | None = None
             source: str | None = "hand" if credit_until is not None else "refusal"
-            if raw:
-                try:
-                    data = json.loads(raw)
-                except (ValueError, RecursionError):
-                    data = None
-                if (not isinstance(data, dict) or not isinstance(data.get("paused"), bool)
+            if corrupt or data is not None:
+                if (corrupt or not isinstance(data.get("paused"), bool)
                         or (data.get("paused") and (
                             data.get("hold_rule") not in (None, RULE, "gap")
                             or any(
@@ -250,7 +624,10 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
             record = _record(credit_until, gap_until, now, source, indefinite,
                              indefinite_rule)
             mind_home.write(("work",), "x-pause.json", json.dumps(record, sort_keys=True) + "\n")
-    except OSError as exc:
+    except (OSError, MemoryError) as exc:
+        # MemoryError too: the mirror is best-effort beside the SQLite
+        # pause, and a publisher that ran out of memory must still let
+        # ran_out answer XPaused rather than fail the 402's caller.
         _warn(exc)
 
 
