@@ -1482,6 +1482,35 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(published["ended_recovery"], {},
                          "the carried end is dropped once the ledger holds it")
 
+    def test_a_carried_end_survives_ledger_recovery(self):
+        # CodeRabbit on #1966: prune_pending_ends dropped a
+        # carried end whose entry was absent, so a missing
+        # or corrupt ledger discarded the end before
+        # recovery rebuilt the entry — the ledger had not
+        # recorded it. The end stands until a save records
+        # it on the rebuilt entry.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        published = json.loads(self.work.read_text())
+        published["ended_recovery"] = {sid: "2026-12-14T07:35:00Z"}
+        self.work.write_text(json.dumps(published))
+        (self.own / "alarms.json").write_text("{corrupt")
+        self.pulse(pulse_with(posts=4, day="2026-12-14"))
+        code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the rebuilt entry was reconciled")
+        self.assertEqual(entry["ended_at"], "2026-12-14T07:35:00Z",
+                         "the carried end survived ledger recovery")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("7.6 hours", comments[0],
+                      "the silence ended at 07:35, not at the 08:00 recovery")
+        published = json.loads(self.work.read_text())
+        self.assertEqual(published["ended_recovery"], {},
+                         "the carried end is dropped once the ledger holds it")
+
     def test_a_deeply_nested_recovery_record_is_malformed_not_fatal(self):
         # CodeRabbit on #1966: excessive JSON nesting raised
         # RecursionError past the recovery read's handler and

@@ -763,9 +763,14 @@ def run_check(at, folder, work, previous):
                 pending_ends[sid] = when
 
     def prune_pending_ends():
+        # Only a ledger entry recording the end retires it.
+        # An absent entry — a missing or corrupt ledger not
+        # yet rebuilt — records nothing, so its carried end
+        # stands until recovery rebuilds the entry and a
+        # save records the end on it.
         for sid in list(pending_ends):
             entry = silences.get(sid)
-            if entry is None or entry.get("ended_at") == pending_ends[sid]:
+            if entry is not None and entry.get("ended_at") == pending_ends[sid]:
                 del pending_ends[sid]
 
     def settle_ended_records():
