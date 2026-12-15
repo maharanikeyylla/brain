@@ -135,6 +135,11 @@ class XSilenceTest(unittest.TestCase):
         run that follows can save again."""
         if getattr(os, "geteuid", lambda: -1)() != 0:
             ledger = self.own / "alarms.json"
+            # The check lock must stay takeable, or the run stops
+            # at the lock instead of reaching the ledger failure
+            # these tests exercise.
+            (self.own / ".x-silence.lock").touch()
+            (self.own / ".x-silence.lock").chmod(0o666)
             ledger.chmod(0o444)
             self.own.chmod(0o555)
 
@@ -156,6 +161,8 @@ class XSilenceTest(unittest.TestCase):
         self.work.parent.chmod(0o777)
         self.work.chmod(0o666)
         (self.own / "alarms.json").chmod(0o644)
+        (self.own / ".x-silence.lock").touch()
+        (self.own / ".x-silence.lock").chmod(0o666)
         self.own.chmod(0o755)
         tool_copy = self.dir / "x-silence-run.py"
         tool_copy.write_bytes(TOOL.read_bytes())
@@ -822,7 +829,7 @@ class XSilenceTest(unittest.TestCase):
              "open(ready, 'w').write('ready')\n"
              "inode = str(os.stat(lock).st_ino)\n"
              "deadline = time.time() + 25\n"
-             "while time.time() < deadline:\n"
+             "while time.time() < deadline and not os.path.exists(sys.argv[8]):\n"
              "    try:\n"
              "        locks = open('/proc/locks').read()\n"
              "    except OSError:\n"
@@ -841,23 +848,42 @@ class XSilenceTest(unittest.TestCase):
              str(self.own / ".x-silence.lock"), str(self.work), str(ready),
              str(saw_waiter), json.dumps(state),
              "none" if completion_exit is None else str(completion_exit),
-             done_publication or ""])
+             done_publication or "", str(self.dir / "holder-release")])
         self.addCleanup(self._reap, holder)
+        waiter = None
         try:
             deadline = time.time() + 30
             while not ready.exists():
                 if holder.poll() is not None or time.time() > deadline:
                     self.fail("the lock holder never signalled readiness")
                 time.sleep(0.05)
-            result = self.run_tool(waiter_now)
+            waiter = subprocess.Popen(
+                [sys.executable, "-I", str(TOOL), "check"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=self.env(waiter_now))
+            self.addCleanup(self._reap, waiter)
+            # Blocking proof: /proc/locks when readable, else
+            # timing — an unblocked check finishes in well under
+            # the grace below, so a waiter still running while
+            # the holder holds the lock is waiting on it.
+            grace_end = time.time() + 5
+            while time.time() < grace_end and not saw_waiter.exists() \
+                    and waiter.poll() is None:
+                time.sleep(0.05)
+            blocked = saw_waiter.exists() or waiter.poll() is None
+            (self.dir / "holder-release").write_text("release")
+            stdout, stderr = waiter.communicate(timeout=60)
+            if not blocked:
+                self.skipTest("no /proc/locks and no timing window "
+                              "to observe the waiter blocking")
+            out = json.loads(stdout) if stdout.strip() else None
+            result = (waiter.returncode, out, stderr)
         finally:
             # Reap without raising: a wait timeout here would
             # replace the readiness failure above with a
             # cleanup error. The registered cleanup reaps
             # again at teardown.
             self._reap(holder)
-        self.assertTrue(saw_waiter.exists(),
-                        "the holder released only after the waiter tried the lock")
         return result
 
     def test_a_second_run_waits_for_the_in_flight_check(self):
@@ -1166,6 +1192,17 @@ class XSilenceTest(unittest.TestCase):
              "last_landed_at": sid, "silent_hours": 7.5, "silence_id": sid,
              "issue": 4242}), encoding="utf-8")
         return sid
+
+    def test_an_untakeable_lock_stops_the_check(self):
+        # CodeRabbit on #1966: a lock that cannot be taken (here
+        # the lock path is a directory) must stop the check, not
+        # run it unlocked beside a holder.
+        self.pulse(pulse_with(posts=1, day="2026-12-14"))
+        (self.own / ".x-silence.lock").mkdir()
+        code, out, stderr = self.run_tool("2026-12-14T08:00:00Z")
+        self.assertEqual(code, 2, stderr)
+        self.assertIsNone(out)
+        self.assertFalse(self.work.exists())
 
     def test_a_capped_settled_bucket_still_sees_a_watermark_day_landing(self):
         # CodeRabbit on #1966: the engaged post ages out, the

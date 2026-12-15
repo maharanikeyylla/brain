@@ -648,7 +648,16 @@ def check(at):
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             waited = True
     except OSError:
-        pass
+        # Without the lock a check would race the holder's
+        # read-modify-write; refuse rather than run unlocked.
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        print("x-silence: could not take the check lock; not checking",
+              file=sys.stderr)
+        return 2
     try:
         if waited:
             fresh = load_previous(work)
@@ -670,10 +679,15 @@ def check(at):
         code = run_check(at, folder, work, previous)
         try:
             written = load_previous(work)
-            save_json(folder / ".x-silence.done",
-                      {"publication": written.get("publication"),
-                       "checked_at": written.get("checked_at"),
-                       "exit": code})
+            # Only a run that published a new state may replace
+            # the completion record: pairing an older state with
+            # this run's exit would answer a waiter with an exit
+            # that state never earned.
+            if written.get("publication") != previous.get("publication"):
+                save_json(folder / ".x-silence.done",
+                          {"publication": written.get("publication"),
+                           "checked_at": written.get("checked_at"),
+                           "exit": code})
         except OSError:
             pass
         return code
@@ -701,6 +715,50 @@ def run_check(at, folder, work, previous):
         except OSError:
             return False
         return True
+
+    ended_sidecar = folder / ".x-silence.ended.json"
+
+    def load_ended_sidecar():
+        try:
+            data = json.loads(ended_sidecar.read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def settle_ended_sidecar():
+        # Drop sidecar ends the ledger now records itself.
+        sidecar = load_ended_sidecar()
+        kept = {sid: when for sid, when in sidecar.items()
+                if silences.get(sid, {}).get("ended_at") != when}
+        try:
+            if kept:
+                save_json(ended_sidecar, kept)
+            elif sidecar:
+                ended_sidecar.unlink()
+        except OSError:
+            pass
+
+    def record_ended(sid, entry, ended):
+        # The first end must survive a failed ledger save: keep
+        # it in the sidecar until a save records it, or a later
+        # landing would replace the true end and stretch the
+        # silence the close comment reports.
+        entry["ended_at"] = fmt_time(ended)
+        if save_ledger():
+            settle_ended_sidecar()
+        else:
+            sidecar = load_ended_sidecar()
+            sidecar[sid] = entry["ended_at"]
+            try:
+                save_json(ended_sidecar, sidecar)
+            except OSError:
+                pass
+
+    for sid, entry in silences.items():
+        kept = parse_time(load_ended_sidecar().get(sid))
+        current = parse_time(entry.get("ended_at"))
+        if kept is not None and (current is None or kept < current):
+            entry["ended_at"] = fmt_time(kept)
 
     listings_box = []
 
@@ -880,6 +938,7 @@ def run_check(at, folder, work, previous):
             settled_gained_engagement = any(mark in best_marks for mark in seen_settled)
             fresh_settled_on_watermark = (
                 engaged_fully_named and not settled_gained_engagement
+                and not any(mark not in seen["examples"] for mark in best_marks)
                 and any(mark not in seen["examples"] and mark not in seen_best
                         and identities.get(mark) == base_day
                         for mark in settled_marks))
@@ -975,8 +1034,7 @@ def run_check(at, folder, work, previous):
             # comment reports.
             ended = parse_time(entry.get("ended_at"))
             if ended is None or ended <= started:
-                entry["ended_at"] = fmt_time(last_landed)
-                save_ledger()
+                record_ended(sid, entry, last_landed)
             attempted = parse_time(entry.get("open_attempted_at"))
             if attempted is None:
                 entry["state"] = "closed"
@@ -1019,8 +1077,7 @@ def run_check(at, folder, work, previous):
         ended = parse_time(entry.get("ended_at"))
         if ended is None or ended <= started:
             ended = last_landed
-            entry["ended_at"] = fmt_time(ended)
-            save_ledger()
+            record_ended(sid, entry, ended)
         if not entry.get("close_commented"):
             if not post_close_comment(entry["issue"], sid, ended):
                 continue
@@ -1043,7 +1100,7 @@ def run_check(at, folder, work, previous):
                 # marker is what lets a later run reconcile
                 # instead of trusting a stale listing. An
                 # unrecorded attempt must not open at all.
-                entry["open_attempted_at"] = fmt_time(at)
+                entry["open_attempted_at"] = fmt_time(now())
                 entry.pop("absent_since", None)
                 record["saved"] = save_ledger()
                 return record["saved"]
@@ -1079,6 +1136,7 @@ def run_check(at, folder, work, previous):
         # opening a second issue for the same silence.
         save_json(work, state)
         save_json(alarms_path, ledger)
+        settle_ended_sidecar()
     except OSError:
         return 2
     emit(state)
