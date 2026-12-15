@@ -781,6 +781,23 @@ class XSilenceTest(unittest.TestCase):
                                    X_SILENCE_WORK_FILE=str(blocker / "x-silence.json"))
         self.assertEqual(code, 2)
 
+    def _reap(self, child):
+        # Cleanup registered the moment a child starts, so a
+        # failure anywhere after it still leaves no process
+        # behind. It never raises: a cleanup timeout must
+        # not replace the failure that led here.
+        if child.poll() is not None:
+            return
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
     def run_behind_holder(self, state, completion_exit, waiter_now,
                           done_publication=None):
         """Run the tool while a holder flocks the lock file.
@@ -825,6 +842,7 @@ class XSilenceTest(unittest.TestCase):
              str(saw_waiter), json.dumps(state),
              "none" if completion_exit is None else str(completion_exit),
              done_publication or ""])
+        self.addCleanup(self._reap, holder)
         try:
             deadline = time.time() + 30
             while not ready.exists():
@@ -833,7 +851,11 @@ class XSilenceTest(unittest.TestCase):
                 time.sleep(0.05)
             result = self.run_tool(waiter_now)
         finally:
-            holder.wait(timeout=30)
+            # Reap without raising: a wait timeout here would
+            # replace the readiness failure above with a
+            # cleanup error. The registered cleanup reaps
+            # again at teardown.
+            self._reap(holder)
         self.assertTrue(saw_waiter.exists(),
                         "the holder released only after the waiter tried the lock")
         return result
