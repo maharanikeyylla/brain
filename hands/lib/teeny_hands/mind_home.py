@@ -314,6 +314,68 @@ def rename(parts: tuple[str, ...], name: str, new_name: str) -> bool:
         os.close(folder)
 
 
+def copy(parts: tuple[str, ...], name: str, new_name: str) -> bool:
+    """Copies the plain file NAME to NEW_NAME inside
+    state/home/<parts...>, through the folder's descriptor the way
+    `rename` does, a chunk at a time so the file's size never becomes
+    this reader's memory; runs of zero bytes are seeked past, so a
+    sparse file stays sparse in its copy. The copy is written under a
+    random name and renamed over NEW_NAME, and NAME itself is left in
+    place throughout: a caller preserving NAME's bytes before
+    replacing it never leaves the live name missing if the
+    replacement then fails. False when there is no plain file to
+    copy."""
+    for one in (name, new_name):
+        if one in ("", ".", "..") or "/" in one:
+            raise HomeError(f"not a file name: {one!r}")
+    folder = _open(parts)
+    tmp = f".{new_name}.{secrets.token_hex(8)}.tmp"
+    try:
+        try:
+            try:
+                src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                              dir_fd=folder)
+            except FileNotFoundError:
+                return False
+            try:
+                if not stat.S_ISREG(os.fstat(src).st_mode):
+                    return False
+                dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                              0o644, dir_fd=folder)
+                try:
+                    size = 0
+                    while True:
+                        chunk = os.read(src, 65536)
+                        if not chunk:
+                            break
+                        if chunk.strip(b"\0"):
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(dst, view):]
+                        else:
+                            os.lseek(dst, len(chunk), os.SEEK_CUR)
+                        size += len(chunk)
+                    os.ftruncate(dst, size)
+                finally:
+                    os.close(dst)
+            finally:
+                os.close(src)
+            os.rename(tmp, new_name, src_dir_fd=folder, dst_dir_fd=folder)
+            return True
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=folder)
+            except OSError:
+                pass
+            raise
+    except HomeError:
+        raise
+    except OSError as exc:
+        raise HomeError(f"could not copy {name} in the mind's home ({exc.strerror})") from None
+    finally:
+        os.close(folder)
+
+
 def move(src: tuple[str, ...], dst: tuple[str, ...], name: str) -> bool:
     """Moves the plain file NAME from state/home/<src...> to <dst...>, never
     through a link and never over a file already there. False when there

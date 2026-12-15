@@ -495,6 +495,103 @@ class CreditTest(Scratch):
         bad = path.with_name("x-pause.json.bad")
         self.assertEqual(bad.read_text(encoding="utf-8"), "{not json")
 
+    def test_a_zero_padded_exponent_keeps_its_gap_deadline(self):
+        # CodeRabbit on #1354: `2000000000e` followed by 129 zeros is
+        # 2000000000.0 to json.loads (and to the drain), but the
+        # bounded scanner counted the exponent's leading zeros,
+        # read it as 1_000_000, and dropped the resulting infinity
+        # as an unusable deadline — the gap ended early once credit
+        # recovered. The exponent is valued by its significant
+        # digits, so padding changes nothing.
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        padded = "2000000000e" + "0" * 129
+        path.write_text(
+            '{"paused": true, "next_try": %s, "seen_at": %s, '
+            '"rule": "gap", "source": "refusal"}\n' % (padded, T0),
+            encoding="utf-8")
+        self.refused()
+        stored = self.pause_file()
+        self.assertEqual(stored["gap_until"], 2000000000.0,
+                         "the padded exponent reads as the deadline it names")
+        self.assertEqual(stored["credit_until"], T0 + 900)
+        self.assertFalse(path.with_name("x-pause.json.bad").exists(),
+                         "a valid record is not set aside")
+        scanned = credit._scan_pause_record(
+            [('{"paused": true, "gap_until": 2000000000e-'
+              + "0" * 129 + '9}').encode("utf-8")])
+        self.assertEqual(scanned["gap_until"], 2.0,
+                         "a padded negative exponent keeps its value too")
+
+    def test_publishing_reads_the_row_under_the_pause_lock(self):
+        # CodeRabbit on #1354: the publisher read the committed row
+        # before taking the pause lock, so a delayed clear could
+        # overwrite a newer 402's pause: it read the missing row,
+        # waited on the lock while the 402 committed and published,
+        # then wrote the clear state it saw first. The row is read
+        # under the lock, so the observation and its write are one
+        # step and the newer pause stands.
+        from teeny_hands import mind_home
+        self.refused()
+        conn = credit.open_db(credit.SCHEMA)
+        try:
+            conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        publisher = threading.Thread(target=credit._publish_pause_file)
+        with mind_home.locked(("work",), "x-pause.json"):
+            publisher.start()
+            publisher.join(0.3)
+            self.assertTrue(publisher.is_alive(),
+                            "the publisher waits for the pause lock")
+            conn = credit.open_db(credit.SCHEMA)
+            try:
+                conn.execute(
+                    "INSERT INTO x_credit_pause (id, since, strikes, until) "
+                    "VALUES (1, ?, 2, ?)", (T0, T0 + 3600))
+                conn.commit()
+            finally:
+                conn.close()
+        publisher.join(5)
+        self.assertFalse(publisher.is_alive())
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"],
+                        "the newer 402's pause is not cleared by the delayed publisher")
+        self.assertEqual(stored["credit_until"], T0 + 3600)
+
+    def test_a_failed_replacement_write_leaves_the_corrupt_mirror_standing(self):
+        # CodeRabbit on #1354: the corrupt mirror was renamed aside
+        # before its replacement was written, so a failed write left
+        # no live pause file at all and pause-status reported
+        # paused:false while SQLite still held the pause. The
+        # corrupt bytes are now copied aside and the live name stays
+        # until the replacement is atomically renamed over it, so a
+        # failed write leaves the corrupt file standing to be
+        # reported as corruption.
+        from teeny_hands import mind_home
+        self.refused()
+        path = self.root / "state" / "home" / "work" / "x-pause.json"
+        path.write_text("{not json", encoding="utf-8")
+        real_write = mind_home.write
+
+        def fail_write(parts, name, text, mode=0o644):
+            if name == "x-pause.json":
+                raise mind_home.HomeError("could not write x-pause.json")
+            return real_write(parts, name, text, mode)
+
+        with mock.patch.object(mind_home, "write", fail_write):
+            credit._publish_pause_file()
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json",
+                         "the live name remains until a replacement is ready")
+        bad = path.with_name("x-pause.json.bad")
+        self.assertEqual(bad.read_text(encoding="utf-8"), "{not json",
+                         "the corrupt bytes are preserved aside")
+        credit._publish_pause_file()
+        stored = self.pause_file()
+        self.assertTrue(stored["paused"])
+        self.assertEqual(stored["credit_until"], T0 + 900)
+
     def test_the_broken_store_fallback_never_shortens_the_mirror(self):
         # CodeRabbit on #1354: with SQLite unavailable, ran_out
         # published its 15-minute fallback over a mirrored pause that

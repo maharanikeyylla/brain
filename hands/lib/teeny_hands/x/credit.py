@@ -389,10 +389,17 @@ class _PauseScanner:
             if self.peek() in "+-":
                 exp_negative = self.peek() == "-"
                 self._pos += 1
-            exp_count, _, _, exp_text = self._digit_run()
+            exp_count, exp_zeros, exp_sig, exp_text = self._digit_run()
             if exp_count == 0:
                 raise _CorruptPause
-            exponent = 1_000_000 if exp_count > 7 else int(exp_text or "0")
+            # The exponent's value comes from its significant digits:
+            # zero padding (`2000000000e` + 129 zeros) must not inflate
+            # it the way counting every digit would, or a finite
+            # deadline the drain reads as 2000000000.0 would scan as
+            # infinity here and be dropped as unusable.
+            sig_count = exp_count - exp_zeros
+            exponent = (0 if not exp_sig
+                        else 1_000_000 if sig_count > 7 else int(exp_sig))
             if exp_negative:
                 exponent = -exponent
             if exact and exp_text:
@@ -545,25 +552,29 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
     deadline it saw first; callers pass a deadline only when the store
     itself is broken and the mirror is the last signal left. The drain's
     gap deadline in the file is kept, and the whole read-merge-write
-    holds the pause lock the drain also takes. A record that cannot be
+    holds the pause lock the drain also takes — the row is read under
+    that lock too, so the observation and the write it drives are one
+    step: a delayed publisher cannot read a cleared row, wait while a
+    newer 402 publishes an active pause, and then overwrite it with
+    the clear state it saw first. A record that cannot be
     read is left for the drain to quarantine, unless an active credit
     pause must be published over it (below). A home that cannot be
     written never stops a call: the SQLite pause still refuses it."""
     now = hand.now()
     fallback = credit_until is not _FROM_DB
-    if not fallback:
-        try:
-            conn = open_db(SCHEMA)
-            try:
-                row = _row(conn)
-            finally:
-                conn.close()
-        except _BROKEN as exc:
-            _warn(exc)
-            return
-        credit_until = row["until"] if row is not None else None
     try:
         with mind_home.locked(("work",), "x-pause.json"):
+            if not fallback:
+                try:
+                    conn = open_db(SCHEMA)
+                    try:
+                        row = _row(conn)
+                    finally:
+                        conn.close()
+                except _BROKEN as exc:
+                    _warn(exc)
+                    return
+                credit_until = row["until"] if row is not None else None
             # The record is scanned whole in bounded memory: a record
             # padded past any size is judged by all of it (a prefix
             # proves nothing either way), but its size never becomes
@@ -632,14 +643,19 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
 
 
 def _set_aside_pause_file() -> None:
-    """Rename a corrupt pause mirror to `x-pause.json.bad`, the way the
-    drain sets one aside. The rename goes through the `work` folder's
+    """Preserve a corrupt pause mirror's bytes at `x-pause.json.bad`,
+    the name the drain sets one aside under. The bytes are copied,
+    not renamed away: the live name stays in place until the
+    replacement record is atomically renamed over it, so a
+    replacement write that fails leaves the corrupt file standing —
+    `pause-status` then reports corruption instead of a clear pause
+    SQLite still holds. The copy goes through the `work` folder's
     descriptor, never by path: a link swapped in for `work` after the
     corrupt read cannot carry it to a file outside the mind's home.
     Best effort: publishing the credit deadline matters more than
     keeping the corrupt bytes."""
     try:
-        mind_home.rename(("work",), "x-pause.json", "x-pause.json.bad")
+        mind_home.copy(("work",), "x-pause.json", "x-pause.json.bad")
     except OSError as exc:
         _warn(exc)
 
