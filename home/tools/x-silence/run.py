@@ -807,8 +807,6 @@ def run_check(at, folder, work, previous):
                     ends[sid] = ended
         return ends
 
-    rebuilt = set()
-
     def restore_ended():
         # The earliest kept end is the first end: restore it
         # over any later one before landings are processed, so
@@ -819,10 +817,16 @@ def run_check(at, folder, work, previous):
         # rebuilt first, as a pending alarm the ending pass
         # reconciles by title, so the standing issue is
         # commented and closed with the carried end instead
-        # of staying open untracked. A silence the work file
-        # still names is left to the recovery and adoption
-        # paths below, which rebuild it with its issue number
-        # and save before anything may end it.
+        # of staying open untracked. The rebuilt entry is
+        # marked attempt_unknown, durably: its attempt record
+        # died with the ledger, so no later check may retire
+        # it as never attempted — the mark is what keeps the
+        # reconciliation retrying across checks when a
+        # lookup comes back unreadable or absent only once.
+        # A silence the work file still names is left to the
+        # recovery and adoption paths below, which rebuild
+        # it with its issue number and save before anything
+        # may end it.
         for sid, first in carried_ends().items():
             if first <= parse_time(sid):
                 continue
@@ -831,9 +835,9 @@ def run_check(at, folder, work, previous):
                 if previous.get("silence_id") == sid \
                         and type(previous.get("issue")) is int:
                     continue
-                entry = {"state": "alarm_pending"}
+                entry = {"state": "alarm_pending",
+                         "attempt_unknown": True}
                 silences[sid] = entry
-                rebuilt.add(sid)
             current = parse_time(entry.get("ended_at"))
             if current is None or first < current:
                 entry["ended_at"] = fmt_time(first)
@@ -1177,14 +1181,17 @@ def run_check(at, folder, work, previous):
             if ended is None or ended <= started:
                 record_ended(sid, entry, last_landed)
             attempted = parse_time(entry.get("open_attempted_at"))
-            if attempted is None and sid not in rebuilt:
+            if attempted is None and not entry.get("attempt_unknown"):
                 # No attempt was ever recorded for this entry
                 # and its ledger was never lost, so no create
                 # was sent: record_attempt gates every open.
                 # A rebuilt entry is the other case — its
-                # attempt record died with the ledger — so it
-                # reconciles below instead of retiring on an
-                # absence it cannot prove.
+                # attempt record died with the ledger, which
+                # the durable attempt_unknown mark records —
+                # so it reconciles below instead of retiring
+                # on an absence it cannot prove, on this check
+                # and on every later one until the lookup
+                # settles it.
                 entry["state"] = "closed"
                 continue
             # An open may have been accepted while its answer was
@@ -1203,6 +1210,7 @@ def run_check(at, folder, work, previous):
             found, number, opened_at = find_alarm_issue(sid, alarm_listings())
             if found == "found":
                 entry["state"] = "alarmed"
+                entry.pop("attempt_unknown", None)
                 entry["issue"] = number
                 entry["opened_at"] = opened_at if parse_time(opened_at) is not None \
                     else fmt_time(attempted) if attempted is not None else fmt_time(at)
@@ -1252,6 +1260,7 @@ def run_check(at, folder, work, previous):
                 # unrecorded attempt must not open at all.
                 entry["open_attempted_at"] = fmt_time(now())
                 entry.pop("absent_since", None)
+                entry.pop("attempt_unknown", None)
                 record["saved"] = save_ledger()
                 return record["saved"]
 

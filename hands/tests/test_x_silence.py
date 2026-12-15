@@ -1553,7 +1553,8 @@ class XSilenceTest(unittest.TestCase):
         (self.own / "alarms.json").unlink()
         self.work.write_text(json.dumps(
             {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
-             "last_landed_at": sid, "silent_hours": None,
+             "last_landed_at": "2026-12-14T09:00:00Z",
+             "silent_hours": None,
              "silence_id": None, "issue": None,
              "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
              "publication": "carried-end-publication"}), encoding="utf-8")
@@ -1583,6 +1584,98 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(out["silence_id"], "2026-12-14T09:00:00Z")
         self.assertEqual(out["issue"], 4243,
                          "the fresh silence opened its own alarm")
+
+    def _lose_the_ledger_after_the_ending_publication(self):
+        # The shared setup of the two retry tests below: the
+        # ending publication (silence_id and issue null, the
+        # end carried, last_landed_at advanced to the
+        # ending) stands, and the ledger that held the
+        # attempt record is gone.
+        self.seed_and_open()
+        sid = "2026-12-13T23:59:59Z"
+        (self.own / "alarms.json").unlink()
+        self.work.write_text(json.dumps(
+            {"checked_at": "2026-12-14T09:00:00Z", "silent": None,
+             "last_landed_at": "2026-12-14T09:00:00Z",
+             "silent_hours": None,
+             "silence_id": None, "issue": None,
+             "ended_recovery": {sid: "2026-12-14T09:00:00Z"},
+             "publication": "carried-end-publication"}), encoding="utf-8")
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        return sid
+
+    def test_a_rebuilt_entry_retries_after_an_unreadable_lookup(self):
+        # CodeRabbit on #1966: when the rebuilt entry's
+        # first reconciliation lookup is unreadable, the
+        # check saves it pending without open_attempted_at.
+        # The rebuilt mark lived only in memory, so the
+        # next check retired the entry as never attempted
+        # without another lookup and the standing issue
+        # stayed open. The unknown-attempt mark is durable
+        # now, so the retry reconciles and closes it.
+        sid = self._lose_the_ledger_after_the_ending_publication()
+        (self.dir / "gh-fail").write_text("1")
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "an unreadable lookup keeps the entry pending")
+        self.assertEqual(entry["ended_at"], "2026-12-14T09:00:00Z")
+        self.assertFalse(any("close-issue" in c and '"number": 4242' in c
+                             for c in self.gh_calls()),
+                         "nothing closed the standing issue yet")
+        (self.dir / "gh-fail").unlink()
+        code, out, _ = self.run_tool("2026-12-14T16:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the retry reconciled the rebuilt entry")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0],
+                      "the close reports the carried 09:00 ending")
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()),
+                        "the standing issue was closed on the retry")
+
+    def test_a_rebuilt_entry_retries_after_a_first_absence(self):
+        # CodeRabbit on #1966: the same one-check memory
+        # lost the rebuilt entry after a first absence —
+        # the absence was recorded, then the next check
+        # retired the entry without looking again, so a
+        # listing fetched before the open landed could
+        # strand the standing issue. The durable
+        # unknown-attempt mark keeps the second lookup:
+        # once the listing shows the issue, it is adopted,
+        # commented and closed with the carried end.
+        sid = self._lose_the_ledger_after_the_ending_publication()
+        store = self.dir / "gh-issues.json"
+        standing = store.read_text()
+        items = [i for i in json.loads(standing)
+                 if i.get("number") != 4242]
+        store.write_text(json.dumps(items))
+        code, out, _ = self.run_tool("2026-12-14T15:30:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "alarm_pending",
+                         "one absence does not retire the entry")
+        self.assertEqual(entry["absent_since"], "2026-12-14T15:30:00Z")
+        self.assertFalse(any("close-issue" in c and '"number": 4242' in c
+                             for c in self.gh_calls()),
+                         "nothing closed the standing issue yet")
+        store.write_text(standing)
+        code, out, _ = self.run_tool("2026-12-14T16:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"][sid]
+        self.assertEqual(entry["state"], "closed",
+                         "the second lookup found and closed it")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("9.0 hours", comments[0],
+                      "the close reports the carried 09:00 ending")
+        self.assertTrue(any("close-issue" in c and '"number": 4242' in c
+                            for c in self.gh_calls()),
+                        "the standing issue was closed on the retry")
 
     def test_a_failed_cleanup_publication_emits_the_saved_snapshot(self):
         # CodeRabbit on #1967: the cleanup republish reused
