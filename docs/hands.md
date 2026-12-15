@@ -556,7 +556,7 @@ git or the API instead of failing inside them.
 |---|---|---|
 | `whoami` | R | The token's account, and whether it `matches` `GITHUB_USER`. |
 | `repo OWNER/REPO` | R | One repository (cached 10 minutes). |
-| `issues OWNER/REPO [--label L] [--max N]` | R | Open issues, pull requests left out (10 minutes). |
+| `issues OWNER/REPO [--label L] [--max N]` | R | Open issues, pull requests left out (10 minutes): `{issues, raw, complete}`. `raw` counts the fetched page's items before pull requests are filtered out, and `complete` says that same page holds every open item — a short page by its size, a full page only when the response's Link header carries no next page — so an empty `issues` proves no matching issue exists only when `complete` is true. A page cached before these fields existed answers `raw: null, complete: false`: its list stands, but it proves nothing. |
 | `pr OWNER/REPO NUMBER` | R | One pull request (5 minutes). |
 | `contributing OWNER/REPO` | R | Reads `AI_POLICY.md`, `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` (root, `.github/`, `docs/`) and says whether the project forbids AI-, LLM- or bot-made contributions: `{forbids_ai, verdict: forbids\|allows\|silent, files, evidence}`. It is a conservative keyword-and-phrase heuristic: a ban forbids, a clear welcome allows, a mention it cannot read forbids, and silence is not a ban (cached a day). |
 | `checks OWNER/REPO NUMBER` | R | A pull request's `state`, `merged`, head ref and sha, and the check runs on its head by name: `red` (failure, timed out, cancelled, action required), `pending` and `green`. Names only, never logs. Not cached (docs/roadmap.md, A7). |

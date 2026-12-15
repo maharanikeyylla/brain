@@ -22,6 +22,7 @@ TOOL = REPO / "home" / "tools" / "x-silence" / "run.py"
 
 FAKE_CLI = """#!/bin/sh
 if [ "$1" = pulse ]; then
+  if [ -f "$FAKE_DIR/pulse-gate" ]; then n=0; while [ ! -f "$FAKE_DIR/pulse-release" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done; fi
   if [ -f "$FAKE_DIR/sleep" ]; then sleep "$(cat "$FAKE_DIR/sleep")"; fi
   cat "$FAKE_DIR/pulse.json"
   exit 0
@@ -30,7 +31,7 @@ if [ "$1" = gh ]; then
   echo "$2 $3" >> "$FAKE_DIR/gh-calls.log"
   if [ -f "$FAKE_DIR/gh-fail" ]; then echo '{"status": "error"}'; exit 0; fi
   if [ "$2" = issues ]; then
-    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; r=os.environ["FAKE_DIR"]+"/gh-raw-page"; raw=int(open(r).read()) if os.path.exists(r) else len(items); print(json.dumps({"status":"ok","result":{"issues":items,"raw":raw,"complete":raw<100},"omitted":omitted}))'
+    BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; r=os.environ["FAKE_DIR"]+"/gh-raw-page"; raw=int(open(r).read()) if os.path.exists(r) else len(items); nxt=os.path.exists(os.environ["FAKE_DIR"]+"/gh-next-page"); print(json.dumps({"status":"ok","result":{"issues":items,"raw":raw,"complete":raw<=100 and not nxt},"omitted":omitted}))'
     exit 0
   fi
   if [ "$2" = open-issue ]; then
@@ -387,6 +388,7 @@ class XSilenceTest(unittest.TestCase):
                   "labels": ["x-silence"]} for n in range(99)]
         (self.dir / "gh-issues.json").write_text(json.dumps(short))
         (self.dir / "gh-raw-page").write_text("100")
+        (self.dir / "gh-next-page").write_text("1")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertIsNone(out["issue"],
@@ -417,6 +419,7 @@ class XSilenceTest(unittest.TestCase):
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-issues.json").write_text("[]")
         (self.dir / "gh-raw-page").write_text("100")
+        (self.dir / "gh-next-page").write_text("1")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
@@ -478,6 +481,7 @@ class XSilenceTest(unittest.TestCase):
             [{"number": 6000, "title": "a newer issue",
               "created_at": "2026-12-14T07:00:00Z", "labels": []}]))
         (self.dir / "gh-raw-page").write_text("100")
+        (self.dir / "gh-next-page").write_text("1")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertIsNone(out["issue"],
@@ -486,11 +490,21 @@ class XSilenceTest(unittest.TestCase):
         log = (self.dir / "gh-calls.log").read_text().splitlines()
         self.assertEqual([c for c in log if c.startswith("repo ")], [],
                          "the lookup spends no repository read")
+        # The same full page as a final page — its own Link
+        # header carries no next page — is complete: exactly
+        # 100 newer items no longer leave the alarm unproven
+        # for ever.
+        (self.dir / "gh-next-page").unlink()
+        code, out, _ = self.run_tool("2026-12-14T07:45:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a full final page is complete, so it opens")
         (self.dir / "gh-raw-page").write_text("1")
         code, out, _ = self.run_tool("2026-12-14T08:00:00Z")
         self.assertEqual(code, 0, out)
         self.assertEqual(out["issue"], 4242,
-                         "a short raw page is complete, so it opens")
+                         "a short raw page is complete, and the "
+                         "alarm it opened still stands")
 
     def test_a_check_without_the_lock_runs_nothing(self):
         # CodeRabbit on #1967: when the lock file could not be
@@ -1450,7 +1464,12 @@ class XSilenceTest(unittest.TestCase):
         done = json.loads((self.own / ".x-silence.done").read_text())
         self.assertEqual((done["publication"], done["exit"]), (first_publication, 0))
         (self.dir / "fail-work-saves").write_text("2")
-        (self.dir / "sleep").write_text("3")
+        # The holder's pulse waits on a release signal, not a
+        # fixed sleep: the holder is released only once the
+        # waiter is seen blocked on the lock, so a delayed
+        # waiter start cannot let the holder finish first
+        # and turn the wait into a normal check.
+        (self.dir / "pulse-gate").write_text("1")
         holder = subprocess.Popen(
             [sys.executable, "-I", str(self.driver), "check"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1475,6 +1494,21 @@ class XSilenceTest(unittest.TestCase):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=self.env("2026-12-14T01:06:00Z"))
         self.addCleanup(self._reap, waiter)
+        deadline = time.time() + 30
+        while True:
+            if waiter.poll() is not None:
+                self.fail("the waiter exited before contending "
+                          "on the lock")
+            try:
+                locks = Path("/proc/locks").read_text()
+            except OSError:
+                locks = ""
+            if f" {waiter.pid} " in locks:
+                break
+            if time.time() > deadline:
+                self.fail("the waiter never contended on the lock")
+            time.sleep(0.02)
+        (self.dir / "pulse-release").write_text("go")
         holder_out, _ = holder.communicate(timeout=60)
         self.assertEqual(holder.returncode, 2, "the failed save fails the holder")
         self.assertEqual(holder_out.strip(), "",
@@ -1888,6 +1922,61 @@ class XSilenceTest(unittest.TestCase):
                          "no duplicate issue was opened for B")
         self.assertFalse(sidecar.exists(),
                          "the sidecar is dropped once the ledger records B")
+
+    def test_a_sidecar_only_alarm_keeps_its_first_ending(self):
+        # CodeRabbit on #1967: B stands only in the sidecar
+        # when a landing ends it at 08:30 and the ledger save
+        # fails again. The first ending must join the
+        # sidecar then, or the 09:00 recovery run — whose
+        # stale snapshot still counts the landing as new —
+        # dates B's end at 09:00 and stretches the silence
+        # its closing comment reports.
+        self.seed_and_open()
+        ledger = self.alarms()
+        entry = ledger["silences"]["2026-12-13T23:59:59Z"]
+        entry["ended_at"] = "2026-12-14T23:59:59Z"
+        entry["close_commented"] = True
+        (self.own / "alarms.json").write_text(json.dumps(ledger))
+        self.pulse(pulse_with(posts=3, day="2026-12-14"))
+        (self.dir / "gh-open-lost").write_text("1")
+        self.fail_ledger_saves()
+        try:
+            code, out, _ = self.run_tool("2026-12-15T08:00:00Z")
+        finally:
+            self.heal_ledger_saves()
+        self.assertEqual(code, 2)
+        (self.dir / "gh-open-lost").unlink()
+        sidecar = self.work.parent / ".x-silence.attempt.json"
+        self.assertTrue(sidecar.exists(), "B's attempt stands in the sidecar")
+        self.pulse(pulse_with(posts=4, day="2026-12-15"))
+        self.fail_ledger_saves()
+        try:
+            code, out, _ = self.run_tool("2026-12-15T08:30:00Z")
+        finally:
+            self.heal_ledger_saves()
+        self.assertEqual(code, 2)
+        carried = json.loads(sidecar.read_text())
+        self.assertEqual(carried["silence_id"], "2026-12-14T23:59:59Z")
+        self.assertEqual(carried["ended_at"], "2026-12-15T08:30:00Z",
+                         "the first ending joins the sidecar when "
+                         "the ledger cannot record it")
+        self.pulse(pulse_with(posts=5, day="2026-12-15"))
+        code, out, _ = self.run_tool("2026-12-15T09:00:00Z")
+        self.assertEqual(code, 0, out)
+        entry = self.alarms()["silences"]["2026-12-14T23:59:59Z"]
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["issue"], 4243, "B's lost-answer issue was adopted")
+        self.assertEqual(entry["ended_at"], "2026-12-15T08:30:00Z",
+                         "the recovery run restores the first ending, "
+                         "not its own landing")
+        comments = [c for c in self.gh_calls() if c.startswith("comment")
+                    and "2026-12-14T23:59:59Z" in c]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("8.5 hours", comments[0],
+                      "the silence ended at 08:30, not at the 09:00 recovery")
+        self.assertFalse(sidecar.exists(),
+                         "the sidecar is dropped once the ledger records B")
+        self.assertEqual(json.loads(self.work.read_text())["ended_recovery"], {})
 
     def test_an_ended_silence_drops_its_wake(self):
         self.seed_and_open()

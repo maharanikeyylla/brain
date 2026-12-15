@@ -114,10 +114,37 @@ class ReadsTest(Scratch):
         page = reads.issues("a/b", None, 5)
         self.assertEqual((page["raw"], page["complete"]), (2, True),
                          "a page short of the size asked for is complete")
+        # A full page proves nothing by size alone: the same
+        # response's Link header says whether another page
+        # stands behind it. Exactly `max` open items fill a
+        # final page, and that page is complete.
+        self.gh.route(
+            "GET",
+            "/repos/a/b/issues",
+            [
+                {"number": 1, "title": "bug"},
+                {"number": 2, "title": "a pr", "pull_request": {}},
+            ],
+            headers={"Link": '<https://api.github.com/repos/a/b/issues?page=2>; rel="next", '
+                             '<https://api.github.com/repos/a/b/issues?page=2>; rel="last"'},
+        )
         full = reads.issues("a/b", None, 2)
         self.assertEqual((full["raw"], full["complete"]), (2, False),
-                         "a page that fills the size asked for may "
-                         "have more behind it, pull request or not")
+                         "a full page with a next page behind it "
+                         "is not complete, pull request or not")
+        self.gh.route(
+            "GET",
+            "/repos/a/c/issues",
+            [
+                {"number": 1, "title": "bug"},
+                {"number": 2, "title": "a pr", "pull_request": {}},
+            ],
+            headers={"Link": '<https://api.github.com/repos/a/c/issues?page=1>; rel="last"'},
+        )
+        final = reads.issues("a/c", None, 2)
+        self.assertEqual((final["raw"], final["complete"]), (2, True),
+                         "a full final page — no next page in its "
+                         "own Link header — is complete")
 
     def test_pr(self):
         self.gh.route(

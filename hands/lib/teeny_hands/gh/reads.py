@@ -41,7 +41,7 @@ def issues(value: str, label: str | None, max_results: int, gh: GitHubApi | None
     if not isinstance(found, list) or type(raw) is not int or raw < len(found):
         return {"issues": found if isinstance(found, list) else [], "raw": None, "complete": False}
     return {"issues": found, "raw": raw,
-            "complete": page.get("complete") is True and raw < max_results}
+            "complete": page.get("complete") is True and raw <= max_results}
 
 
 def pr(value: str, number: int, gh: GitHubApi | None = None) -> Json:

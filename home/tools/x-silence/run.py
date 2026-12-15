@@ -1012,14 +1012,59 @@ def run_check(at, folder, work, previous):
         saved_publication = state.get("publication")
         return True
 
+    # First ends the ledger has not recorded yet. They are
+    # carried in the attempt sidecar (keyed by its silence
+    # id) and in every work-file publication, restored
+    # before ended silences are reconciled: a sidecar-only
+    # silence whose ending save failed would otherwise be
+    # restored without its end, and the next landing the
+    # stale snapshot still counts would stretch the silence
+    # its closing comment reports.
+    pending_ends = {}
+    carried_ends = previous.get("ended_recovery")
+    if isinstance(carried_ends, dict):
+        for sid, when in carried_ends.items():
+            if parse_time(sid) is not None and parse_time(when) is not None:
+                pending_ends[sid] = when
+    sidecar_record = load_previous(attempt_path)
+    sidecar_id = sidecar_record.get("silence_id")
+    sidecar_ended = parse_time(sidecar_record.get("ended_at"))
+    if (isinstance(sidecar_id, str) and parse_time(sidecar_id) is not None
+            and sidecar_ended is not None):
+        kept = parse_time(pending_ends.get(sidecar_id))
+        if kept is None or sidecar_ended < kept:
+            pending_ends[sidecar_id] = fmt_time(sidecar_ended)
+
+    def prune_pending_ends():
+        for sid in list(pending_ends):
+            entry = silences.get(sid)
+            if entry is None or entry.get("ended_at") == pending_ends[sid]:
+                del pending_ends[sid]
+
+    def restore_pending_ends():
+        # The earliest carried end is the first end: restore
+        # it over any later one before landings are
+        # processed, so reconciliation cannot replace it
+        # with a newer landing.
+        for sid, entry in silences.items():
+            carried = parse_time(pending_ends.get(sid))
+            started = parse_time(sid)
+            if carried is None or started is None or carried <= started:
+                continue
+            current = parse_time(entry.get("ended_at"))
+            if current is None or carried < current:
+                entry["ended_at"] = fmt_time(carried)
+
     def settle_attempt_record():
         # The attempt sidecar stands until the ledger itself
         # records what it carries — the attempt time, an
-        # adopted issue, or the silence's closing. Only a
-        # ledger save that just landed calls this: dropping
-        # the fallback earlier could strand a create whose
-        # answer was lost, and keeping it past the ledger's
-        # own record could resurrect a settled silence.
+        # adopted issue, the silence's closing, or a first
+        # end it carries. Only a ledger save that just
+        # landed calls this: dropping the fallback earlier
+        # could strand a create whose answer was lost, and
+        # keeping it past the ledger's own record could
+        # resurrect a settled silence.
+        prune_pending_ends()
         record = load_previous(attempt_path)
         sid = record.get("silence_id")
         entry = silences.get(sid) if isinstance(sid, str) else None
@@ -1027,7 +1072,11 @@ def run_check(at, folder, work, previous):
             return
         recorded = parse_time(entry.get("open_attempted_at"))
         carried = parse_time(record.get("open_attempted_at"))
-        if (entry["state"] == "closed"
+        carried_ended = parse_time(record.get("ended_at"))
+        ended_recorded = carried_ended is None or (
+            parse_time(entry.get("ended_at")) is not None
+            and parse_time(entry.get("ended_at")) <= carried_ended)
+        if ended_recorded and (entry["state"] == "closed"
                 or (entry["state"] == "alarmed" and type(entry.get("issue")) is int)
                 or (recorded is not None and carried is not None
                     and recorded >= carried)):
@@ -1035,6 +1084,33 @@ def run_check(at, folder, work, previous):
                 attempt_path.unlink()
             except OSError:
                 pass
+
+    def note_ended(sid, entry, ended):
+        # Record the first end, durably if the ledger takes
+        # it. When the ledger save fails, the end joins the
+        # sidecar for its silence (and the work file's next
+        # publication) before the caller stops, so the
+        # recovery run restores this ending instead of
+        # dating the silence by its own later landing.
+        entry["ended_at"] = fmt_time(ended)
+        kept = parse_time(pending_ends.get(sid))
+        if kept is None or ended < kept:
+            pending_ends[sid] = entry["ended_at"]
+        if save_ledger():
+            return True
+        record = load_previous(attempt_path)
+        if record.get("silence_id") in (None, sid):
+            carried = {"silence_id": sid,
+                       "ended_at": pending_ends[sid]}
+            attempted = entry.get("open_attempted_at") \
+                or record.get("open_attempted_at")
+            if parse_time(attempted) is not None:
+                carried["open_attempted_at"] = attempted
+            try:
+                save_json(attempt_path, carried)
+            except OSError:
+                pass
+        return False
 
     def save_ledger():
         # Mid-run saves record recovery progress (an ended
@@ -1089,6 +1165,7 @@ def run_check(at, folder, work, previous):
                  "silent_hours": None,
                  "silence_id": kept_id,
                  "issue": previous.get("issue"),
+                 "ended_recovery": dict(pending_ends),
                  "probes": read_probes(kept_id),
                  "probe_missing": False,
                  "publication": new_publication()}
@@ -1215,6 +1292,7 @@ def run_check(at, folder, work, previous):
         # No history at all: never alarm on a first run with nothing known.
         state = {"checked_at": fmt_time(at), "silent": None, "last_landed_at": None,
                  "silent_hours": None, "silence_id": None, "issue": None,
+                 "ended_recovery": dict(pending_ends),
                  "probes": 0, "probe_missing": False,
                  "publication": new_publication()}
         if not publish(state):
@@ -1280,6 +1358,14 @@ def run_check(at, folder, work, previous):
             if current is None or attempt_at > current:
                 entry["open_attempted_at"] = fmt_time(attempt_at)
 
+    # A first end carried by the sidecar or the work file
+    # lands on its entry before reconciliation below, so
+    # the ending pass reads the first landing that ended
+    # the silence, not this run's. Ends the ledger file
+    # already records need no carrying.
+    prune_pending_ends()
+    restore_pending_ends()
+
     def invalidate_probe_eligibility():
         # A ledger save failed after a landing ended the silence
         # the work file still calls silent: publish silent: null,
@@ -1304,6 +1390,7 @@ def run_check(at, folder, work, previous):
                  "silent_hours": None,
                  "silence_id": keep_id,
                  "issue": keep_issue,
+                 "ended_recovery": dict(pending_ends),
                  "probes": read_probes(keep_id),
                  "probe_missing": False,
                  "publication": new_publication()}
@@ -1326,8 +1413,7 @@ def run_check(at, folder, work, previous):
             # and the closing comment reports it.
             ended = parse_time(entry.get("ended_at"))
             if ended is None or ended <= started:
-                entry["ended_at"] = fmt_time(last_landed)
-                if not save_ledger():
+                if not note_ended(sid, entry, last_landed):
                     invalidate_probe_eligibility()
                     return 2, saved_publication
             # The open may have landed while its answer was
@@ -1364,8 +1450,7 @@ def run_check(at, folder, work, previous):
         ended = parse_time(entry.get("ended_at"))
         if ended is None or ended <= started:
             ended = last_landed
-            entry["ended_at"] = fmt_time(ended)
-            if not save_ledger():
+            if not note_ended(sid, entry, ended):
                 # The work file may be the only durable record of
                 # this issue (adopted above after an earlier save
                 # failed). Stop before the final write erases it,
@@ -1488,6 +1573,7 @@ def run_check(at, folder, work, previous):
              "last_landed_at": fmt_time(last_landed),
              "silent_hours": round(silent_for.total_seconds() / 3600, 1),
              "silence_id": silence_id, "issue": issue,
+             "ended_recovery": dict(pending_ends),
              "probes": probes, "probe_missing": probe_missing,
              "publication": new_publication()}
     # Work file first while the new state still names the issue
@@ -1533,6 +1619,13 @@ def run_check(at, folder, work, previous):
         if erases_issue or prev_ended or not silent:
             invalidate_probe_eligibility()
         return 2, saved_publication
+    if state["ended_recovery"] != pending_ends:
+        # The ledger now records ends the publication still
+        # carries; republish without them, best effort — a
+        # stale carried end is restored as the same ending
+        # and pruned on the next run.
+        state["ended_recovery"] = dict(pending_ends)
+        publish(state)
     emit(state)
     return 0, saved_publication
 

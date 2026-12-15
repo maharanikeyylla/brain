@@ -158,6 +158,13 @@ class GitHubApi:
     def call(self, method: str, path: str, query: Sequence[tuple[str, str]] = (), body: Any = None) -> Any:
         """One request; its JSON. A 404 raises with status 404 (callers that
         expect one catch it)."""
+        return self._request(method, path, query, body)[0]
+
+    def _request(self, method: str, path: str, query: Sequence[tuple[str, str]] = (),
+                 body: Any = None) -> tuple[Any, str | None]:
+        """One request; its JSON and its Link header, the one
+        header a caller may need: pagination metadata from
+        the same response, never a URL or the token."""
         url = self._base + path
         if query:
             url += "?" + urllib.parse.urlencode(list(query))
@@ -174,9 +181,11 @@ class GitHubApi:
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         failure: GitHubError | None = None
         text = b""
+        link: str | None = None
         asked = where(path)
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                link = response.headers.get("Link")
                 text = response.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -193,9 +202,9 @@ class GitHubApi:
         if failure is not None:
             raise failure
         if not text:
-            return {}
+            return {}, link
         try:
-            return json.loads(text)
+            return json.loads(text), link
         except (ValueError, UnicodeDecodeError):
             raise GitHubError(f"GitHub sent something unreadable for {method} {asked}", None, method, asked) from None
 
@@ -230,19 +239,26 @@ class GitHubApi:
         full: 99 issues and one pull request read as "not full"
         with the alarm possibly past the page. `raw` counts the
         items on the page before that filter, and `complete`
-        says the page came back short of the size asked for, so
-        it holds every open item there is. A caller proving an
-        issue absent needs that same-page fact, never a count
-        read separately that can describe a different moment.
+        says this page holds every open item there is. A short
+        page says so by its size; a full page says so only
+        through the same response's pagination metadata — its
+        Link header carries no `next` page — because exactly
+        `max_results` open items fill a final page that a
+        size-only check would leave unproven for ever. A
+        caller proving an issue absent needs that same-page
+        fact, never a count read separately that can describe
+        a different moment.
         """
         query = [("state", "open"), ("per_page", str(max_results))]
         if label:
             query.append(("labels", label))
-        got = self.call("GET", self._path("repos", owner, name, "issues"), query)
+        got, link = self._request("GET", self._path("repos", owner, name, "issues"), query)
         items = got if isinstance(got, list) else []
+        has_next = link is not None and re.search(r'rel="next"', link) is not None
         return {"issues": [to_issue(item) for item in items if "pull_request" not in item],
                 "raw": len(items),
-                "complete": isinstance(got, list) and len(items) < max_results}
+                "complete": isinstance(got, list) and len(items) <= max_results
+                            and not has_next}
 
     def pr(self, owner: str, name: str, number: int) -> Json | None:
         try:
