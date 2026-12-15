@@ -306,11 +306,14 @@ class _PauseScanner:
         except ValueError:
             raise _CorruptPause from None
 
-    def _digit_run(self):
+    def _digit_run(self, sig_keep: int = 24):
         """Consume a run of digits. Answers (count, zeros, sig, text):
-        the run's length, its leading zeros, its first 24 significant
-        digits, and the run itself while it fits the number keep cap
-        (else "")."""
+        the run's length, its leading zeros, its first SIG_KEEP
+        significant digits, and the run itself while it fits the
+        number keep cap (else ""). A run past the cap answers ""
+        for its text, never the prefix that fit: a caller valuing
+        the token from that prefix would read a truncated deadline
+        as the exact one the record names."""
         count = 0
         zeros = 0
         sig = ""
@@ -328,9 +331,9 @@ class _PauseScanner:
             if not sig:
                 stripped = run.lstrip("0")
                 zeros += len(run) - len(stripped)
-                sig = stripped[:24]
-            elif len(sig) < 24:
-                sig += run[:24 - len(sig)]
+                sig = stripped[:sig_keep]
+            elif len(sig) < sig_keep:
+                sig += run[:sig_keep - len(sig)]
             if text_fits:
                 if len(text) + len(run) <= _NUMBER_KEEP:
                     text += run
@@ -338,7 +341,7 @@ class _PauseScanner:
                     text_fits = False
             self._pos = match.end()
             if self._pos < len(self._buf) or self._eof:
-                return count, zeros, sig, text
+                return count, zeros, sig, text if text_fits else ""
             self._fill()
 
     def number(self):
@@ -389,17 +392,36 @@ class _PauseScanner:
             if self.peek() in "+-":
                 exp_negative = self.peek() == "-"
                 self._pos += 1
-            exp_count, exp_zeros, exp_sig, exp_text = self._digit_run()
+            # The exponent is added to the mantissa's scale below, so
+            # overflow and underflow are judged from the two together:
+            # a large exponent can cancel a long fractional prefix
+            # (`0.` + 9,999,990 zeros + `2000000000e10000000` is the
+            # finite 2000000000), and clamping the exponent on its
+            # own would read that deadline as 0.0 and let the gap end
+            # early. CAP is the exponent size past which the combined
+            # magnitude is certainly overflow or underflow; at or
+            # below it the run's significant digits are kept whole
+            # (the keep covers CAP's digits), so the exponent's value
+            # is exact. Its value comes from its significant digits
+            # either way: zero padding (`2000000000e` + 129 zeros)
+            # must not inflate it the way counting every digit would,
+            # or a finite deadline the drain reads as 2000000000.0
+            # would scan as infinity here and be dropped as unusable.
+            if int_sig:
+                scale = int_count - 1
+            elif frac_sig:
+                scale = -frac_zeros - 1
+            else:
+                scale = 0
+            cap = abs(scale) + 400
+            exp_count, exp_zeros, exp_sig, exp_text = self._digit_run(
+                sig_keep=max(24, len(str(cap)) + 1))
             if exp_count == 0:
                 raise _CorruptPause
-            # The exponent's value comes from its significant digits:
-            # zero padding (`2000000000e` + 129 zeros) must not inflate
-            # it the way counting every digit would, or a finite
-            # deadline the drain reads as 2000000000.0 would scan as
-            # infinity here and be dropped as unusable.
             sig_count = exp_count - exp_zeros
             exponent = (0 if not exp_sig
-                        else 1_000_000 if sig_count > 7 else int(exp_sig))
+                        else cap + 1 if sig_count > len(str(cap))
+                        else int(exp_sig))
             if exp_negative:
                 exponent = -exponent
             if exact and exp_text:
@@ -642,6 +664,15 @@ def _publish_pause_file(credit_until: Any = _FROM_DB) -> None:
         _warn(exc)
 
 
+#: The most of a corrupt pause mirror the set-aside copy reads: a
+#: record either writer keeps is a few hundred bytes, so this is room
+#: for padding, not for a second file. The copy runs under the pause
+#: lock, so its reading is bounded the way the scan's memory is: a
+#: mirror past the limit is left unbacked-up (and the failure
+#: logged) rather than holding the lock while a huge file is read.
+_PAUSE_BACKUP_LIMIT = 16 * 1024 * 1024
+
+
 def _set_aside_pause_file() -> None:
     """Preserve a corrupt pause mirror's bytes at `x-pause.json.bad`,
     the name the drain sets one aside under. The bytes are copied,
@@ -652,10 +683,13 @@ def _set_aside_pause_file() -> None:
     SQLite still holds. The copy goes through the `work` folder's
     descriptor, never by path: a link swapped in for `work` after the
     corrupt read cannot carry it to a file outside the mind's home.
-    Best effort: publishing the credit deadline matters more than
-    keeping the corrupt bytes."""
+    Best effort, and bounded (`_PAUSE_BACKUP_LIMIT`): publishing the
+    credit deadline matters more than keeping the corrupt bytes, so
+    a backup that would read past the limit is logged and skipped
+    and the publication goes on."""
     try:
-        mind_home.copy(("work",), "x-pause.json", "x-pause.json.bad")
+        mind_home.copy(("work",), "x-pause.json", "x-pause.json.bad",
+                       most=_PAUSE_BACKUP_LIMIT)
     except OSError as exc:
         _warn(exc)
 

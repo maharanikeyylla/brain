@@ -18,6 +18,7 @@ there instead of following it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import os
 import secrets
@@ -314,15 +315,25 @@ def rename(parts: tuple[str, ...], name: str, new_name: str) -> bool:
         os.close(folder)
 
 
-def copy(parts: tuple[str, ...], name: str, new_name: str) -> bool:
+def copy(parts: tuple[str, ...], name: str, new_name: str,
+         most: int | None = None) -> bool:
     """Copies the plain file NAME to NEW_NAME inside
     state/home/<parts...>, through the folder's descriptor the way
     `rename` does, a chunk at a time so the file's size never becomes
-    this reader's memory; runs of zero bytes are seeked past, so a
-    sparse file stays sparse in its copy. The copy is written under a
-    random name and renamed over NEW_NAME, and NAME itself is left in
-    place throughout: a caller preserving NAME's bytes before
-    replacing it never leaves the live name missing if the
+    this reader's memory. The copy is hole-aware: the file's data
+    extents are copied and its holes are seeked past in both files,
+    so archiving a sparse file costs its data, not its apparent
+    size — a terabyte of holes is two seeks, not millions of reads
+    of zeros. Where the filesystem cannot report extents, the copy
+    reads through instead, seeking past the zero runs it reads, so
+    a sparse file stays sparse in its copy either way. MOST, when
+    given, bounds the reading: a copy that would read past MOST
+    bytes raises HomeError and leaves no copy behind, so a
+    best-effort backup cannot hold its caller for as long as a huge
+    file takes to read. The copy is written under a random name and
+    renamed over NEW_NAME only once complete, and NAME itself is
+    left in place throughout: a caller preserving NAME's bytes
+    before replacing it never leaves the live name missing if the
     replacement then fails. False when there is no plain file to
     copy."""
     for one in (name, new_name):
@@ -338,23 +349,69 @@ def copy(parts: tuple[str, ...], name: str, new_name: str) -> bool:
             except FileNotFoundError:
                 return False
             try:
-                if not stat.S_ISREG(os.fstat(src).st_mode):
+                found = os.fstat(src)
+                if not stat.S_ISREG(found.st_mode):
                     return False
+                size = found.st_size
                 dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                               0o644, dir_fd=folder)
                 try:
-                    size = 0
-                    while True:
-                        chunk = os.read(src, 65536)
-                        if not chunk:
-                            break
+                    read_total = 0
+
+                    def emit(chunk: bytes) -> None:
+                        nonlocal read_total
+                        read_total += len(chunk)
+                        if most is not None and read_total > most:
+                            raise HomeError(
+                                f"could not copy {name} in the mind's home "
+                                f"(it reads past the {most}-byte limit)")
                         if chunk.strip(b"\0"):
                             view = memoryview(chunk)
                             while view:
                                 view = view[os.write(dst, view):]
                         else:
                             os.lseek(dst, len(chunk), os.SEEK_CUR)
-                        size += len(chunk)
+
+                    def copy_span(start: int, end: int) -> int:
+                        os.lseek(src, start, os.SEEK_SET)
+                        os.lseek(dst, start, os.SEEK_SET)
+                        copied = 0
+                        while copied < end - start:
+                            chunk = os.read(src, min(65536, end - start - copied))
+                            if not chunk:
+                                break  # the file shrank under the copy
+                            emit(chunk)
+                            copied += len(chunk)
+                        return copied
+
+                    hole_aware = hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE")
+                    pos = 0
+                    while hole_aware and pos < size:
+                        try:
+                            data = os.lseek(src, pos, os.SEEK_DATA)
+                            hole = os.lseek(src, data, os.SEEK_HOLE)
+                        except OSError as exc:
+                            if exc.errno == errno.ENXIO:
+                                break  # nothing but holes from here to the end
+                            hole_aware = False  # extents unreported: read through
+                            break
+                        copied = copy_span(data, hole)
+                        if copied < hole - data:
+                            size = data + copied
+                            break
+                        pos = hole
+                    if not hole_aware:
+                        os.ftruncate(dst, 0)
+                        read_total = 0
+                        size = copy_span(0, size)
+                        # The file may have grown past its fstat size;
+                        # the copy takes what stands there now.
+                        while True:
+                            chunk = os.read(src, 65536)
+                            if not chunk:
+                                break
+                            emit(chunk)
+                            size += len(chunk)
                     os.ftruncate(dst, size)
                 finally:
                     os.close(dst)
