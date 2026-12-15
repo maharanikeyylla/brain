@@ -541,7 +541,7 @@ ALARM_LABEL = "x-silence"
 OPEN_RETRY_AFTER = dt.timedelta(minutes=11)
 
 
-def _listing_proves_absence(listing, omitted, silence_id):
+def _listing_proves_absence(listing, omitted, silence_id, open_count=None):
     """Whether a no-match listing proves no alarm stands.
 
     The hand reads one page of open issues newest first and
@@ -561,11 +561,17 @@ def _listing_proves_absence(listing, omitted, silence_id):
     requests filters to an empty list with nothing omitted,
     and the alarm can stand on the next page. An empty
     filtered list carries no oldest issue to bound the
-    page's reach, so it is indeterminate — only a listing
-    that reaches back past the silence proves absence.
-    (Proving a genuinely empty page complete needs the raw
-    page's size or reach from the hand, which is frozen;
-    that is asked for in #2287.)
+    page's reach, so it is indeterminate on reach alone.
+    Completeness is the other proof: the repo read's
+    open_issues_count counts open pull requests as well as
+    issues, so an unclipped listing holding exactly that
+    many issues holds every open issue there is — no pull
+    request hides in it and no page overflow stands behind
+    it — and a repository with no open issue at all proves
+    absence the same way (zero of zero). A filtered-empty
+    page against a positive count proves nothing, as
+    before. (The raw page's own size from the hand would
+    prove this directly; that is asked for in #2287.)
 
     A clipped listing is a prefix, not a hole: the broker
     brings a read inside its budget by cutting lists from
@@ -582,6 +588,9 @@ def _listing_proves_absence(listing, omitted, silence_id):
     silence proves nothing, as before."""
     if listing is None or not isinstance(listing.get("issues"), list):
         return False
+    if (not omitted and type(open_count) is int
+            and len(listing["issues"]) == open_count):
+        return True
     started = parse_time(silence_id)
     if started is None:
         return False
@@ -606,7 +615,12 @@ def fetch_listings():
     labelled, labelled_omitted = gh_call_full(
         "issues", {"repo": REPO, "label": ALARM_LABEL, "max": 100})
     listing, omitted = gh_call_full("issues", {"repo": REPO, "max": 100})
-    return labelled, labelled_omitted, listing, omitted
+    repo = gh_call("repo", {"repo": REPO})
+    open_count = None
+    if isinstance(repo, dict) and isinstance(repo.get("repo"), dict):
+        count = repo["repo"].get("open_issues_count")
+        open_count = count if type(count) is int and count >= 0 else None
+    return labelled, labelled_omitted, listing, omitted, open_count
 
 
 def find_alarm_issue(silence_id, listings):
@@ -632,7 +646,7 @@ def find_alarm_issue(silence_id, listings):
     stands once the listing is older than any open it might
     predate (OPEN_RETRY_AFTER)."""
     title = f"X silent since {silence_id}"
-    labelled, labelled_omitted, listing, omitted = listings
+    labelled, labelled_omitted, listing, omitted, open_count = listings
     for candidate in (labelled, listing):
         if candidate is None or not isinstance(candidate.get("issues"), list):
             continue
@@ -640,7 +654,7 @@ def find_alarm_issue(silence_id, listings):
             if isinstance(item, dict) and item.get("title") == title \
                     and type(item.get("number")) is int:
                 return "found", item["number"], item.get("created_at")
-    if _listing_proves_absence(listing, omitted, silence_id):
+    if _listing_proves_absence(listing, omitted, silence_id, open_count):
         return "absent", None, None
     return "unreadable", None, None
 
@@ -677,7 +691,11 @@ def open_alarm(silence_id, hours, landed_in_window, listings,
         # the previous create landed: open nothing until a
         # listing fresher than that attempt proves it.
         return None, None
-    record_attempt()
+    if not record_attempt():
+        # No durable record of this attempt could be kept, so
+        # a create whose answer is lost would leave nothing
+        # to guard the retry: open nothing this run.
+        return None, None
     title = f"X silent since {silence_id}"
     body = (f"Nothing of mine has landed on X since {silence_id} — {hours:.1f} hours of silence "
             f"when this was opened. Pulse records {landed_in_window} landed X posts in its "
@@ -815,17 +833,36 @@ def check(at):
                 return done["exit"]
             previous = fresh
     except OSError:
-        pass
+        # The lock could not be taken for a reason other than
+        # contention (an unwritable lock file in a writable
+        # folder, say): running the check anyway would let
+        # two callers reconcile the same pending alarm and
+        # both open an issue. Report the refresh failed and
+        # run nothing.
+        print("x-silence: the check lock could not be taken; "
+              "no check ran", file=sys.stderr)
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        return 2
     at = now()
     try:
-        code = run_check(at, folder, work, previous)
-        try:
-            written = load_previous(work)
-            save_json(done_path, {"publication": written.get("publication"),
-                                  "checked_at": written.get("checked_at"),
-                                  "exit": code})
-        except OSError:
-            pass
+        code, publication = run_check(at, folder, work, previous)
+        if publication is not None:
+            # The completion record names the publication this
+            # check actually saved, so its exit is never lent
+            # to an earlier check's state: a check that saved
+            # nothing writes no record, and the waiter then
+            # runs its own check.
+            try:
+                written = load_previous(work)
+                save_json(done_path, {"publication": publication,
+                                      "checked_at": written.get("checked_at"),
+                                      "exit": code})
+            except OSError:
+                pass
         return code
     finally:
         if lock_fd is not None:
@@ -844,6 +881,7 @@ def run_check(at, folder, work, previous):
     # outranks such a seed when it carries history the shared one
     # lacks; saves always land on the shared path.
     ledger, corrupt = load_alarms(alarms_path)
+    migration_ambiguous = False
     legacy_paths = [path for path in legacy_ledger_paths() if path.exists()]
     if not ledger.get("legacy_adopted"):
         # Whether the shared snapshot is confirmed is settled
@@ -909,7 +947,11 @@ def run_check(at, folder, work, previous):
                 for sid, entry in legacy["silences"].items():
                     if supersedes(entry, ledger["silences"].get(sid)):
                         ledger["silences"][sid] = entry
-                legacy_snapshots.append(legacy_seen)
+                try:
+                    observed = legacy_path.stat().st_mtime
+                except OSError:
+                    observed = None
+                legacy_snapshots.append((legacy_seen, observed))
                 corrupt = False
         # The issue records merge on their own; the landing
         # snapshot does not follow them. A confirmed shared
@@ -920,14 +962,45 @@ def run_check(at, folder, work, previous):
         # observation, chosen independently of the order the
         # issue records were imported in.
         if not shared_confirmed and legacy_snapshots:
-            ledger["seen"] = max(
-                legacy_snapshots,
-                key=lambda snap: (parse_time(snap["last_landed_at"])
-                                  or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
-                                  snap["count"]))
+            # Equal landings are resolved by observation order
+            # (the ledger file's last write), never by count:
+            # the count falls as posts age out of the window,
+            # so the higher count is the older observation,
+            # and adopting it lets a later pulse returning
+            # that count again hide the landing that raised
+            # it. When the order itself cannot be told (same
+            # write time, different counts), the counters are
+            # ambiguous: adopt the lower count and open
+            # nothing on this migration run, so the next
+            # pulse read settles it.
+            def landed(snap):
+                return (parse_time(snap["last_landed_at"])
+                        or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+
+            newest = max(landed(snap) for snap, _ in legacy_snapshots)
+            tied = [(snap, obs) for snap, obs in legacy_snapshots
+                    if landed(snap) == newest]
+            latest_obs = max((obs for _, obs in tied if obs is not None),
+                             default=None)
+            finalists = [snap for snap, obs in tied if obs == latest_obs]
+            if len({snap["count"] for snap in finalists}) > 1:
+                migration_ambiguous = True
+                ledger["seen"] = min(finalists, key=lambda snap: snap["count"])
+            else:
+                ledger["seen"] = finalists[0]
         ledger["legacy_adopted"] = True
     silences = ledger["silences"]
     seen = ledger["seen"]
+    saved_publication = None
+
+    def publish(state):
+        nonlocal saved_publication
+        try:
+            save_json(work, state)
+        except OSError:
+            return False
+        saved_publication = state.get("publication")
+        return True
 
     def save_ledger():
         # Mid-run saves record recovery progress (an ended
@@ -984,12 +1057,10 @@ def run_check(at, folder, work, previous):
                  "probes": read_probes(kept_id),
                  "probe_missing": False,
                  "publication": new_publication()}
-        try:
-            save_json(work, state)
-        except OSError:
-            return 2
+        if not publish(state):
+            return 2, None
         emit(state)
-        return 2
+        return 2, saved_publication
 
     # The first readable run only seeds the ledger (below): a seed
     # taken from example days could predate a landing pulse counts
@@ -1111,12 +1182,10 @@ def run_check(at, folder, work, previous):
                  "silent_hours": None, "silence_id": None, "issue": None,
                  "probes": 0, "probe_missing": False,
                  "publication": new_publication()}
-        try:
-            save_json(work, state)
-        except OSError:
-            return 2
+        if not publish(state):
+            return 2, None
         emit(state)
-        return 2
+        return 2, saved_publication
 
     ledger["seen"] = {"count": count if count is not None else 0,
                       "last_landed_at": fmt_time(last_landed),
@@ -1177,10 +1246,7 @@ def run_check(at, folder, work, previous):
                  "probes": read_probes(keep_id),
                  "probe_missing": False,
                  "publication": new_publication()}
-        try:
-            save_json(work, state)
-        except OSError:
-            pass
+        publish(state)
 
     # A landing newer than a tracked silence ends it. The first
     # landing that ends it is kept as its end, the length comment
@@ -1202,7 +1268,7 @@ def run_check(at, folder, work, previous):
                 entry["ended_at"] = fmt_time(last_landed)
                 if not save_ledger():
                     invalidate_probe_eligibility()
-                    return 2
+                    return 2, saved_publication
             # The open may have landed while its answer was
             # lost. Reconcile before retiring: an issue the
             # listing finds is adopted and closed below with
@@ -1245,7 +1311,7 @@ def run_check(at, folder, work, previous):
                 # after invalidating the stale probe eligibility;
                 # the next run adopts it again and retries.
                 invalidate_probe_eligibility()
-                return 2
+                return 2, saved_publication
         if not entry.get("close_commented"):
             if not post_close_comment(entry["issue"], sid, ended):
                 continue
@@ -1259,7 +1325,7 @@ def run_check(at, folder, work, previous):
                 if close_issue_only(entry["issue"]):
                     entry["state"] = "closed"
                 invalidate_probe_eligibility()
-                return 2
+                return 2, saved_publication
         if close_issue_only(entry["issue"]):
             entry["state"] = "closed"
             if entry.get("wake_scheduled") and not entry.get("wake_dropped"):
@@ -1271,16 +1337,42 @@ def run_check(at, folder, work, previous):
         if entry is None:
             entry = {"state": "alarm_pending"}
             silences[silence_id] = entry
-        if entry["state"] == "alarm_pending" and not corrupt and not seed_run:
+        if entry["state"] == "alarm_pending" and not corrupt and not seed_run \
+                and not migration_ambiguous:
             def record_attempt():
-                # Recorded immediately before the create write
-                # and saved best-effort: a failed save still
-                # opens, because the work file records the
-                # issue the open returns for the next run to
-                # adopt, and the search adopts a standing
-                # issue before any second create.
-                entry["open_attempted_at"] = fmt_time(at)
-                save_ledger()
+                # Recorded immediately before the create write,
+                # sampled at the write so the retry clock runs
+                # from the attempt it guards, and durable
+                # before the write is sent: the work file only
+                # records an issue number a reply returns, so
+                # a create GitHub accepts while its answer is
+                # lost would leave no attempt for the retry
+                # guard and could open a duplicate against a
+                # cached absence. The ledger is tried first;
+                # when it cannot be saved, a separate attempt
+                # record beside the work file carries the
+                # attempt without touching the work file's
+                # own recovery state. Neither durable, no
+                # create.
+                attempted_at = fmt_time(now())
+                entry["open_attempted_at"] = attempted_at
+                if save_ledger():
+                    return True
+                try:
+                    save_json(work.parent / ".x-silence.attempt.json",
+                              {"silence_id": silence_id,
+                               "open_attempted_at": attempted_at})
+                except OSError:
+                    return False
+                return True
+
+            attempt_record = load_previous(
+                work.parent / ".x-silence.attempt.json")
+            if attempt_record.get("silence_id") == silence_id:
+                recorded = parse_time(attempt_record.get("open_attempted_at"))
+                current = parse_time(entry.get("open_attempted_at"))
+                if recorded is not None and (current is None or recorded > current):
+                    entry["open_attempted_at"] = fmt_time(recorded)
 
             number, opened_at = open_alarm(
                 silence_id, silent_for.total_seconds() / 3600,
@@ -1363,9 +1455,11 @@ def run_check(at, folder, work, previous):
     try:
         if erases_issue or prev_ended:
             save_json(alarms_path, ledger)
-            save_json(work, state)
+            if not publish(state):
+                raise OSError("the work file could not be written")
         else:
-            save_json(work, state)
+            if not publish(state):
+                raise OSError("the work file could not be written")
             save_json(alarms_path, ledger)
     except OSError:
         # The work file still authorizes the previous silence
@@ -1379,9 +1473,9 @@ def run_check(at, folder, work, previous):
         # on disk names it correctly.
         if erases_issue or prev_ended or not silent:
             invalidate_probe_eligibility()
-        return 2
+        return 2, saved_publication
     emit(state)
-    return 0
+    return 0, saved_publication
 
 
 def main(argv=None):

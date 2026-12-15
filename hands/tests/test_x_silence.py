@@ -33,6 +33,10 @@ if [ "$1" = gh ]; then
     BODY="$3" python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1, "title": "an old issue", "created_at": "2020-01-01T00:00:00Z", "labels": []}, {"number": 2, "title": "an old alarm", "created_at": "2020-01-01T00:00:00Z", "labels": ["x-silence"]}]; label=json.loads(os.environ["BODY"]).get("label"); items=[i for i in items if label in (i.get("labels") or [])] if label else items; q=os.environ["FAKE_DIR"]+"/gh-omitted"; omitted=int(open(q).read()) if os.path.exists(q) else 0; print(json.dumps({"status":"ok","result":{"issues":items},"omitted":omitted}))'
     exit 0
   fi
+  if [ "$2" = repo ]; then
+    python3 -c 'import json,os; p=os.environ["FAKE_DIR"]+"/gh-issues.json"; items=json.load(open(p)) if os.path.exists(p) else [{"number": 1}, {"number": 2}]; q=os.environ["FAKE_DIR"]+"/gh-open-total"; total=int(open(q).read()) if os.path.exists(q) else len(items); print(json.dumps({"status":"ok","result":{"repo":{"open_issues_count":total}}}))'
+    exit 0
+  fi
   if [ "$2" = open-issue ]; then
     if [ -f "$FAKE_DIR/gh-dryrun" ]; then
       echo '{"status": "ok", "result": {"dry_run": true, "would_open_issue": "tiny-terminal/brain"}}'
@@ -151,7 +155,7 @@ class XSilenceTest(unittest.TestCase):
         lines = log.read_text().splitlines() if log.exists() else []
         # The issues search is a read the open makes first, not a
         # write: the call assertions below count writes.
-        return [c for c in lines if not c.startswith(("wake ", "drop-wake ", "issues "))]
+        return [c for c in lines if not c.startswith(("wake ", "drop-wake ", "issues ", "repo "))]
 
     def wake_calls(self):
         log = self.dir / "gh-calls.log"
@@ -346,6 +350,7 @@ class XSilenceTest(unittest.TestCase):
                   "created_at": "2026-12-14T07:00:00Z",
                   "labels": ["x-silence"]} for n in range(99)]
         (self.dir / "gh-issues.json").write_text(json.dumps(short))
+        (self.dir / "gh-open-total").write_text("100")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertIsNone(out["issue"],
@@ -375,6 +380,7 @@ class XSilenceTest(unittest.TestCase):
         self.pulse(pulse_with(posts=3, day="2026-12-13"))
         self.run_tool("2026-12-14T07:00:00Z")
         (self.dir / "gh-issues.json").write_text("[]")
+        (self.dir / "gh-open-total").write_text("100")
         code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
         self.assertEqual(code, 0, out)
         self.assertTrue(out["silent"])
@@ -401,6 +407,58 @@ class XSilenceTest(unittest.TestCase):
         self.assertEqual(out["issue"], 4242,
                          "the first alarm opens on the unlabelled "
                          "page's reach alone")
+
+    def test_an_alarm_opens_when_the_repository_has_no_open_issues(self):
+        # CodeRabbit on #1967: a repository with no open issue
+        # at all returned an empty unfiltered listing on every
+        # check, and an empty listing proved nothing, so the
+        # first alarm could never open. The repo read's
+        # open_issues_count counts pull requests too: an
+        # unclipped listing holding exactly that many issues
+        # is complete, and zero of zero proves absence.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.dir / "gh-issues.json").write_text("[]")
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["issue"], 4242,
+                         "a genuinely empty repository lets the alarm open")
+
+    def test_a_check_without_the_lock_runs_nothing(self):
+        # CodeRabbit on #1967: when the lock file could not be
+        # opened (a directory in its place here) the check ran
+        # anyway, and two callers could reconcile the same
+        # pending alarm and both open an issue. A lock failure
+        # that is not contention fails the check and runs
+        # nothing.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.own / ".x-silence.lock").unlink()
+        (self.own / ".x-silence.lock").mkdir()
+        code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        self.assertEqual(code, 2)
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [],
+                         "no issue opens without the lock")
+
+    def test_no_create_is_sent_without_a_durable_attempt(self):
+        # CodeRabbit on #1967: the attempt was saved
+        # best-effort before the create, so a create GitHub
+        # accepted while its answer was lost left no
+        # open_attempted_at behind and the next check could
+        # open a duplicate against the cached absence. The
+        # attempt must be durable (ledger, or the attempt
+        # record beside the work file) before any create is
+        # sent; with both stores blocked here, nothing opens.
+        self.pulse(pulse_with(posts=3, day="2026-12-13"))
+        self.run_tool("2026-12-14T07:00:00Z")
+        (self.work.parent / ".x-silence.attempt.json").mkdir()
+        os.chmod(self.own, 0o500)
+        try:
+            code, out, _ = self.run_tool("2026-12-14T07:30:00Z")
+        finally:
+            os.chmod(self.own, 0o700)
+        self.assertEqual([c for c in self.gh_calls() if "open-issue" in c], [],
+                         "no create is sent without a durable attempt")
 
     def test_a_clipped_listing_that_reaches_the_silence_proves_absence(self):
         # CodeRabbit on #1967: 100 full issue records outgrow
@@ -1163,12 +1221,22 @@ class XSilenceTest(unittest.TestCase):
         deadline = time.time() + 30
         while not ready.exists():
             if holder.poll() is not None or time.time() > deadline:
+                if holder.poll() is None:
+                    holder.terminate()
+                    holder.wait(timeout=10)
                 self.fail("the lock holder never signalled readiness")
             time.sleep(0.02)
         return holder, release
 
     def _run_checker_waiting_on_lock(self, holder, release,
                                      now="2026-12-14T01:06:00Z"):
+        try:
+            Path("/proc/locks").read_text()
+        except OSError:
+            holder.terminate()
+            holder.wait(timeout=30)
+            self.skipTest("/proc/locks is unavailable, so lock "
+                          "contention cannot be observed")
         checker = subprocess.Popen(
             [sys.executable, "-I", str(TOOL), "check"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -1194,8 +1262,22 @@ class XSilenceTest(unittest.TestCase):
                 time.sleep(0.02)
             release.write_text("go")
             out, err = checker.communicate(timeout=30)
-        finally:
-            holder.wait(timeout=30)
+        except BaseException:
+            # Terminate and reap both children without letting
+            # a cleanup timeout replace the original failure:
+            # the holder otherwise waits out its 60 seconds
+            # for a release that will never come.
+            for child in (checker, holder):
+                if child.poll() is None:
+                    child.terminate()
+            for child in (checker, holder):
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+            raise
+        holder.wait(timeout=30)
         return (checker.returncode,
                 json.loads(out) if out.strip() else None, err)
 
