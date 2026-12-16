@@ -71,10 +71,26 @@ if sys.argv[1] == "gh":
             sys.exit(0)
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
         number = max([i.get("number", 4241) for i in issues] + [4241]) + 1
+        if os.environ.get("FAKE_OPEN") == "race":
+            # Another writer with this identity created a matching
+            # ask between the tool's absence check and its create:
+            # the rival landed first, so it is the oldest.
+            issues.append({"number": number, "title": body["title"], "user": "tiny-terminal",
+                           "created_at": "2026-12-16T11:59:00Z"})
+            number += 1
         issues.append({"number": number, "title": body["title"], "user": "tiny-terminal",
                        "created_at": os.environ.get("OUTAGE_ASKS_NOW", "2026-12-16T12:00:00Z")})
         Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+        if os.environ.get("FAKE_OPEN") == "lost":
+            # The create committed; the reply never arrived.
+            print("not json"); sys.exit(0)
         print(json.dumps({"status": "ok", "result": {"number": number}})); sys.exit(0)
+    if verb == "close-issue":
+        issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
+        issues = [i for i in issues if i.get("number") != body["number"]]
+        Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+        print(json.dumps({"status": "ok", "result": {"closed_issue": body["repo"],
+                                                     "number": body["number"]}})); sys.exit(0)
 print(json.dumps({"status": "error"}))
 '''
 
@@ -286,8 +302,9 @@ class OutageAsksTest(unittest.TestCase):
 
     def test_pulse_failure_replaces_a_stale_up_in_the_work_copy(self):
         # The mind reads the work copy, not stdout: an unreadable
-        # pulse must replace a stale "up" there with unknown,
-        # while state.json stays untouched and nothing opens.
+        # pulse must replace a stale "up" there with unknown, and
+        # nothing opens. With no recovery streak standing,
+        # state.json is byte-identical afterwards.
         self.run_tool(all_up_pulse())
         self.assertEqual(json.loads(self.work.read_text())["lanes"]["x"]["status"], "up")
         state_before = (self.state_dir / "state.json").read_bytes()
@@ -376,21 +393,91 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(len(self.gh_calls("open-issue")), 4)  # read-only now
 
     def test_closing_an_adopted_ask_with_a_spent_budget_opens_nothing(self):
-        # The budget was spent before the ask was adopted, so its
-        # close goes straight to ask_failed: no fresh ask.
-        for _ in range(3):
-            self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        # The budget was spent before the ask was adopted — three
+        # failed opens, none of them pending — so its close goes
+        # straight to ask_failed: no fresh ask.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "ask_failed", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
         self.issues_file.write_text(json.dumps(
             [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
               "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"}]))
         self.run_tool(x_down_pulse())  # adopts 555
-        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"]), ("asked", 3))
         self.issues_file.write_text("[]")  # closed while still down
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(out["opened"], [])
         self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
         self.assertIn("budget", out["lanes"]["x"]["evidence"])
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_create_whose_answer_was_lost_is_not_charged_as_failed(self):
+        # Two refused opens, then a create that commits at GitHub
+        # while its reply is lost. The uncertain answer must keep
+        # the pending mark: the next listing adopts the ask and
+        # un-counts the attempt that produced it, so attempts is
+        # 2 — and closing that ask earns one fresh ask instead of
+        # an ask_failed refusal charged for a create that landed.
+        self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OPEN="lost")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["opened"], [])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["attempts"], record["pending_open"]), (3, True))
+        code, out, _ = self.run_tool(x_down_pulse())  # the listing shows 4242
+        self.assertEqual(out["lanes"]["x"]["issue"], 4242)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("asked", 2, False))
         self.assertEqual(len(self.gh_calls("open-issue")), 3)
+        self.issues_file.write_text("[]")  # a person closes it while still down
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [4242])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+
+    def test_a_rival_ask_created_mid_open_wins_and_mine_closes(self):
+        # The absence check and the create are two broker calls:
+        # a rival ask with this identity lands between them. The
+        # post-create recheck keeps the oldest ask and closes the
+        # newer duplicate, so exactly one ask stands.
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OPEN="race")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["issue"], 4242)  # the rival, oldest
+        self.assertEqual(out["opened"], [])  # mine (4243) was closed as the duplicate
+        closes = self.gh_calls("close-issue")
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0]["body"]["number"], 4243)
+        self.assertIn("#4242", closes[0]["body"]["comment"])
+        standing = json.loads(self.issues_file.read_text())
+        self.assertEqual([i["number"] for i in standing], [4242])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"]), ("asked", 4242))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["lanes"]["x"]["issue"], 4242)
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+        self.assertEqual(len(self.gh_calls("close-issue")), 1)
+
+    def test_an_unreadable_pulse_breaks_the_recovery_count(self):
+        # Clean, pulse unreadable, clean is not two consecutive
+        # clean runs: the unreadable run is unknown for every lane
+        # and breaks the streak, so recovery needs one more clean
+        # run after it.
+        self.run_tool(x_down_pulse())  # opens 4242, asked
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_PULSE_MODE="exit1")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.state()["lanes"]["x"]["clean_runs"], 0)
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2 again
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
 
     def test_the_open_is_write_ahead_in_the_state_file(self):
         # At the moment GitHub is asked to create, the state file
@@ -652,14 +739,17 @@ class OutageAsksTest(unittest.TestCase):
     def test_the_search_asks_for_my_own_compact_listing_read_whole(self):
         # The Major this pins: a full-body listing of every open
         # issue is cut by the broker's budget and proves nothing.
-        # The search must ask for Teeny's own issues, compact, all.
+        # The search must ask for Teeny's own issues, compact, all
+        # — both the absence check before the create and the
+        # duplicate check after it.
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(code, 0)
         searches = self.gh_calls("issues")
-        self.assertEqual(len(searches), 1)
-        self.assertEqual(searches[0]["body"], {"repo": "tiny-terminal/brain", "max": 100,
-                                                "creator": "tiny-terminal",
-                                                "compact": True, "all": True})
+        self.assertEqual(len(searches), 2)
+        for search in searches:
+            self.assertEqual(search["body"], {"repo": "tiny-terminal/brain", "max": 100,
+                                              "creator": "tiny-terminal",
+                                              "compact": True, "all": True})
 
     def test_an_unverified_identity_adopts_nothing_and_opens_nothing(self):
         # whoami's `expected` is configuration, not proof: with

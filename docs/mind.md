@@ -899,8 +899,12 @@ own open issues through the broker's GitHub read verb (the compact
 creator listing, read whole) so no duplicate opens. A lane whose
 evidence pulse could not read whole is `unknown`, never recovered
 on missing evidence. Two consecutive
-clean runs count as recovery (the pause flaps); the tool records
-`recovered_at` and never closes its issues. An ask still open after
+clean runs count as recovery (the pause flaps) — a run whose
+pulse cannot be read breaks the count like any unknown run, so
+clean, unreadable, clean is not recovery; the tool records
+`recovered_at` and closes no ask a person is meant to act on
+(only its own duplicate beyond the oldest open ask, when two
+writers raced to create one). An ask still open after
 recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one

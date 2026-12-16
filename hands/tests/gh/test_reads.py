@@ -165,6 +165,23 @@ class ReadsTest(Scratch):
         with self.assertRaises(GitHubError):
             reads.issues("a/c", None, 5)
 
+    def test_forgetting_one_repositorys_issues_keeps_the_others(self):
+        # A write in one repository invalidates that repository's
+        # cached listings only: an issue opened in a/b says
+        # nothing about a/c's listing, so a/c keeps its cached
+        # answer instead of paying a fresh read.
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "one", "user": {"login": "x"}}])
+        self.gh.route("GET", "/repos/a/c/issues",
+                      [{"number": 2, "title": "two", "user": {"login": "x"}}])
+        reads.issues("a/b", None, 5)
+        reads.issues("a/c", None, 5)
+        cache.forget("issues", "a/b")
+        reads.issues("a/b", None, 5)
+        reads.issues("a/c", None, 5)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/c/issues")), 1)
+
     def test_cache_forget_survives_a_store_that_cannot_be_written(self):
         from unittest import mock
 

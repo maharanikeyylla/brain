@@ -223,7 +223,13 @@ def _x_refusals(since: float) -> Json:
     `codes` says whether the wall stands NOW. The pause row is the
     hand's current decision: present, the wall stands; absent, a
     probe already answered 2xx and deleted it, so a refusal recorded
-    before that probe is history, not a live wall. Historical
+    before that probe is history, not a live wall. The row and the
+    probe time are read in one snapshot, and a probe kept at or
+    after the pause began settles the row either way: the hand
+    writes the probe and deletes the row in one transaction
+    (credit.probed), so that pair can only be seen across the
+    deletion — the probe cleared the wall between the two reads,
+    and the older row must not outrank it. Historical
     refusals only stand for a live wall when the row cannot be read
     at all, or when a refusal is known to postdate every proof X
     answered — a landed post or reply, a seen mention, or the last
@@ -235,7 +241,10 @@ def _x_refusals(since: float) -> Json:
     refusal action's own time where a record keeps one, else the
     lower bound the previous run of the same playbook gives it;
     a refusal that merely finished after the proof is ambiguous
-    and settles. Deferred
+    and settles. Freshness and the post-proof test judge the same
+    record: the newest refusal known to postdate the proof must
+    itself be fresh — a fresh ambiguous refusal cannot lend its
+    freshness to a stale proven one. Deferred
     intents are counted and reported, but tick re-holds them only
     while the pause holds, so with the row readable and absent they
     are residue the next beat clears, not a wall. A ledger
@@ -245,7 +254,7 @@ def _x_refusals(since: float) -> Json:
     out: Json = {"codes": codes, "refused": 0, "deferred": 0, "paused": False}
     unreadable = False
     last_refusal: float | None = None
-    refusal_after_proof = False
+    post_proof_refusal: float | None = None
     last_ok: float | None = None
     last_probe_ok: float | None = None
     pause_known = False
@@ -254,10 +263,17 @@ def _x_refusals(since: float) -> Json:
         try:
             conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
             try:
+                # One snapshot for the row, the probe and the
+                # landings: the hand commits a successful probe and
+                # the row's deletion together, and separate reads
+                # could pair the old row with the new proof.
+                conn.execute("BEGIN")
+                pause_since: float | None = None
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_pause'").fetchone():
                     row = conn.execute("SELECT since, strikes, until FROM x_credit_pause WHERE id = 1").fetchone()
                     if row:
                         out["paused"] = True
+                        pause_since = float(row[0]) if isinstance(row[0], (int, float)) else None
                         out["paused_since"] = _iso(row[0] * 1000 if isinstance(row[0], (int, float)) else None)
                         out["strikes"] = row[1]
                         out["next_try_at"] = _iso(row[2] * 1000 if isinstance(row[2], (int, float)) else None)
@@ -267,6 +283,16 @@ def _x_refusals(since: float) -> Json:
                     if probe and isinstance(probe[0], (int, float)):
                         last_probe_ok = float(probe[0])
                         out["last_probe_ok_at"] = _iso(last_probe_ok * 1000)
+                if out["paused"] and pause_since is not None and last_probe_ok is not None \
+                        and last_probe_ok >= pause_since:
+                    # A probe at or after this pause began is the
+                    # probe that ended it (a later pause starts
+                    # after the probe that cleared the earlier one),
+                    # so the row above was already gone when the
+                    # probe was read.
+                    out["paused"] = False
+                    for key in ("paused_since", "strikes", "next_try_at"):
+                        out.pop(key, None)
                 for sql in ("SELECT max(created_at) FROM x_posts WHERE created_at >= ?",
                             "SELECT max(seen_at) FROM x_mentions WHERE seen_at >= ?"):
                     try:
@@ -326,17 +352,28 @@ def _x_refusals(since: float) -> Json:
                         if result.get("rule") == "x_paused" or "x_paused" in str(result.get("refused") or ""):
                             out["refused"] += 1
                             last_refusal = when if last_refusal is None else max(last_refusal, when)
-                            if settled_by is not None and not refusal_after_proof:
+                            if settled_by is not None:
                                 action_at = next((w for w in (evolve_evidence.epoch(a.get(k))
                                                                for k in ("at", "ts", "date", "time"))
                                                   if w is not None and w <= when), None)
                                 if action_at is not None:
-                                    refusal_after_proof = action_at > settled_by
+                                    known = action_at > settled_by
                                 elif before is not None and before <= when:
                                     # The action ran after `before`, so a
                                     # bound at or past the proof puts the
                                     # refusal itself after the proof.
-                                    refusal_after_proof = before >= settled_by
+                                    known = before >= settled_by
+                                else:
+                                    known = False
+                                if known:
+                                    # The newest refusal known to
+                                    # postdate the proof, kept apart
+                                    # from the newest refusal overall:
+                                    # freshness below judges this
+                                    # record, not whichever refusal
+                                    # happens to be newest.
+                                    post_proof_refusal = when if post_proof_refusal is None \
+                                        else max(post_proof_refusal, when)
             except (OSError, UnicodeDecodeError):
                 unreadable = True
     deferred_path = hand.state_dir() / "tick" / "deferred.json"
@@ -353,8 +390,11 @@ def _x_refusals(since: float) -> Json:
     if last_refusal is not None:
         out["last_refusal_at"] = _iso(last_refusal * 1000)
     now = hand.now()
-    fresh_refusal = (last_refusal is not None and now - last_refusal <= X_REFUSAL_FRESH_SECONDS
-                     and (settled_by is None or refusal_after_proof))
+    # With a proof standing, only a refusal known to postdate it
+    # can be fresh evidence of a wall, and that record itself must
+    # be fresh; without a proof, the newest refusal is the record.
+    qualifying = post_proof_refusal if settled_by is not None else last_refusal
+    fresh_refusal = qualifying is not None and now - qualifying <= X_REFUSAL_FRESH_SECONDS
     if out["paused"] or fresh_refusal or (not pause_known and (out["refused"] or out["deferred"])):
         codes.append("x_paused")
     if unreadable:

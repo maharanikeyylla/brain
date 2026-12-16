@@ -87,7 +87,7 @@ class XRefusals(PulseDeepLines):
         conn.commit()
         conn.close()
 
-    def refused(self, at, prev_at=None, action_at=None):
+    def refused(self, at, prev_at=None, action_at=None, book="xpost"):
         # A run record is stamped at completion, so `at` only bounds
         # the refusal from above; `prev_at` writes the previous run
         # of the same playbook, whose completion bounds it below.
@@ -98,7 +98,7 @@ class XRefusals(PulseDeepLines):
         if prev_at is not None:
             lines += json.dumps({"at": prev_at, "ok": True, "actions": []}) + "\n"
         lines += json.dumps({"at": at, "ok": True, "actions": [action]}) + "\n"
-        self.write("act", "xpost", "runs.jsonl", text=lines)
+        self.write("act", book, "runs.jsonl", text=lines)
 
     def test_a_standing_pause_row_is_the_wall(self):
         self.db(paused=True)
@@ -187,6 +187,37 @@ class XRefusals(PulseDeepLines):
         self.db(paused=True, probe_ok_at=T0 - 86400)
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
+
+    def test_a_probe_that_ended_the_pause_settles_its_row(self):
+        # The hand writes the probe time and deletes the row in one
+        # transaction, so a probe kept after this pause began can
+        # only be read beside the row across that deletion: the
+        # wall was cleared between the reads and the older row
+        # must not outrank the newer proof. (The pause row here
+        # began at T0 - 7200; the probe answered an hour later.)
+        self.db(paused=True, probe_ok_at=T0 - 3600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["paused"]), ([], False))
+        self.assertNotIn("paused_since", got)
+
+    def test_freshness_and_post_proof_judge_the_same_refusal(self):
+        # The probe answered 122 minutes ago. One playbook's
+        # refusal is known to postdate it but is 121 minutes old —
+        # stale. Another playbook's refusal is 119 minutes old —
+        # fresh — but its previous run finished before the probe,
+        # so it may predate the probe. Together they must not make
+        # a wall: the fresh record is ambiguous and the proven one
+        # is history.
+        self.db(paused=False, probe_ok_at=T0 - 122 * 60)
+        self.refused(T0 - 121 * 60, prev_at=T0 - 121 * 60 - 30, book="xpost")
+        self.refused(T0 - 119 * 60, prev_at=T0 - 150 * 60, book="xreply")
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["refused"]), ([], 2))
+        # The same shape with the proven refusal itself fresh does
+        # stand: the newest post-proof record carries both tests.
+        self.refused(T0 - 60 * 60, prev_at=T0 - 61 * 60, book="xpost")
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], ["x_paused"])
 
     def test_a_malformed_deferred_file_is_unreadable_not_a_crash(self):
         self.db(paused=True)

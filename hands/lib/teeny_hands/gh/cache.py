@@ -41,10 +41,13 @@ CREATE TABLE IF NOT EXISTS gh_cache (
 _MISS = object()
 
 
-def _key(kind: str, parts: tuple[Any, ...]) -> str:
+def _key(kind: str, parts: tuple[Any, ...], scope: str | None = None) -> str:
     # Keyed on a digest of the token too: another token can see other things.
+    # A scope (a repository, for the reads that name one) rides in
+    # the key in the clear so a write can forget that scope's
+    # answers without dropping every other repository's.
     raw = json.dumps([kind, hashlib.sha256((hand.setting("GITHUB_TOKEN") or "").encode()).hexdigest()[:16], *parts])
-    return f"{kind}:{hashlib.sha256(raw.encode()).hexdigest()[:32]}"
+    return f"{kind}:{scope or ''}:{hashlib.sha256(raw.encode()).hexdigest()[:32]}"
 
 
 def _read(key: str) -> Any:
@@ -76,26 +79,37 @@ def _write(key: str, kind: str, value: Any) -> None:
         print(f"hands/gh: could not cache ({type(exc).__name__})", file=sys.stderr)
 
 
-def forget(kind: str) -> None:
-    """Drop every cached answer of KIND: a write just changed what
-    the next read must see (an opened issue belongs in the next
-    issues listing, not after its TTL). A store that cannot be
-    written is a miss later, never a failed write now."""
+def forget(kind: str, scope: str | None = None) -> None:
+    """Drop cached answers of KIND — only SCOPE's when one is
+    named: a write just changed what the next read must see (an
+    opened issue belongs in the next issues listing, not after
+    its TTL), but an issue opened in one repository says nothing
+    about another's listing, so unrelated repositories keep
+    theirs. The filters inside a scope stay hashed into the key,
+    so the whole scope is the narrowest cut the keys allow. A
+    store that cannot be written is a miss later, never a failed
+    write now."""
     try:
         conn = open_db(_SCHEMA)
         try:
-            conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
+            if scope is None:
+                conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
+            else:
+                prefix = f"{kind}:{scope}:"
+                conn.execute("DELETE FROM gh_cache WHERE kind = ? AND substr(key, 1, ?) = ?",
+                             (kind, len(prefix), prefix))
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
         print(f"hands/gh: cache forget failed ({type(exc).__name__})", file=sys.stderr)
 
 
-def cached(kind: str, parts: tuple[Any, ...], fetch: Callable[[], Any]) -> Any:
+def cached(kind: str, parts: tuple[Any, ...], fetch: Callable[[], Any],
+           scope: str | None = None) -> Any:
     """`fetch()`'s answer, from the store while it is fresh."""
     if not hand.flag("GH_CACHE_ENABLED", True):
         return fetch()
-    key = _key(kind, parts)
+    key = _key(kind, parts, scope)
     hit = _read(key)
     if hit is not _MISS:
         return hit

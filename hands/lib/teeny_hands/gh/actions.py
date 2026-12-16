@@ -498,7 +498,9 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     gh = gh or GitHubApi.from_settings()
     opened = gh.open_issue(owner, name, fields["title"], fields["body"])
     try:
-        cache.forget("issues")  # the next listing must see this issue at once
+        # The next listing of THIS repository must see this issue
+        # at once; other repositories' listings are untouched.
+        cache.forget("issues", f"{owner.lower()}/{name.lower()}")
     except Exception:  # noqa: BLE001 - the issue is open either way; a stale listing only delays seeing it
         pass
     _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"))
@@ -565,6 +567,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         made = gh.comment(owner, name, number, text)
         _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
     closed = gh.close_issue(owner, name, number)
+    try:
+        cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+    except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
+        pass
     _record("close-issue", repo, False, number, url=closed.get("html_url"))
     return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
 

@@ -122,13 +122,26 @@ the state is saved with the attempt pre-counted and a
 the issue but before the final save therefore still records
 the replacement and the budget as spent; the next run adopts
 the created ask, un-counts the attempt that produced it, and
-a later close acknowledges instead of asking a third time.
+a later close acknowledges instead of asking a third time. A
+create whose answer is lost keeps its pending mark for the
+same reason — the issue may exist, so the attempt stays
+pre-counted until a complete listing either finds the ask
+(the attempt is un-counted) or proves it never landed (the
+attempt stands). The absence check and the create are still
+two broker calls, so another writer with this identity can
+create a matching ask between them; after a create the
+listing is read again and any own duplicates beyond the
+oldest are closed, so the oldest ask is the one that stands.
 
 Recovery takes two consecutive runs with the condition false —
 the pause flaps, so one clean probe is not recovery, and an
-unknown run breaks the count. On recovery `recovered_at` is
-recorded and a later outage asks again. The tool never closes
-issues.
+unknown run breaks the count. A run whose pulse cannot be
+read is unknown for every lane and breaks the count the same
+way, recorded in the state file even though nothing was
+judged. On recovery `recovered_at` is
+recorded and a later outage asks again. The tool closes no
+ask a person is meant to act on; the one close it makes is
+its own duplicate beyond the oldest open ask for a lane.
 
 The issue bodies stay public-safe: the lane, the last-landed
 date, the refusal code (`x_paused` or 402) and an error count —
@@ -146,7 +159,8 @@ Stdout is one JSON object, also written to the work copy:
 
 Exit codes: 0 the run finished (lanes may be down or unknown);
 1 pulse failed, timed out after 60s, or was not JSON — nothing
-opened, state.json unchanged, and the unknown report still
+opened, no lane is judged (the only state change is that any
+recovery streak is broken), and the unknown report still
 replaces the work copy so a stale "up" never stands there;
 2 state could not be written (any issue opened this run is
 listed on stderr); 3 another run holds the lock.
@@ -577,9 +591,9 @@ def own_login(errors):
     return login
 
 
-def find_ask(lane, since, login):
-    """("found", n, stale) / ("absent", None, False) /
-    ("unreadable", None, False) for the lane's open ask, searched
+def find_asks(lane, since, login):
+    """("found", [(n, stale), ...] oldest first) / ("absent", []) /
+    ("unreadable", []) for the lane's open asks, searched
     through the broker's gh read verb. Only Teeny's own issues can
     be its ask, so the search asks for that creator's listing
     alone, compact and whole: the hand pages through every one,
@@ -587,23 +601,63 @@ def find_ask(lane, since, login):
     would be cut. Absence is proven only by a listing the broker
     passed on whole; the author check below still runs on every
     row. An own ask opened before this outage is stale —
-    re-adopted, but named as such."""
+    re-adopted, but named as such. Every match is returned,
+    oldest first, so adoption and duplicate reconciliation agree
+    on which ask stands."""
     if login is None:
-        return "unreadable", None, False
+        return "unreadable", []
     listing, omitted = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
                                           "compact": True, "all": True})
     if listing is None or not isinstance(listing.get("issues"), list) or omitted:
-        return "unreadable", None, False
+        return "unreadable", []
     started = parse_time(since)
+    matches = []
     for item in listing["issues"]:
         if not isinstance(item, dict) or not isinstance(item.get("title"), str) \
                 or type(item.get("number")) is not int or not isinstance(item.get("user"), str) \
                 or parse_time(item.get("created_at")) is None:
-            return "unreadable", None, False
+            return "unreadable", []
         if item["title"].startswith(PREFIXES[lane]) and item["user"].lower() == login:
-            stale = started is not None and parse_time(item["created_at"]) < started
-            return "found", item["number"], stale
-    return "absent", None, False
+            matches.append((parse_time(item["created_at"]), item["number"]))
+    if not matches:
+        return "absent", []
+    matches.sort()
+    return "found", [(number, started is not None and created < started)
+                     for created, number in matches]
+
+
+def find_ask(lane, since, login):
+    """("found", n, stale) / ("absent", None, False) /
+    ("unreadable", None, False): the lane's oldest open ask."""
+    found, matches = find_asks(lane, since, login)
+    if found != "found":
+        return found, None, False
+    number, stale = matches[0]
+    return "found", number, stale
+
+
+def reconcile_duplicates(lane, matches, errors):
+    """Close own asks beyond the oldest of MATCHES; (kept, closed).
+
+    The absence check and the create are separate broker calls,
+    so another writer with this identity can land a matching ask
+    between them. The oldest ask is the one that stands; each
+    newer duplicate is closed with a comment naming it. A close
+    that fails is reported and left for the next run's
+    reconciliation — the kept ask is adopted either way."""
+    kept = matches[0][0]
+    closed = []
+    for number, _stale in matches[1:]:
+        result, _ = gh_call("close-issue", {
+            "repo": REPO, "number": number,
+            "comment": (f"Closing this duplicate outage ask: #{kept} is the open ask "
+                        f"for the {lane} lane, and one open ask per lane is the rule. "
+                        "The fix is still asked for there.")})
+        if result is None or result.get("dry_run"):
+            errors.append(f"{lane}: duplicate ask #{number} could not be closed; #{kept} stands")
+        else:
+            closed.append(number)
+    return kept, closed
 
 
 def ask_body(lane, evidence):
@@ -613,8 +667,11 @@ def ask_body(lane, evidence):
 
 
 def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=True, checkpoint=None):
-    found, number, stale = find_ask(lane, record.get("since"), login)
+    found, matches = find_asks(lane, record.get("since"), login)
     if found == "found":
+        number, stale = matches[0]
+        if len(matches) > 1 and allow_write:
+            number, _closed = reconcile_duplicates(lane, matches, errors)
         if record.get("pending_open"):
             # The pre-counted attempt produced this ask: it was
             # not a failed open, so it leaves the budget again.
@@ -666,9 +723,14 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         return
     number = result.get("number") if result else None
     if result is None or type(number) is not int:
+        # An unusable answer is not proof the create failed:
+        # GitHub may have committed it while the reply was lost.
+        # The pending mark stays, so the next complete listing
+        # reconciles — finding the ask un-counts this attempt,
+        # proving absence lets it stand. Clearing the mark here
+        # would charge a landed create as a failed open.
         if not record.get("pending_open"):
             record["attempts"] += 1
-        record["pending_open"] = False
         errors.append(f"{lane}: open-issue refused or failed (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
@@ -680,6 +742,21 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
     record["phase"] = "asked"
     record["adopted_stale"] = False
     opened.append(number)
+    # Another writer with this identity may have created a
+    # matching ask between the absence check above and this
+    # create. Read the listing again and keep the oldest ask
+    # only; a listing that cannot be read leaves the duplicate
+    # check to the next run.
+    found, matches = find_asks(lane, record.get("since"), login)
+    if found == "found" and len(matches) > 1:
+        kept, closed = reconcile_duplicates(lane, matches, errors)
+        if kept != number:
+            record["issue"] = kept
+            record["adopted_stale"] = matches[0][1]
+            if number in closed:
+                opened.remove(number)
+    elif found == "unreadable":
+        errors.append(f"{lane}: duplicate check after opening could not read the listing")
 
 
 # --- run ---------------------------------------------------------------------------
@@ -709,8 +786,24 @@ def run(dry_run=False):
         result = report(at, lanes_out, opened, [str(exc)])
         if not dry_run:
             # The work copy is what the mind reads: an unknown run
-            # must replace a stale "up" there, not just print. The
-            # state file stays untouched — nothing was judged.
+            # must replace a stale "up" there, not just print. No
+            # lane was judged, but the run is unknown for every
+            # lane, so it breaks any recovery streak the state
+            # file holds — clean, unreadable, clean is not two
+            # consecutive clean runs. Nothing else in the state
+            # changes.
+            try:
+                state, _rebuilt = load_state(own_dir() / "state.json", at)
+                broken = False
+                for record in state["lanes"].values():
+                    if record.get("clean_runs"):
+                        record["clean_runs"] = 0
+                        broken = True
+                if broken:
+                    save_state(own_dir() / "state.json", state)
+            except OSError as state_exc:
+                print(f"outage-asks: recovery streak could not be broken: {state_exc}",
+                      file=sys.stderr)
             try:
                 write_work_copy(result)
             except OSError as write_exc:
@@ -736,8 +829,11 @@ def run(dry_run=False):
                 # ask must still be open. A close while the lane is
                 # down earns one fresh ask; a second close in the
                 # same outage is the person's acknowledgement.
-                found, number, stale = find_ask(lane, record.get("since"), login)
+                found, matches = find_asks(lane, record.get("since"), login)
                 if found == "found":
+                    number, stale = matches[0]
+                    if len(matches) > 1 and not dry_run:
+                        number, _closed = reconcile_duplicates(lane, matches, errors)
                     record["issue"] = number
                     record["adopted_stale"] = stale
                 elif found == "absent" and not dry_run:
