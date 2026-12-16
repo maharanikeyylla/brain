@@ -787,18 +787,20 @@ def _count_capped(do: str, limit: int | None = None) -> None:
 
 #: True while `resume` replays a deferred intent whose daily
 #: allowance was already charged when it was first admitted:
-#: the replay is the same intent, so neither the cap check nor
-#: the charge runs again for it.
+#: the replay is the same intent, so the spent-count check and
+#: the charge do not run again for it. The off switch (a cap
+#: of 0) still refuses it: switching an intent off stops its
+#: held work too, never just its fresh admissions.
 _counted_replay: contextvars.ContextVar[bool] = contextvars.ContextVar("tick_counted_replay", default=False)
 
 
 def _within_cap(do: str) -> None:
-    if _counted_replay.get():
-        return
     cap = mind_cap(do)
     name = MIND_CAPS[do][0]
     if cap == 0:
         raise ValueError(f"{do} is off ({name} in secrets/teeny.env)")
+    if _counted_replay.get():
+        return
     key = _cap_key(do)
     used = _caps_today().get(key, 0)
     if used >= cap:
@@ -2273,6 +2275,41 @@ def _defer(item: Json) -> None:
     _save_deferred([*_load_deferred(), item])
 
 
+def _issue_op(tick: Any, n: Any, intent: Mapping[str, Any]) -> str:
+    """One admitted issue create's stable operation identity,
+    derived from the beat and slot that admitted it and the
+    words it carries: the same queued create names the same
+    identity on its first send and on every replay, while a
+    later beat deciding the same words again is a new
+    admission with a new identity. The gh hand reads it as
+    the create's idempotency key, so a replay whose first
+    POST landed is answered from its ledger, never
+    published twice."""
+    named = json.dumps({"tick": str(tick), "n": n, "repo": intent.get("repo"),
+                        "title": intent.get("title"), "text": intent.get("text")},
+                       ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(named.encode()).hexdigest()[:32]
+
+
+def _reconciled_create(op: str, repo: Any) -> Json | None:
+    """What the gh hand's ledger already proves about the
+    queued create OP, asked before a replay sends anything:
+    the landed issue's answer when the create already
+    opened, None when the replay must still go to the hand
+    (no record, a refused or rejected attempt, or an
+    uncertain one the hand itself reconciles against
+    GitHub before any second POST). A lookup that cannot
+    be read also answers None: the hand's own
+    deduplication by the same identity is the backstop, so
+    proceeding cannot publish a duplicate."""
+    code, out = _run_hand("gh", ["create-outcome"], {"repo": repo, "nonce": op})
+    result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if code != 0 or result.get("outcome") != "opened":
+        return None
+    return {"status": "ok", "result": {"opened_issue": repo, "number": result.get("number"),
+                                       "html_url": result.get("html_url"), "already_opened": True}}
+
+
 def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Json,
             parked: list[str], set_now: list[int]) -> None:
     """Writes a hand's answer into the intent's entry and tells the surface's
@@ -2306,7 +2343,10 @@ def resume(deadline: float) -> list[Json]:
     leaves it only once its outcome — sent, refused, or kept for the next
     beat — is persisted, so a beat that dies halfway drops nothing (a replay
     of an item whose send may have landed is safe: the hands' ledgers refuse
-    a second answer, and the gh hand refuses a second open issue). An item
+    a second answer, and a queued issue create carries its stable operation
+    identity — persisted in the queue before it is sent — so its replay is
+    reconciled against the gh hand's ledger, and against GitHub itself when
+    the ledger is uncertain, before anything is sent again). An item
     held past its age limit (DEFERRED_MAX_AGE_SECS, or X_PAUSE_MAX_AGE_SECS
     for a credit pause) is refused before anything is sent, never published
     late; an issue create also carries that limit to the hand as `not_after`,
@@ -2353,6 +2393,36 @@ def resume(deadline: float) -> list[Json]:
                                      "so the issue was not sent")
                 raise ValueError(f"{held_by or 'held'}: held {keep_limit // 60} minutes without going out; "
                                  "too old to send as it was written")
+            if do == "open_issue":
+                # The create's stable identity is persisted in
+                # the queue before anything is sent (a queued
+                # item from before identities were kept gains
+                # its derived one here), so a beat that dies
+                # after the POST lands replays the same
+                # identity, never a fresh create. The replay
+                # is reconciled first: a create that already
+                # landed is reported as the issue it opened —
+                # reconciling creates nothing, so it stands
+                # even with the intent switched off, while a
+                # create still to send meets the cap (and its
+                # off switch) in the route below.
+                op = item.get("op") if isinstance(item.get("op"), str) and \
+                    re.fullmatch(r"[0-9a-f]{8,64}", item.get("op")) else \
+                    _issue_op(item.get("tick"), item.get("n", 0), intent)
+                if item.get("op") != op:
+                    item = {**item, "op": op}
+                    _save_deferred([item, *items[index + 1:], *kept])
+                landed = _reconciled_create(op, intent.get("repo"))
+                if landed is not None:
+                    entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
+                                      "held_by": item.get("rule") or PACED.get(do),
+                                      "reconciled": True}
+                    _landed(entry, do, intent, 0, landed, [], [])
+                    entry["intent"] = dict(intent)
+                    results.append(entry)
+                    _save_deferred([*items[index + 1:], *kept])
+                    _report(str(item.get("tick")), item.get("n", 0), entry)
+                    continue
             counted = bool(item.get("counted"))
             token = _counted_replay.set(counted)
             try:
@@ -2363,7 +2433,7 @@ def resume(deadline: float) -> list[Json]:
                 # The hand enforces the same deadline at send
                 # time: a create that reaches it past the hold
                 # is refused unsent instead of publishing late.
-                body = {**body, "not_after": dt.datetime.fromtimestamp(
+                body = {**body, "op": op, "not_after": dt.datetime.fromtimestamp(
                     deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
@@ -2459,6 +2529,12 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                     entry.update(status="refused", result={"refused": _no_comments(comments), "rule": "daily_cap"})
                 else:
                     name, argv, body = ROUTES[do](intent)
+                    if do == "open_issue":
+                        # The create names its stable identity
+                        # from its first send, so the deferred
+                        # item below (and every replay of it)
+                        # carries the same one.
+                        body = {**body, "op": _issue_op(tick, n, intent)}
                     acted += 1
                     if name == "stimuli" and do in ("post_x", "pitch_x"):
                         # A pitch for the studio (STUDIO=1): filed, nothing
@@ -2512,6 +2588,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         # first (resume), so nothing is reported or marked yet.
                         entry.update(status="deferred", result=out)
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent), "deferred_at": hand.now(),
+                                **({"op": _issue_op(tick, n, intent)} if do == "open_issue" else {}),
                                 "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
                                 **({"counted": True} if counted else {}),
                                 **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),

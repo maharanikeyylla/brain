@@ -675,6 +675,82 @@ class IssueTest(Scratch):
         self.assertEqual(actions.create_outcome(
             {"repo": "tiny-terminal/brain", "nonce": "eeeeeeeeeeeeeeee"})["outcome"], "uncertain")
 
+    def test_a_replayed_create_is_answered_from_the_ledger_never_published_twice(self):
+        # A caller whose beat stopped after the POST landed
+        # retries the same create under its `op` identity:
+        # the ledger answers with the issue it opened and no
+        # second POST goes out, so the replay cannot publish
+        # a duplicate without a second admission charge.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "aaaaaaaaaaaaaaaa"}
+        out = actions.open_issue(body)
+        self.assertEqual(out["number"], 41)
+        again = actions.open_issue(body)
+        self.assertEqual((again["already_opened"], again["number"]), (True, 41))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+        # The same identity answers create-outcome, with the
+        # issue itself, for a caller reconciling before it
+        # retries at all.
+        found = actions.create_outcome({"repo": "tiny-terminal/brain", "nonce": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual((found["outcome"], found["number"]), ("opened", 41))
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({**body, "op": "not hex!"})
+
+    def test_an_uncertain_create_is_reconciled_against_github_before_a_second_post(self):
+        # The POST landed but its completion row was lost:
+        # the ledger holds only the intent. A replay must
+        # settle the attempt against GitHub — the exhaustive
+        # open listing holds the issue, created beside its
+        # intent — and answer with it instead of POSTing a
+        # duplicate.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "bbbbbbbbbbbbbbbb"}
+        actions.open_issue(body)
+        conn = hand.db()
+        conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
+        conn.commit()
+        node = {"number": 41, "title": "t", "createdAt": "2026-09-14T07:00:00Z",
+                "updatedAt": "2026-09-14T07:00:00Z", "closedAt": None, "state": "OPEN",
+                "url": "https://github.com/tiny-terminal/brain/issues/41", "body": "b",
+                "author": {"login": "tiny-terminal"}, "labels": {"nodes": []},
+                "comments": {"totalCount": 0}}
+        self.gh.route("POST", "/graphql", {"data": {"repository": {"issues": {
+            "nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}})
+        out = actions.open_issue(body)
+        self.assertEqual((out["already_opened"], out["number"]), (True, 41))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+        # The reconciliation is ledgered, so the next replay
+        # is answered from the ledger alone.
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue"])
+
+    def test_an_uncertain_create_absent_from_the_listing_is_sent(self):
+        # The intent stands but GitHub's whole open listing
+        # holds no such issue: the POST never landed, so the
+        # replay sends it — once.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "cccccccccccccccc"}
+        actions.open_issue(body)
+        conn = hand.db()
+        conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
+        conn.commit()
+        self.gh.route("POST", "/graphql", {"data": {"repository": {"issues": {
+            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}})
+        out = actions.open_issue(body)
+        self.assertEqual(out["number"], 41)
+        self.assertNotIn("already_opened", out)
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 2)
+
+    def test_an_uncertain_create_with_an_unreadable_listing_sends_nothing(self):
+        # A listing that cannot be read whole proves
+        # nothing: the replay refuses retryably instead of
+        # guessing absence and risking a duplicate.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "dddddddddddddddd"}
+        actions.open_issue(body)
+        conn = hand.db()
+        conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
+        conn.commit()
+        with mock.patch.object(actions.GitHubApi, "issues", side_effect=RuntimeError("down")):
+            with self.assertRaises(hand.HandError):
+                actions.open_issue(body)
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
     def test_no_intent_row_no_post(self):
         # When the intent cannot be written, the create is
         # not sent at all: a sent create with no intent row
@@ -1688,6 +1764,42 @@ class IssueTest(Scratch):
                                    "close_not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_close_whose_intent_write_outlasts_its_deadline_is_not_sent(self):
+        # The intent write can wait on other writers: it
+        # starts inside the window and lands after it. The
+        # PATCH is the hand's to initiate, so the deadline
+        # is rechecked after the intent lands — no PATCH
+        # goes out past the caller's ceiling, and the
+        # not-sent row supersedes the intent so recovery
+        # never attributes a successor's closure to this
+        # attempt. The scratch clock stands at
+        # 2026-09-14T07:00:00Z; the intent write advances
+        # it past the 07:05 ceiling.
+        import os
+
+        self.standing(41)
+        self.standing(40)
+        real = actions._record_close_intent
+
+        def slow_intent(*args):
+            wrote = real(*args)
+            os.environ["TEENY_NOW"] = str(T0 + 600)
+            return wrote
+
+        self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
+        with mock.patch.object(actions, "_record_close_intent", side_effect=slow_intent):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                       "expect_title_prefix": "the standing ask",
+                                       "expect_creator": "tiny-terminal",
+                                       "close_not_before": "2026-09-14T06:50:00Z",
+                                       "close_not_after": "2026-09-14T07:05:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual([r["verb"] for r in ledger()],
+                         ["close-issue-intent", "close-issue-not-sent"])
+        self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600),
+                         ("none", None))
 
     def test_a_close_expiring_after_its_comment_reports_the_comment(self):
         # The comment lands, then the window ends while it is

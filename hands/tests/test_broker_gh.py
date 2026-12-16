@@ -302,6 +302,23 @@ class GhAnswersTest(GhCase):
         self.assertEqual(out["status"], "refused")
         self.assertIn('"not_after" is a UTC time', out["reason"])
 
+    def test_a_create_identity_passes_through_and_a_malformed_one_is_refused(self):
+        # `op` is one create operation's identity: the
+        # broker checks its shape and passes it to the
+        # hand, which deduplicates a replay by it. A
+        # malformed identity is refused here instead of
+        # reaching the hand as a create no replay could
+        # reconcile.
+        self.start()
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                           "op": "0123456789abcdef"})
+        self.assertEqual(out["status"], "ok", out)
+        self.assertEqual(self.hand_calls()[-1]["body"]["op"], "0123456789abcdef")
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                           "op": "not hex!"})
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"op" is the hex identity', out["reason"])
+
     def test_a_rehearsal_runs_the_hand_which_rehearses_itself(self):
         self.start(MIND_DRY_RUN=None)
         code, out = self.gh("fork", {"repo": "a/b"})

@@ -1189,7 +1189,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "push": (("workdir", "repo", "branch", "message"), ("base", "parent")),
     "fork": (("repo",), ()),
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
-    "open-issue": (("repo", "title", "body"), ("labels", "not_after")),
+    "open-issue": (("repo", "title", "body"), ("labels", "not_after", "op")),
     "create-outcome": (("repo", "nonce"), ()),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
@@ -1222,7 +1222,9 @@ GH_EXAMPLES = {
                 '"body": "..."}\''),
     "open-issue": ('teeny gh open-issue \'{"repo": "owner/name", "title": "...", "body": "..."}\' '
                    '(optional "not_after": the create\'s execution deadline — a create queued past it is '
-                   'refused unsent instead of publishing on stale evidence)'),
+                   'refused unsent instead of publishing on stale evidence; optional "op": the hex '
+                   'identity of one create operation — retrying a create whose answer was lost under '
+                   'the same "op" is answered from the hand\'s ledger, never published twice)'),
     "create-outcome": ('teeny gh create-outcome \'{"repo": "owner/name", "nonce": "0123456789abcdef"}\' '
                        '(what the hand\'s ledger proves about an earlier open-issue whose answer was lost: '
                        'opened, failed, not_sent, uncertain or no_record)'),
@@ -1568,6 +1570,14 @@ def gh(body: Json, entry: Json) -> Json:
                 stamp = None
         if stamp is None or stamp.tzinfo is None:
             raise _gh_shape(verb, '"not_after" is a UTC time like 2026-12-16T12:00:00Z')
+    if verb == "open-issue" and "op" in args:
+        # The create's identity passes through to the hand,
+        # which deduplicates a replay by it; the broker only
+        # checks the shape, so a malformed identity is
+        # refused here instead of reaching the hand as a
+        # create no replay could ever reconcile.
+        if not isinstance(args["op"], str) or not _GH_NONCE.fullmatch(args["op"]):
+            raise _gh_shape(verb, '"op" is the hex identity of one create operation')
     if verb == "create-outcome":
         # The ledger lookup passes through to the hand,
         # which reads its own gh_actions rows; the broker

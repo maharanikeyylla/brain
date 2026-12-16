@@ -1058,6 +1058,11 @@ class TickTest(unittest.TestCase):
         got = self.tick()
         self.assertEqual([r["status"] for r in got["results"]], ["done"] * 3, got)
         calls = [(c["hand"], c["argv"], c["body"]) for c in self.hand_calls()]
+        # The issue create also carries code's own stable
+        # identity for the operation (never a field the mind
+        # named), so a replay can be deduplicated by it.
+        op = calls[0][2].pop("op")
+        self.assertRegex(op, r"^[0-9a-f]{32}$")
         self.assertEqual(calls, [
             # Only the fields each verb takes: nothing else the mind adds reaches the hand.
             ("gh", ["open-issue"], {"repo": "teenydroid/brain", "title": "the morning post failed twice", "body": "see the health line"}),
@@ -1963,6 +1968,96 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["done"])
         self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00Z")
         self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def test_a_held_issue_replay_reconciles_a_create_that_already_landed(self):
+        # The first send's POST landed and the beat stopped
+        # before the queue dropped the item: the replay
+        # asks the hand's ledger first and lands the issue
+        # it already opened, sending nothing again.
+        self.held_issue(T0)
+        self.at(600)
+        calls = []
+
+        def fake_run_hand(name, argv, body):
+            calls.append(argv)
+            if argv == ["create-outcome"]:
+                return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
+                                                      "number": 7, "html_url": "u7"}}
+            raise AssertionError(f"a reconciled replay sent {argv}")
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(got[0]["result"]["result"]["number"], 7)
+        self.assertEqual(calls, [["create-outcome"]])
+        self.assertEqual(self.tick_module._load_deferred(), [])
+
+    def test_a_held_issue_replay_persists_its_identity_before_sending(self):
+        # The queued create's stable identity is written
+        # into the queue before the send, and the send
+        # names the same identity: a beat that dies after
+        # the POST lands replays that identity, so the hand
+        # can answer from its ledger instead of publishing
+        # the issue twice.
+        self.held_issue(T0)
+        self.at(600)
+        seen = {}
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
+            queued = self.tick_module._load_deferred()
+            seen.update(body=body, queued_op=queued[0].get("op") if queued else None)
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertTrue(seen["body"]["op"])
+        self.assertEqual(seen["queued_op"], seen["body"]["op"])
+
+    def test_a_held_issue_replay_still_meets_the_off_switch(self):
+        # A counted replay skips the spent-count check and
+        # the second charge, never the off switch: with
+        # MIND_ISSUES_PER_DAY=0 the held create is refused
+        # unsent, so switching the intent off stops its
+        # held work too.
+        self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=0\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        self.at(600)
+        calls = []
+
+        def fake_run_hand(name, argv, body):
+            calls.append(argv)
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("is off", got[0]["result"]["refused"])
+        self.assertEqual(calls, [["create-outcome"]])
+
+    def test_a_held_issue_that_already_landed_is_reported_even_with_the_switch_off(self):
+        # Reconciling a create that already landed creates
+        # nothing: with the switch off, the replay still
+        # reports the issue it opened instead of refusing
+        # it as unsent (which would invite a duplicate
+        # decision later).
+        self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=0\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
+                                                  "number": 7, "html_url": "u7"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(got[0]["result"]["result"]["number"], 7)
 
     def test_a_held_issue_survives_a_beat_that_dies_mid_send(self):
         # The queue is rewritten after each item, never
