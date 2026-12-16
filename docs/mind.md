@@ -905,13 +905,16 @@ clean, unreadable, clean is not recovery; the tool records
 `recovered_at` and closes no ask a person is meant to act on
 (only its own duplicate beyond the oldest open ask, when two
 writers raced to create one). That cleanup is owed
-independently of lane health: a failed post-create listing or
-duplicate close stays pending in the state file and later
-runs retry it even after the lane recovers, and the survivor
-is re-verified open at close time — the close names it to
-the GitHub hand, which checks before commenting — so a
-person closing the oldest ask in between leaves the newer
-ask standing. An ask still open after
+independently of lane health: the cleanup debt is recorded
+in the state file before the create is sent, and later runs
+retry it even after the lane recovers until a complete
+listing proves at most one ask stands; the survivor is
+re-verified open at close time — the close names it to the
+GitHub hand, which reads it back before and after closing
+and commenting and undoes the close (the duplicate reopens)
+when the survivor closed in between — so a person closing
+the oldest ask in between leaves the newer ask standing,
+and a listing proving no ask stands records no survivor. An ask still open after
 recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one
@@ -928,6 +931,10 @@ replacement) before GitHub is asked to create, so a run
 interrupted after the create still adopts the ask with its
 counters spent. A create the broker definitively refuses
 counts at once and is never refunded by a later adoption;
+an adopted ask refunds a pending create only when its title
+carries that create's own nonce (checkpointed with the
+attempt), so another writer's ask inside the pending window
+is adopted without refunding a create it did not come from;
 an adopted ask refunds a lost-answer create only when it was
 created inside the pending window just after the create was
 asked for, so another writer's ask cannot spend the budget

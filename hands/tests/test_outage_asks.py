@@ -17,7 +17,7 @@ TOOL = REPO / "home" / "tools" / "outage-asks" / "run.py"
 NOW = "2026-12-16T12:00:00Z"
 
 FAKE_CLI = '''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, re, sys, time
 from pathlib import Path
 mode = os.environ.get("FAKE_PULSE_MODE", "ok")
 if sys.argv[1] == "pulse":
@@ -79,23 +79,32 @@ if sys.argv[1] == "gh":
             sys.exit(0)
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
         number = max([i.get("number", 4241) for i in issues] + [4241]) + 1
-        if os.environ.get("FAKE_OPEN") == "race":
+        if os.environ.get("FAKE_OPEN") in ("race", "race_lost"):
             # Another writer with this identity created a matching
             # ask between the tool's absence check and its create:
-            # the rival landed first, so it is the oldest.
-            issues.append({"number": number, "title": body["title"], "user": "tiny-terminal",
+            # the rival landed first, so it is the oldest. Its
+            # title carries none of this create's nonce mark.
+            rival = re.sub(r" \\[oa:[0-9a-f]+\\]$", "", body["title"])
+            issues.append({"number": number, "title": rival, "user": "tiny-terminal",
                            "created_at": "2026-12-16T11:59:00Z"})
             number += 1
         issues.append({"number": number, "title": body["title"], "user": "tiny-terminal",
                        "created_at": os.environ.get("OUTAGE_ASKS_NOW", "2026-12-16T12:00:00Z")})
         Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
-        if os.environ.get("FAKE_OPEN") == "lost":
+        if os.environ.get("FAKE_OPEN") in ("lost", "race_lost"):
             # The create committed; the reply never arrived.
             print("not json"); sys.exit(0)
         print(json.dumps({"status": "ok", "result": {"number": number}})); sys.exit(0)
     if verb == "close-issue":
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
         survivor = body.get("survivor")
+        if os.environ.get("FAKE_CLOSE") == "both_close" and survivor is not None:
+            # A person closes both asks while cleanup runs.
+            issues = [i for i in issues if i.get("number") not in (survivor, body["number"])]
+            Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+            print(json.dumps({"status": "ok", "result": {"survivor_closed": True,
+                                                         "number": body["number"],
+                                                         "survivor": survivor}})); sys.exit(0)
         if survivor is not None:
             if os.environ.get("FAKE_CLOSE") == "survivor_race":
                 # A person closes the survivor after the tool
@@ -286,7 +295,10 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out["lanes"]["moltbook"]["status"], "down")
         opens = self.gh_calls("open-issue")
-        self.assertEqual(opens[0]["body"]["title"], "Needs a person: run hands/moltbook unlock")
+        # The title carries this attempt's nonce mark after the
+        # lane's title: provenance for a later refund decision.
+        self.assertRegex(opens[0]["body"]["title"],
+                         r"^Needs a person: run hands/moltbook unlock \[oa:[0-9a-f]{16}\]$")
         self.assert_body_private(opens[0]["body"]["body"])
 
         quiet = pulse(x=x_section("2026-12-16"),
@@ -575,6 +587,123 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["opened"], [])
         self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
         self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_foreign_ask_inside_the_window_without_the_nonce_does_not_refund(self):
+        # The pending create was asked for at 10:00 carrying
+        # nonce aaaa...; the ask that appears at 10:05 is
+        # inside the window but carries no mark of this
+        # create, so another writer made it. Adopted all the
+        # same, but the spent attempt is not refunded.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T10:05:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"],
+                          record["pending_open"], record["pending_nonce"]),
+                         ("asked", 555, 3, False, None))
+
+    def test_an_ask_carrying_the_pending_nonce_refunds_the_attempt(self):
+        # The ask that appears carries this attempt's own
+        # mark: it is the pending create's issue, so the
+        # pre-counted attempt leaves the budget again.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14) [oa:aaaaaaaaaaaaaaaa]",
+              "user": "tiny-terminal", "created_at": "2026-12-16T10:05:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"]),
+                         ("asked", 555, 2))
+
+    def test_the_refund_uses_the_survivors_creation_time_after_a_promotion(self):
+        # An older ask (09:50, outside the window) stands
+        # beside this create's own ask (10:01, inside it). A
+        # person closes the older one during reconciliation,
+        # promoting this create's ask: the refund must judge
+        # the promoted ask's creation time, not the closed
+        # one's. Legacy pending state (no nonce) isolates the
+        # timestamp half of the check.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "dup_pending": False, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T09:50:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="survivor_race")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"]),
+                         ("asked", 4243, 0))
+
+    def test_no_survivor_is_recorded_when_every_ask_closes_mid_cleanup(self):
+        # Both asks close while reconciliation runs: the
+        # freshest listing proves no ask stands, so the tool
+        # must not save the closed oldest as its issue or
+        # claim the lane is asked.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 0, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": False,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="both_close")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["dup_pending"]),
+                         ("down", None, False))
+        self.assertTrue(any("no ask stands" in e for e in out["errors"]))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_cleanup_owed_from_the_checkpoint_survives_a_lost_reply_and_recovery(self):
+        # A rival create races this one and the create's reply
+        # is lost, so no post-create listing ever runs. The
+        # cleanup debt checkpointed before the create is sent
+        # still triggers verification on the next, healthy
+        # runs: the duplicate closes instead of two clean runs
+        # discarding the pending record over two open asks.
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OPEN="race_lost")
+        self.assertEqual(code, 0)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())],
+                         [4242, 4243])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["pending_open"], record["dup_pending"]), (True, True))
+        self.assertIsNotNone(record["pending_nonce"])
+        code, out, _ = self.run_tool(all_up_pulse())  # clean run 1: cleanup runs first
+        self.assertEqual(code, 0)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
+        self.assertFalse(self.state()["lanes"]["x"]["dup_pending"])
+        closes = self.gh_calls("close-issue")
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0]["body"]["number"], 4243)
+        code, out, _ = self.run_tool(all_up_pulse())  # recovery completes over one ask
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
 
     def test_a_dry_run_reports_pending_cleanup_and_closes_nothing(self):
         # --dry-run preserves the debt without acting on it:

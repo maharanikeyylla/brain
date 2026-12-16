@@ -189,17 +189,19 @@ class XRefusals(PulseDeepLines):
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
 
-    def test_a_probe_settles_only_the_row_it_cleared(self):
-        # The hand writes the probe time and deletes the row in
-        # one transaction, keeping the deleted row's `since`
-        # (`cleared_since`). Only that very row is settled by
-        # the probe: the pair can be read across its deletion,
-        # and the cleared row must not outrank the proof. (The
-        # pause row here began at T0 - 7200.)
+    def test_a_standing_pause_row_is_never_settled_by_a_probe(self):
+        # The hand writes the probe time and deletes the row it
+        # cleared in one transaction, and pulse reads row and
+        # probe in one snapshot, so a row standing in the
+        # snapshot is the current pause — even when a probe
+        # record names that row's `since` as cleared (a
+        # successor stamped with the same `since` after a
+        # backward clock step). The probe settles refusals
+        # recorded before it; it never hides a standing row.
         self.db(paused=True, probe_ok_at=T0 - 3600, cleared_since=T0 - 7200)
         got = pulse._x_refusals(T0 - 2 * 86400)
-        self.assertEqual((got["codes"], got["paused"]), ([], False))
-        self.assertNotIn("paused_since", got)
+        self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
+        self.assertIn("paused_since", got)
 
     def test_a_successor_pause_is_not_suppressed_by_the_earlier_probe(self):
         # A 402 already in flight when the probe answered

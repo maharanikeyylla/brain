@@ -556,12 +556,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     """`judge=False` as in `open_issue`. `survivor` (optional)
     names another issue that must still be open for this close
     to go ahead — a duplicate closing in favour of the ask
-    that stands. The survivor is read back at close time,
-    before any comment: when it is no longer open, nothing is
-    commented or closed and the answer says `survivor_closed`,
-    so the issue named for closing stands instead. A rehearsal
-    asks GitHub nothing and cannot tell, as with every read a
-    rehearsal skips."""
+    that stands. The survivor is read back before the close,
+    again after it, and again after the comment: the comment
+    is posted only once the close has landed with the survivor
+    still open, so no comment ever points at a survivor that
+    was already closed when it was written. A survivor that
+    closes in the remaining gaps — after a read but before
+    the close or the comment completes — is caught by the
+    next read, and the close is undone: the issue reopens
+    with a comment saying the survivor closed and this ask
+    stands again, and the answer says `survivor_closed` with
+    `reopened`. When even the reopen fails the answer says
+    so (`reopen_failed`), and the caller re-lists rather than
+    trusting either issue to stand. A rehearsal asks GitHub
+    nothing and cannot tell, as with every read a rehearsal
+    skips."""
     body = _body(body, ("repo", "number"), ("comment", "survivor"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
@@ -575,14 +584,53 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         return {"dry_run": True, "would_close_issue": repo, "number": number, "comment": text,
                 **({"survivor": survivor} if survivor is not None else {})}
     gh = gh or GitHubApi.from_settings()
-    if survivor is not None:
-        standing = gh.issue(owner, name, survivor)
-        if standing is None or standing.get("state") != "open":
+    if survivor is None:
+        if text is not None:
+            made = gh.comment(owner, name, number, text)
+            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+        closed = gh.close_issue(owner, name, number)
+    else:
+        def survivor_open() -> bool:
+            standing = gh.issue(owner, name, survivor)
+            return standing is not None and standing.get("state") == "open"
+
+        def undo_close() -> Json:
+            # The survivor closed after a read said it stood:
+            # this issue is the ask that stands now, so the
+            # close is undone and the thread says why, instead
+            # of leaving a comment pointing at a closed issue
+            # while no ask remains.
+            try:
+                reopened = gh.reopen_issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
+                return {"survivor_closed": True, "reopen_failed": True,
+                        "number": number, "survivor": survivor}
+            _record("reopen-issue", repo, False, number, url=reopened.get("html_url"))
+            note = guarded({"body": (f"Reopening this ask: #{survivor} was closed while this "
+                                     f"duplicate was being closed in its favour, so this "
+                                     f"issue is the open ask again.")},
+                           "comment", {"repo": repo, "number": number}, judge)["body"]
+            made = gh.comment(owner, name, number, note)
+            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+            return {"survivor_closed": True, "reopened": True,
+                    "number": number, "survivor": survivor}
+
+        if not survivor_open():
             return {"survivor_closed": True, "number": number, "survivor": survivor}
-    if text is not None:
-        made = gh.comment(owner, name, number, text)
-        _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
-    closed = gh.close_issue(owner, name, number)
+        closed = gh.close_issue(owner, name, number)
+        if not survivor_open():
+            return undo_close()
+        if text is not None:
+            made = gh.comment(owner, name, number, text)
+            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+            if not survivor_open():
+                return undo_close()
+        _record("close-issue", repo, False, number, url=closed.get("html_url"))
+        try:
+            cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+        except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
+            pass
+        return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
     try:
         cache.forget("issues", f"{owner.lower()}/{name.lower()}")
     except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it

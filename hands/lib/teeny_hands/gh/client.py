@@ -246,30 +246,51 @@ class GitHubApi:
         A page that is not a list, or holds an entry that is not an
         object, is malformed: it raises instead of quietly dropping
         the entry, so no caller can read a broken listing as proof
-        that an issue is absent."""
-        out: list[Json] = []
+        that an issue is absent.
+
+        An exhaustive listing is read twice and the two passes
+        must name the same raw rows in the same order. Pages are
+        numbered, so an issue closing (or opening) between page
+        reads shifts every later row: a short final page can then
+        hide a row the shift skipped, and the broker omits
+        nothing. Two identical passes are the proof the listing
+        held still while it was read; a listing that moved
+        raises instead of answering, so no caller reads it as
+        proof of absence."""
         page_size = min(max_results, 100)
-        for page in range(1, 11 if exhaustive else 4):
-            query = [("state", "open"), ("per_page", str(page_size)), ("page", str(page))]
-            if label:
-                query.append(("labels", label))
-            if creator:
-                query.append(("creator", creator))
-            got = self.call("GET", self._path("repos", owner, name, "issues"), query)
-            if not isinstance(got, list):
-                raise GitHubError("GitHub's issue listing was not a list")
-            for item in got:
-                if not isinstance(item, Mapping):
-                    raise GitHubError("GitHub's issue listing held a malformed entry")
-                if "pull_request" not in item:
-                    out.append(to_issue_compact(item) if compact else to_issue(item))
-            if len(got) < page_size:
-                return out if exhaustive else out[:max_results]
-            if not exhaustive and len(out) >= max_results:
-                return out[:max_results]
+
+        def read_once() -> tuple[list[Json], list[Any]]:
+            out: list[Json] = []
+            raw: list[Any] = []
+            for page in range(1, 11 if exhaustive else 4):
+                query = [("state", "open"), ("per_page", str(page_size)), ("page", str(page))]
+                if label:
+                    query.append(("labels", label))
+                if creator:
+                    query.append(("creator", creator))
+                got = self.call("GET", self._path("repos", owner, name, "issues"), query)
+                if not isinstance(got, list):
+                    raise GitHubError("GitHub's issue listing was not a list")
+                for item in got:
+                    if not isinstance(item, Mapping):
+                        raise GitHubError("GitHub's issue listing held a malformed entry")
+                    raw.append(item.get("number"))
+                    if "pull_request" not in item:
+                        out.append(to_issue_compact(item) if compact else to_issue(item))
+                if len(got) < page_size:
+                    return (out, raw) if exhaustive else (out[:max_results], raw)
+                if not exhaustive and len(out) >= max_results:
+                    return out[:max_results], raw
+            if exhaustive:
+                raise GitHubError("the open-issue listing is too long to read whole")
+            return out[:max_results], raw
+
+        out, raw = read_once()
         if exhaustive:
-            raise GitHubError("the open-issue listing is too long to read whole")
-        return out[:max_results]
+            _again, raw_again = read_once()
+            if raw_again != raw:
+                raise GitHubError("the open-issue listing changed while it was being read")
+        return out
 
     def issue(self, owner: str, name: str, number: int) -> Json | None:
         """One issue by number, closed or open; None when GitHub
@@ -433,6 +454,13 @@ class GitHubApi:
     def edit_issue(self, owner: str, name: str, number: int, fields: Mapping[str, str]) -> Json:
         got = self.call("PATCH", self._path("repos", owner, name, "issues", str(number)), body=dict(fields))
         return {"number": got.get("number"), "html_url": got.get("html_url")}
+
+    def reopen_issue(self, owner: str, name: str, number: int) -> Json:
+        got = self.call(
+            "PATCH", self._path("repos", owner, name, "issues", str(number)),
+            body={"state": "open"},
+        )
+        return {"number": got.get("number"), "state": got.get("state"), "html_url": got.get("html_url")}
 
     def close_issue(self, owner: str, name: str, number: int) -> Json:
         got = self.call(

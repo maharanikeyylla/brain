@@ -150,10 +150,39 @@ class ReadsTest(Scratch):
                       [{"number": 1, "title": "one", "user": {"login": "x"}}])
         reads.issues("a/b", None, 5, exhaustive=True)
         reads.issues("a/b", None, 5, exhaustive=True)
-        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
+        # Each exhaustive read is two passes over the pages:
+        # the passes must agree before the listing proves
+        # anything about absence.
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 4)
         reads.issues("a/b", None, 5)
         reads.issues("a/b", None, 5)
-        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 3)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 5)
+
+    def test_an_exhaustive_listing_that_shifts_between_pages_fails(self):
+        # Issue 1 closes after page 1 of the first pass: the
+        # rows shift, so the second pass names different raw
+        # rows. The listing must fail rather than answer —
+        # a short final page would otherwise hide the row the
+        # shift skipped, and a caller would read it as proof
+        # of absence.
+        page = lambda *ns: [{"number": n, "title": f"issue {n}", "user": {"login": "x"}} for n in ns]
+        state = {"shifted": False}
+
+        def shift(seen):
+            state["shifted"] = True
+            return True
+
+        # Routes match newest-first: the shifted answers are
+        # registered last so they win once the shift lands.
+        self.gh.route("GET", "/repos/a/b/issues", page(),
+                      when=lambda seen: seen.query.get("page") == "2")
+        self.gh.route("GET", "/repos/a/b/issues", page(1, 2),
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", "/repos/a/b/issues", page(2, 3),
+                      when=lambda seen: seen.query.get("page") == "1" and state["shifted"])
+        self.gh.route("GET", "/repos/a/b/issues", page(3), when=lambda seen: seen.query.get("page") == "2" and shift(seen))
+        with self.assertRaises(GitHubError):
+            reads.issues("a/b", None, 2, exhaustive=True)
 
     def test_issues_reject_a_malformed_page_instead_of_dropping_it(self):
         # A dropped entry would let a caller read a broken listing

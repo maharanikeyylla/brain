@@ -118,8 +118,13 @@ nothing and counts no attempt.
 GitHub owns the issues but only the state file owns the
 counters, so an open is write-ahead: before the create call,
 the state is saved with the attempt pre-counted, a
-`pending_open` mark, and the time the create was asked for
-(`pending_since`). A run interrupted after GitHub created
+`pending_open` mark, the time the create was asked for
+(`pending_since`), the create's own mark (`pending_nonce`,
+carried in the ask's title as `[oa:<nonce>]`), and a
+`dup_pending` debt: duplicate verification is owed from the
+moment the create can commit, so a racing create, a lost
+reply or a stop before the final save cannot strand two
+asks with nothing recorded. A run interrupted after GitHub created
 the issue but before the final save therefore still records
 the replacement and the budget as spent; the next run adopts
 the created ask, un-counts the attempt that produced it, and
@@ -133,28 +138,38 @@ reason — the issue may exist, so the attempt stays
 pre-counted until a complete listing either finds the ask
 or proves it never landed (the attempt stands). The refund
 is the pending attempt's own: an adopted ask un-counts it
-only when the ask was created inside the pending window,
-just after the create was asked for. A matching ask another
-writer opened later is still adopted — it is the lane's ask
-either way — but it does not refund a create it did not
-come from. The absence check and the create are still
+only when its title carries the pending attempt's nonce
+and it was created inside the pending window, just after
+the create was asked for. A matching ask another writer
+opened — inside the window or later — is still adopted, it
+is the lane's ask either way, but author, title and timing
+prove only that it may be adopted, never which create made
+it, so it does not refund a create it did not come from.
+The absence check and the create are still
 two broker calls, so another writer with this identity can
 create a matching ask between them; after a create the
 listing is read again and any own duplicates beyond the
 oldest are closed, so the oldest ask is the one that stands.
-Cleanup is owed independently of lane health: when the
-post-create listing or a duplicate close fails, a
-`dup_pending` mark stays in the state file and every later
-run — down, unknown, or up — retries the listing and the
-close before anything else, so a duplicate cannot outlive
-the outage merely because the lane recovered; recovery
-clears the mark only once the listing proves at most one
-ask stands. Before a duplicate closes, the survivor is
+Cleanup is owed independently of lane health: the
+`dup_pending` mark is checkpointed before the create is
+sent and stays in the state file until a definitive
+no-write answer or a complete listing proves at most one
+ask stands; every later run — down, unknown, or up —
+retries the listing and the close before anything else, so
+a duplicate cannot outlive the outage merely because the
+lane recovered, and recovery never clears the mark on its
+own. Before a duplicate closes, the survivor is
 re-verified open — the listing is read again and the close
-names the survivor to the GitHub hand, which checks it is
-still open before commenting or closing — so a person
-closing the oldest ask in between leaves the newer ask
-standing instead of withdrawing the lane's last ask.
+names the survivor to the GitHub hand, which reads it back
+before and after closing and after commenting, undoing the
+close (the duplicate reopens, saying why) when the survivor
+closed in between — so a person closing the oldest ask in
+between leaves the newer ask standing instead of
+withdrawing the lane's last ask, and no comment points at
+a survivor that was already closed. A listing that proves
+no ask stands records no survivor at all: the lane keeps
+its counters and asks again only through the ordinary
+paths.
 
 Recovery takes two consecutive runs with the condition false —
 the pause flaps, so one clean probe is not recovery, and an
@@ -193,6 +208,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -211,6 +227,15 @@ PENDING_WINDOW_SECONDS = 15 * 60
 #: Clock skew allowed before the mark: GitHub's created_at and
 #: this clock need not agree to the second.
 PENDING_SKEW_SECONDS = 120
+#: The mark a create carries in its title, naming the one
+#: pending attempt that sent it: `[oa:<16 hex>]`. The nonce is
+#: minted at the write-ahead checkpoint, so an adopted ask
+#: refunds the pending attempt only when its title carries
+#: that attempt's own mark — author, title and timing alone
+#: prove an ask may be adopted, never which create made it,
+#: and another writer's ask inside the window must not stand
+#: in for a create that never landed.
+NONCE = re.compile(r"\[oa:([0-9a-f]{16})\]\s*$")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 ACCEPTED = ("posted", "verified")
 ATTEMPTED = ("needs_verification", "verification_failed", "created")
@@ -555,6 +580,7 @@ JUDGES = {"x": judge_x, "receipts": judge_receipts, "moltbook": judge_moltbook}
 def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
             "reopens": 0, "pending_open": False, "pending_since": None,
+            "pending_nonce": None,
             "dup_pending": False, "since": None,
             "recovered_at": None, "silent_since": None}
 
@@ -576,6 +602,9 @@ def _valid_lane(record):
     for stamp in ("since", "recovered_at", "silent_since", "pending_since"):
         if record.get(stamp) is not None and not isinstance(record.get(stamp), str):
             return False
+    nonce = record.get("pending_nonce")
+    if nonce is not None and not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{16}", nonce)):
+        return False
     return True
 
 
@@ -637,7 +666,7 @@ def own_login(errors):
 
 
 def find_asks(lane, since, login):
-    """("found", [(n, stale, created), ...] oldest first) /
+    """("found", [(n, stale, created, nonce), ...] oldest first) /
     ("absent", []) / ("unreadable", []) for the lane's open
     asks, searched through the broker's gh read verb. Only
     Teeny's own issues can be its ask, so the search asks for
@@ -664,12 +693,14 @@ def find_asks(lane, since, login):
                 or parse_time(item.get("created_at")) is None:
             return "unreadable", []
         if item["title"].startswith(PREFIXES[lane]) and item["user"].lower() == login:
-            matches.append((parse_time(item["created_at"]), item["number"]))
+            mark = NONCE.search(item["title"])
+            matches.append((parse_time(item["created_at"]), item["number"],
+                            mark.group(1) if mark else None))
     if not matches:
         return "absent", []
     matches.sort()
-    return "found", [(number, started is not None and created < started, created)
-                     for created, number in matches]
+    return "found", [(number, started is not None and created < started, created, nonce)
+                     for created, number, nonce in matches]
 
 
 def find_ask(lane, since, login):
@@ -678,13 +709,16 @@ def find_ask(lane, since, login):
     found, matches = find_asks(lane, since, login)
     if found != "found":
         return found, None, False
-    number, stale, _created = matches[0]
+    number, stale, _created, _nonce = matches[0]
     return "found", number, stale
 
 
 def reconcile_duplicates(lane, matches, errors, since=None, login=None):
     """Close own asks beyond the oldest; (kept, kept_stale,
-    closed, remaining).
+    kept_created, kept_nonce, closed, remaining). `kept` is
+    None when a fresh listing proves no ask stands at all:
+    there is no survivor to record, and the caller must not
+    save a closed issue as the lane's ask.
 
     The absence check and the create are separate broker calls,
     so another writer with this identity can land a matching ask
@@ -699,7 +733,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None):
     re-verification that cannot be read, leaves `remaining`
     above zero: the caller keeps the cleanup pending and the
     next run retries it."""
-    kept, kept_stale = matches[0][0], matches[0][1]
+    kept, kept_stale, kept_created, kept_nonce = matches[0]
     closed = []
     remaining = max(0, len(matches) - 1)
     # One re-list and at most one close per round, bounded so a
@@ -712,10 +746,11 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None):
                 errors.append(f"{lane}: duplicate cleanup could not re-verify the survivor; still pending")
                 break
             if found == "absent":
+                kept, kept_stale, kept_created, kept_nonce = None, False, None, None
                 remaining = 0  # nothing stands; there is no duplicate to close
                 break
             matches = fresh
-            kept, kept_stale = matches[0][0], matches[0][1]
+            kept, kept_stale, kept_created, kept_nonce = matches[0]
             if len(matches) <= 1:
                 remaining = 0
                 break
@@ -733,7 +768,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None):
             errors.append(f"{lane}: ask #{survivor} closed before duplicate #{number} "
                           f"could close; #{number} stands")
             if login is None:
-                kept, kept_stale = number, matches[1][1]
+                kept, kept_stale, kept_created, kept_nonce = matches[1]
                 remaining = max(0, len(matches) - 2)
                 break
             continue
@@ -744,13 +779,13 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None):
         closed.append(number)
         if login is None:
             matches = [match for match in matches if match[0] != number]
-            kept, kept_stale = matches[0][0], matches[0][1]
+            kept, kept_stale, kept_created, kept_nonce = matches[0]
             remaining = max(0, len(matches) - 1)
             if remaining == 0:
                 break
     else:
         remaining = max(1, len(matches) - 1)
-    return kept, kept_stale, closed, remaining
+    return kept, kept_stale, kept_created, kept_nonce, closed, remaining
 
 
 def cleanup_duplicates(lane, record, login, errors):
@@ -768,21 +803,36 @@ def cleanup_duplicates(lane, record, login, errors):
             record["issue"] = matches[0][0]
             record["adopted_stale"] = matches[0][1]
         return
-    kept, kept_stale, _closed, remaining = reconcile_duplicates(
+    kept, kept_stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
         lane, matches, errors, record.get("since"), login)
     record["dup_pending"] = remaining > 0
+    if kept is None:
+        # No ask stands: the tracked issue is closed, not a
+        # survivor. The record keeps naming it as the tracked
+        # ask, so a down run reads its close as the person's
+        # acknowledgement path, never as an open ask.
+        return
     if record.get("phase") == "asked":
         record["issue"] = kept
         record["adopted_stale"] = kept_stale
 
 
-def pending_produced(record, created):
-    """Whether an adopted ask created at CREATED can be the
-    pending create's own issue: created inside the window
-    just after the write-ahead mark. A state written before
-    `pending_since` existed carries no window to test, so its
-    adoption still refunds — the mark's own era cannot prove
-    the ask foreign."""
+def pending_produced(record, created, nonce=None):
+    """Whether an adopted ask can be the pending create's own
+    issue. Provenance first: when the pending attempt carries
+    its nonce, only an ask whose title carries that same mark
+    refunds it — another writer's ask inside the time window
+    is adopted as the lane's ask all the same, but it does
+    not refund a create it did not come from, so three failed
+    opens stay spent. A state written before nonces existed
+    carries no mark to test, so its adoption still refunds on
+    the window alone — that era cannot prove the ask foreign.
+    The window still bounds both: the broker call times out
+    at 60s, so the pending create's own issue is created
+    within minutes of the write-ahead mark."""
+    pending_nonce = record.get("pending_nonce")
+    if pending_nonce is not None and nonce != pending_nonce:
+        return False
     asked_at = parse_time(record.get("pending_since"))
     if asked_at is None:
         return True
@@ -801,10 +851,10 @@ def ask_body(lane, evidence):
 def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=True, checkpoint=None, at=None):
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "found":
-        number, stale, created = matches[0]
+        number, stale, created, nonce = matches[0]
         if len(matches) > 1:
             if allow_write:
-                number, stale, _closed, remaining = reconcile_duplicates(
+                number, stale, created, nonce, _closed, remaining = reconcile_duplicates(
                     lane, matches, errors, record.get("since"), login)
                 record["dup_pending"] = remaining > 0
             else:
@@ -814,8 +864,25 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
                 record["dup_pending"] = True
         else:
             record["dup_pending"] = False
+        if number is None:
+            # The freshest complete listing proves no ask
+            # stands: every ask it first showed closed before
+            # reconciliation finished. Nothing is adopted and
+            # no closed issue is saved as the survivor; a
+            # pending create never landed (or landed and was
+            # closed), so its attempt stands.
+            record["dup_pending"] = False
+            record["issue"] = None
+            if record.get("pending_open"):
+                record["pending_open"] = False
+                record["pending_since"] = None
+                record["pending_nonce"] = None
+                if record.get("attempts", 0) >= MAX_ATTEMPTS and record.get("phase") == "down":
+                    record["phase"] = "ask_failed"
+            errors.append(f"{lane}: every ask closed before duplicate cleanup finished; no ask stands")
+            return
         if record.get("pending_open"):
-            if pending_produced(record, created):
+            if pending_produced(record, created, nonce):
                 # The pre-counted attempt produced this ask: it
                 # was not a failed open, so it leaves the
                 # budget again.
@@ -825,6 +892,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             # the pending attempt stands as a failed open.
             record["pending_open"] = False
             record["pending_since"] = None
+            record["pending_nonce"] = None
         record["issue"] = number
         record["phase"] = "asked"
         record["adopted_stale"] = stale
@@ -834,9 +902,13 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         return
     if record.get("pending_open"):
         # A complete listing proves the interrupted create never
-        # landed: its pre-counted attempt stands as a failed open.
+        # landed: its pre-counted attempt stands as a failed open,
+        # and no duplicate is owed — the same listing proves at
+        # most one ask stands.
         record["pending_open"] = False
         record["pending_since"] = None
+        record["pending_nonce"] = None
+        record["dup_pending"] = False
         if record.get("attempts", 0) >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
             return
@@ -854,15 +926,30 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["attempts"] = record.get("attempts", 0) + 1
         record["pending_open"] = True
         record["pending_since"] = fmt_time(at) if at is not None else record.get("pending_since")
+        record["pending_nonce"] = secrets.token_hex(8)
+        # Duplicate verification is owed from the moment this
+        # create can commit, not from the post-create listing:
+        # a same-account create racing this one, a lost reply,
+        # or a stop before the final save must not strand two
+        # asks with no cleanup debt recorded. The mark clears
+        # only on a definitive no-write answer or a complete
+        # listing proving at most one ask stands.
+        record["dup_pending"] = True
         try:
             checkpoint()
         except OSError as exc:
             record["attempts"] -= 1
             record["pending_open"] = False
             record["pending_since"] = None
+            record["pending_nonce"] = None
+            record["dup_pending"] = False
             errors.append(f"{lane}: state could not be checkpointed before opening ({exc}); nothing opened")
             return
+    nonce = record.get("pending_nonce") or secrets.token_hex(8)
+    if record.get("pending_open"):
+        record["pending_nonce"] = nonce
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
+    title = f"{title} [oa:{nonce}]"
     result, _, refused = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
     if result is not None and result.get("dry_run"):
         # The broker is rehearsing: GitHub received no create, so
@@ -871,6 +958,8 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["attempts"] -= 1
             record["pending_open"] = False
             record["pending_since"] = None
+            record["pending_nonce"] = None
+        record["dup_pending"] = False  # a rehearsal sent no create; nothing to verify
         errors.append(f"{lane}: broker rehearsing (dry-run); ask not attempted")
         return
     if refused:
@@ -883,6 +972,8 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["attempts"] += 1
         record["pending_open"] = False
         record["pending_since"] = None
+        record["pending_nonce"] = None
+        record["dup_pending"] = False  # refused before any write: no duplicate can be ours
         errors.append(f"{lane}: open-issue refused (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
@@ -898,6 +989,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         # as a failed open.
         if not record.get("pending_open"):
             record["attempts"] += 1
+        record["dup_pending"] = True  # the create may have committed beside a racing one
         errors.append(f"{lane}: open-issue failed (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
@@ -906,6 +998,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["attempts"] -= 1  # the attempt produced the ask
         record["pending_open"] = False
         record["pending_since"] = None
+        record["pending_nonce"] = None
     record["issue"] = number
     record["phase"] = "asked"
     record["adopted_stale"] = False
@@ -918,10 +1011,18 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
     # recovered or not.
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "found" and len(matches) > 1:
-        kept, kept_stale, closed, remaining = reconcile_duplicates(
+        kept, kept_stale, _created, _nonce, closed, remaining = reconcile_duplicates(
             lane, matches, errors, record.get("since"), login)
         record["dup_pending"] = remaining > 0
-        if kept != number:
+        if kept is None:
+            # Both asks closed while reconciliation ran: no
+            # duplicate is owed, and the ask just opened stays
+            # the tracked one, so the next down run reads its
+            # close through the acknowledgement path instead
+            # of this run claiming an open survivor.
+            record["dup_pending"] = False
+            errors.append(f"{lane}: ask #{number} and its duplicate both closed during cleanup; no ask stands")
+        elif kept != number:
             record["issue"] = kept
             record["adopted_stale"] = kept_stale
             if number in closed:
@@ -1009,7 +1110,7 @@ def run(dry_run=False):
             record["clean_runs"] = 0
             if record["phase"] in ("up", "recovered"):
                 record.update(phase="down", issue=None, attempts=0, reopens=0, pending_open=False,
-                              pending_since=None,
+                              pending_since=None, pending_nonce=None,
                               since=fmt_time(at), silent_since=facts.get("silent_since"))
             if record["phase"] == "asked":
                 # The local asked state never outranks GitHub: the
@@ -1023,14 +1124,17 @@ def run(dry_run=False):
                         if dry_run:
                             record["dup_pending"] = True
                         else:
-                            number, stale, _closed, remaining = reconcile_duplicates(
+                            number, stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
                                 lane, matches, errors, record.get("since"), login)
                             record["dup_pending"] = remaining > 0
                     else:
                         record["dup_pending"] = False
-                    record["issue"] = number
-                    record["adopted_stale"] = stale
-                elif found == "absent" and not dry_run:
+                    if number is None:
+                        found = "absent"  # reconciliation proved no ask stands
+                    else:
+                        record["issue"] = number
+                        record["adopted_stale"] = stale
+                if found == "absent" and not dry_run:
                     if record.get("attempts", 0) >= MAX_ATTEMPTS:
                         # The failed-open budget belongs to the
                         # outage, not to the ask: a close does not
@@ -1071,7 +1175,7 @@ def run(dry_run=False):
                     # survives until a listing proves at most
                     # one ask stands, and up runs keep retrying.
                     record.update(phase="up", issue=None, attempts=0, clean_runs=0, reopens=0,
-                                  pending_open=False, pending_since=None,
+                                  pending_open=False, pending_since=None, pending_nonce=None,
                                   since=None, recovered_at=fmt_time(at))
         out_status = status
         if status == "up" and record["phase"] in ("down", "asked", "ask_failed", "acknowledged"):
