@@ -34,7 +34,7 @@ from typing import Any, Mapping
 from .. import hand
 from . import open_db
 from . import cache, gitpush, reads
-from .client import GitHubApi, is_own, split_repo, user
+from .client import GitHubApi, GitHubError, is_own, split_repo, user
 
 try:
     # Imported by name, so a test can stand in for the other hand's gate.
@@ -583,21 +583,46 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     explanatory note is screened before the reopen is sent,
     never after. When even the reopen fails the answer says
     so (`reopen_failed`), and the caller re-lists rather than
-    trusting either issue to stand. A rehearsal asks GitHub
-    nothing and cannot tell, as with every read a rehearsal
-    skips."""
-    body = _body(body, ("repo", "number"), ("comment", "survivor"))
+    trusting either issue to stand. The undo reverses only
+    this verb's own close: the target is read again before
+    reopening and its close timestamps must still be the
+    ones this close produced, so a newer closure a person
+    made in between answers `undo_unconfirmed` instead of
+    being reopened — GitHub's PATCH is unconditional, so one
+    call of race remains and the timestamps catch every
+    slower interleaving. A close whose reply or confirmation
+    read is lost is reconciled against both issues and
+    answered `close_unconfirmed`, never reopened on its
+    closed state alone. `expect_title_prefix` and
+    `expect_creator` name the classification the caller
+    selected the pair under; both issues must still match
+    it at close time, or the answer is
+    `classification_changed` and nothing closes. With
+    `reopen_owed`, a caller that checkpointed its close
+    target and survivor before an earlier call whose answer
+    was lost recovers here: nothing closes, and the target
+    reopens only when the survivor no longer stands as the
+    same ask. A rehearsal asks GitHub nothing and cannot
+    tell, as with every read a rehearsal skips."""
+    body = _body(body, ("repo", "number"),
+                 ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
     survivor = _number(body, "survivor") if "survivor" in body else None
     if survivor == number:
         raise hand.HandError('"survivor" must name a different issue than "number"')
+    expect_prefix = _string(body, "expect_title_prefix") if "expect_title_prefix" in body else None
+    expect_creator = _string(body, "expect_creator") if "expect_creator" in body else None
+    reopen_owed = body.get("reopen_owed") is True
+    if reopen_owed and survivor is None:
+        raise hand.HandError('"reopen_owed" needs a "survivor" to check the close against')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]
     if hand.dry_run():
         return {"dry_run": True, "would_close_issue": repo, "number": number, "comment": text,
-                **({"survivor": survivor} if survivor is not None else {})}
+                **({"survivor": survivor} if survivor is not None else {}),
+                **({"reopen_owed": True} if reopen_owed else {})}
     gh = gh or GitHubApi.from_settings()
     if survivor is None:
         if text is not None:
@@ -605,35 +630,116 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
         closed = gh.close_issue(owner, name, number)
     else:
-        def survivor_state() -> bool | None:
-            """True open, False closed or gone, None unreadable:
-            after the close, "cannot tell" must undo it just as
-            "closed" does, so the two are kept apart here."""
+        def _forget_issues() -> None:
+            # Best-effort: a confirmed state change must not
+            # leave an ordinary listing serving the old state
+            # for the rest of its TTL, and a cache error must
+            # never replace the confirmed answer.
             try:
-                standing = gh.issue(owner, name, survivor)
-            except Exception:  # noqa: BLE001 - unreadable is an answer the caller acts on, below
-                return None
-            return standing is not None and standing.get("state") == "open"
+                cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+            except Exception:  # noqa: BLE001 - the state change stands either way
+                pass
 
-        def undo_close(unconfirmed: bool = False) -> Json:
+        def _classified(issue: Json | None) -> bool:
+            """Whether an issue still matches the classification
+            the caller selected it under, when the caller named
+            one: the title prefix and creator its search used.
+            Openness alone is not that classification — an
+            issue retitled since the caller's listing is a
+            different ask, and closing it (or pointing at it)
+            would act on a stale selection."""
+            if issue is None:
+                return False
+            if expect_prefix is not None:
+                title = issue.get("title")
+                if not isinstance(title, str) or not title.startswith(expect_prefix):
+                    return False
+            if expect_creator is not None:
+                user = issue.get("user")
+                if not isinstance(user, str) or user.lower() != expect_creator.lower():
+                    return False
+            return True
+
+        def survivor_read() -> tuple[bool | None, bool]:
+            """(standing, classified): standing True open, False
+            closed or gone, None unreadable — after the close,
+            "cannot tell" must undo it just as "closed" does,
+            so the two are kept apart here."""
+            try:
+                got = gh.issue(owner, name, survivor)
+            except Exception:  # noqa: BLE001 - unreadable is an answer the caller acts on, below
+                return None, False
+            if got is None:
+                return False, False
+            return got.get("state") == "open", _classified(got)
+
+        def undo_close(unconfirmed: bool = False, close_mark: str | None = None,
+                       prior_comment_failed: bool = False,
+                       classification_changed: bool = False) -> Json:
             # The survivor closed (or could not be confirmed
-            # open) after a read said it stood: this issue is
-            # the ask that stands now, so the close is undone
-            # and the thread says why, instead of leaving a
-            # comment pointing at a closed issue while no ask
-            # remains. The note is screened before the reopen
+            # open, or no longer reads as the same ask) after a
+            # read said it stood: this issue is the ask that
+            # stands now, so the close is undone and the thread
+            # says why. The note is screened before the reopen
             # is sent; a note the guard will not pass never
             # blocks the reopen itself, it only goes unsaid.
+            # The undo reverses only the close this verb
+            # performed: before reopening, the target is read
+            # again and its close timestamps must still be the
+            # ones this verb's close produced — a target a
+            # person reopened and closed again in between is a
+            # newer closure, and reopening it would override
+            # that decision, so the undo answers unconfirmed
+            # instead. GitHub's issue PATCH has no conditional
+            # form, so one call of race remains between that
+            # read and the reopen; the timestamps narrow it to
+            # that call and catch every slower interleaving.
             base: Json = {"survivor_closed": True, "number": number, "survivor": survivor}
             if unconfirmed:
                 base["survivor_unconfirmed"] = True
+            if classification_changed:
+                base["classification_changed"] = True
+            if prior_comment_failed:
+                base["duplicate_comment_failed"] = True
+            if classification_changed:
+                why = f"#{survivor} no longer reads as the same ask"
+            elif unconfirmed:
+                why = f"could not confirm that #{survivor} was still open"
+            else:
+                why = (f"#{survivor} was closed while this duplicate was being "
+                       f"closed in its favour")
             try:
-                note = guarded({"body": (f"Reopening this ask: #{survivor} was closed while this "
-                                         f"duplicate was being closed in its favour, so this "
+                note = guarded({"body": (f"Reopening this ask: {why}, so this "
                                          f"issue is the open ask again.")},
                                "comment", {"repo": repo, "number": number}, judge)["body"]
             except Exception:  # noqa: BLE001 - reported below as comment_failed; the reopen still runs
                 note = None
+
+            def finish(out: Json) -> Json:
+                if note is None:
+                    out["comment_failed"] = True
+                    return out
+                try:
+                    made = gh.comment(owner, name, number, note)
+                except Exception:  # noqa: BLE001 - the reopen is confirmed either way; say the note failed
+                    out["comment_failed"] = True
+                    return out
+                _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+                return out
+
+            if close_mark is not None:
+                try:
+                    standing_now = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                if standing_now is not None and standing_now.get("state") == "open":
+                    _forget_issues()
+                    return finish({**base, "reopened": True, "already_open": True})
+                mark_now = None
+                if standing_now is not None:
+                    mark_now = standing_now.get("updated_at") or standing_now.get("closed_at")
+                if standing_now is None or standing_now.get("state") != "closed" or mark_now != close_mark:
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
                 reopened = gh.reopen_issue(owner, name, number)
                 if reopened.get("state") != "open":
@@ -646,47 +752,113 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True}
             _record("reopen-issue", repo, False, number, url=reopened.get("html_url"))
-            out = {**base, "reopened": True}
-            if note is None:
-                out["comment_failed"] = True
-                return out
-            try:
-                made = gh.comment(owner, name, number, note)
-            except Exception:  # noqa: BLE001 - the reopen is confirmed either way; say the note failed
-                out["comment_failed"] = True
-                return out
-            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
-            return out
+            _forget_issues()
+            return finish({**base, "reopened": True})
 
-        standing = survivor_state()
+        if reopen_owed:
+            # Recovery for a close an earlier call may have
+            # committed without its answer reaching the caller
+            # (the caller checkpointed the target and survivor
+            # before that call, so the obligation survived).
+            # Nothing is closed here: the survivor is checked
+            # fresh, and only when it no longer stands as the
+            # same ask is the target reopened, so a close that
+            # stands beside its survivor is left alone.
+            standing, classified = survivor_read()
+            if standing is None:
+                raise hand.HandError(f"could not tell whether survivor #{survivor} is open; nothing reopened")
+            if standing and classified:
+                _forget_issues()
+                return {"closed_issue": repo, "number": number, "already_closed": True}
+            try:
+                target_now = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - recovery cannot tell; nothing written
+                return {"survivor_closed": True, "reopen_failed": True, "undo_unconfirmed": True,
+                        "number": number, "survivor": survivor}
+            if target_now is not None and target_now.get("state") == "open":
+                _forget_issues()
+                return {"survivor_closed": True, "reopened": True, "already_open": True,
+                        "number": number, "survivor": survivor,
+                        **({"classification_changed": True} if standing is True else {})}
+            return undo_close(unconfirmed=False, classification_changed=standing is True)
+
+        standing, classified = survivor_read()
         if standing is None:
             # Nothing has been written yet, so failing here is
             # safe: the caller retries with both asks standing.
             raise hand.HandError(f"could not tell whether survivor #{survivor} is open; nothing closed")
         if not standing:
             return {"survivor_closed": True, "number": number, "survivor": survivor}
+        if not classified:
+            return {"classification_changed": True, "number": number, "survivor": survivor}
         # Only a close this verb verified as its own may be
         # undone: the target must read open now, before the
-        # close is sent. A target already closed was closed
+        # close is sent, and still match the caller's
+        # classification. A target already closed was closed
         # by somebody else's hand (or an earlier call), and
         # reopening it would override that decision — so it
-        # is reported, never reopened.
+        # is reported, never reopened. The remaining race is
+        # the one call between this read and the close: a
+        # person closing the target inside it produces a
+        # `closed` reply this verb cannot attribute, which
+        # the close timestamps and the undo's re-read narrow
+        # but GitHub's unconditional PATCH cannot close.
         target = gh.issue(owner, name, number)
+        if target is not None and target.get("state") == "open" and not _classified(target):
+            return {"classification_changed": True, "number": number, "survivor": survivor}
         if target is None or target.get("state") != "open":
-            if survivor_state() is True:
+            _forget_issues()
+            standing, classified = survivor_read()
+            if standing is True and classified:
                 return {"closed_issue": repo, "number": number, "already_closed": True,
                         "html_url": (target or {}).get("html_url")}
             return {"survivor_closed": True, "already_closed": True,
-                    "number": number, "survivor": survivor}
-        closed = gh.close_issue(owner, name, number)
-        if closed.get("state") != "closed":
-            standing_target = gh.issue(owner, name, number)
-            if standing_target is None or standing_target.get("state") != "closed":
-                raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
-            closed = standing_target
-        state = survivor_state()
-        if state is not True:
-            return undo_close(unconfirmed=state is None)
+                    "number": number, "survivor": survivor,
+                    **({"classification_changed": True} if standing is True else {})}
+        def _reconcile_ambiguous_close() -> Json:
+            try:
+                target_now = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - still ambiguous; say so
+                target_now = None
+            if target_now is not None and target_now.get("state") == "open":
+                raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing closed")
+            standing, classified = survivor_read()
+            return {"close_unconfirmed": True, "number": number, "survivor": survivor,
+                    "survivor_closed": standing is not True or not classified,
+                    **({"classification_changed": True} if standing is True and not classified else {})}
+
+        try:
+            closed = gh.close_issue(owner, name, number)
+            if closed.get("state") != "closed":
+                standing_target = gh.issue(owner, name, number)
+                if standing_target is None or standing_target.get("state") != "closed":
+                    raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
+                closed = standing_target
+            close_mark = closed.get("updated_at") or closed.get("closed_at")
+            if close_mark is None:
+                # The reply carried no timestamps to tie an
+                # undo to: read the close back once so the
+                # undo can still tell this close from a newer
+                # one. A read-back that does not show the
+                # close makes the outcome ambiguous, below.
+                standing_target = gh.issue(owner, name, number)
+                if standing_target is None or standing_target.get("state") != "closed":
+                    raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
+                closed = standing_target
+                close_mark = closed.get("updated_at") or closed.get("closed_at")
+        except hand.HandError as exc:
+            if not isinstance(exc, GitHubError):
+                raise
+            # A GitHubError here is the ambiguous case below:
+            # the transport or the reply failed, which says
+            # nothing about whether the close committed.
+            return _reconcile_ambiguous_close()
+        except Exception:  # noqa: BLE001 - an ambiguous close is reconciled, never assumed
+            return _reconcile_ambiguous_close()
+        standing, classified = survivor_read()
+        if standing is not True or not classified:
+            return undo_close(unconfirmed=standing is None, close_mark=close_mark,
+                              classification_changed=standing is True)
         comment_failed = False
         if text is not None:
             try:
@@ -694,14 +866,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
             except Exception:  # noqa: BLE001 - checked below: a failed comment must not skip the survivor re-check
                 comment_failed = True
-            state = survivor_state()
-            if state is not True:
-                return undo_close(unconfirmed=state is None)
+            standing, classified = survivor_read()
+            if standing is not True or not classified:
+                return undo_close(unconfirmed=standing is None, close_mark=close_mark,
+                                  prior_comment_failed=comment_failed,
+                                  classification_changed=standing is True)
         _record("close-issue", repo, False, number, url=closed.get("html_url"))
-        try:
-            cache.forget("issues", f"{owner.lower()}/{name.lower()}")
-        except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
-            pass
+        _forget_issues()
         out = {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
         if comment_failed:
             out["comment_failed"] = True

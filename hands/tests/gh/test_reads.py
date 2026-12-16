@@ -127,60 +127,82 @@ class ReadsTest(Scratch):
         self.assertEqual(out, [])
         self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 3)
 
+    def _graphql_issues(self, pages):
+        """Route the exhaustive listing's GraphQL cursor reads:
+        `pages` maps a cursor (None first) to (nodes, next_cursor)."""
+        def node(number, title=None):
+            return {"number": number, "title": title or f"issue {number}",
+                    "createdAt": "2026-12-16T00:00:00Z", "updatedAt": "2026-12-16T00:00:00Z",
+                    "closedAt": None, "state": "OPEN", "url": f"u{number}", "body": "b",
+                    "author": {"login": "tiny-terminal"}, "labels": {"nodes": []},
+                    "comments": {"totalCount": 0}}
+
+        for cursor, (numbers, next_cursor) in pages.items():
+            body = {"data": {"repository": {"issues": {
+                "nodes": [node(n) if not isinstance(n, tuple) else node(n[0], n[1]) for n in numbers],
+                "pageInfo": {"hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}
+            self.gh.route("POST", "/graphql", body,
+                          when=lambda seen, c=cursor: seen.json()["variables"]["cursor"] == c)
+        return node
+
     def test_issues_all_pages_through_every_issue_compact_by_creator(self):
         # The outage-asks search shape: one author's whole listing,
-        # index fields only, so it fits the broker's budget.
-        page = lambda *ns: [{"number": n, "title": f"issue {n}", "user": {"login": "tiny-terminal"},
-                             "created_at": "2026-12-16T00:00:00Z", "body": "x" * 500} for n in ns]
-        self.gh.route("GET", "/repos/a/b/issues", page(1, 2), when=lambda seen: seen.query.get("page") == "1")
-        self.gh.route("GET", "/repos/a/b/issues", page(3, 4), when=lambda seen: seen.query.get("page") == "2")
-        self.gh.route("GET", "/repos/a/b/issues", page(5), when=lambda seen: seen.query.get("page") == "3")
+        # index fields only, so it fits the broker's budget. The
+        # cursor walk returns every issue, newest first.
+        self._graphql_issues({None: ([1, 2], "c2"), "c2": ([3, 4], "c4"), "c4": ([5], None)})
         out = reads.issues("a/b", None, 2, creator="tiny-terminal", compact=True, exhaustive=True)["issues"]
-        self.assertEqual([i["number"] for i in out], [1, 2, 3, 4, 5])
-        self.assertEqual(out[0], {"number": 1, "title": "issue 1", "user": "tiny-terminal",
-                                  "created_at": "2026-12-16T00:00:00Z"})
-        query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
-        self.assertEqual(query["creator"], "tiny-terminal")
+        self.assertEqual([i["number"] for i in out], [5, 4, 3, 2, 1])
+        self.assertEqual(out[-1], {"number": 1, "title": "issue 1", "user": "tiny-terminal",
+                                   "created_at": "2026-12-16T00:00:00Z"})
+        variables = self.gh.requests("POST", "/graphql")[0].json()["variables"]
+        self.assertEqual(variables["creator"], "tiny-terminal")
 
     def test_exhaustive_issues_bypass_the_cache_but_ordinary_reads_keep_it(self):
         # An exhaustive listing is an absence proof: a cached empty
         # listing (a create whose invalidation failed) must never
         # be served as that proof. Ordinary listings stay cached.
+        self._graphql_issues({None: ([1], None)})
+        reads.issues("a/b", None, 5, exhaustive=True)
+        reads.issues("a/b", None, 5, exhaustive=True)
+        # Each exhaustive read is two cursor passes: the passes
+        # must agree before the listing proves anything about
+        # absence.
+        self.assertEqual(len(self.gh.requests("POST", "/graphql")), 4)
         self.gh.route("GET", "/repos/a/b/issues",
                       [{"number": 1, "title": "one", "user": {"login": "x"}}])
-        reads.issues("a/b", None, 5, exhaustive=True)
-        reads.issues("a/b", None, 5, exhaustive=True)
-        # Each exhaustive read is two passes over the pages:
-        # the passes must agree before the listing proves
-        # anything about absence.
-        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 4)
         reads.issues("a/b", None, 5)
         reads.issues("a/b", None, 5)
-        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 5)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 1)
 
     def test_an_exhaustive_listing_that_shifts_between_pages_fails(self):
-        # Issue 1 closes after page 1 of the first pass: the
-        # rows shift, so the second pass names different raw
-        # rows. The listing must fail rather than answer —
-        # a short final page would otherwise hide the row the
-        # shift skipped, and a caller would read it as proof
-        # of absence.
-        page = lambda *ns: [{"number": n, "title": f"issue {n}", "user": {"login": "x"}} for n in ns]
-        state = {"shifted": False}
+        # Issue 1 closes between the two passes: the second
+        # pass names different rows. The listing must fail
+        # rather than answer — a caller would otherwise read
+        # the first pass as proof of absence.
+        state = {"passes": 0}
 
-        def shift(seen):
-            state["shifted"] = True
-            return True
+        def first_pass(seen):
+            if seen.json()["variables"]["cursor"] is None:
+                state["passes"] += 1
+                return state["passes"] == 1
+            return False
 
-        # Routes match newest-first: the shifted answers are
-        # registered last so they win once the shift lands.
-        self.gh.route("GET", "/repos/a/b/issues", page(),
-                      when=lambda seen: seen.query.get("page") == "2")
-        self.gh.route("GET", "/repos/a/b/issues", page(1, 2),
-                      when=lambda seen: seen.query.get("page") == "1")
-        self.gh.route("GET", "/repos/a/b/issues", page(2, 3),
-                      when=lambda seen: seen.query.get("page") == "1" and state["shifted"])
-        self.gh.route("GET", "/repos/a/b/issues", page(3), when=lambda seen: seen.query.get("page") == "2" and shift(seen))
+        self._graphql_issues({None: ([2, 3], "c3"), "c3": ([], None)})
+        body = {"data": {"repository": {"issues": {
+            "nodes": [{"number": n, "title": f"issue {n}", "createdAt": "2026-12-16T00:00:00Z",
+                       "updatedAt": "2026-12-16T00:00:00Z", "closedAt": None, "state": "OPEN",
+                       "url": f"u{n}", "body": "b", "author": {"login": "tiny-terminal"},
+                       "labels": {"nodes": []}, "comments": {"totalCount": 0}} for n in (1, 2)],
+            "pageInfo": {"hasNextPage": True, "endCursor": "c2"}}}}}
+        self.gh.route("POST", "/graphql", body, when=first_pass)
+        body2 = {"data": {"repository": {"issues": {
+            "nodes": [{"number": 3, "title": "issue 3", "createdAt": "2026-12-16T00:00:00Z",
+                       "updatedAt": "2026-12-16T00:00:00Z", "closedAt": None, "state": "OPEN",
+                       "url": "u3", "body": "b", "author": {"login": "tiny-terminal"},
+                       "labels": {"nodes": []}, "comments": {"totalCount": 0}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+        self.gh.route("POST", "/graphql", body2,
+                      when=lambda seen: seen.json()["variables"]["cursor"] == "c2")
         with self.assertRaises(GitHubError):
             reads.issues("a/b", None, 2, exhaustive=True)
 
@@ -196,15 +218,28 @@ class ReadsTest(Scratch):
             state["passes"] += 1
             return state["passes"] == 1
 
-        self.gh.route("GET", "/repos/a/b/issues",
-                      [{"number": 1, "title": "Needs a person: top up the X API credits",
-                        "user": {"login": "x"}, "created_at": "2026-12-16T00:00:00Z"}])
-        self.gh.route("GET", "/repos/a/b/issues",
-                      [{"number": 1, "title": "something else entirely",
-                        "user": {"login": "x"}, "created_at": "2026-12-16T00:00:00Z"}],
-                      when=first_pass)
+        self._graphql_issues({None: ([(1, "Needs a person: top up the X API credits")], None)})
+        body = {"data": {"repository": {"issues": {
+            "nodes": [{"number": 1, "title": "something else entirely",
+                       "createdAt": "2026-12-16T00:00:00Z", "updatedAt": "2026-12-16T00:00:00Z",
+                       "closedAt": None, "state": "OPEN", "url": "u1", "body": "b",
+                       "author": {"login": "tiny-terminal"}, "labels": {"nodes": []},
+                       "comments": {"totalCount": 0}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+        self.gh.route("POST", "/graphql", body, when=first_pass)
         with self.assertRaises(GitHubError):
             reads.issues("a/b", None, 5, exhaustive=True)
+
+    def test_a_cursor_listing_cannot_skip_a_continuously_open_issue(self):
+        # A newer issue opens and closes again while the first
+        # pass is between pages. Numbered offset pages could
+        # skip issue 3 in both passes under that timing; the
+        # cursor anchors on the last row read, so issue 3 —
+        # open throughout — is in the answer and the passes
+        # agree.
+        self._graphql_issues({None: ([1, 2], "c2"), "c2": ([3, 4], "c4"), "c4": ([5], None)})
+        out = reads.issues("a/b", None, 2, exhaustive=True)["issues"]
+        self.assertEqual([i["number"] for i in out], [5, 4, 3, 2, 1])
 
     def test_issues_reject_a_malformed_page_instead_of_dropping_it(self):
         # A dropped entry would let a caller read a broken listing

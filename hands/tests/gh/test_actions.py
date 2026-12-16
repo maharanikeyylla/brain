@@ -792,11 +792,51 @@ class IssueTest(Scratch):
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": f"u{number}", "body": "b"})
 
+    def tracked(self, number, title="the duplicate"):
+        """An issue whose GET reflects its PATCHes: the close
+        route matches only `state: closed`, the reopen route
+        only `state: open`, and each writes the state and
+        close timestamps the next GET answers. A reopen that
+        changes nothing therefore fails the hand's
+        confirmation instead of passing on a static open GET."""
+        box = {"state": "open", "updated_at": "2026-12-16T12:00:00Z", "closed_at": None}
+        path = f"/repos/tiny-terminal/brain/issues/{number}"
+
+        def view(state, updated_at, closed_at):
+            return {"number": number, "state": state, "title": title,
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": f"u{number}", "body": "b"}
+
+        self.gh.route("GET", path, view("open", "2026-12-16T12:00:00Z", None))
+        self.gh.route("GET", path, view("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed")
+        self.gh.route("GET", path, view("open", "2026-12-16T12:02:00Z", None),
+                      when=lambda seen: box["state"] == "open" and box["updated_at"].endswith("12:02:00Z"))
+
+        def close_lands(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z")
+            return True
+
+        def open_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            return True
+
+        self.gh.route("PATCH", path, view("open", "2026-12-16T12:02:00Z", None), when=open_lands)
+        self.gh.route("PATCH", path, view("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=close_lands)
+        return box
+
     def test_a_close_naming_a_survivor_checks_it_is_still_open(self):
         # A duplicate closes in favour of the ask that stands:
         # the survivor is read back at close time, and while it
         # is open the close goes ahead with its comment.
-        self.standing(41)
+        self.tracked(41)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
                       {"number": 40, "state": "open", "title": "the standing ask",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
@@ -834,23 +874,12 @@ class IssueTest(Scratch):
                     "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                     "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
         closed = dict(survivor, state="closed")
-        state = {"closed": False}
-
-        def patch_lands(seen):
-            state["closed"] = True
-            return True
-
-        self.standing(41)
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "open", "html_url": "u41"},
-                      when=lambda seen: seen.json().get("state") == "open")
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "closed", "html_url": "u41"}, when=patch_lands)
+        box = self.tracked(41)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
         # Newest route wins: once the close PATCH lands, the
         # survivor reads closed.
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", closed,
-                      when=lambda seen: state["closed"])
+                      when=lambda seen: box["state"] == "closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["number"]), (True, True, 41))
@@ -858,7 +887,7 @@ class IssueTest(Scratch):
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}, {"state": "open"}])
         comments = [r.json()["body"] for r in self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")]
         self.assertEqual(len(comments), 1)
-        self.assertIn("Reopening this ask", comments[0])
+        self.assertIn("#40 was closed while this duplicate was being closed", comments[0])
         self.assertEqual([r["verb"] for r in ledger()], ["reopen-issue", "comment"])
 
     def test_a_target_a_person_already_closed_is_never_reopened(self):
@@ -898,38 +927,34 @@ class IssueTest(Scratch):
         # The survivor read fails after the duplicate closes:
         # the hand cannot confirm the survivor stands, so it
         # undoes its own close instead of leaving both asks
-        # closed behind an exception.
-        state = {"closed": False}
-
-        def patch_lands(seen):
-            state["closed"] = True
-            return True
-
-        self.standing(41)
+        # closed behind an exception — and the public note
+        # says the survivor could not be confirmed open, not
+        # that it closed.
+        box = self.tracked(41)
         self.standing(40)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
-                      {"message": "boom"}, status=500, when=lambda seen: state["closed"])
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "open", "html_url": "u41"},
-                      when=lambda seen: seen.json().get("state") == "open")
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "closed", "html_url": "u41"}, when=patch_lands)
+                      {"message": "boom"}, status=500, when=lambda seen: box["state"] == "closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["survivor_unconfirmed"]),
                          (True, True, True))
+        comments = [r.json()["body"] for r in self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("could not confirm that #40 was still open", comments[0])
 
     def test_a_failed_comment_after_the_close_still_undoes_it_when_the_survivor_closed(self):
         # The explanatory comment fails and the survivor
         # closed in the same window: the comment's exception
-        # must not skip the survivor re-check and the undo.
+        # must not skip the survivor re-check and the undo,
+        # and the undo's answer keeps the original comment
+        # failure distinct from the reopening note's fate.
         state = {"commented": False}
 
         def comment_lands(seen):
             state["commented"] = True
             return True
 
-        self.standing(41)
+        self.tracked(41)
         self.standing(40, state="closed")
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
                       {"number": 40, "state": "open", "title": "the standing ask",
@@ -941,18 +966,17 @@ class IssueTest(Scratch):
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
                       {"id": 6, "html_url": "c6"}, status=201,
                       when=lambda seen: "Reopening" in seen.json().get("body", ""))
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "open", "html_url": "u41"},
-                      when=lambda seen: seen.json().get("state") == "open")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
+        self.assertEqual(out["duplicate_comment_failed"], True)
+        self.assertNotIn("comment_failed", out)
 
     def test_a_failed_comment_with_the_survivor_open_reports_comment_failed(self):
         # The close landed and the survivor stands, but the
         # comment was refused: the answer keeps the confirmed
         # close and names the comment's failure beside it.
-        self.standing(41)
+        self.tracked(41)
         self.standing(40)
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
                       {"message": "boom"}, status=500)
@@ -966,24 +990,13 @@ class IssueTest(Scratch):
         # explanatory note: the reopen is confirmed and
         # recorded, so the answer returns it with the note's
         # failure named, not as an unconfirmed close.
-        state = {"closed": False}
-
-        def patch_lands(seen):
-            state["closed"] = True
-            return True
-
-        self.standing(41)
+        box = self.tracked(41)
         self.standing(40)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
                       {"number": 40, "state": "closed", "title": "the standing ask",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
-                      when=lambda seen: state["closed"])
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "open", "html_url": "u41"},
-                      when=lambda seen: seen.json().get("state") == "open")
-        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "closed", "html_url": "u41"}, when=patch_lands)
+                      when=lambda seen: box["state"] == "closed")
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
                       {"message": "boom"}, status=500)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
@@ -995,32 +1008,184 @@ class IssueTest(Scratch):
     def test_an_unconfirmed_reopen_is_reported_as_failed(self):
         # The reopen PATCH answers without confirming the
         # issue open, and the read-back still shows it closed:
-        # no success is recorded and no note is posted.
-        state = {"closed": False}
-
-        def patch_lands(seen):
-            state["closed"] = True
-            return True
-
-        self.standing(41)
+        # no success is recorded and no note is posted. The
+        # fixture's GET tracks its PATCHes, so the reopen
+        # PATCH that changes nothing cannot pass as confirmed.
+        box = self.tracked(41)
         self.standing(40)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
                       {"number": 40, "state": "closed", "title": "the standing ask",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
-                      when=lambda seen: state["closed"])
-        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "closed", "title": "the duplicate",
-                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
-                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u41", "body": "b"},
-                      when=lambda seen: state["closed"])
+                      when=lambda seen: box["state"] == "closed")
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      {"number": 41, "state": "closed", "html_url": "u41"}, when=patch_lands)
+                      {"number": 41, "state": "closed", "html_url": "u41",
+                       "updated_at": "2026-12-16T12:01:00Z", "closed_at": "2026-12-16T12:01:00Z"},
+                      when=lambda seen: seen.json().get("state") == "open")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopen_failed"]), (True, True))
         self.assertEqual(self.gh.requests("POST"), [])
         self.assertEqual(ledger(), [])
+
+    def test_a_newer_closure_of_the_duplicate_is_not_undone(self):
+        # The hand closes the duplicate; a person reopens and
+        # closes it again before the undo reads it back. The
+        # close timestamps moved, so the closure standing now
+        # is not the hand's to reverse: the undo answers
+        # unconfirmed and sends no reopen.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def person_reclosed(seen):
+            if box["state"] != "closed":
+                return False
+            box.update(updated_at="2026-12-16T12:09:00Z", closed_at="2026-12-16T12:09:00Z")
+            return True
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
+                      when=person_reclosed)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "updated_at": "2026-12-16T12:09:00Z",
+                       "closed_at": "2026-12-16T12:09:00Z", "html_url": "u41", "body": "b"},
+                      when=lambda seen: box["updated_at"].endswith("12:09:00Z"))
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["survivor_closed"], out["reopen_failed"], out["undo_unconfirmed"]),
+                         (True, True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+        self.assertEqual(self.gh.requests("POST"), [])
+        self.assertEqual(ledger(), [])
+
+    def test_an_ambiguous_close_is_reconciled_not_reopened(self):
+        # The close commits but its reply is a 500: the hand
+        # checks both issues and answers close_unconfirmed.
+        # The survivor stands, so nothing reopens; the caller
+        # learns the close landed without a usable reply.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_commits_reply_lost(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z")
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "boom"}, status=500, when=close_commits_reply_lost)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["close_unconfirmed"], out["survivor_closed"]), (True, False))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+
+    def test_an_ambiguous_close_with_the_survivor_gone_stays_unconfirmed(self):
+        # The same lost reply, but the survivor closed too:
+        # the closed target is never reopened on its state
+        # alone (a person's close reads identically), and the
+        # answer names the survivor's fall so the caller's
+        # checkpointed recovery decides.
+        box = self.tracked(41)
+        self.standing(40)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
+                      when=lambda seen: box["state"] == "closed")
+
+        def close_commits_reply_lost(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z")
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "boom"}, status=500, when=close_commits_reply_lost)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["close_unconfirmed"], out["survivor_closed"]), (True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+
+    def test_a_retitled_pair_stops_the_close(self):
+        # The caller selected the pair under a title prefix
+        # and creator; a survivor retitled since the listing
+        # no longer asks for the same fix, so nothing closes.
+        self.tracked(41, title="Needs a person: top up the X API credits (X silent since 2026-12-14)")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "open", "title": "something else entirely",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "comment": "duplicate of #40",
+                                   "expect_title_prefix": "Needs a person: top up the X API credits",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual(out["classification_changed"], True)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(self.gh.requests("POST"), [])
+
+    def test_a_retitled_target_stops_the_close(self):
+        # The target itself was retitled into an independent
+        # issue after the caller's listing: closing it as a
+        # duplicate would act on a stale selection.
+        self.tracked(41, title="an independent request")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "open",
+                       "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "comment": "duplicate of #40",
+                                   "expect_title_prefix": "Needs a person: top up the X API credits",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual(out["classification_changed"], True)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_recovers_a_close_whose_answer_was_lost(self):
+        # The caller checkpointed this pair before a close
+        # whose answer never arrived; both issues are closed
+        # now. Recovery reopens the target — and only because
+        # the survivor no longer stands.
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "html_url": "u41"},
+                      when=lambda seen: seen.json().get("state") == "open")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True})
+        self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "open"}])
+
+    def test_reopen_owed_leaves_a_standing_close_alone(self):
+        # The survivor still stands as the same ask: the
+        # earlier close holds and recovery writes nothing.
+        self.standing(41, state="closed")
+        self.standing(40)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True})
+        self.assertEqual((out["closed_issue"], out["already_closed"]), ("tiny-terminal/brain", True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_confirmed_state_changes_forget_the_ordinary_listing(self):
+        # A confirmed reopen and an already-closed answer both
+        # forget the repository's ordinary listing cache, so
+        # ordinary readers do not serve the old state for the
+        # rest of its TTL.
+        self.standing(41, state="closed")
+        self.standing(40)
+        with mock.patch.object(actions.cache, "forget", wraps=actions.cache.forget) as forget:
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40})
+        self.assertEqual(out["already_closed"], True)
+        forget.assert_called_with("issues", "tiny-terminal/brain")
 
     def test_a_survivor_must_name_a_different_issue(self):
         with self.assertRaises(hand.HandError):

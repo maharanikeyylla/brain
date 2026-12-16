@@ -1191,7 +1191,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
     "open-issue": (("repo", "title", "body"), ("labels",)),
     "comment": (("repo", "number", "body"), ()),
-    "close-issue": (("repo", "number"), ("comment", "survivor")),
+    "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed")),
 }
 #: Verbs of hands/gh the mind does not get, and why, naming what it calls instead.
 GH_WITHHELD = {
@@ -1219,7 +1219,9 @@ GH_EXAMPLES = {
     "open-issue": 'teeny gh open-issue \'{"repo": "owner/name", "title": "...", "body": "..."}\'',
     "comment": 'teeny gh comment \'{"repo": "owner/name", "number": 12, "body": "..."}\'',
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
-                    '(optional "survivor": another issue number that must still be open for the close to go ahead)'),
+                    '(optional "survivor": another issue number that must still be open for the close to go ahead; '
+                    '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
+                    '"reopen_owed": recover a checkpointed close whose answer was lost)'),
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")

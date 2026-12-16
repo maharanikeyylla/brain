@@ -31,11 +31,14 @@ if sys.argv[1] == "pulse":
 if sys.argv[1] == "gh":
     verb, body = sys.argv[2], json.loads(sys.argv[3])
     entry = {"verb": verb, "body": body}
-    if verb == "open-issue":
+    if verb in ("open-issue", "close-issue"):
         # What the state file held at the moment GitHub was asked:
         # the write-ahead checkpoint must already be durable here.
         state_path = Path(os.environ["OUTAGE_ASKS_DIR"]) / "state.json"
         entry["state_at_open"] = json.loads(state_path.read_text()) if state_path.exists() else None
+        entry["state_at_close"] = entry["state_at_open"]
+        work_path = Path(os.environ.get("OUTAGE_ASKS_WORK_FILE", ""))
+        entry["work_at_close"] = json.loads(work_path.read_text()) if work_path.exists() else None
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
         fh.write(json.dumps(entry) + "\\n")
     if verb == "whoami":
@@ -58,7 +61,13 @@ if sys.argv[1] == "gh":
             log = Path(os.environ["FAKE_GH_LOG"])
             if log.exists() and '"open-issue"' in log.read_text():
                 print(json.dumps({"status": "error"})); sys.exit(0)
-        issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
+        issues_path = Path(os.environ["FAKE_ISSUES"])
+        first_path = os.environ.get("FAKE_ISSUES_FIRST")
+        if first_path:
+            log_text = Path(os.environ["FAKE_GH_LOG"]).read_text()
+            if log_text.count('"verb": "issues"') <= 1:
+                issues_path = Path(first_path)
+        issues = json.loads(issues_path.read_text())
         if body.get("creator"):
             issues = [i for i in issues if str(i.get("user", "")).lower() == body["creator"].lower()]
         if body.get("compact"):
@@ -98,6 +107,32 @@ if sys.argv[1] == "gh":
     if verb == "close-issue":
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
         survivor = body.get("survivor")
+        if body.get("reopen_owed"):
+            if os.environ.get("FAKE_CLOSE") == "reopen_fail":
+                print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
+            if any(i.get("number") == survivor for i in issues):
+                print(json.dumps({"status": "ok", "result": {"closed_issue": body["repo"],
+                                                             "already_closed": True,
+                                                             "number": body["number"]}})); sys.exit(0)
+            if not any(i.get("number") == body["number"] for i in issues):
+                prefix = body.get("expect_title_prefix") or "Needs a person: recovered ask"
+                issues.append({"number": body["number"], "title": prefix + " (recovered)",
+                               "user": "tiny-terminal",
+                               "created_at": os.environ.get("OUTAGE_ASKS_NOW", "2026-12-16T12:00:00Z")})
+                Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+            print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopened": True,
+                                                         "number": body["number"],
+                                                         "survivor": survivor}})); sys.exit(0)
+        if os.environ.get("FAKE_CLOSE") == "close_unconfirmed_both" and survivor is not None:
+            # The close commits and the survivor closes too, but
+            # the reply is lost: attribution is impossible.
+            issues = [i for i in issues if i.get("number") not in (survivor, body["number"])]
+            Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+            print(json.dumps({"status": "ok", "result": {"close_unconfirmed": True, "survivor_closed": True,
+                                                         "number": body["number"],
+                                                         "survivor": survivor}})); sys.exit(0)
         if os.environ.get("FAKE_CLOSE") == "both_close" and survivor is not None:
             # A person closes both asks while cleanup runs.
             issues = [i for i in issues if i.get("number") not in (survivor, body["number"])]
@@ -733,6 +768,10 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["phase"], record["issue"], record["attempts"],
                           record["pending_open"], record["dup_pending"]),
                          ("asked", 4242, 2, False, False))
+        # The refund was already durable when the close was
+        # sent, not saved after it.
+        at_close = self.gh_calls("close-issue")[0]["state_at_close"]["lanes"]["x"]
+        self.assertEqual((at_close["attempts"], at_close["pending_open"]), (2, False))
         # A person closes the survivor while the lane is still
         # down: the refunded budget allows the one fresh ask.
         self.issues_file.write_text(json.dumps([]))
@@ -777,6 +816,189 @@ class OutageAsksTest(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertGreater(module.LISTING_TIMEOUT, 60)
         self.assertLessEqual(module.LISTING_TIMEOUT, 300)
+        # And find_asks really passes it: stub the broker call
+        # and read the timeout off the exhaustive listing.
+        seen = {}
+
+        def fake_gh_call(verb, body, timeout=None):
+            seen["timeout"] = timeout
+            return {"issues": []}, False, False
+
+        module.gh_call = fake_gh_call
+        self.assertEqual(module.find_asks("x", None, "tiny-terminal"), ("absent", []))
+        self.assertEqual(seen["timeout"], module.LISTING_TIMEOUT)
+
+    def test_the_refund_is_judged_against_the_listing_that_selects_the_duplicate(self):
+        # The first listing shows two non-nonce asks, so no
+        # refund is owed against it. Between that listing and
+        # reconciliation's fresh one, a person reopens the
+        # nonce-bearing issue and closes the other duplicate:
+        # the fresh listing selects the nonce-bearing issue
+        # for closing, and the refund must be judged (and
+        # saved) against that listing before it closes.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        first = self.home / "issues-first.json"
+        first.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T09:59:00Z"},
+            {"number": 4244, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T10:02:00Z"}]))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T09:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14) [oa:aaaaaaaaaaaaaaaa]",
+             "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_ISSUES_FIRST=str(first))
+        self.assertEqual(code, 0)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["issue"], record["attempts"], record["pending_open"]), (4242, 2, False))
+        closes = self.gh_calls("close-issue")
+        self.assertEqual([c["body"]["number"] for c in closes], [4243])
+        at_close = closes[0]["state_at_close"]["lanes"]["x"]
+        self.assertEqual((at_close["attempts"], at_close["pending_open"]), (2, False))
+
+    def test_a_failed_refund_checkpoint_stays_eligible_for_retry(self):
+        # The refund's checkpoint fails beside a single
+        # standing nonce-bearing ask: the debt must survive
+        # for the next run instead of clearing behind the
+        # one match, and the retry refunds without closing.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        match = {"number": 4242, "title": "Needs a person: top up the X API credits [oa:aaaaaaaaaaaaaaaa]",
+                 "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}
+        closes = []
+
+        def fake_gh_call(verb, body, timeout=None):
+            if verb == "issues":
+                return {"issues": [match]}, False, False
+            closes.append(body)
+            return {"closed_issue": body["repo"], "number": body["number"]}, False, False
+
+        module.gh_call = fake_gh_call
+        record = module.fresh_lane()
+        record.update(phase="down", attempts=3, pending_open=True,
+                      pending_since="2026-12-16T10:00:00Z", pending_nonce="aaaaaaaaaaaaaaaa",
+                      dup_pending=True, since="2026-12-16T10:00:00Z")
+        errors = []
+
+        def failing_checkpoint():
+            raise OSError("disk gone")
+
+        module.cleanup_duplicates("x", record, "tiny-terminal", errors, checkpoint=failing_checkpoint)
+        self.assertEqual((record["dup_pending"], record["pending_open"], record["attempts"]), (True, True, 3))
+        self.assertEqual(closes, [])
+        module.cleanup_duplicates("x", record, "tiny-terminal", errors, checkpoint=lambda: None)
+        self.assertEqual((record["dup_pending"], record["pending_open"], record["attempts"]), (False, False, 2))
+        self.assertEqual(closes, [])
+
+    def test_a_checkpointed_close_is_recovered_instead_of_read_as_acknowledged(self):
+        # An earlier close lost its answer after committing,
+        # and the survivor closed too: both asks are gone,
+        # but the checkpoint names the pair. Recovery reopens
+        # the target; the replacement allowance is not spent
+        # and the closure is not read as acknowledgement.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        closes = self.gh_calls("close-issue")
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0]["body"].get("reopen_owed"), True)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4243])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["reopens"],
+                          record["dup_pending"], record["dup_undo"]),
+                         ("asked", 4243, 0, False, None))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_failed_recovery_keeps_the_obligation_and_spends_nothing(self):
+        # Recovery itself fails this run: the obligation
+        # stays checkpointed, the missing ask is not read as
+        # acknowledged, and no replacement opens.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="reopen_fail")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["reopens"], record["dup_pending"], record["dup_undo"]),
+                         ("asked", 0, True, 4243))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_an_ambiguous_close_checkpoints_its_pair_for_recovery(self):
+        # The hand's close commits, the survivor closes too,
+        # and the reply is unusable: the run keeps the exact
+        # pair checkpointed, and the next run recovers it.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 0, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="close_unconfirmed_both")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_pending"], record["dup_undo"], record["dup_survivor"]),
+                         (True, 4243, 4242))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4243])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["issue"], record["dup_pending"], record["dup_undo"]), (4243, False, None))
+
+    def test_pulse_failure_cleanup_ignores_unknown_lanes_and_saves_unknown_first(self):
+        # A state file holding an unrecognised lane with
+        # cleanup owed must not crash the pulse-failure path,
+        # and the unknown work copy is already on disk when
+        # cleanup waits on GitHub.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {
+            "typo": {"phase": "asked", "issue": 1, "attempts": 0, "clean_runs": 2, "reopens": 0,
+                     "pending_open": False, "pending_since": None, "dup_pending": True,
+                     "since": "2026-12-16T10:00:00Z", "recovered_at": None, "silent_since": None},
+            "x": {"phase": "asked", "issue": 4242, "attempts": 0, "clean_runs": 1, "reopens": 0,
+                  "pending_open": False, "pending_since": None, "dup_pending": True,
+                  "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+                  "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_PULSE_MODE="exit1")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
+        closes = self.gh_calls("close-issue")
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0]["work_at_close"]["lanes"]["x"]["status"], "unknown")
+        self.assertEqual(self.state()["lanes"]["x"]["clean_runs"], 0)
 
     def test_a_dry_run_reports_pending_cleanup_and_closes_nothing(self):
         # --dry-run preserves the debt without acting on it:
