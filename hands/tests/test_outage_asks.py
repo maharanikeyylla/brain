@@ -32,21 +32,33 @@ if sys.argv[1] == "gh":
     verb, body = sys.argv[2], json.loads(sys.argv[3])
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
         fh.write(json.dumps({"verb": verb, "body": body}) + "\\n")
+    if verb == "whoami":
+        print(json.dumps({"status": "ok", "result": {"login": "tiny-terminal",
+                                                     "expected": "tiny-terminal", "matches": True}}))
+        sys.exit(0)
     if verb == "issues":
         if os.environ.get("FAKE_SEARCH") == "fail":
             print(json.dumps({"status": "error"})); sys.exit(0)
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
-        print(json.dumps({"status": "ok", "result": {"issues": issues, "complete": True, "raw": len(issues)}}))
+        answer = {"status": "ok", "result": {"issues": issues}}
+        if os.environ.get("FAKE_OMITTED"):
+            answer["omitted"] = 2
+        print(json.dumps(answer))
         sys.exit(0)
     if verb == "open-issue":
         if os.environ.get("FAKE_OPEN") == "refuse":
             print(json.dumps({"status": "error", "refused": "daily cap"})); sys.exit(0)
+        if os.environ.get("FAKE_OPEN") == "dryrun":
+            print(json.dumps({"status": "ok", "result": {"dry_run": True,
+                                                         "would_open_issue": body["repo"]}}))
+            sys.exit(0)
         print(json.dumps({"status": "ok", "result": {"number": 4242}})); sys.exit(0)
 print(json.dumps({"status": "error"}))
 '''
 
 
-def pulse(*, x=None, receipts=None, moltbook=None, followers=None, failing=None, nothing=None):
+def pulse(*, x=None, receipts=None, moltbook=None, followers=None, failing=None, nothing=None,
+          x_refusals=None):
     outcomes = {}
     if x is not None:
         outcomes["x"] = x
@@ -59,17 +71,31 @@ def pulse(*, x=None, receipts=None, moltbook=None, followers=None, failing=None,
     if nothing:
         outcomes["nothing_recorded"] = nothing
     out = {"status": "ok", "outcomes": outcomes, "jobs": []}
+    if x_refusals is not None:
+        out["x_refusals"] = x_refusals
     if receipts is not None:
         out["jobs"] = [receipts]
     return out
 
 
-def x_section(newest_day, made=1):
+def x_section(newest_day, made=1, landed_at="auto"):
     rows = [{"at": newest_day, "text": "invented"}] if newest_day else []
-    return {"posts": {"made": made, "drew_people": made, "drew_nobody": 0,
-                      "best": rows, "drew_nobody_examples": []},
-            "replies": {"made": 0, "answered_back": 0, "no_answer": 0,
-                        "answered_back_examples": [], "no_answer_examples": []}}
+    section = {"posts": {"made": made, "drew_people": made, "drew_nobody": 0,
+                         "best": rows, "drew_nobody_examples": []},
+               "replies": {"made": 0, "answered_back": 0, "no_answer": 0,
+                           "answered_back_examples": [], "no_answer_examples": []}}
+    if landed_at == "auto":
+        landed_at = f"{newest_day}T10:00:00Z" if newest_day else None
+    if landed_at is not None:
+        section["last_landed_at"] = landed_at
+    return section
+
+
+def moltbook_up():
+    return {"posts": [{"at": "2026-12-16", "status": "posted", "score": 3, "comments": 1}],
+            "landed_posts": 1, "last_landed_at": "2026-12-16T09:00:00Z", "own_actions": 0,
+            "comments": {"made": 1, "drew_a_reply": 0, "upvoted_only": 1,
+                         "by_status": {"posted": 1}}}
 
 
 def x_down_pulse():
@@ -79,18 +105,14 @@ def x_down_pulse():
                            "last_error": "refused: x_paused (402)"}],
                  receipts={"job": "receipts", "last": "ok", "last_at": "2026-12-16T11:00:00Z",
                            "runs": 2, "failed": 0},
-                 moltbook={"posts": [{"at": "2026-12-16", "status": "posted", "score": 3, "comments": 1}],
-                           "comments": {"made": 1, "drew_a_reply": 0, "upvoted_only": 1,
-                                        "by_status": {"posted": 1}}})
+                 moltbook=moltbook_up())
 
 
 def all_up_pulse():
     return pulse(x=x_section("2026-12-16"),
                  receipts={"job": "receipts", "last": "ok", "last_at": "2026-12-16T11:00:00Z",
                            "runs": 2, "failed": 0},
-                 moltbook={"posts": [{"at": "2026-12-16", "status": "posted", "score": 3, "comments": 1}],
-                           "comments": {"made": 1, "drew_a_reply": 0, "upvoted_only": 1,
-                                        "by_status": {"posted": 1}}})
+                 moltbook=moltbook_up())
 
 
 BANNED_IN_BODY = ("sk-", "api_key", "api-key", "balance", "wallet", "seed", "password",
@@ -261,7 +283,7 @@ class OutageAsksTest(unittest.TestCase):
         (self.state_dir / "state.json").write_text("{corrupt")
         self.issues_file.write_text(json.dumps(
             [{"number": 777, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
-              "created_at": "2026-12-15T00:00:00Z"}]))
+              "user": "tiny-terminal", "created_at": "2026-12-15T00:00:00Z"}]))
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(code, 0)
         self.assertEqual(out["lanes"]["x"]["issue"], 777)
@@ -277,14 +299,14 @@ class OutageAsksTest(unittest.TestCase):
         self.assertTrue(any("search" in e for e in out["errors"]))
 
     def test_second_run_while_locked_exits_3(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         holder = subprocess.Popen(
             [sys.executable, "-c",
              "import fcntl,sys,time; f=open(sys.argv[1],'w'); fcntl.flock(f,fcntl.LOCK_EX); "
              "print('held',flush=True); time.sleep(10)", str(self.state_dir / "lock")],
             stdout=subprocess.PIPE, text=True, env=self.env)
         self.addCleanup(holder.kill)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        holder.stdout.readline()
+        self.assertEqual(holder.stdout.readline().strip(), "held")
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(code, 3)
         self.assertEqual(self.gh_calls("open-issue"), [])
@@ -301,6 +323,141 @@ class OutageAsksTest(unittest.TestCase):
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(out["opened"], [4242])
         self.assertEqual(len(self.gh_calls("open-issue")), 2)
+
+    def test_x_examples_without_a_landing_time_are_unknown(self):
+        # Display examples exclude unsettled posts; an old example
+        # day cannot prove 24 hours of silence on its own.
+        fixture = pulse(x=x_section("2026-12-14", landed_at=None),
+                        failing=[{"job": "teeny.tick", "failed_runs": 3,
+                                  "last_error": "refused: x_paused (402)"}],
+                        receipts={"job": "receipts", "last": "ok",
+                                  "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                        moltbook=moltbook_up())
+        code, out, _ = self.run_tool(fixture)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_structured_x_refusals_decide_and_bare_402_elsewhere_does_not(self):
+        silent = pulse(nothing=["x"],
+                       x_refusals={"codes": ["x_paused"], "refused": 4, "deferred": 1},
+                       receipts={"job": "receipts", "last": "ok",
+                                 "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                       moltbook=moltbook_up())
+        code, out, _ = self.run_tool(silent)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["opened"], [4242])
+
+        unrelated = pulse(nothing=["x"],
+                          x_refusals={"codes": [], "refused": 0, "deferred": 0},
+                          failing=[{"job": "bin/act hn", "failed_runs": 2,
+                                    "last_error": "upstream answered 402"}],
+                          receipts={"job": "receipts", "last": "ok",
+                                    "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                          moltbook=moltbook_up())
+        code, out, _ = self.run_tool(unrelated)
+        # First clean run toward recovery, not a fresh down.
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(unrelated)
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+
+    def test_receipts_ok_run_dated_inside_24h_is_up_and_undated_is_unknown(self):
+        base = {"job": "receipts", "last": "error", "last_at": "2026-12-16T10:00:00Z",
+                "runs": 3, "failed": 2,
+                "last_failures": [{"at": "2026-12-16T10:00:00Z"}, {"at": "2026-12-16T08:00:00Z"}]}
+        dated = pulse(x=x_section("2026-12-16"), moltbook=moltbook_up(),
+                      receipts={**base, "last_ok_at": "2026-12-16T06:00:00Z"})
+        code, out, _ = self.run_tool(dated)
+        self.assertEqual(out["lanes"]["receipts"]["status"], "up")
+
+        undated = pulse(x=x_section("2026-12-16"), moltbook=moltbook_up(), receipts=base)
+        code, out, _ = self.run_tool(undated)
+        self.assertEqual(out["lanes"]["receipts"]["status"], "unknown")
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_moltbook_own_actions_are_read_side_life_and_hidden_landing_is_up(self):
+        own_only = pulse(x=x_section("2026-12-16"),
+                         receipts={"job": "receipts", "last": "ok",
+                                   "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                         moltbook={"posts": [], "landed_posts": 0, "last_landed_at": None,
+                                   "own_actions": 3,
+                                   "comments": {"made": 0, "drew_a_reply": 0,
+                                                "upvoted_only": 0, "by_status": {}}})
+        code, out, _ = self.run_tool(own_only)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "down")
+        self.assertEqual(out["opened"], [4242])
+
+        hidden = pulse(x=x_section("2026-12-16"),
+                       receipts={"job": "receipts", "last": "ok",
+                                 "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                       moltbook={"posts": [{"at": "2026-12-16", "status": "needs_verification",
+                                            "score": None, "comments": None}] * 8,
+                                 "landed_posts": 1, "last_landed_at": "2026-12-15T20:00:00Z",
+                                 "own_actions": 0,
+                                 "comments": {"made": 0, "drew_a_reply": 0,
+                                              "upvoted_only": 0, "by_status": {}}})
+        code, out, _ = self.run_tool(hidden)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "down")  # clean run 1 of 2
+        code, out, _ = self.run_tool(hidden)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "up")
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+
+    def test_foreign_matching_issue_is_not_adopted(self):
+        self.issues_file.write_text(json.dumps(
+            [{"number": 888, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "someone-else", "created_at": "2026-12-16T00:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(out["opened"], [4242])
+        self.assertEqual(out["lanes"]["x"]["issue"], 4242)
+
+    def test_omitted_listing_proves_nothing(self):
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OMITTED="1")
+        self.assertEqual(code, 0)
+        self.assertIsNone(out["lanes"]["x"]["issue"])
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        self.assertTrue(any("search" in e for e in out["errors"]))
+
+    def test_rehearsal_counts_no_attempt(self):
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OPEN="dryrun")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["attempts"], 0)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "down")
+        self.assertTrue(any("rehearsing" in e for e in out["errors"]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [4242])
+
+    def test_unknown_run_breaks_the_recovery_count(self):
+        self.run_tool(x_down_pulse())
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        blind = pulse(receipts={"job": "receipts", "last": "ok",
+                                "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                      moltbook=moltbook_up())  # no x section at all
+        code, out, _ = self.run_tool(blind)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+
+    def test_dry_run_with_corrupt_state_renames_nothing(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text("{corrupt")
+        code, out, _ = self.run_tool(x_down_pulse(), "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.state_dir / "state.json").read_text(), "{corrupt")
+        self.assertEqual(list(self.state_dir.glob("state.json.bad-*")), [])
+
+    def test_invalid_lane_record_is_rebuilt_not_fatal(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": None}}))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(out["opened"], [4242])
+        self.assertTrue(list(self.state_dir.glob("state.json.bad-*")))
 
     def test_writes_stay_in_the_tool_folder_and_the_work_copy(self):
         self.run_tool(x_down_pulse())

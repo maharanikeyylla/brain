@@ -33,7 +33,7 @@ from typing import Any, Mapping
 
 from .. import hand
 from . import open_db
-from . import gitpush, reads
+from . import cache, gitpush, reads
 from .client import GitHubApi, is_own, split_repo, user
 
 try:
@@ -497,6 +497,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                 **({"labels": labels} if labels else {})}
     gh = gh or GitHubApi.from_settings()
     opened = gh.open_issue(owner, name, fields["title"], fields["body"])
+    cache.forget("issues")  # the next listing must see this issue at once
     _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"))
     out = {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url")}
     if labels and opened.get("number"):

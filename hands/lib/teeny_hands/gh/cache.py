@@ -76,6 +76,21 @@ def _write(key: str, kind: str, value: Any) -> None:
         print(f"hands/gh: could not cache ({type(exc).__name__})", file=sys.stderr)
 
 
+def forget(kind: str) -> None:
+    """Drop every cached answer of KIND: a write just changed what
+    the next read must see (an opened issue belongs in the next
+    issues listing, not after its TTL). A store that cannot be
+    written is a miss later, never a failed write now."""
+    try:
+        conn = open_db(_SCHEMA)
+        try:
+            conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print(f"hands/gh: cache forget failed ({type(exc).__name__})", file=sys.stderr)
+
+
 def cached(kind: str, parts: tuple[Any, ...], fetch: Callable[[], Any]) -> Any:
     """`fetch()`'s answer, from the store while it is fresh."""
     if not hand.flag("GH_CACHE_ENABLED", True):

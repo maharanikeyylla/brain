@@ -87,7 +87,9 @@ public talks to these agents: their work comes from queues the hands keep,
 and what they make leaves only through a hand.
 
 The two kinds of cron job side by side (`evals/cron.pinned.toml` marks the
-difference: `command = ...` for a shell job, `agent = ...` for an agent job):
+difference: `command = ...` for a shell job, `agent = ...` for an agent job).
+Among the shell jobs, `outage-asks` (`brain/cron.toml`, hourly) reads pulse
+and opens one `Needs a person: ...` issue per dead channel (docs/mind.md):
 
 ```
  cron, in the spine

@@ -93,14 +93,17 @@ def jobs(since: float) -> list[Json] | None:
     lo = int(since * 1000)
     last = cron_store.last_runs(core_runs)
     names = {job["id"]: job.get("name") for job in core_jobs}
-    # (name, kind, expr, enabled, last status, last finished_ms, runs in the window, failed in the window)
+    # (name, kind, expr, enabled, last status, last finished_ms, runs in the window, failed in the window,
+    #  newest ok finished_ms in the window)
     rows = []
     for job in sorted(core_jobs, key=lambda j: str(j.get("name") or "")):
         in_window = [r for r in core_runs if str(r.get("job_id")) == job["id"]
                      and isinstance(r.get("finished_ms"), (int, float)) and r["finished_ms"] >= lo]
         run = last.get(job["id"]) or {}
+        ok_at = max((r["finished_ms"] for r in in_window if r.get("status") == "ok"), default=None)
         rows.append((job.get("name"), job.get("job_type"), job.get("expression"), job["enabled"], run.get("status"),
-                     run.get("finished_ms"), len(in_window), sum(1 for r in in_window if r.get("status") == "error")))
+                     run.get("finished_ms"), len(in_window), sum(1 for r in in_window if r.get("status") == "error"),
+                     ok_at))
     # the newest failures of each job in the window, MAX_FAILURES a job
     failed_by_job: dict[str, list[Any]] = {}
     for run in core_runs:
@@ -117,14 +120,18 @@ def jobs(since: float) -> list[Json] | None:
         if at is not None:
             when.setdefault(str(name or ""), []).append({"at": at})
     out = []
-    for name, kind, expr, enabled, last, finished_ms, runs, failed in rows:
+    for name, kind, expr, enabled, last, finished_ms, runs, failed, ok_ms in rows:
         name = str(name or "")
         if not name.startswith("teeny.") or name == MIND_JOB or name.startswith(MIND_WAKES):
             continue
         job = name.removeprefix("teeny.")
         row: Json = {"job": job, "kind": "agent" if kind == "agent" else "script", "schedule": expr,
                      "owner": "yours (brain/cron.toml)" if job in yours else "pinned (the operator's)",
-                     "last": last, "last_at": _iso(finished_ms), "runs": int(runs or 0), "failed": int(failed or 0)}
+                     "last": last, "last_at": _iso(finished_ms), "runs": int(runs or 0), "failed": int(failed or 0),
+                     # The newest ok run in the window, dated: `last`
+                     # alone cannot say whether an ok run stands
+                     # inside any shorter span of the window.
+                     "last_ok_at": _iso(ok_ms)}
         if when.get(name):
             row["last_failures"] = _newest(when[name])
         if not enabled:
@@ -193,6 +200,69 @@ def _act_failures(since: float) -> Json:
                 pass
         if failed:
             out[runs.parent.name] = {"failed": failed, "last_error": last, "last_failures": at}
+    return out
+
+
+def _x_refusals(since: float) -> Json:
+    """Structured evidence of the X credit pause (hands/x credit.py:
+    X answers 402, the hand keeps an `x_credit_pause` row and refuses
+    calls with rule `x_paused` until a probe succeeds). Normal credit
+    refusals never reach the failure summaries — bin/act records a
+    refused action inside an ok run — so the pause is read from its
+    own ledgers: the pause row, refused act actions carrying the
+    rule, and tick intents deferred under it."""
+    codes: list[str] = []
+    out: Json = {"codes": codes, "refused": 0, "deferred": 0}
+    path = hand.state_dir() / "hands.db"
+    if path.is_file():
+        try:
+            conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+            try:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_pause'").fetchone():
+                    row = conn.execute("SELECT since, strikes, until FROM x_credit_pause WHERE id = 1").fetchone()
+                    if row:
+                        codes.append("x_paused")
+                        out["paused_since"] = _iso(row[0] * 1000 if isinstance(row[0], (int, float)) else None)
+                        out["strikes"] = row[1]
+                        out["next_try_at"] = _iso(row[2] * 1000 if isinstance(row[2], (int, float)) else None)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    for runs in sorted((hand.state_dir() / "act").glob("*/runs.jsonl")):
+        try:
+            fh = runs.open(encoding="utf-8")
+        except OSError:
+            continue
+        with fh:
+            try:
+                for line in fh:
+                    try:
+                        run = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(run, dict):
+                        continue
+                    when = next((w for w in (evolve_evidence.epoch(run.get(k)) for k in ("at", "ts", "date", "time"))
+                                 if w is not None), None)
+                    if when is None or when < since:
+                        continue
+                    for a in run.get("actions") or []:
+                        if not isinstance(a, dict) or a.get("status") != "refused":
+                            continue
+                        result = a.get("result") if isinstance(a.get("result"), dict) else {}
+                        if result.get("rule") == "x_paused" or "x_paused" in str(result.get("refused") or ""):
+                            out["refused"] += 1
+            except (OSError, UnicodeDecodeError):
+                pass
+    try:
+        deferred = json.loads((hand.state_dir() / "tick" / "deferred.json").read_text(encoding="utf-8"))
+        items = deferred if isinstance(deferred, list) else deferred.get("items") or []
+        out["deferred"] = sum(1 for i in items if isinstance(i, dict) and i.get("rule") == "x_paused")
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError, AttributeError):
+        pass
+    if (out["refused"] or out["deferred"]) and "x_paused" not in codes:
+        codes.append("x_paused")
     return out
 
 
@@ -315,6 +385,7 @@ def pulse(days: int = DEFAULT_DAYS) -> Json:
         out["jobs_unreadable"] = "the core's cron store could not be read"
     else:
         out["jobs"] = listed
+    out["x_refusals"] = _x_refusals(since)
     out["audience"] = audience()
     if not out["audience"]:
         out["audience_unread"] = NO_AUDIENCE

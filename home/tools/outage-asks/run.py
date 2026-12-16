@@ -23,32 +23,44 @@ would see it. This tool runs hourly, reads `$TEENY_CLI pulse`
 The pulse fields each lane reads (bin/lib/pulse.py,
 bin/lib/evolve_evidence.py):
 
-- x landed: `outcomes.x.posts.made` / `outcomes.x.replies.made`
-  in the window, dated by the newest `at` day among the example
-  rows (`best`, `drew_nobody_examples`, `answered_back_examples`,
-  `no_answer_examples`). `outcomes.x` absent with "x" in
-  `outcomes.nothing_recorded` means nothing landed in the window.
-- x refusal: pulse carries no dedicated refusal field, so the
-  texts that can carry one are scanned — `outcomes.failing[].
-  last_error`, `jobs[].last_beat_error`, and
-  `outcomes.held_drafts.groups[].reason`. If none of those fields
-  is present at all, the lane is unknown, not up.
+- x landed: `outcomes.x.last_landed_at`, the newest post or
+  reply time in the window (bin/lib/evolve_evidence.py
+  `x_outcomes` dates it from the ledgers, not from the display
+  examples, which exclude unsettled and unengaged posts). A
+  pulse without that field cannot prove 24 hours of silence
+  from examples alone, so the lane is unknown then, unless an
+  example day itself proves a landing inside 24 hours.
+  `outcomes.x` absent with "x" in `outcomes.nothing_recorded`
+  means nothing landed in the window.
+- x refusal: `x_refusals` (bin/lib/pulse.py), structured
+  evidence of the credit pause — the `x_credit_pause` row the
+  X hand keeps when X answers 402, refused act actions carrying
+  the `x_paused` rule, and tick intents deferred under it.
+  Normal credit refusals never reach pulse's failure summaries
+  (bin/act records them inside ok runs), so the summaries are
+  only a fallback for a pulse without `x_refusals`, and there a
+  bare `402` counts only from an X-scoped source (a held draft
+  on the x surface); the `x_paused` rule token is X-specific
+  wherever it stands. If no refusal evidence field is present
+  at all, the lane is unknown, not up.
 - receipts: the `jobs[]` row with `job == "receipts"` —
-  `last` / `last_at` for the newest run, `last_failures[].at`
-  for the error times (the row caps them at the newest five,
-  which still proves two). Pulse dates only the last run, so an
-  ok run in 24 hours is judged from that last run: `last ==
-  "ok"` inside the window. A lane still erroring with two fresh
-  failures asks even if an ok run pulse cannot date slipped in
-  between them.
-- moltbook: `outcomes.moltbook.posts[]` (`at`, `status`,
-  `score`, `comments`) and `outcomes.moltbook.comments`
-  (`made`, `drew_a_reply`, `upvoted_only`, `by_status`). A write
-  landed when a post or comment status is one Moltbook accepted
-  (`posted`, `verified`; hands/lib/teeny_hands/moltbook/rules.py
-  ACCEPTED). Pulse carries no ledger of my own upvotes or
-  follows, so read-side life is judged from what pulse does
-  carry: `outcomes.followers` moltbook movement, measured post
+  `last_failures[].at` for the error times (the row caps them
+  at the newest five, which still proves two) and
+  `last_ok_at` for the newest ok run in the window. Two error
+  runs in 24 hours with no ok run dated inside 24 hours is
+  down; a pulse that cannot date its ok runs (`last_ok_at`
+  absent while ok runs stand in the window) is unknown, never
+  down on the newest run alone.
+- moltbook: `outcomes.moltbook.landed_posts` (accepted posts
+  over the whole window, not just the eight shown rows),
+  `last_landed_at`, `own_actions` (my own accepted upvotes
+  and follows from the moltbook_actions ledger), the shown
+  `posts[]` rows, and `comments` (`made`, `drew_a_reply`,
+  `upvoted_only`, `by_status`). A write landed when a post or
+  comment status is one Moltbook accepted (`posted`,
+  `verified`; hands/lib/teeny_hands/moltbook/rules.py
+  ACCEPTED). Read-side life is my own upvotes/follows landing,
+  `outcomes.followers` moltbook movement, measured post
   metrics, and replies/upvotes my comments drew.
 
 A lane whose fields pulse lacks is `unknown`: no issue opens for
@@ -58,19 +70,29 @@ When a lane is down and no open ask stands for it, the open
 issues are searched first through the broker's GitHub read verb
 (`teeny gh issues`) for the lane's fixed title prefix — the
 `call` verb cannot reach GitHub issues (evals/services.toml
-lists only moltbook) — and a match is adopted. Otherwise one
-issue opens through `teeny gh open-issue` (the same verb the
-mind's open_issue intent lands on, bin/lib/tick.py) with the
-lane's fixed title. There is never more than one open ask per
-lane. A search that cannot prove absence opens nothing that run:
-an ask is never opened blind after a failed search. A refused or
+lists only moltbook). The hand pages through every open issue,
+so a listing the broker passed on whole (`omitted` absent)
+proves absence; a listing cut by the broker's budget proves
+nothing. Only an issue Teeny itself authored (the read carries
+`user`; `teeny gh whoami` names Teeny's login) is adopted — a
+matching title from another author is not Teeny's ask and does
+not suppress one. Otherwise one issue opens through
+`teeny gh open-issue` (the same verb the mind's open_issue
+intent lands on, bin/lib/tick.py) with the lane's fixed title.
+There is never more than one open ask per lane: a still-open
+ask from a previous outage is re-adopted and named as such in
+the evidence, and a fresh ask opens only when none stands. A
+search that cannot prove absence opens nothing that run: an
+ask is never opened blind after a failed search. A refused or
 failed open counts an attempt; after 3 failed attempts in one
-outage the lane stops trying until it recovers.
+outage the lane stops trying until it recovers. A broker
+rehearsal (`dry_run`) created nothing and counts no attempt.
 
 Recovery takes two consecutive runs with the condition false —
-the pause flaps, so one clean probe is not recovery. On
-recovery `recovered_at` is recorded and a later outage opens a
-fresh ask. The tool never closes issues.
+the pause flaps, so one clean probe is not recovery, and an
+unknown run breaks the count. On recovery `recovered_at` is
+recorded and a later outage asks again. The tool never closes
+issues.
 
 The issue bodies stay public-safe: the lane, the last-landed
 date, the refusal code (`x_paused` or 402) and an error count —
@@ -227,11 +249,24 @@ def _parse_day(value):
     return None
 
 
-def _refusal_texts(pulse):
-    """(texts that can carry an X refusal, whether any such field stood)."""
-    texts = []
-    present = False
+def _refusal_code(pulse):
+    """(code or None, whether refusal evidence was checked at all).
+
+    Structured `x_refusals` from pulse decides when it stands.
+    The fallback scans the texts that can carry a refusal, but a
+    bare `402` counts only from an X-scoped source: a held draft
+    on the x surface. The `x_paused` rule token is X-specific
+    wherever it stands."""
+    structured = pulse.get("x_refusals")
+    if isinstance(structured, dict) and isinstance(structured.get("codes"), list):
+        codes = [c for c in structured["codes"] if isinstance(c, str)]
+        if "x_paused" in codes:
+            return "x_paused", True
+        if "402" in codes:
+            return "402", True
+        return None, True
     outcomes = pulse.get("outcomes") if isinstance(pulse.get("outcomes"), dict) else {}
+    texts, x_texts, present = [], [], False
     failing = outcomes.get("failing")
     if isinstance(failing, list):
         present = True
@@ -239,12 +274,20 @@ def _refusal_texts(pulse):
     held = outcomes.get("held_drafts")
     if isinstance(held, dict) and isinstance(held.get("groups"), list):
         present = True
-        texts += [str(g.get("reason") or "") for g in held["groups"] if isinstance(g, dict)]
+        for g in held["groups"]:
+            if isinstance(g, dict):
+                texts.append(str(g.get("reason") or ""))
+                if g.get("surface") == "x":
+                    x_texts.append(str(g.get("reason") or ""))
     jobs = pulse.get("jobs")
     if isinstance(jobs, list):
         present = True
         texts += [str(j.get("last_beat_error") or "") for j in jobs if isinstance(j, dict)]
-    return texts, present
+    if any("x_paused" in text for text in texts):
+        return "x_paused", True
+    if any("402" in text for text in x_texts):
+        return "402", True
+    return None, present
 
 
 def judge_x(pulse, at):
@@ -272,32 +315,35 @@ def judge_x(pulse, at):
                 if isinstance(rows, list):
                     days += [d for d in (_parse_day(r.get("at")) for r in rows if isinstance(r, dict)) if d]
         newest = max(days) if days else None
-        if landed > 0 and newest is None:
-            return "unknown", "pulse x examples carry no landed day", {}
+        landed_at = parse_time(section.get("last_landed_at"))
+        if landed > 0 and landed_at is None:
+            # Display examples exclude unsettled and unengaged posts,
+            # so they cannot date the latest landing. An example day
+            # still proves a landing inside 24 hours when even its
+            # first hour is inside the window; otherwise unknown.
+            if newest is not None and (at - dt.datetime(newest.year, newest.month, newest.day,
+                                                         tzinfo=dt.timezone.utc)).total_seconds() < 24 * 3600:
+                return "up", f"X landed on {newest.isoformat()}, inside 24 hours", \
+                    {"last_landed": newest.isoformat()}
+            return "unknown", ("pulse outcomes.x.last_landed_at is missing; the display "
+                               "examples cannot prove 24 hours of silence"), {}
     if landed == 0:
         silent_hours = PULSE_DAYS * 24
         last_landed = None
     else:
-        silent_hours = (at - _day_end(newest)).total_seconds() / 3600
-        last_landed = newest.isoformat()
+        silent_hours = (at - landed_at).total_seconds() / 3600
+        last_landed = landed_at.date().isoformat()
     if silent_hours < 24:
         return "up", f"X landed on {last_landed}, inside 24 hours", {"last_landed": last_landed}
-    texts, present = _refusal_texts(pulse)
-    code = None
-    for text in texts:
-        if "x_paused" in text:
-            code = "x_paused"
-            break
-        if "402" in text:
-            code = "402"
+    code, present = _refusal_code(pulse)
     since_date = last_landed or (at - dt.timedelta(days=PULSE_DAYS)).date().isoformat()
     if code:
         return "down", (f"no X post or reply landed for at least {silent_hours:.0f} hours "
                         f"(last landed {last_landed or 'before the window'}); refusal {code}"), \
             {"last_landed": last_landed, "refusal": code, "silent_since": since_date}
     if not present:
-        return "unknown", ("X is silent but pulse carries no refusal field "
-                           "(outcomes.failing, jobs, outcomes.held_drafts all absent)"), {}
+        return "unknown", ("X is silent but pulse carries no refusal evidence "
+                           "(x_refusals, outcomes.failing, jobs, outcomes.held_drafts all absent)"), {}
     return "up", (f"X silent for at least {silent_hours:.0f} hours but no x_paused/402 refusal "
                   "stands in pulse"), {"last_landed": last_landed}
 
@@ -320,8 +366,22 @@ def judge_receipts(pulse, at):
     else:
         return "unknown", "pulse jobs receipts.last_failures is missing", {}
     last_at = parse_time(row.get("last_at"))
-    ok24 = row.get("last") == "ok" and last_at is not None and last_at >= cutoff
+    ok_at = parse_time(row.get("last_ok_at"))
+    ok24 = (row.get("last") == "ok" and last_at is not None and last_at >= cutoff) or \
+        (ok_at is not None and ok_at >= cutoff)
     if errors24 >= 2 and not ok24:
+        if "last_ok_at" in row and row.get("last_ok_at") is not None and ok_at is None:
+            return "unknown", "pulse jobs receipts.last_ok_at is not a time", {}
+        if "last_ok_at" not in row:
+            # An older pulse cannot date its ok runs: ok runs standing
+            # in the window might be inside 24 hours, so the newest
+            # run being an error proves nothing about the window.
+            runs = row.get("runs")
+            if type(runs) is int and runs - row["failed"] > 0:
+                return "unknown", ("receipts job: error runs stand in 24 hours but pulse "
+                                   "cannot date the ok runs in its window"), {}
+            if type(runs) is not int:
+                return "unknown", "pulse jobs receipts.runs is missing", {}
         return "down", (f"receipts job: {errors24} error runs in 24 hours, no ok run in 24 hours "
                         f"(last run {row.get('last')} at {row.get('last_at')})"), {"errors": errors24}
     return "up", (f"receipts job: {errors24} error runs in 24 hours"
@@ -349,19 +409,34 @@ def judge_moltbook(pulse, at):
     posts = [p for p in section["posts"] if isinstance(p, dict)]
     comments = section["comments"]
     by_status = comments.get("by_status") if isinstance(comments.get("by_status"), dict) else {}
-    landed = any(p.get("status") in ACCEPTED for p in posts) or \
-        sum(n for s, n in by_status.items() if s in ACCEPTED and type(n) is int) > 0
+    landed_posts = section.get("landed_posts")
+    if type(landed_posts) is int:
+        # Full-window count from the producer; the shown rows are
+        # only the newest eight and can hide an accepted landing.
+        landed = landed_posts > 0 or \
+            sum(n for s, n in by_status.items() if s in ACCEPTED and type(n) is int) > 0
+    else:
+        landed = any(p.get("status") in ACCEPTED for p in posts) or \
+            sum(n for s, n in by_status.items() if s in ACCEPTED and type(n) is int) > 0
+        if not landed and len(posts) >= 8:
+            return "unknown", ("pulse outcomes.moltbook.landed_posts is missing and the "
+                               "eight shown posts may hide an accepted landing"), {}
     attempted = sum(1 for p in posts if p.get("status") in ATTEMPTED) + \
         sum(n for s, n in by_status.items() if s in ATTEMPTED and type(n) is int)
     measured = any(p.get("score") is not None or p.get("comments") is not None for p in posts)
     drew = (comments.get("drew_a_reply") or 0) + (comments.get("upvoted_only") or 0)
+    own = section.get("own_actions")
+    own = own if type(own) is int and own > 0 else 0
     if landed:
-        newest = max([d for d in (_parse_day(p.get("at")) for p in posts) if d], default=None)
-        return "up", f"Moltbook write landed in 48 hours (newest post {newest})", {}
-    if moved or measured or drew > 0 or attempted > 0:
+        landed_at = parse_time(section.get("last_landed_at"))
+        newest = landed_at.date().isoformat() if landed_at else \
+            max([d for d in (_parse_day(p.get("at")) for p in posts) if d], default=None)
+        return "up", f"Moltbook write landed in 48 hours (newest landing {newest})", {}
+    if moved or measured or drew > 0 or attempted > 0 or own > 0:
         return "down", (f"no Moltbook post or comment landed in 48 hours; read side alive "
                         f"(followers moved: {moved}, metrics measured: {measured}, "
-                        f"replies/upvotes drawn: {drew}, writes attempted not accepted: {attempted})"), {}
+                        f"replies/upvotes drawn: {drew}, writes attempted not accepted: {attempted}, "
+                        f"my own upvotes/follows landed: {own})"), {}
     return "up", "no Moltbook write landed and no read-side movement: a quiet lane", {}
 
 
@@ -374,23 +449,43 @@ def fresh_lane():
             "since": None, "recovered_at": None, "silent_since": None}
 
 
-def load_state(path, at):
+def _valid_lane(record):
+    if not isinstance(record, dict):
+        return False
+    if not isinstance(record.get("phase", "up"), str):
+        return False
+    if record.get("issue") is not None and type(record.get("issue")) is not int:
+        return False
+    for counter in ("attempts", "clean_runs"):
+        if type(record.get(counter, 0)) is not int or record.get(counter, 0) < 0:
+            return False
+    for stamp in ("since", "recovered_at", "silent_since"):
+        if record.get(stamp) is not None and not isinstance(record.get(stamp), str):
+            return False
+    return True
+
+
+def load_state(path, at, dry_run=False):
     """(state, rebuilt): a corrupt state.json is renamed aside and the
     tool starts empty, but then no ask opens without a complete
-    listing proving absence (see find_ask)."""
+    listing proving absence (see find_ask). A dry run renames
+    nothing: it writes nothing."""
     if not path.exists():
         return {"lanes": {}}, False
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, dict) or not isinstance(value.get("lanes"), dict):
             raise ValueError("state is not an object with lanes")
+        if not all(_valid_lane(record) for record in value["lanes"].values()):
+            raise ValueError("state holds an invalid lane record")
         return value, False
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
-        bad = path.with_name(f"state.json.bad-{at.strftime('%Y%m%dT%H%M%SZ')}")
-        try:
-            path.rename(bad)
-        except OSError:
-            pass
+        if not dry_run:
+            bad = path.with_name(f"state.json.bad-{at.strftime('%Y%m%dT%H%M%SZ')}")
+            try:
+                path.rename(bad)
+            except OSError:
+                pass
         return {"lanes": {}}, True
 
 
@@ -403,36 +498,39 @@ def save_state(path, state):
 
 # --- asks --------------------------------------------------------------------------
 
-def find_ask(lane, since, rebuilt):
-    """("found", n) / ("absent", None) / ("unreadable", None) for the
-    lane's open ask, searched through the broker's gh read verb."""
+def own_login():
+    """Teeny's GitHub login from the broker's whoami read, or None."""
+    result, _ = gh_call("whoami", {})
+    if not result:
+        return None
+    login = result.get("expected") or result.get("login")
+    return login.lower() if isinstance(login, str) and login else None
+
+
+def find_ask(lane, since, login):
+    """("found", n, stale) / ("absent", None, False) /
+    ("unreadable", None, False) for the lane's open ask, searched
+    through the broker's gh read verb. The hand pages through
+    every open issue, so absence is proven only by a listing the
+    broker passed on whole. Only Teeny's own issues count: a
+    matching title from another author is not Teeny's ask. An
+    own ask opened before this outage is stale — re-adopted, but
+    named as such."""
+    if login is None:
+        return "unreadable", None, False
     listing, omitted = gh_call("issues", {"repo": REPO, "max": 100})
-    if listing is None or not isinstance(listing.get("issues"), list):
-        return "unreadable", None
-    for item in listing["issues"]:
-        if isinstance(item, dict) and isinstance(item.get("title"), str) \
-                and item["title"].startswith(PREFIXES[lane]) and type(item.get("number")) is int:
-            return "found", item["number"]
-    if not omitted and listing.get("complete") is True:
-        return "absent", None
-    if rebuilt:
-        return "unreadable", None
+    if listing is None or not isinstance(listing.get("issues"), list) or omitted:
+        return "unreadable", None, False
     started = parse_time(since)
-    if started is None:
-        return "unreadable", None
-    oldest = None
     for item in listing["issues"]:
-        if not isinstance(item, dict):
-            return "unreadable", None
-        created = parse_time(item.get("created_at"))
-        if created is None:
-            return "unreadable", None
-        oldest = created if oldest is None else min(oldest, created)
-    # A page reaching back past this outage's start holds every ask
-    # this outage could have opened.
-    if oldest is not None and oldest <= started:
-        return "absent", None
-    return "unreadable", None
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str) \
+                or type(item.get("number")) is not int or not isinstance(item.get("user"), str) \
+                or parse_time(item.get("created_at")) is None:
+            return "unreadable", None, False
+        if item["title"].startswith(PREFIXES[lane]) and item["user"].lower() == login:
+            stale = started is not None and parse_time(item["created_at"]) < started
+            return "found", item["number"], stale
+    return "absent", None, False
 
 
 def ask_body(lane, evidence):
@@ -441,19 +539,25 @@ def ask_body(lane, evidence):
             "I will stop asking once this lane recovers.")
 
 
-def try_ask(lane, record, evidence, facts, rebuilt, errors, opened):
-    found, number = find_ask(lane, record.get("since"), rebuilt)
+def try_ask(lane, record, evidence, facts, login, errors, opened):
+    found, number, stale = find_ask(lane, record.get("since"), login)
     if found == "found":
         record["issue"] = number
         record["phase"] = "asked"
+        record["adopted_stale"] = stale
         return
     if found == "unreadable":
         errors.append(f"{lane}: open-issue search could not prove absence; nothing opened")
         return
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
     result, _ = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
+    if result is not None and result.get("dry_run"):
+        # The broker is rehearsing: GitHub received no create, so
+        # the live retry budget is untouched.
+        errors.append(f"{lane}: broker rehearsing (dry-run); ask not attempted")
+        return
     number = result.get("number") if result else None
-    if result is None or result.get("dry_run") or type(number) is not int:
+    if result is None or type(number) is not int:
         record["attempts"] += 1
         errors.append(f"{lane}: open-issue refused or failed (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
@@ -461,6 +565,7 @@ def try_ask(lane, record, evidence, facts, rebuilt, errors, opened):
         return
     record["issue"] = number
     record["phase"] = "asked"
+    record["adopted_stale"] = False
     opened.append(number)
 
 
@@ -482,7 +587,8 @@ def run(dry_run=False):
         print(json.dumps(report(at, lanes_out, opened, [str(exc)])))
         return 1
     directory = own_dir()
-    state, rebuilt = load_state(directory / "state.json", at)
+    state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
+    login = own_login()
     lanes_out = {}
     for lane, judge in JUDGES.items():
         record = state["lanes"].setdefault(lane, fresh_lane())
@@ -495,11 +601,14 @@ def run(dry_run=False):
                 record.update(phase="down", issue=None, attempts=0, since=fmt_time(at),
                               silent_since=facts.get("silent_since"))
             if record["phase"] == "down" and not dry_run:
-                try_ask(lane, record, evidence, facts, rebuilt, errors, opened)
+                try_ask(lane, record, evidence, facts, login, errors, opened)
             elif record["phase"] == "down" and dry_run:
-                found, number = find_ask(lane, record.get("since"), rebuilt)
+                found, number, stale = find_ask(lane, record.get("since"), login)
                 if found == "found":
                     record["issue"] = number
+                    record["adopted_stale"] = stale
+        elif status == "unknown":
+            record["clean_runs"] = 0  # an unknown run breaks the recovery count
         elif status == "up":
             if record["phase"] in ("down", "asked", "ask_failed"):
                 record["clean_runs"] += 1
@@ -510,6 +619,9 @@ def run(dry_run=False):
         if status == "up" and record["phase"] in ("down", "asked", "ask_failed"):
             out_status = "down"  # one clean run is not recovery yet
             evidence += f"; clean run {record['clean_runs']} of {RECOVERY_RUNS} toward recovery"
+        if record.get("phase") == "asked" and record.get("adopted_stale"):
+            evidence += (f"; ask #{record.get('issue')} is still open from a previous outage "
+                         "and was re-adopted; close it for a fresh ask next outage")
         lanes_out[lane] = {"status": out_status, "since": record.get("since"),
                            "evidence": evidence, "issue": record.get("issue"),
                            "attempts": record.get("attempts", 0)}
@@ -519,7 +631,9 @@ def run(dry_run=False):
             save_state(directory / "state.json", state)
             target = work_file()
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(result, indent=1), encoding="utf-8")
+            temporary = target.with_name(f".{target.name}-{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(result, indent=1), encoding="utf-8")
+            temporary.replace(target)  # atomic: readers never see partial JSON
         except OSError as exc:
             print(f"outage-asks: state could not be written: {exc}", file=sys.stderr)
             if opened:

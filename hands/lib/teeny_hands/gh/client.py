@@ -220,11 +220,22 @@ class GitHubApi:
         return to_repo(got)
 
     def issues(self, owner: str, name: str, label: str | None, max_results: int) -> list[Json]:
-        query = [("state", "open"), ("per_page", str(max_results))]
-        if label:
-            query.append(("labels", label))
-        got = self.call("GET", self._path("repos", owner, name, "issues"), query)
-        return [to_issue(item) for item in (got if isinstance(got, list) else []) if "pull_request" not in item]
+        """Every open issue, paged through until a short page ends the
+        listing (GitHub mixes pull requests into this endpoint, so
+        completeness is judged on the raw page, before filtering).
+        The page cap only guards a runaway listing; the broker's
+        budget still reports what it could not pass on."""
+        out: list[Json] = []
+        for page in range(1, 11):
+            query = [("state", "open"), ("per_page", str(max_results)), ("page", str(page))]
+            if label:
+                query.append(("labels", label))
+            got = self.call("GET", self._path("repos", owner, name, "issues"), query)
+            raw = got if isinstance(got, list) else []
+            out += [to_issue(item) for item in raw if isinstance(item, Mapping) and "pull_request" not in item]
+            if len(raw) < max_results:
+                break
+        return out
 
     def pr(self, owner: str, name: str, number: int) -> Json | None:
         try:
