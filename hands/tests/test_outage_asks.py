@@ -656,6 +656,52 @@ class OutageAsksTest(unittest.TestCase):
                           record["pending_open"], record["pending_nonce"]),
                          ("asked", 555, 3, False, None))
 
+    def test_an_expired_unsent_create_refunds_when_its_answer_was_lost(self):
+        # The create was checkpointed at 10:00 with its
+        # deadline at 10:15, and the CLI timed out before
+        # the queued request reached the hand: the hand
+        # refused it unsent, but that answer never arrived
+        # (`pending_outcome` "unknown"). A complete listing
+        # at noon finds no nonce-bearing ask and the whole
+        # window has passed, so the create definitively
+        # never sent: its attempt is restored and the lane
+        # asks again instead of going ask_failed at the cap.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa", "pending_outcome": "unknown",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text("[]")
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("asked", 2, False))
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+
+    def test_an_answered_failed_create_keeps_its_attempt(self):
+        # Same marks, but the broker answered `error`: the
+        # hand attempted this create and GitHub rejected
+        # it. The absent listing proves it never landed,
+        # yet the attempt stands — the cap is what stops a
+        # persistently failing create from retrying forever.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa", "pending_outcome": "answered",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text("[]")
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("ask_failed", 3, False))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
     def test_an_ask_carrying_the_pending_nonce_refunds_the_attempt(self):
         # The ask that appears carries this attempt's own
         # mark: it is the pending create's issue, so the
@@ -857,7 +903,7 @@ class OutageAsksTest(unittest.TestCase):
         def fake_gh_call(verb, body, timeout=None):
             seen["timeout"] = timeout
             seen["body"] = body
-            return {"issues": []}, False, False, True
+            return {"issues": []}, False, False, True, True
 
         module.gh_call = fake_gh_call
         self.assertEqual(module.find_asks("x", None, "tiny-terminal"), ("absent", []))
@@ -919,9 +965,9 @@ class OutageAsksTest(unittest.TestCase):
 
         def fake_gh_call(verb, body, timeout=None):
             if verb == "issues":
-                return {"issues": [match]}, False, False, True
+                return {"issues": [match]}, False, False, True, True
             closes.append(body)
-            return {"closed_issue": body["repo"], "number": body["number"]}, False, False, True
+            return {"closed_issue": body["repo"], "number": body["number"]}, False, False, True, True
 
         module.gh_call = fake_gh_call
         record = module.fresh_lane()
@@ -1076,7 +1122,7 @@ class OutageAsksTest(unittest.TestCase):
 
         with mock.patch.object(module.subprocess, "run", fake_run):
             module._RUN_END = module.time.monotonic() + 100
-            result, _, _, _ = module.gh_call("open-issue", {"repo": "tiny-terminal/brain"})
+            result, _, _, _, _ = module.gh_call("open-issue", {"repo": "tiny-terminal/brain"})
             self.assertEqual(result, {"number": 1})
             self.assertLessEqual(seen["timeout"], 60)
             module._RUN_END = module.time.monotonic() + 30
@@ -1086,7 +1132,7 @@ class OutageAsksTest(unittest.TestCase):
             module._RUN_END = module.time.monotonic() + 5
             seen.clear()
             self.assertEqual(module.gh_call("open-issue", {"repo": "tiny-terminal/brain"}),
-                             (None, 0, False, False))
+                             (None, 0, False, False, False))
             self.assertEqual(seen, {})
 
     def test_a_create_the_deadline_prevents_from_starting_charges_no_attempt(self):

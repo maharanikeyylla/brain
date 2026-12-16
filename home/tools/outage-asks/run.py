@@ -146,6 +146,16 @@ create itself carries the pending window's end as its
 execution deadline (`not_after`): queued behind the broker
 past it, the hand refuses it unsent rather than publishing
 on stale evidence, and that refusal restores the attempt.
+When the CLI times out before the queued create reaches
+the hand, the refusal's answer is lost with it, so the
+pending mark records whether the broker answered at all:
+a complete listing after the whole window that finds no
+nonce-bearing ask then restores the attempt of a create
+nothing answered for — it reached the hand too late to
+send, or never reached it — while an answered error
+means the hand attempted the create and its attempt
+stands. The hand also records each unsent refusal in its
+ledger under the title it refused.
 A matching ask another writer
 opened — inside the window or later — is still adopted, it
 is the lane's ask either way, but author, title and timing
@@ -422,7 +432,13 @@ def read_pulse():
 
 def gh_call(verb, body, timeout=None):
     """One broker GitHub verb; (result dict or None, omitted
-    count, refused, started). `refused` is the broker's
+    count, refused, started, answered). `answered` is True
+    when the broker returned a well-formed answer at all —
+    an `error` status means the hand ran and failed
+    definitively, so a create it names was attempted —
+    and False when nothing usable came back (the CLI timed
+    out or the transport broke), where the request may
+    never have reached the hand. `refused` is the broker's
     definitive refusal — its `refused` status, answered
     before the hand writes anything — as opposed to an
     answer lost in transit or a failure mid-call, where a
@@ -438,23 +454,23 @@ def gh_call(verb, body, timeout=None):
     only caps it further."""
     budget = _call_timeout(timeout if timeout is not None else 60)
     if budget is None:
-        return None, 0, False, False
+        return None, 0, False, False, False
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
                               capture_output=True, text=True, encoding="utf-8", timeout=budget)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
-        return None, 0, False, True
+        return None, 0, False, True, False
     if not isinstance(answer, dict):
-        return None, 0, False, True
+        return None, 0, False, True, False
     if answer.get("status") == "refused":
-        return None, 0, True, True
+        return None, 0, True, True, True
     if answer.get("status") != "ok":
-        return None, 0, False, True
+        return None, 0, False, True, True
     result = answer.get("result")
     omitted = answer.get("omitted")
     return (result if isinstance(result, dict) else None,
-            omitted if type(omitted) is int and omitted > 0 else 0, False, True)
+            omitted if type(omitted) is int and omitted > 0 else 0, False, True, True)
 
 
 # --- lane judges -------------------------------------------------------------------
@@ -685,8 +701,9 @@ JUDGES = {"x": judge_x, "receipts": judge_receipts, "moltbook": judge_moltbook}
 def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
             "reopens": 0, "pending_open": False, "pending_since": None,
-            "pending_nonce": None,
-            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_since": None,
+            "pending_nonce": None, "pending_outcome": None,
+            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_commented": None,
+            "dup_since": None,
             "dup_until": None, "dup_refusals": 0, "dup_retired": None, "since": None,
             "recovered_at": None, "silent_since": None}
 
@@ -705,7 +722,9 @@ def _valid_lane(record):
         return False
     if not isinstance(record.get("dup_pending", False), bool):
         return False
-    for owed in ("dup_undo", "dup_survivor"):
+    if record.get("pending_outcome") is not None and record.get("pending_outcome") not in ("answered", "unknown"):
+        return False
+    for owed in ("dup_undo", "dup_survivor", "dup_commented"):
         if record.get(owed) is not None and type(record.get(owed)) is not int:
             return False
     for stamp in ("since", "recovered_at", "silent_since", "pending_since", "dup_since", "dup_until"):
@@ -769,7 +788,7 @@ def own_login(errors):
     repository's owner: a different installation whose token
     matches its own configured account still publishes nothing
     here, because this repository is not its destination."""
-    result, _, _, _ = gh_call("whoami", {})
+    result, _, _, _, _ = gh_call("whoami", {})
     if not result or result.get("matches") is not True:
         return None
     login = result.get("login")
@@ -808,7 +827,7 @@ def find_asks(lane, since, login):
     # so a repository with hundreds of the creator's open
     # issues still returns the complete matching set whole
     # instead of a clipped listing that proves nothing.
-    listing, omitted, _, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
+    listing, omitted, _, _, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
                                              "compact": True, "all": True,
                                              "title_prefix": PREFIXES[lane]},
                                   timeout=budget)
@@ -948,10 +967,15 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             errors.append(f"{lane}: duplicate cleanup could not be checkpointed; no duplicate closed")
             remaining = max(1, len(matches) - 1)
             break
-        body = {"repo": REPO, "number": number, "survivor": survivor,
-                "comment": (f"Closing this duplicate outage ask: #{survivor} is the open ask "
-                            f"for the {lane} lane, and one open ask per lane is the rule. "
-                            "The fix is still asked for there.")}
+        body = {"repo": REPO, "number": number, "survivor": survivor}
+        if record is None or record.get("dup_commented") != number:
+            # A close whose deadline tripped after its comment
+            # posted leaves that comment public on this
+            # duplicate; naming it here keeps the retry from
+            # posting the same words twice.
+            body["comment"] = (f"Closing this duplicate outage ask: #{survivor} is the open ask "
+                               f"for the {lane} lane, and one open ask per lane is the rule. "
+                               "The fix is still asked for there.")
         if login is not None:
             body["expect_title_prefix"] = PREFIXES[lane]
             body["expect_creator"] = login
@@ -965,7 +989,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             body["close_not_before"] = record["dup_since"]
             if record.get("dup_until"):
                 body["close_not_after"] = record["dup_until"]
-        result, _, close_refused, _ = gh_call("close-issue", body)
+        result, _, close_refused, _, _ = gh_call("close-issue", body)
         window_until = parse_time(record.get("dup_until")) if record is not None else None
         window_passed = window_until is not None and now() > window_until
         if (result is not None and result.get("close_not_sent")) or (close_refused and window_passed):
@@ -980,6 +1004,8 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             # checkpointed intent below.
             errors.append(f"{lane}: duplicate ask #{number} was not closed: its checkpoint "
                           f"window passed before the close could be sent; re-listing")
+            if record is not None and result is not None and result.get("comment_posted"):
+                record["dup_commented"] = number
             clear_intent()
             if login is None:
                 remaining = max(1, len(matches) - 1)
@@ -1004,6 +1030,8 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 # and re-listing confirms the survivor.
                 errors.append(f"{lane}: duplicate ask #{number} closed without a usable reply; #{survivor} stands")
                 closed.append(number)
+                if record is not None and record.get("dup_commented") == number:
+                    record["dup_commented"] = None
                 clear_intent()
                 if login is None:
                     matches = [match for match in matches if match[0] != number]
@@ -1047,6 +1075,8 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             remaining = max(1, len(matches) - 1)
             break
         closed.append(number)
+        if record is not None and record.get("dup_commented") == number:
+            record["dup_commented"] = None
         clear_intent()
         if login is None:
             matches = [match for match in matches if match[0] != number]
@@ -1057,6 +1087,41 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
     else:
         remaining = max(1, len(matches) - 1)
     return kept, kept_stale, kept_created, kept_nonce, closed, remaining, refund_ok
+
+
+def expired_unsent_refund(record):
+    """Refund a pending attempt whose create expired unsent.
+
+    The hand refuses a create that reaches it past its
+    `not_after` deadline without sending it, but the job
+    only sees that refusal when the answer arrives. When
+    the CLI timed out first (`pending_outcome` "unknown"),
+    the refusal is lost — yet a complete listing that
+    proves no ask carries this attempt's nonce, read after
+    the whole pending window plus clock skew has passed,
+    settles what happened: a create the hand had received
+    in window and sent would stand as its nonce-bearing
+    ask, and a create the hand attempted and GitHub
+    rejected would have answered `error` while the CLI
+    still waited ("answered", never refunded here). What
+    remains is a request that reached the hand too late
+    to send, or never reached it: definitively unsent,
+    so its pre-counted attempt is restored exactly as an
+    `open_not_sent` answer restores it. Clears the pending
+    marks either way; True when the attempt was refunded.
+    """
+    asked_at = parse_time(record.get("pending_since"))
+    refund = (record.get("pending_outcome") == "unknown"
+              and asked_at is not None
+              and now() > asked_at + dt.timedelta(
+                  seconds=PENDING_WINDOW_SECONDS + PENDING_SKEW_SECONDS))
+    if refund:
+        record["attempts"] = max(0, record.get("attempts", 0) - 1)
+    record["pending_open"] = False
+    record["pending_since"] = None
+    record["pending_nonce"] = None
+    record["pending_outcome"] = None
+    return refund
 
 
 def settle_pending_refund(record, matches, checkpoint=None):
@@ -1083,10 +1148,12 @@ def settle_pending_refund(record, matches, checkpoint=None):
         return True
     attempts = record.get("attempts", 0)
     since, nonce = record.get("pending_since"), record.get("pending_nonce")
+    outcome = record.get("pending_outcome")
     record["attempts"] = max(0, attempts - 1)
     record["pending_open"] = False
     record["pending_since"] = None
     record["pending_nonce"] = None
+    record["pending_outcome"] = None
     if checkpoint is not None:
         try:
             checkpoint()
@@ -1095,7 +1162,8 @@ def settle_pending_refund(record, matches, checkpoint=None):
             # nonce-bearing duplicate now would destroy the
             # evidence a later run needs to refund it again.
             record.update(attempts=attempts, pending_open=True,
-                          pending_since=since, pending_nonce=nonce)
+                          pending_since=since, pending_nonce=nonce,
+                          pending_outcome=outcome)
             return False
     return True
 
@@ -1169,7 +1237,7 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             if login is not None:
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
-            result, _, close_refused, _ = gh_call("close-issue", body)
+            result, _, close_refused, _, _ = gh_call("close-issue", body)
             if result is not None and (result.get("reopened") or result.get("target_open")):
                 clear_pair()
                 record["dup_pending"] = False
@@ -1347,9 +1415,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["dup_pending"] = False
             record["issue"] = None
             if record.get("pending_open"):
-                record["pending_open"] = False
-                record["pending_since"] = None
-                record["pending_nonce"] = None
+                expired_unsent_refund(record)
                 if record.get("attempts", 0) >= MAX_ATTEMPTS and record.get("phase") == "down":
                     record["phase"] = "ask_failed"
             errors.append(f"{lane}: every ask closed before duplicate cleanup finished; no ask stands")
@@ -1362,9 +1428,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             # the refund's save failed, the marks stay for the
             # next run instead of clearing here.
             if settled:
-                record["pending_open"] = False
-                record["pending_since"] = None
-                record["pending_nonce"] = None
+                expired_unsent_refund(record)
         record["issue"] = number
         record["phase"] = "asked"
         record["adopted_stale"] = stale
@@ -1374,12 +1438,13 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         return
     if record.get("pending_open"):
         # A complete listing proves the interrupted create never
-        # landed: its pre-counted attempt stands as a failed open,
-        # and no duplicate is owed — the same listing proves at
-        # most one ask stands.
-        record["pending_open"] = False
-        record["pending_since"] = None
-        record["pending_nonce"] = None
+        # landed, and no duplicate is owed — the same listing
+        # proves at most one ask stands. The attempt stands as
+        # a failed open, unless the create expired unsent: an
+        # outcome the CLI never saw, judged after the whole
+        # pending window passed, refunds it (see
+        # expired_unsent_refund).
+        expired_unsent_refund(record)
         record["dup_pending"] = False
         if record.get("attempts", 0) >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
@@ -1415,6 +1480,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["pending_open"] = False
             record["pending_since"] = None
             record["pending_nonce"] = None
+            record["pending_outcome"] = None
             record["dup_pending"] = False
             errors.append(f"{lane}: state could not be checkpointed before opening ({exc}); nothing opened")
             return
@@ -1435,7 +1501,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         # landed, so the attempt is restored below rather
         # than spent.
         create_body["not_after"] = fmt_time(asked_at + dt.timedelta(seconds=PENDING_WINDOW_SECONDS))
-    result, _, refused, started = gh_call("open-issue", create_body)
+    result, _, refused, started, answered = gh_call("open-issue", create_body)
     if not started:
         # The run's deadline left only the save margin
         # after the write-ahead checkpoint, so no create
@@ -1451,6 +1517,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["pending_open"] = False
             record["pending_since"] = None
             record["pending_nonce"] = None
+            record["pending_outcome"] = None
         record["dup_pending"] = dup_pending_before
         if checkpoint is not None:
             try:
@@ -1475,6 +1542,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["pending_open"] = False
             record["pending_since"] = None
             record["pending_nonce"] = None
+            record["pending_outcome"] = None
         record["dup_pending"] = dup_pending_before
         if checkpoint is not None:
             try:
@@ -1492,6 +1560,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["pending_open"] = False
             record["pending_since"] = None
             record["pending_nonce"] = None
+            record["pending_outcome"] = None
         record["dup_pending"] = False  # a rehearsal sent no create; nothing to verify
         errors.append(f"{lane}: broker rehearsing (dry-run); ask not attempted")
         return
@@ -1506,6 +1575,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["pending_open"] = False
         record["pending_since"] = None
         record["pending_nonce"] = None
+        record["pending_outcome"] = None
         record["dup_pending"] = False  # refused before any write: no duplicate can be ours
         errors.append(f"{lane}: open-issue refused (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
@@ -1522,6 +1592,12 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         # as a failed open.
         if not record.get("pending_open"):
             record["attempts"] += 1
+        # Whether the broker answered at all decides what a
+        # later absent listing may conclude: an answered
+        # error means the hand attempted the create, while
+        # silence leaves open that it expired unsent.
+        record["pending_open"] = True
+        record["pending_outcome"] = "answered" if answered else "unknown"
         record["dup_pending"] = True  # the create may have committed beside a racing one
         errors.append(f"{lane}: open-issue failed (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
@@ -1532,6 +1608,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["pending_open"] = False
         record["pending_since"] = None
         record["pending_nonce"] = None
+        record["pending_outcome"] = None
     record["issue"] = number
     record["phase"] = "asked"
     record["adopted_stale"] = False
@@ -1720,6 +1797,7 @@ def run(dry_run=False):
                             record["pending_open"] = False
                             record["pending_since"] = None
                             record["pending_nonce"] = None
+                            record["pending_outcome"] = None
                     if number is None:
                         found = "absent"  # reconciliation proved no ask stands
                     else:

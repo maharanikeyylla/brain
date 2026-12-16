@@ -616,6 +616,9 @@ class IssueTest(Scratch):
                                   "not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["open_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+        # The refusal is ledgered under its title, so a caller
+        # whose answer was lost can still prove it unsent.
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-not-sent"])
         out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
                                   "not_after": "2026-09-14T07:15:00Z"})
         self.assertEqual(out["number"], 41)
@@ -1498,6 +1501,31 @@ class IssueTest(Scratch):
                                    "close_not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_close_expiring_after_its_comment_reports_the_comment(self):
+        # The comment lands, then the window ends while it is
+        # in flight: the answer is still `close_not_sent` (no
+        # PATCH), but it must say the comment is already
+        # public so the caller never posts it twice. The
+        # scratch clock stands at 2026-09-14T07:00:00Z; the
+        # comment route advances it past the 07:05 ceiling.
+        import os
+
+        def advance(seen):
+            os.environ["TEENY_NOW"] = str(T0 + 600)
+            return True
+
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
+                      {"id": 7, "html_url": "c7"}, status=201, when=advance)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "comment": "closing this",
+                                   "close_not_before": "2026-09-14T06:50:00Z",
+                                   "close_not_after": "2026-09-14T07:05:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual((out["comment_posted"], out["comment_id"], out["comment_url"]),
+                         (True, 7, "c7"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")), 1)
 
     def test_a_close_without_a_survivor_past_its_deadline_is_not_sent(self):
         # The deadline binds ordinary closes too, not only

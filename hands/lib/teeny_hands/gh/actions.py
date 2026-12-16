@@ -520,6 +520,10 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                 **({"labels": labels} if labels else {})}
     gh = gh or GitHubApi.from_settings()
     if _deadline_passed(deadline):
+        # Recorded like a landed write: a caller whose
+        # answer was lost can still find proof this create
+        # was refused unsent, by the title it sent.
+        _record("open-issue-not-sent", repo, False, None, title=fields["title"])
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     opened = gh.open_issue(owner, name, fields["title"], fields["body"])
     try:
@@ -560,6 +564,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     # both, the one open_pr holds, so two calls cannot both pass.
     with hand.lock("gh-pr"):
         if _deadline_passed(deadline):
+            _record("open-issue-not-sent", repo, True, None, title=fields["title"])
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         _spend_external("issues", max_external_issues(), "GH_MAX_EXTERNAL_ISSUES_PER_DAY", external_issues_today())
         gh = gh or GitHubApi.from_settings()
@@ -576,6 +581,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 f"{repo}'s contributing policy does not welcome AI contributions", rule="contributing", policy=verdict
             )
         if _deadline_passed(deadline):
+            _record("open-issue-not-sent", repo, True, None, title=fields["title"])
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         opened = gh.open_issue(owner, name, fields["title"], text)
         _record("open-issue", repo, True, opened.get("number"), url=opened.get("html_url"))
@@ -646,7 +652,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     close too: a close carrying one is refused
     `close_not_sent` when its deadline has passed before
     the PATCH, so a close queued past its window never
-    lands as a close recovery would disown. A rehearsal
+    lands as a close recovery would disown. On the
+    comment-first path the deadline can trip after the
+    comment has posted; the answer then carries
+    `comment_posted` with the comment's id and url, so
+    the caller knows the comment is already public and
+    never posts it twice, while the PATCH stays unsent. A rehearsal
     asks GitHub nothing and cannot tell, as with every
     read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
@@ -718,11 +729,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     if survivor is None:
         if _close_deadline_passed():
             return {"close_not_sent": True, "deadline_passed": True, "number": number}
+        made = None
         if text is not None:
             made = gh.comment(owner, name, number, text)
             _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
         if _close_deadline_passed():
-            return {"close_not_sent": True, "deadline_passed": True, "number": number}
+            # The comment is already public when the deadline
+            # trips here: say so, with its id and url, so the
+            # caller never posts it twice. The close PATCH
+            # itself stays unsent.
+            return {"close_not_sent": True, "deadline_passed": True, "number": number,
+                    **({"comment_posted": True, "comment_id": made.get("id"),
+                        "comment_url": made.get("html_url")} if made is not None else {})}
         closed = gh.close_issue(owner, name, number)
     else:
         def _forget_issues() -> None:
