@@ -85,6 +85,16 @@ if sys.argv[1] == "gh":
             print(json.dumps({"status": "error"})); sys.exit(0)
         print(json.dumps({"status": "ok", "result": {"repo": body["repo"], "outcome": outcome}})); sys.exit(0)
     if verb == "open-issue":
+        # The write-ahead checkpoint is already on disk
+        # when the CLI starts: record what it saved, so a
+        # test can prove the charged attempt carried its
+        # unanswered outcome from the checkpoint itself.
+        saved = json.loads((Path(os.environ["OUTAGE_ASKS_DIR"]) / "state.json").read_text())
+        lane_saved = saved["lanes"]["x"]
+        with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+            fh.write(json.dumps({"verb": "checkpoint-probe",
+                                 "pending_outcome": lane_saved.get("pending_outcome"),
+                                 "pending_nonce": lane_saved.get("pending_nonce")}) + "\\n")
         if os.environ.get("FAKE_OPEN") == "refuse":
             # The broker's definitive refusal: answered before
             # any GitHub write, so no create landed.
@@ -650,7 +660,7 @@ class OutageAsksTest(unittest.TestCase):
         (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
             "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
             "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
-            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "pending_nonce": "aaaaaaaaaaaaaaaa", "pending_outcome": "answered",
             "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
             "silent_since": "2026-12-14"}}}))
         self.issues_file.write_text(json.dumps(
@@ -757,6 +767,83 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["attempts"], record["pending_open"], record["pending_nonce"]),
                          (3, True, "aaaaaaaaaaaaaaaa"))
         self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_the_write_ahead_checkpoint_records_the_create_as_unanswered(self):
+        # The checkpoint that charges the attempt also
+        # saves `pending_outcome` "unknown": the fake CLI
+        # reads the state file as the create starts and
+        # finds the outcome already there, so a stop
+        # between the checkpoint and the CLI starting
+        # leaves a settlement the ledger can still judge.
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        probe = self.gh_calls("checkpoint-probe")[0]
+        self.assertEqual(probe["pending_outcome"], "unknown")
+        self.assertIsNotNone(probe["pending_nonce"])
+
+    def test_a_pending_mark_with_no_outcome_settles_against_the_ledger(self):
+        # A legacy mark — charged attempt and nonce saved
+        # with no outcome, as an interruption between an
+        # older checkpoint and the CLI left it — recorded
+        # no answer, so it settles like "unknown": the
+        # ledger's not-sent record refunds it instead of
+        # the marks clearing unrefunded.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text("[]")
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="not_sent")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("asked", 2, False))
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+
+    def test_an_uncertain_create_outcome_keeps_its_attempt(self):
+        # The hand wrote the create's intent but its
+        # completion record was lost: the POST may have
+        # been sent, so `uncertain` settles as charged —
+        # refunding it would let a sent create slip the
+        # cap exactly as a lost reply would.
+        self._lost_create_state()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="uncertain")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("ask_failed", 3, False))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_an_unreadable_outcome_beside_a_foreign_ask_keeps_the_marks(self):
+        # One foreign ask stands and the ledger cannot be
+        # read: the asked lane must not clear the pending
+        # marks behind the adopted ask. They stay, with
+        # the debt, and the next run's readable ledger
+        # refunds the unsent create.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 555, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa", "pending_outcome": "unknown",
+            "dup_pending": False, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T10:05:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="garbage")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"],
+                          record["pending_open"], record["pending_nonce"], record["dup_pending"]),
+                         ("asked", 555, 3, True, "aaaaaaaaaaaaaaaa", True))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="not_sent")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"], record["pending_open"]),
+                         ("asked", 555, 2, False))
 
     def test_a_refund_below_the_cap_restores_a_failed_lane_to_down(self):
         # The third create's answer was lost, so the lane

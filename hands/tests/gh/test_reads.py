@@ -157,6 +157,18 @@ class ReadsTest(Scratch):
         variables = self.gh.requests("POST", "/graphql")[0].json()["variables"]
         self.assertEqual(variables["creator"], "tiny-terminal")
 
+    def test_an_exhaustive_listing_ignores_a_small_max(self):
+        # `--max` caps an ordinary listing, but an
+        # exhaustive one returns every issue: its page
+        # size is the fixed 100, so `--all --max=1` reads
+        # a five-issue listing whole instead of spending
+        # its ten pages one row at a time and failing.
+        self._graphql_issues({None: ([1, 2, 3, 4, 5], None)})
+        out = reads.issues("a/b", None, 1, creator="tiny-terminal", compact=True, exhaustive=True)["issues"]
+        self.assertEqual([i["number"] for i in out], [5, 4, 3, 2, 1])
+        variables = self.gh.requests("POST", "/graphql")[0].json()["variables"]
+        self.assertEqual(variables["n"], 100)
+
     def test_exhaustive_issues_bypass_the_cache_but_ordinary_reads_keep_it(self):
         # An exhaustive listing is an absence proof: a cached empty
         # listing (a create whose invalidation failed) must never

@@ -235,8 +235,11 @@ class GitHubApi:
         into ten upstream requests. A short ordinary answer proves
         nothing about later issues; completeness is `exhaustive`'s
         contract. `exhaustive` lifts the cap for a caller that must
-        see every open issue — `max_results` then only sizes each
-        page, and a listing still unfinished after ten pages is an
+        see every open issue — `max_results` then neither caps
+        the answer nor sizes its pages (each page is the fixed
+        100 GraphQL allows, so a small `--max` cannot shrink
+        the ten-page budget below a listing's real length),
+        and a listing still unfinished after ten pages is an
         error, never a partial answer that could be mistaken for
         the whole. `creator` asks GitHub for one author's issues
         only. `compact` returns just number, title, user and
@@ -271,9 +274,9 @@ class GitHubApi:
         at many seconds a page with room to spare. What the
         budget never buys is a weaker proof: a partial or
         moved listing still proves nothing, at any deadline."""
-        page_size = min(max_results, 100)
         if exhaustive:
-            return self._issues_exhaustive(owner, name, label, page_size, creator, compact)
+            return self._issues_exhaustive(owner, name, label, 100, creator, compact)
+        page_size = min(max_results, 100)
 
         def read_once() -> tuple[list[Json], list[Any]]:
             out: list[Json] = []

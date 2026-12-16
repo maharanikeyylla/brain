@@ -129,7 +129,7 @@ Each `teeny <verb>` is a route in `PATHS` (`bin/lib/broker.py`). `teeny help` pr
 `gh` verbs (`GH_READS` and `GH_WRITES` in `bin/lib/broker.py`):
 
 - **Reads:** `whoami`, `repo`, `issues`, `pr`, `checks`, `contributing`, `activity` and `notifications`.
-- **Writes:** `create-repo`, `push`, `fork`, `open-pr`, `open-issue`, `comment` and `close-issue`.
+- **Writes:** `create-repo`, `push`, `fork`, `open-pr`, `open-issue`, `create-outcome`, `comment` and `close-issue`.
 - New repositories and pushes go under `tiny-terminal` only. To change someone else's project, fork it first.
 - This repository changes only by `teeny pr`.
 

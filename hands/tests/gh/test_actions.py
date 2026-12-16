@@ -604,7 +604,8 @@ class IssueTest(Scratch):
         self.assertEqual((out["opened_issue"], out["number"]), ("tiny-terminal/brain", 41))
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")[0].json(),
                          {"title": "the model, is down", "body": "since noon."})
-        self.assertEqual([(r["verb"], r["ref"]) for r in ledger()], [("open-issue", "41")])
+        self.assertEqual([(r["verb"], r["ref"]) for r in ledger()],
+                         [("open-issue-intent", None), ("open-issue", "41")])
 
     def test_a_create_past_its_deadline_is_not_sent(self):
         # `not_after` is the create's execution deadline: a
@@ -652,9 +653,50 @@ class IssueTest(Scratch):
                       {"message": "Validation Failed"}, status=422)
         with self.assertRaises(hand.HandError):
             actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:dddddddddddddddd]", "body": "b"})
-        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-failed"])
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue-failed"])
         self.assertEqual(actions.create_outcome(
             {"repo": "tiny-terminal/brain", "nonce": "dddddddddddddddd"})["outcome"], "failed")
+
+    def test_a_sent_create_with_a_lost_completion_record_is_uncertain_never_no_record(self):
+        # The intent row lands before the POST; the
+        # completion row after it is best-effort. Lose the
+        # completion (deleted here, as a failed insert
+        # would leave it) and the lookup must say
+        # `uncertain` — the create may have been sent —
+        # never `no_record`, which a caller reads as proof
+        # it never arrived and refunds.
+        actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:eeeeeeeeeeeeeeee]", "body": "b"})
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue"])
+        conn = hand.db()
+        conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
+        conn.commit()
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "eeeeeeeeeeeeeeee"})["outcome"], "uncertain")
+
+    def test_no_intent_row_no_post(self):
+        # When the intent cannot be written, the create is
+        # not sent at all: a sent create with no intent row
+        # could read back as `no_record` if its completion
+        # record were lost too. The answer is the not-sent
+        # shape, no POST reaches GitHub, and the lookup
+        # truthfully finds no record.
+        with mock.patch.object(actions, "_record_intent", return_value=False):
+            out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:ffffffffffffffff]",
+                                      "body": "b"})
+        self.assertEqual((out["open_not_sent"], out["ledger_unavailable"]), (True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "ffffffffffffffff"})["outcome"], "no_record")
+
+    def test_no_intent_row_no_post_elsewhere_either(self):
+        # The external path holds the same rule inside its
+        # lock, after the cap and policy reads: no intent,
+        # no POST, the not-sent answer.
+        self.external_issue()
+        with mock.patch.object(actions, "_record_intent", return_value=False):
+            out = actions.open_issue({"repo": "a/b", "title": "t [oa:1111111111111111]", "body": "b"})
+        self.assertEqual((out["open_not_sent"], out["ledger_unavailable"], out["external"]), (True, True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
 
     def test_an_issue_opens_even_when_the_cache_cannot_be_forgotten(self):
         # The issue is already open on GitHub when the cache is
@@ -667,7 +709,8 @@ class IssueTest(Scratch):
         with mock.patch.object(gh_cache, "forget", side_effect=OSError("disk gone")):
             out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b"})
         self.assertEqual(out["number"], 41)
-        self.assertEqual([(r["verb"], r["ref"]) for r in ledger()], [("open-issue", "41")])
+        self.assertEqual([(r["verb"], r["ref"]) for r in ledger()],
+                         [("open-issue-intent", None), ("open-issue", "41")])
 
     def test_labels_are_added_once_the_issue_is_open_and_a_refused_one_never_fails_it(self):
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/labels", [{"name": "help wanted"}])
@@ -723,7 +766,8 @@ class IssueTest(Scratch):
         self.assertEqual((out["opened_issue"], out["number"], out["external"]), ("a/b", 7, True))
         sent = self.gh.requests("POST", "/repos/a/b/issues")[0].json()
         self.assertEqual(sent["body"], "steps: run it with no file.\n\n" + actions.DISCLOSURE)
-        self.assertEqual([(r["verb"], r["external"], r["ref"]) for r in ledger()], [("open-issue", 1, "7")])
+        self.assertEqual([(r["verb"], r["external"], r["ref"]) for r in ledger()],
+                         [("open-issue-intent", 1, None), ("open-issue", 1, "7")])
 
     def test_an_issue_elsewhere_is_held_to_the_days_cap_and_one_open_per_project(self):
         self.external_issue()

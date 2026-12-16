@@ -146,6 +146,32 @@ def _record(verb: str, repo: str, external: bool, ref: Any, **detail: Any) -> No
         print(f"hands/gh: did {verb} on {repo} but could not record it: {type(exc).__name__}", file=sys.stderr)
 
 
+def _record_intent(repo: str, external: bool, title: str) -> bool:
+    """Writes the create-intent row a create POST is about to
+    need, before the POST is sent. Unlike `_record` this one
+    is not best-effort: `create_outcome` reads an intent with
+    no completion as `uncertain`, so a create that was sent
+    but whose completion row was lost can never be reported
+    as `no_record` and refunded. When the intent cannot be
+    written the caller must not send the POST at all — a
+    sent create with no intent row is exactly the false
+    proof this row exists to prevent."""
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (hand.now(), "open-issue-intent", repo, int(external), None,
+                 json.dumps({"title": title}, ensure_ascii=False)),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"hands/gh: could not record a create intent on {repo}: {type(exc).__name__}", file=sys.stderr)
+        return False
+    return True
+
+
 def _day_start() -> float:
     now = datetime.fromtimestamp(hand.now(), timezone.utc)
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -525,6 +551,14 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # was refused unsent, by the title it sent.
         _record("open-issue-not-sent", repo, False, None, title=fields["title"])
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
+    if not _record_intent(repo, False, fields["title"]):
+        # No intent row, no POST: without it a sent create
+        # whose completion row was lost would read back as
+        # `no_record` — proof it never arrived — and a
+        # caller could refund a create GitHub accepted.
+        # Nothing was sent, so the answer is the same
+        # not-sent shape a passed deadline returns.
+        return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
     try:
         opened = gh.open_issue(owner, name, fields["title"], fields["body"])
     except Exception:
@@ -591,6 +625,12 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
         if _deadline_passed(deadline):
             _record("open-issue-not-sent", repo, True, None, title=fields["title"])
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
+        if not _record_intent(repo, True, fields["title"]):
+            # As on the own-repo path: no intent row, no
+            # POST, and the not-sent answer a caller can
+            # account for instead of a sent create the
+            # ledger cannot prove.
+            return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
         try:
             opened = gh.open_issue(owner, name, fields["title"], text)
         except Exception:
@@ -603,10 +643,15 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
 def create_outcome(body: Any) -> Json:
     """What the ledger proves about one earlier create, found
     by the nonce its title carried (`[oa:<nonce>]`): every
-    create the hand receives ends ledgered — `open-issue`
-    (sent, GitHub accepted), `open-issue-failed` (sent,
-    GitHub rejected) or `open-issue-not-sent` (refused
-    unsent past its deadline) — so `no_record`, read after
+    create the hand sends first writes an
+    `open-issue-intent` row under its title — no intent, no
+    POST — and then ends ledgered `open-issue` (sent,
+    GitHub accepted), `open-issue-failed` (sent, GitHub
+    rejected) or `open-issue-not-sent` (refused unsent past
+    its deadline). An intent with no completion row is
+    `uncertain`: the POST may have been sent and its
+    completion record lost, so the attempt stays charged.
+    `no_record` — no intent and no completion — read after
     the hand's own time limit has passed, proves the create
     never reached the hand. A caller whose create answer
     was lost reconciles its attempt against this instead of
@@ -623,13 +668,19 @@ def create_outcome(body: Any) -> Json:
     try:
         rows = conn.execute(
             "SELECT verb, detail FROM gh_actions WHERE repo = ? AND verb IN "
-            "('open-issue', 'open-issue-failed', 'open-issue-not-sent') ORDER BY at DESC, rowid DESC",
+            "('open-issue', 'open-issue-failed', 'open-issue-not-sent', 'open-issue-intent') "
+            "ORDER BY at DESC, rowid DESC",
             (repo,),
         ).fetchall()
     finally:
         conn.close()
+    # Newest row first: a completion row is always newer
+    # than its intent, so the first row carrying the mark
+    # decides — an intent on top means no completion was
+    # ever recorded for it, and the create it preceded may
+    # have been sent.
     outcome = {"open-issue": "opened", "open-issue-failed": "failed",
-               "open-issue-not-sent": "not_sent"}
+               "open-issue-not-sent": "not_sent", "open-issue-intent": "uncertain"}
     for verb, detail in rows:
         try:
             title = json.loads(detail or "{}").get("title") or ""

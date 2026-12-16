@@ -1190,6 +1190,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "fork": (("repo",), ()),
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
     "open-issue": (("repo", "title", "body"), ("labels", "not_after")),
+    "create-outcome": (("repo", "nonce"), ()),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                                          "close_not_before", "close_not_after")),
@@ -1222,6 +1223,9 @@ GH_EXAMPLES = {
     "open-issue": ('teeny gh open-issue \'{"repo": "owner/name", "title": "...", "body": "..."}\' '
                    '(optional "not_after": the create\'s execution deadline — a create queued past it is '
                    'refused unsent instead of publishing on stale evidence)'),
+    "create-outcome": ('teeny gh create-outcome \'{"repo": "owner/name", "nonce": "0123456789abcdef"}\' '
+                       '(what the hand\'s ledger proves about an earlier open-issue whose answer was lost: '
+                       'opened, failed, not_sent, uncertain or no_record)'),
     "comment": 'teeny gh comment \'{"repo": "owner/name", "number": 12, "body": "..."}\'',
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
@@ -1233,6 +1237,7 @@ GH_EXAMPLES = {
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
+_GH_NONCE = re.compile(r"[0-9a-f]{8,64}")
 #: The most of any one string a read passes on, and of the whole answer:
 #: other people's words (hands/gh's FEEDBACK_CLIP and FEEDBACK_BUDGET).
 GH_CLIP = 1500
@@ -1563,6 +1568,16 @@ def gh(body: Json, entry: Json) -> Json:
                 stamp = None
         if stamp is None or stamp.tzinfo is None:
             raise _gh_shape(verb, '"not_after" is a UTC time like 2026-12-16T12:00:00Z')
+    if verb == "create-outcome":
+        # The ledger lookup passes through to the hand,
+        # which reads its own gh_actions rows; the broker
+        # only checks the shape, so a malformed nonce is
+        # refused here with the call to make instead of
+        # reaching the hand as a lookup that proves nothing.
+        _gh_repo(verb, args["repo"])
+        nonce = args["nonce"]
+        if not isinstance(nonce, str) or not _GH_NONCE.fullmatch(nonce):
+            raise _gh_shape(verb, '"nonce" is the hex mark the create title carried')
     if verb == "close-issue":
         # The recovery window fields pass through to the hand,
         # which binds its undo to them; the broker only checks

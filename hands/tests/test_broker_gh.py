@@ -81,6 +81,11 @@ class GhVerbsTest(GhCase):
         ("comment", {"repo": "a/b", "number": 3, "body": "thanks"}),
         ("fork", {"repo": "a/b"}),
         ("open-issue", {"repo": "a/b", "title": "crash on empty input", "body": "steps"}),
+        # The lost-create reconciliation a scheduled caller
+        # runs after its CLI timed out: the ledger lookup
+        # rides through the broker to the hand untouched,
+        # or an unsent create could never be refunded.
+        ("create-outcome", {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef"}),
         ("close-issue", {"repo": "tiny-terminal/tool", "number": 2, "comment": "done"}),
         # Recovery of a checkpointed close whose answer was
         # lost: the checkpoint window rides through the broker
@@ -161,6 +166,13 @@ class GhVerbsTest(GhCase):
              "teeny gh issues"),
             ("open-pr", {"repo": "a/b", "title": "t", "body": "b"}, "teeny gh open-pr '{\"repo\": \"owner/name\""),
             ("fork", {}, "teeny gh fork '{\"repo\": \"owner/name\"}'"),
+            # The ledger lookup's nonce is shape-checked
+            # here: a nonce no create title could have
+            # carried never reaches the hand.
+            ("create-outcome", {"repo": "a/b", "nonce": "not hex!"}, "teeny gh create-outcome"),
+            ("create-outcome", {"repo": "a/b", "nonce": "abc"}, "teeny gh create-outcome"),
+            ("create-outcome", {"repo": "--help/x", "nonce": "0123456789abcdef"}, "teeny gh create-outcome"),
+            ("create-outcome", {"repo": "a/b"}, "teeny gh create-outcome"),
             # The recovery window is shape-checked here: a
             # malformed, inverted or floor-less window never
             # reaches the hand.

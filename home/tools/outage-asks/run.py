@@ -153,16 +153,25 @@ An empty listing alone cannot settle an unanswered
 create: a create the hand sent and GitHub rejected, its
 reply lost, looks exactly like one refused unsent, and
 refunding both would let repeated lost replies slip the
-three-failed-open cap. The hand ledgers every create it
-receives under the title it carried — opened, failed, or
-refused unsent — so after the whole window a complete
-listing with no nonce-bearing ask is settled against
-that ledger (`create-outcome`): a not-sent record, or no
-record at all once the hand's own limit has passed,
-proves the create never sent and restores its attempt,
-while a failed record keeps the attempt charged. An
-outcome the broker cannot answer leaves the pending
-marks standing for the next run instead of guessing.
+three-failed-open cap. The hand writes an intent row
+before every create POST — no intent, no POST — and
+ledgers the outcome under the title it carried —
+opened, failed, or refused unsent — so after the whole
+window a complete listing with no nonce-bearing ask is
+settled against that ledger (`create-outcome`, reached
+through the broker like every other gh verb): a not-sent
+record, or no record at all once the hand's own limit
+has passed, proves the create never sent and restores
+its attempt, while a failed record, or an intent whose
+completion record was lost (`uncertain`), keeps the
+attempt charged. The write-ahead checkpoint itself
+records the create as unanswered (`pending_outcome`
+"unknown"), so a stop between that save and the CLI
+starting settles the same way instead of clearing
+unrefunded. An outcome the broker cannot answer leaves
+the pending marks standing for the next run instead of
+guessing — beside a foreign ask as much as beside an
+empty listing.
 A matching ask another writer
 opened — inside the window or later — is still adopted, it
 is the lane's ask either way, but author, title and timing
@@ -1104,31 +1113,45 @@ def expired_unsent_refund(record):
     way), and None when the settlement could not be read
     and the pending marks stay for the next run.
 
-    Only an unanswered create (`pending_outcome`
-    "unknown") can refund here, and only on ledger
-    evidence, never on the empty listing alone: the hand
-    may have sent the create, GitHub may have rejected
-    it, and the reply may still have been lost — the
-    listing cannot tell that from a create refused
-    unsent past its `not_after`, and refunding both lets
-    repeated lost replies keep the charged count below
-    MAX_ATTEMPTS forever. The hand ledgers every create
-    it receives under its nonce-bearing title (opened,
+    Only an unanswered create can refund here, and only
+    on ledger evidence, never on the empty listing
+    alone: the hand may have sent the create, GitHub may
+    have rejected it, and the reply may still have been
+    lost — the listing cannot tell that from a create
+    refused unsent past its `not_after`, and refunding
+    both lets repeated lost replies keep the charged
+    count below MAX_ATTEMPTS forever. An unanswered
+    create is `pending_outcome` "unknown" — saved with
+    the write-ahead checkpoint itself, so a stop between
+    that checkpoint and the CLI starting still records
+    it — or a legacy mark with no outcome at all, which
+    likewise recorded no answer. The hand writes an
+    intent row before every create POST and ledgers the
+    outcome under its nonce-bearing title (opened,
     failed, or not-sent), so after the whole pending
     window plus skew — past the hand's own time limit —
     `create-outcome` settles it: `not_sent` refunds,
-    `no_record` refunds (a create the hand received
-    would be ledgered; none was, so it never arrived),
-    and `failed` or `opened` keeps the attempt charged
-    (sent and rejected, or sent and since closed). An
-    answered create never refunds here: the hand
-    attempted it and its attempt stands."""
+    `no_record` refunds (no intent row exists, so the
+    create never reached the hand), and `failed`,
+    `opened` or `uncertain` keeps the attempt charged
+    (sent and rejected, sent and since closed, or an
+    intent whose completion record was lost — the POST
+    may have been sent). Before the window passes the
+    create may still land, so an unanswered attempt is
+    not settled at all yet. An answered create never
+    refunds here: the hand attempted it and its attempt
+    stands."""
     asked_at = parse_time(record.get("pending_since"))
     window_passed = (asked_at is not None and now() > asked_at + dt.timedelta(
         seconds=PENDING_WINDOW_SECONDS + PENDING_SKEW_SECONDS))
     refund = False
-    if record.get("pending_outcome") == "unknown" and window_passed:
-        nonce = record.get("pending_nonce")
+    if record.get("pending_outcome") in ("unknown", None):
+        if asked_at is not None and not window_passed:
+            return None  # too early to judge: the marks stay; a later run settles it
+        # A mark with no pending time at all names no
+        # window the ledger could be judged past: it
+        # settles as a failed open below, unrefunded.
+        nonce = record.get("pending_nonce") if asked_at is not None else None
         if not nonce:
             # A legacy mark with no nonce names no ledger
             # row: no evidence, so no refund.
@@ -1137,7 +1160,7 @@ def expired_unsent_refund(record):
             result, _, _, _, answered = gh_call(
                 "create-outcome", {"repo": REPO, "nonce": nonce})
             outcome = result.get("outcome") if isinstance(result, dict) else None
-            if not answered or outcome not in ("opened", "failed", "not_sent", "no_record"):
+            if not answered or outcome not in ("opened", "failed", "not_sent", "no_record", "uncertain"):
                 return None  # unreadable: the marks stay; the next run asks again
             refund = outcome in ("not_sent", "no_record")
     if refund:
@@ -1440,7 +1463,11 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["dup_pending"] = False
             record["issue"] = None
             if record.get("pending_open"):
-                expired_unsent_refund(record)
+                if expired_unsent_refund(record) is None:
+                    # The ledger could not be read (or the
+                    # window has not passed): the marks stay
+                    # and the settlement is still owed.
+                    record["dup_pending"] = True
                 if record.get("attempts", 0) >= MAX_ATTEMPTS and record.get("phase") == "down":
                     record["phase"] = "ask_failed"
                 elif record.get("attempts", 0) < MAX_ATTEMPTS and record.get("phase") == "ask_failed":
@@ -1456,8 +1483,11 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             # pending attempt stands as a failed open. When
             # the refund's save failed, the marks stay for the
             # next run instead of clearing here.
-            if settled:
-                expired_unsent_refund(record)
+            if settled and expired_unsent_refund(record) is None:
+                # The ledger could not be read: the pending
+                # marks stay for the next run's settlement
+                # instead of clearing behind the adopted ask.
+                record["dup_pending"] = True
         record["issue"] = number
         record["phase"] = "asked"
         record["adopted_stale"] = stale
@@ -1506,6 +1536,13 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["pending_open"] = True
         record["pending_since"] = fmt_time(at) if at is not None else record.get("pending_since")
         record["pending_nonce"] = secrets.token_hex(8)
+        # The outcome is part of the same checkpoint: until
+        # an answer is recorded the create is unanswered,
+        # so a stop between this save and the CLI starting
+        # leaves a pending attempt settlement can still
+        # judge against the hand's ledger instead of
+        # clearing it unrefunded for want of an outcome.
+        record["pending_outcome"] = "unknown"
         # Duplicate verification is owed from the moment this
         # create can commit, not from the post-create listing:
         # a same-account create racing this one, a lost reply,
@@ -1590,8 +1627,9 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
                 checkpoint()
             except OSError:
                 pass  # the run's final save still carries the restoration
-        errors.append(f"{lane}: open-issue not sent (its deadline passed while queued); "
-                      f"no attempt charged")
+        why = ("the hand could not record the create's intent, so it sent nothing"
+               if result.get("ledger_unavailable") else "its deadline passed while queued")
+        errors.append(f"{lane}: open-issue not sent ({why}); no attempt charged")
         return "not_started"
     if result is not None and result.get("dry_run"):
         # The broker is rehearsing: GitHub received no create, so
@@ -1835,10 +1873,19 @@ def run(dry_run=False):
                             errors.append(f"{lane}: the pending refund could not be saved; cleanup still pending")
                         record["dup_pending"] = not settled
                         if settled and record.get("pending_open"):
-                            record["pending_open"] = False
-                            record["pending_since"] = None
-                            record["pending_nonce"] = None
-                            record["pending_outcome"] = None
+                            # The standing ask is another
+                            # writer's, but the pending attempt
+                            # still settles against the hand's
+                            # ledger: a create refused unsent
+                            # refunds even beside a foreign
+                            # ask, and an unreadable ledger
+                            # leaves the marks (and the debt)
+                            # for the next run instead of
+                            # clearing them here.
+                            if expired_unsent_refund(record) is None:
+                                record["dup_pending"] = True
+                                errors.append(f"{lane}: the lost create's outcome could not be read; "
+                                              f"its settlement is still pending")
                     if number is None:
                         found = "absent"  # reconciliation proved no ask stands
                     else:
