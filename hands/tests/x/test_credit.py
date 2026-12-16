@@ -80,7 +80,10 @@ class CreditTest(Scratch):
     def test_a_good_probe_keeps_its_time_after_deleting_the_pause(self):
         # Pulse reads x_credit_probe to tell a refusal the probe
         # settled from a live wall: the probe's time must survive
-        # the pause row it deletes.
+        # the pause row it deletes, and so must that row's
+        # `since` (`cleared_since`) — the identity pulse settles
+        # by, so a successor pause inserted after the deletion
+        # is never read as the row this probe cleared.
         self.refused()
         self.read.status, self.read.body = 200, {"data": {"id": "5"}}
         self.at(T0 + 15 * MINUTE)
@@ -88,10 +91,11 @@ class CreditTest(Scratch):
         self.assertIsNone(row())
         conn = credit.open_db(credit.SCHEMA)
         try:
-            got = conn.execute("SELECT last_ok FROM x_credit_probe WHERE id = 1").fetchone()
+            got = conn.execute("SELECT last_ok, cleared_since FROM x_credit_probe WHERE id = 1").fetchone()
         finally:
             conn.close()
         self.assertEqual(got[0], T0 + 15 * MINUTE)
+        self.assertEqual(got[1], T0)
 
     def test_the_wait_doubles_on_each_402_up_to_an_hour(self):
         self.refused()

@@ -786,6 +786,40 @@ class IssueTest(Scratch):
                          {"state": "closed", "state_reason": "completed"})
         self.assertEqual([r["verb"] for r in ledger()], ["comment", "close-issue"])
 
+    def test_a_close_naming_a_survivor_checks_it_is_still_open(self):
+        # A duplicate closes in favour of the ask that stands:
+        # the survivor is read back at close time, and while it
+        # is open the close goes ahead with its comment.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "open", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["closed_issue"], out["number"]), ("tiny-terminal/brain", 41))
+        self.assertEqual(len(self.gh.requests("GET", "/repos/tiny-terminal/brain/issues/40")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")), 1)
+
+    def test_a_closed_survivor_stops_the_close_before_any_comment(self):
+        # The survivor closed after the caller listed it: the
+        # issue named for closing stands instead — no comment
+        # points at the closed survivor and nothing closes.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["survivor_closed"], out["number"], out["survivor"]), (True, 41, 40))
+        self.assertEqual(self.gh.requests("POST"), [])
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(ledger(), [])
+
+    def test_a_survivor_must_name_a_different_issue(self):
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 41})
+        self.assertEqual(self.gh.seen, [])
+
     def test_closes_without_a_comment(self):
         actions.close_issue({"repo": "tiny-terminal/brain", "number": 41})
         self.assertEqual(self.gh.requests("POST"), [])

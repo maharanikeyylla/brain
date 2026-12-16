@@ -65,7 +65,7 @@ class XRefusals(PulseDeepLines):
     """pulse._x_refusals: `codes` stands only while the credit wall
     stands now, and a ledger that cannot be read says so."""
 
-    def db(self, *, paused=False, landed_at=None, malformed=False, probe_ok_at=None):
+    def db(self, *, paused=False, landed_at=None, malformed=False, probe_ok_at=None, cleared_since=None):
         path = self.root / "state" / "hands.db"
         path.parent.mkdir(parents=True, exist_ok=True)
         if malformed:
@@ -80,8 +80,9 @@ class XRefusals(PulseDeepLines):
         if paused:
             conn.execute("INSERT INTO x_credit_pause VALUES (1, ?, 2, ?, NULL, 0)", (T0 - 7200, T0 + 900))
         if probe_ok_at is not None:
-            conn.execute("CREATE TABLE x_credit_probe (id INTEGER PRIMARY KEY CHECK (id = 1), last_ok REAL NOT NULL)")
-            conn.execute("INSERT INTO x_credit_probe VALUES (1, ?)", (probe_ok_at,))
+            conn.execute("CREATE TABLE x_credit_probe (id INTEGER PRIMARY KEY CHECK (id = 1),"
+                         " last_ok REAL NOT NULL, cleared_since REAL)")
+            conn.execute("INSERT INTO x_credit_probe VALUES (1, ?, ?)", (probe_ok_at, cleared_since))
         if landed_at is not None:
             conn.execute("INSERT INTO x_posts VALUES ('p1', 'post', 'gm', ?)", (landed_at,))
         conn.commit()
@@ -188,17 +189,38 @@ class XRefusals(PulseDeepLines):
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
 
-    def test_a_probe_that_ended_the_pause_settles_its_row(self):
-        # The hand writes the probe time and deletes the row in one
-        # transaction, so a probe kept after this pause began can
-        # only be read beside the row across that deletion: the
-        # wall was cleared between the reads and the older row
-        # must not outrank the newer proof. (The pause row here
-        # began at T0 - 7200; the probe answered an hour later.)
-        self.db(paused=True, probe_ok_at=T0 - 3600)
+    def test_a_probe_settles_only_the_row_it_cleared(self):
+        # The hand writes the probe time and deletes the row in
+        # one transaction, keeping the deleted row's `since`
+        # (`cleared_since`). Only that very row is settled by
+        # the probe: the pair can be read across its deletion,
+        # and the cleared row must not outrank the proof. (The
+        # pause row here began at T0 - 7200.)
+        self.db(paused=True, probe_ok_at=T0 - 3600, cleared_since=T0 - 7200)
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual((got["codes"], got["paused"]), ([], False))
         self.assertNotIn("paused_since", got)
+
+    def test_a_successor_pause_is_not_suppressed_by_the_earlier_probe(self):
+        # A 402 already in flight when the probe answered
+        # inserts its row after the probe deletes the prior
+        # pause, but its stamp predates the probe. Timing alone
+        # would read this live pause as cleared; identity does
+        # not — the probe cleared an earlier row (or, in a store
+        # written before `cleared_since`, names none), so the
+        # standing row is the wall and the hand is refusing
+        # calls on it now.
+        self.db(paused=True, probe_ok_at=T0 - 3600, cleared_since=T0 - 86400)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
+
+    def test_a_probe_without_a_cleared_row_settles_nothing(self):
+        # A store written before `cleared_since` existed: the
+        # probe names no row, so a standing pause row is never
+        # settled by timing alone.
+        self.db(paused=True, probe_ok_at=T0 - 3600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
 
     def test_freshness_and_post_proof_judge_the_same_refusal(self):
         # The probe answered 122 minutes ago. One playbook's

@@ -224,12 +224,17 @@ def _x_refusals(since: float) -> Json:
     hand's current decision: present, the wall stands; absent, a
     probe already answered 2xx and deleted it, so a refusal recorded
     before that probe is history, not a live wall. The row and the
-    probe time are read in one snapshot, and a probe kept at or
-    after the pause began settles the row either way: the hand
-    writes the probe and deletes the row in one transaction
-    (credit.probed), so that pair can only be seen across the
-    deletion — the probe cleared the wall between the two reads,
-    and the older row must not outrank it. Historical
+    probe are read in one snapshot. A probe settles only the row
+    it deleted, named by identity: credit.probed keeps the
+    deleted row's `since` beside its time (`cleared_since`), and
+    only a standing row whose `since` is that very value is the
+    cleared one. A successor row — a 402 already in flight when
+    the probe answered, inserted after the deletion but stamped
+    from before it — carries a different `since` and stands: its
+    insertion postdates the probe whatever its timestamp says,
+    and the hand is refusing calls on it now. Comparing times
+    alone would let the earlier probe suppress that live pause.
+    Historical
     refusals only stand for a live wall when the row cannot be read
     at all, or when a refusal is known to postdate every proof X
     answered — a landed post or reply, a seen mention, or the last
@@ -265,8 +270,10 @@ def _x_refusals(since: float) -> Json:
             try:
                 # One snapshot for the row, the probe and the
                 # landings: the hand commits a successful probe and
-                # the row's deletion together, and separate reads
-                # could pair the old row with the new proof.
+                # the row's deletion together, so the snapshot sees
+                # either both or neither — and the probe names the
+                # row it cleared, so a successor row can never be
+                # mistaken for the cleared one.
                 conn.execute("BEGIN")
                 pause_since: float | None = None
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_pause'").fetchone():
@@ -278,18 +285,29 @@ def _x_refusals(since: float) -> Json:
                         out["strikes"] = row[1]
                         out["next_try_at"] = _iso(row[2] * 1000 if isinstance(row[2], (int, float)) else None)
                 pause_known = True
+                cleared_since: float | None = None
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_probe'").fetchone():
-                    probe = conn.execute("SELECT last_ok FROM x_credit_probe WHERE id = 1").fetchone()
+                    probe_cols = {r[1] for r in conn.execute("PRAGMA table_info(x_credit_probe)")}
+                    if "cleared_since" in probe_cols:
+                        probe = conn.execute("SELECT last_ok, cleared_since FROM x_credit_probe WHERE id = 1").fetchone()
+                    else:
+                        probe = conn.execute("SELECT last_ok, NULL FROM x_credit_probe WHERE id = 1").fetchone()
                     if probe and isinstance(probe[0], (int, float)):
                         last_probe_ok = float(probe[0])
                         out["last_probe_ok_at"] = _iso(last_probe_ok * 1000)
-                if out["paused"] and pause_since is not None and last_probe_ok is not None \
-                        and last_probe_ok >= pause_since:
-                    # A probe at or after this pause began is the
-                    # probe that ended it (a later pause starts
-                    # after the probe that cleared the earlier one),
-                    # so the row above was already gone when the
-                    # probe was read.
+                    if probe and isinstance(probe[1], (int, float)):
+                        cleared_since = float(probe[1])
+                if out["paused"] and pause_since is not None and cleared_since is not None \
+                        and cleared_since == pause_since:
+                    # Identity, not timing: this probe deleted
+                    # this very row (credit.probed keeps the
+                    # deleted row's `since`), so the pair was read
+                    # across that deletion and the row is already
+                    # gone. A successor row inserted after the
+                    # deletion carries a different `since` — its
+                    # stamp may predate the probe, because the
+                    # 402 that made it was already in flight —
+                    # and it stands: the hand refuses calls on it.
                     out["paused"] = False
                     for key in ("paused_since", "strikes", "next_try_at"):
                         out.pop(key, None)

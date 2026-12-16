@@ -553,16 +553,32 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
 
 
 def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
-    """`judge=False` as in `open_issue`."""
-    body = _body(body, ("repo", "number"), ("comment",))
+    """`judge=False` as in `open_issue`. `survivor` (optional)
+    names another issue that must still be open for this close
+    to go ahead — a duplicate closing in favour of the ask
+    that stands. The survivor is read back at close time,
+    before any comment: when it is no longer open, nothing is
+    commented or closed and the answer says `survivor_closed`,
+    so the issue named for closing stands instead. A rehearsal
+    asks GitHub nothing and cannot tell, as with every read a
+    rehearsal skips."""
+    body = _body(body, ("repo", "number"), ("comment", "survivor"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
+    survivor = _number(body, "survivor") if "survivor" in body else None
+    if survivor == number:
+        raise hand.HandError('"survivor" must name a different issue than "number"')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]
     if hand.dry_run():
-        return {"dry_run": True, "would_close_issue": repo, "number": number, "comment": text}
+        return {"dry_run": True, "would_close_issue": repo, "number": number, "comment": text,
+                **({"survivor": survivor} if survivor is not None else {})}
     gh = gh or GitHubApi.from_settings()
+    if survivor is not None:
+        standing = gh.issue(owner, name, survivor)
+        if standing is None or standing.get("state") != "open":
+            return {"survivor_closed": True, "number": number, "survivor": survivor}
     if text is not None:
         made = gh.comment(owner, name, number, text)
         _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))

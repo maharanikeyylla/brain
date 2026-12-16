@@ -13,7 +13,12 @@ ran out (issue #686).
 - The probe answers 2xx: the pause is deleted, the probe's time is kept
   (`x_credit_probe`), and the caller goes on. The kept time is what lets
   pulse tell a refusal the probe settled from a live wall whose store
-  could not keep its row. 402: the next wait doubles, from FIRST_WAIT up
+  could not keep its row; the deleted row's `since` is kept beside it
+  (`cleared_since`), so pulse can tell the row this probe cleared from
+  a successor pause a 402 already in flight inserts after the
+  deletion — the successor's stamp may predate the probe, but its
+  insertion does not, and only identity, not timing, settles a row.
+  402: the next wait doubles, from FIRST_WAIT up
   to MAX_WAIT. Anything else (X down, a 429) proves nothing, so the pause
   stands for another FIRST_WAIT.
 - Calls already under way when a pause starts neither lengthen nor end it:
@@ -45,8 +50,9 @@ PROBE_LEASE = 120.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS x_credit_probe (
-    id      INTEGER PRIMARY KEY CHECK (id = 1),
-    last_ok REAL NOT NULL
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    last_ok       REAL NOT NULL,
+    cleared_since REAL
 );
 CREATE TABLE IF NOT EXISTS x_credit_pause (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
@@ -67,6 +73,14 @@ def _wait(strikes: int) -> float:
 
 def _row(conn: sqlite3.Connection) -> Any:
     return conn.execute("SELECT * FROM x_credit_pause WHERE id = 1").fetchone()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """`cleared_since` on a probe table an older hand created:
+    CREATE TABLE IF NOT EXISTS never adds a column."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(x_credit_probe)")}
+    if cols and "cleared_since" not in cols:
+        conn.execute("ALTER TABLE x_credit_probe ADD COLUMN cleared_since REAL")
 
 
 def _next_at(row: Any, now: float) -> float:
@@ -137,13 +151,20 @@ def probed(token: str, status: int | None) -> float | None:
         conn = open_db(SCHEMA)
         try:
             with hand.transaction(conn):
+                # The time is sampled under the write lock, so a
+                # pause inserted after this transaction commits
+                # is stamped after the probe it succeeds — never
+                # before it, however long its 402 was in flight.
+                now = hand.now()
+                _migrate(conn)
                 row = _row(conn)
                 if row is None:
                     return None
                 if row["probe"] != token:
                     return max(now + 1, _next_at(row, now))
                 if status == 200:
-                    conn.execute("INSERT OR REPLACE INTO x_credit_probe (id, last_ok) VALUES (1, ?)", (now,))
+                    conn.execute("INSERT OR REPLACE INTO x_credit_probe (id, last_ok, cleared_since) VALUES (1, ?, ?)",
+                                 (now, row["since"]))
                     conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
                     return None
                 strikes = row["strikes"] + (status == 402)
@@ -167,6 +188,13 @@ def ran_out() -> float:
         conn = open_db(SCHEMA)
         try:
             with hand.transaction(conn):
+                # Sampled under the write lock: a 402 that was in
+                # flight while a probe cleared the prior pause
+                # inserts its row after that deletion, and its
+                # `since` must say so — a stamp taken before the
+                # lock could predate the probe and let pulse
+                # read this live pause as already cleared.
+                now = hand.now()
                 conn.execute("INSERT OR IGNORE INTO x_credit_pause (id, since, strikes, until) VALUES (1, ?, 1, ?)",
                              (now, now + _wait(1)))
                 return _next_at(_row(conn), now)

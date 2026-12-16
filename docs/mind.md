@@ -904,7 +904,14 @@ pulse cannot be read breaks the count like any unknown run, so
 clean, unreadable, clean is not recovery; the tool records
 `recovered_at` and closes no ask a person is meant to act on
 (only its own duplicate beyond the oldest open ask, when two
-writers raced to create one). An ask still open after
+writers raced to create one). That cleanup is owed
+independently of lane health: a failed post-create listing or
+duplicate close stays pending in the state file and later
+runs retry it even after the lane recovers, and the survivor
+is re-verified open at close time — the close names it to
+the GitHub hand, which checks before commenting — so a
+person closing the oldest ask in between leaves the newer
+ask standing. An ask still open after
 recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one
@@ -919,7 +926,12 @@ that committed while its answer was lost is adopted. Opens are
 write-ahead: the state file records the attempt (and the one
 replacement) before GitHub is asked to create, so a run
 interrupted after the create still adopts the ask with its
-counters spent. When pulse itself cannot be read, the work copy
+counters spent. A create the broker definitively refuses
+counts at once and is never refunded by a later adoption;
+an adopted ask refunds a lost-answer create only when it was
+created inside the pending window just after the create was
+asked for, so another writer's ask cannot spend the budget
+back. When pulse itself cannot be read, the work copy
 says `unknown` rather than leaving a stale `up` standing. The tool
 publishes only when its verified login owns the destination
 repository; another installation's status is never sent here.

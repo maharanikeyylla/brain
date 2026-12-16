@@ -271,6 +271,19 @@ class GitHubApi:
             raise GitHubError("the open-issue listing is too long to read whole")
         return out[:max_results]
 
+    def issue(self, owner: str, name: str, number: int) -> Json | None:
+        """One issue by number, closed or open; None when GitHub
+        has no such issue. The state rides along: a caller that
+        must not act unless another issue still stands reads it
+        here, at the moment of acting."""
+        try:
+            got = self.call("GET", self._path("repos", owner, name, "issues", str(number)))
+        except GitHubError as error:
+            if error.status == 404:
+                return None
+            raise
+        return to_issue(got)
+
     def pr(self, owner: str, name: str, number: int) -> Json | None:
         try:
             got = self.call("GET", self._path("repos", owner, name, "pulls", str(number)))
@@ -467,6 +480,7 @@ def to_repo(got: Any) -> Json:
 def to_issue(got: Mapping[str, Any]) -> Json:
     return {
         "number": got.get("number"),
+        "state": got.get("state"),
         "title": got.get("title"),
         "user": _login(got.get("user")),
         "labels": [label.get("name") for label in got.get("labels") or [] if isinstance(label, Mapping)],
