@@ -502,6 +502,18 @@ def do(body: Json, entry: Json) -> Json:
     answer = _hand_answer(code, out, entry)
     if held:
         answer["held"] = {k: held[k] for k in ("rule", "wait_seconds") if k in held}
+    result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if code == 0 and isinstance(result, dict) and result.get("open_not_sent"):
+        # The hand sent nothing and /do queues nothing
+        # (tick's held marking defers only inside a
+        # beat's own queue): an "ok" here would tell the
+        # caller its issue exists. Answer retryable
+        # instead, so the caller sends it again; a
+        # confirmed create keeps its success answer.
+        answer["status"] = "error"
+        answer["retry"] = True
+        answer["error"] = ("the hand sent nothing (it could not record the create, "
+                           "or the create's deadline passed): retry the create")
     return _say_filed(answer, entry, name, hand_body)
 
 
@@ -1224,7 +1236,9 @@ GH_EXAMPLES = {
                    '(optional "not_after": the create\'s execution deadline — a create queued past it is '
                    'refused unsent instead of publishing on stale evidence; optional "op": the hex '
                    'identity of one create operation — retrying a create whose answer was lost under '
-                   'the same "op" is answered from the hand\'s ledger, never published twice)'),
+                   'the same "op" is answered from the hand\'s ledger, never published twice; the '
+                   'identity is recorded on external creates too, and a create-outcome of no_record '
+                   'for a create that carried no identity proves nothing about whether it opened)'),
     "create-outcome": ('teeny gh create-outcome \'{"repo": "owner/name", "nonce": "0123456789abcdef"}\' '
                        '(what the hand\'s ledger proves about an earlier open-issue whose answer was lost: '
                        'opened, failed, not_sent, uncertain or no_record)'),

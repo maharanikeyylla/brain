@@ -2302,7 +2302,16 @@ def _reconciled_create(op: str, repo: Any) -> Json | None:
     be read also answers None: the hand's own
     deduplication by the same identity is the backstop, so
     proceeding cannot publish a duplicate."""
-    code, out = _run_hand("gh", ["create-outcome"], {"repo": repo, "nonce": op})
+    try:
+        code, out = _run_hand("gh", ["create-outcome"], {"repo": repo, "nonce": op})
+    except (OSError, subprocess.SubprocessError):
+        # The lookup itself could not be read (a timeout,
+        # a spawn failure): that proves nothing about the
+        # create, so the replay proceeds and the hand's
+        # own deduplication by this identity guards the
+        # send — dropping the queued create here would
+        # lose work the ledger may already hold.
+        return None
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if code != 0 or result.get("outcome") != "opened":
         return None
@@ -2372,6 +2381,41 @@ def resume(deadline: float) -> list[Json]:
                 results.append(entry)
                 _save_deferred([*items[index + 1:], *kept])
                 continue
+            if do == "open_issue":
+                # Reconciliation is read-only, so it runs
+                # before the send-expiry checks below: the
+                # hold's deadline stops new writes, never
+                # the discovery of what already landed. A
+                # create confirmed landed is reported as
+                # opened even after the hold expires; one
+                # not confirmed meets the expiry refusal.
+                # The identity is persisted in the queue
+                # before anything is sent, and the outcome
+                # is reported before the item leaves the
+                # queue, so a beat that stops between the
+                # two reports the same outcome again
+                # instead of losing it.
+                op = item.get("op") if isinstance(item.get("op"), str) and \
+                    re.fullmatch(r"[0-9a-f]{8,64}", item.get("op")) else \
+                    _issue_op(item.get("tick"), item.get("n", 0), intent)
+                if item.get("op") != op:
+                    item = {**item, "op": op}
+                    _save_deferred([item, *items[index + 1:], *kept])
+                try:
+                    repo = _id(intent, "repo")
+                except ValueError:
+                    repo = intent.get("repo")
+                landed = _reconciled_create(op, repo)
+                if landed is not None:
+                    entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
+                                      "held_by": item.get("rule") or PACED.get(do),
+                                      "reconciled": True}
+                    _landed(entry, do, intent, 0, landed, [], [])
+                    entry["intent"] = dict(intent)
+                    results.append(entry)
+                    _report(str(item.get("tick")), item.get("n", 0), entry)
+                    _save_deferred([*items[index + 1:], *kept])
+                    continue
             if _paused_since(item) is not None and hand.now() - _paused_since(item) >= X_PAUSE_MAX_AGE_SECS:
                 # Held for X's credits longer than that and the beat was not there to send it (it was stopped): the thread
                 # has moved on, so it goes back to the mind as refused instead of going out late as written.
@@ -2393,36 +2437,6 @@ def resume(deadline: float) -> list[Json]:
                                      "so the issue was not sent")
                 raise ValueError(f"{held_by or 'held'}: held {keep_limit // 60} minutes without going out; "
                                  "too old to send as it was written")
-            if do == "open_issue":
-                # The create's stable identity is persisted in
-                # the queue before anything is sent (a queued
-                # item from before identities were kept gains
-                # its derived one here), so a beat that dies
-                # after the POST lands replays the same
-                # identity, never a fresh create. The replay
-                # is reconciled first: a create that already
-                # landed is reported as the issue it opened —
-                # reconciling creates nothing, so it stands
-                # even with the intent switched off, while a
-                # create still to send meets the cap (and its
-                # off switch) in the route below.
-                op = item.get("op") if isinstance(item.get("op"), str) and \
-                    re.fullmatch(r"[0-9a-f]{8,64}", item.get("op")) else \
-                    _issue_op(item.get("tick"), item.get("n", 0), intent)
-                if item.get("op") != op:
-                    item = {**item, "op": op}
-                    _save_deferred([item, *items[index + 1:], *kept])
-                landed = _reconciled_create(op, intent.get("repo"))
-                if landed is not None:
-                    entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
-                                      "held_by": item.get("rule") or PACED.get(do),
-                                      "reconciled": True}
-                    _landed(entry, do, intent, 0, landed, [], [])
-                    entry["intent"] = dict(intent)
-                    results.append(entry)
-                    _save_deferred([*items[index + 1:], *kept])
-                    _report(str(item.get("tick")), item.get("n", 0), entry)
-                    continue
             counted = bool(item.get("counted"))
             token = _counted_replay.set(counted)
             try:
@@ -2453,6 +2467,18 @@ def resume(deadline: float) -> list[Json]:
                         if made:
                             body = {**body, "media_ids": made}
                             item = {**item, "media_ids": made}
+            if do != "open_issue" and held_now is None:
+                # Only a route that can establish its
+                # original write's outcome may be replayed
+                # after an interruption, and an issue
+                # create is the one queued route carrying
+                # an operation identity for that. Dispatch
+                # consumes every other item: a beat that
+                # dies inside the send cannot publish the
+                # same post twice on the next beat. A held
+                # outcome below re-queues it, since a hold
+                # sent nothing.
+                _save_deferred([*items[index + 1:], *kept])
             code, out, paced = held_now or _send(do, name, argv, body, deadline, charge=not counted)
             entry["paced"] = {**(paced or {}), "resumed": True, "deferred_at": item.get("deferred_at"),
                               "held_by": item.get("rule") or PACED.get(do)}

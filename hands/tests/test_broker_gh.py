@@ -328,6 +328,30 @@ class GhAnswersTest(GhCase):
         self.assertIs(self.ledger()[-1]["dry_run"], True)
 
 
+class GhDoOpenIssueTest(GhCase):
+    def test_a_create_the_hand_did_not_send_answers_retry_not_ok(self):
+        # /do queues nothing: an open_not_sent result
+        # answered "ok" would tell the caller its issue
+        # exists. It answers retryable instead, and a
+        # confirmed create keeps its success.
+        not_sent = {"status": "ok", "result": {"open_not_sent": True, "ledger_unavailable": True,
+                                               "repo": "tiny-terminal/brain"}}
+        self.start(MIND_ISSUES_PER_DAY="5", env={"FAKE_GH_OUT_OPEN_ISSUE": json.dumps(not_sent)})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual(code, 500, out)
+        self.assertEqual((out["status"], out["retry"]), ("error", True))
+        self.assertIn("retry", out["error"])
+
+    def test_a_confirmed_create_still_answers_ok(self):
+        opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",
+                                             "number": 41, "html_url": "u41"}}
+        self.start(MIND_ISSUES_PER_DAY="5", env={"FAKE_GH_OUT_OPEN_ISSUE": json.dumps(opened)})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual((code, out["status"]), (200, "ok"))
+
+
 class GhPushTest(GhCase):
     """`push` takes a folder of the mind's home. The hand never runs in it:
     the broker copies its plain files (never a link, never a .git) to a

@@ -1938,15 +1938,18 @@ class TickTest(unittest.TestCase):
         self.tick_module._save_deferred([item])
         return item
 
-    def test_a_held_issue_past_its_hour_is_refused_before_the_hand_is_called(self):
+    def test_a_held_issue_past_its_hour_is_refused_before_anything_is_sent(self):
         # The ledger recovered, but the hold has run out: the
-        # old decision must not publish late.
+        # old decision must not publish late. The read-only
+        # ledger lookup still runs first — it can only
+        # report a create that already landed — and no
+        # send follows it.
         self.held_issue(T0)
         self.at(3700)
         with mock.patch.object(self.tick_module, "_run_hand") as run_hand:
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["refused"])
-        run_hand.assert_not_called()
+        self.assertEqual([c.args[1] for c in run_hand.call_args_list], [["create-outcome"]])
         self.assertEqual(self.tick_module._load_deferred(), [])
 
     def test_a_held_issue_replay_is_not_charged_twice_and_carries_its_deadline(self):
@@ -2061,16 +2064,94 @@ class TickTest(unittest.TestCase):
 
     def test_a_held_issue_survives_a_beat_that_dies_mid_send(self):
         # The queue is rewritten after each item, never
-        # cleared up front: a beat killed during the hand
-        # call leaves the item queued for the next beat
-        # instead of dropping the unsent issue silently.
+        # cleared up front: a beat killed during the
+        # create itself — after the ledger lookup answered
+        # no_record — leaves the item queued for the next
+        # beat, carrying the same operation identity the
+        # interrupted send used, instead of dropping the
+        # unsent issue silently.
         self.held_issue(T0)
         self.at(600)
-        with mock.patch.object(self.tick_module, "_run_hand", side_effect=KeyboardInterrupt):
+        calls = []
+
+        def fake_run_hand(name, argv, body):
+            calls.append((argv, body))
+            if argv == ["create-outcome"]:
+                return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
             with self.assertRaises(KeyboardInterrupt):
                 self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([argv for argv, _ in calls], [["create-outcome"], ["open-issue"]])
         kept = self.tick_module._load_deferred()
         self.assertEqual([k["do"] for k in kept], ["open_issue"])
+        self.assertEqual(kept[0]["op"], calls[1][1]["op"])
+
+    def test_a_held_issue_whose_lookup_fails_is_still_sent_under_its_op(self):
+        # A create-outcome lookup that times out proves
+        # nothing: the replay proceeds to the hand, whose
+        # own deduplication by the same identity guards
+        # the send, instead of the queued create dying
+        # with the lookup.
+        self.held_issue(T0)
+        self.at(600)
+        sent = []
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+            sent.append(body)
+            return 0, {"status": "ok", "result": {"opened_issue": body["repo"], "number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(len(sent), 1)
+        self.assertRegex(sent[0]["op"], r"^[0-9a-f]{32}$")
+
+    def test_a_landed_create_is_reported_after_the_hold_expires(self):
+        # The hold's deadline stops new writes, not the
+        # discovery of what landed: a create confirmed in
+        # the ledger is reported opened even when the
+        # beat restarts after the hold, instead of being
+        # refused as unsent.
+        self.held_issue(T0)
+        self.at(3700)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
+                                                  "number": 7, "html_url": "u7"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(got[0]["result"]["result"]["number"], 7)
+
+    def test_the_reconciled_outcome_is_reported_before_the_item_leaves_the_queue(self):
+        # A beat that stops after dequeuing but before
+        # reporting loses the outcome forever; reporting
+        # first, under the same tick-and-slot identity,
+        # makes the repeated report safe.
+        self.held_issue(T0)
+        self.at(600)
+        seen = {}
+        real_report = self.tick_module._report
+
+        def fake_run_hand(name, argv, body):
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
+                                                  "number": 7, "html_url": "u7"}}
+
+        def spy_report(tick, n, entry):
+            seen["queued"] = [k["do"] for k in self.tick_module._load_deferred()]
+            return real_report(tick, n, entry)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_report", side_effect=spy_report):
+            self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual(seen["queued"], ["open_issue"])
+        self.assertEqual(self.tick_module._load_deferred(), [])
 
     def test_a_held_post_resumed_after_the_studio_took_over_is_a_pitch_with_no_picture(self):
         item = self.held_with_picture()

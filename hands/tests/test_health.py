@@ -270,8 +270,12 @@ class HealthTest(unittest.TestCase):
         self.gh.route("POST", ISSUES, {"message": "Server Error"}, status=500)
         out = self.outage(2)[-1]
         self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
-        self.assertIn("GitHub POST /repos/tiny-terminal/brain/issues answered 500", out["issue_error"])
+        self.assertIn("uncertain", out["issue_error"])
         self.gh.routes.pop(0)
+        # The retry first reconciles the uncertain
+        # attempt by its operation mark: the whole
+        # listing holds no such issue, so it sends.
+        self.gh.route("GET", ISSUES, [])
         self.at(2 * QUARTER)
         out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("open", 41))
@@ -290,6 +294,25 @@ class HealthTest(unittest.TestCase):
         self.at(2 * QUARTER)
         out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("open", 41))
+
+    def test_recovery_before_a_retry_still_files_the_alarm_notice(self):
+        # The hand could not record its intent while the
+        # model was down, and the model answers again
+        # before any failing check retries: clearing the
+        # alarm files the notice first and closes it with
+        # the recovery, instead of the incident reaching
+        # nobody on GitHub.
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            out = self.outage(2)[-1]
+        self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
+        self.model(ALIVE)
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["healthy"], out["alarm"], out["issue"]), (True, "cleared", 41))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        (comment,) = self.gh.requests("POST", f"{ISSUES}/41/comments")
+        self.assertIn("answers again", comment.json()["body"])
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
 
     def test_what_is_made_public_carries_no_secret_and_no_url(self):
         leaky = {"jsonrpc": "2.0", "id": 1, "error": {

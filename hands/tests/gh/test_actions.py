@@ -707,13 +707,11 @@ class IssueTest(Scratch):
         conn = hand.db()
         conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
         conn.commit()
-        node = {"number": 41, "title": "t", "createdAt": "2026-09-14T07:00:00Z",
-                "updatedAt": "2026-09-14T07:00:00Z", "closedAt": None, "state": "OPEN",
-                "url": "https://github.com/tiny-terminal/brain/issues/41", "body": "b",
-                "author": {"login": "tiny-terminal"}, "labels": {"nodes": []},
-                "comments": {"totalCount": 0}}
-        self.gh.route("POST", "/graphql", {"data": {"repository": {"issues": {
-            "nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}})
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "t", "state": "closed",
+                        "created_at": "2026-09-14T07:00:00Z",
+                        "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+                        "body": "b\n\n<!-- oa-op:bbbbbbbbbbbbbbbb -->"}])
         out = actions.open_issue(body)
         self.assertEqual((out["already_opened"], out["number"]), (True, 41))
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
@@ -730,8 +728,7 @@ class IssueTest(Scratch):
         conn = hand.db()
         conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
         conn.commit()
-        self.gh.route("POST", "/graphql", {"data": {"repository": {"issues": {
-            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}})
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
         out = actions.open_issue(body)
         self.assertEqual(out["number"], 41)
         self.assertNotIn("already_opened", out)
@@ -746,10 +743,92 @@ class IssueTest(Scratch):
         conn = hand.db()
         conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
         conn.commit()
-        with mock.patch.object(actions.GitHubApi, "issues", side_effect=RuntimeError("down")):
-            with self.assertRaises(hand.HandError):
-                actions.open_issue(body)
+        with mock.patch.object(actions, "_all_issues_by_creator", side_effect=RuntimeError("down")):
+            out = actions.open_issue(body)
+        self.assertEqual((out["open_not_sent"], out["uncertain"]), (True, True))
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_an_unreadable_create_reply_stays_uncertain_and_reconciles_by_mark(self):
+        # GitHub committed the create but its reply was a
+        # server error: nothing proves a rejection, so no
+        # failed row is written and the outcome stays
+        # uncertain. The retry finds the landed issue —
+        # closed since, retitled since — by the operation
+        # mark in its body, and sends no second POST.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "eeeeeeeeeeeeeeee"}
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues", {"message": "boom"}, status=503)
+        with self.assertRaises(hand.HandError):
+            actions.open_issue(body)
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent"])
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "eeeeeeeeeeeeeeee"})["outcome"], "uncertain")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "renamed since", "state": "closed",
+                        "created_at": "2026-09-14T07:00:00Z", "html_url": "u41",
+                        "body": "b\n\n<!-- oa-op:eeeeeeeeeeeeeeee -->"}])
+        out = actions.open_issue(body)
+        self.assertEqual((out["already_opened"], out["number"]), (True, 41))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_a_confirmed_rejection_is_recorded_failed(self):
+        # A 422 is GitHub answering and refusing the
+        # create itself: the attempt stands as failed,
+        # and a retry may send again.
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues",
+                      {"message": "Validation Failed"}, status=422)
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                "op": "1212121212121212"})
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "1212121212121212"})["outcome"], "failed")
+
+    def test_a_row_with_an_op_answers_only_to_that_op(self):
+        # The title carries one create's mark, the op
+        # names another: the row answers to its op alone,
+        # never handing its issue to the marked create.
+        actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:bbbbbbbbbbbbbbbb]",
+                            "body": "b", "op": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "bbbbbbbbbbbbbbbb"})["outcome"], "no_record")
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "aaaaaaaaaaaaaaaa"})["outcome"], "opened")
+
+    def test_an_external_create_records_its_op_and_replays_from_the_ledger(self):
+        self.external_issue()
+        body = {"repo": "a/b", "title": "crash", "body": "steps.", "op": "3434343434343434"}
+        out = actions.open_issue(body)
+        self.assertEqual(out["number"], 7)
+        found = actions.create_outcome({"repo": "a/b", "nonce": "3434343434343434"})
+        self.assertEqual((found["outcome"], found["number"]), ("opened", 7))
+        replay = actions.open_issue(body)
+        self.assertEqual((replay["already_opened"], replay["number"]), (True, 7))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/a/b/issues")), 1)
+
+    def test_close_recovery_needs_the_sending_row_and_binds_cancellation_to_its_intent(self):
+        # A preparation row alone attributes nothing: the
+        # close it prepared may have been refused unsent
+        # with its cancelling row lost. The sending row
+        # makes the intent eligible; a not-sent row
+        # cancels only the intent it names, and it does
+        # so even when stamped after the cutoff.
+        repo = "tiny-terminal/brain"
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1000"}):
+            intent_at = actions._record_close_intent(repo, 41, 40)
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1001"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, intent_at))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "3000"}):
+            actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=999.0)
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "3001"}):
+            actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=intent_at)
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None))
+
+    def test_a_rehearsal_refuses_the_op_the_live_call_refuses(self):
+        self.configure(DRY_RUN="1")
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "not hex!"})
 
     def test_no_intent_row_no_post(self):
         # When the intent cannot be written, the create is
@@ -1112,7 +1191,7 @@ class IssueTest(Scratch):
         comments = [r.json()["body"] for r in self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")]
         self.assertEqual(len(comments), 1)
         self.assertIn("#40 was closed while this duplicate was being closed", comments[0])
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "reopen-issue", "comment"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "reopen-issue", "comment"])
 
     def test_a_target_a_person_already_closed_is_never_reopened(self):
         # The person closed the duplicate themselves before the
@@ -1207,7 +1286,7 @@ class IssueTest(Scratch):
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["closed_issue"], out["comment_failed"]), ("tiny-terminal/brain", True))
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "close-issue"])
 
     def test_a_failed_reopening_note_still_returns_the_confirmed_reopen(self):
         # GitHub reopens the duplicate and then refuses the
@@ -1227,7 +1306,7 @@ class IssueTest(Scratch):
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["comment_failed"]),
                          (True, True, True))
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "reopen-issue"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "reopen-issue"])
 
     def test_an_unconfirmed_reopen_is_reported_as_failed(self):
         # The reopen PATCH answers without confirming the
@@ -1252,7 +1331,7 @@ class IssueTest(Scratch):
         self.assertEqual(self.gh.requests("POST"), [])
         # Only the close's write-ahead intent stands: no
         # success was recorded for the unconfirmed reopen.
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending"])
 
     def test_a_newer_closure_of_the_duplicate_is_not_undone(self):
         # The hand closes the duplicate; a person reopens and
@@ -1287,7 +1366,7 @@ class IssueTest(Scratch):
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
         self.assertEqual(self.gh.requests("POST"), [])
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending"])
 
     def test_an_ambiguous_close_is_reconciled_not_reopened(self):
         # The close commits but its reply is a 500: the hand
@@ -1381,7 +1460,9 @@ class IssueTest(Scratch):
         # to that close only beside such a row.
         stamp = datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
         with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
-            self.assertIsNotNone(actions._record_close_intent("tiny-terminal/brain", number, survivor))
+            intent_at = actions._record_close_intent("tiny-terminal/brain", number, survivor)
+            self.assertIsNotNone(intent_at)
+            self.assertTrue(actions._record_close_sending("tiny-terminal/brain", number, survivor, intent_at))
 
     def test_reopen_owed_recovers_a_close_whose_answer_was_lost(self):
         # The caller checkpointed this pair before a close

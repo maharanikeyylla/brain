@@ -140,6 +140,7 @@ anything that looks like a key or a URL first.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -446,6 +447,11 @@ def _issue(state: Mapping[str, Any], holds: int, errors: Mapping[str, int]) -> J
     first = state["first_failed_at"]
     return {
         "repo": _repo(),
+        # One incident, one create identity: a retry of
+        # this notice reconciles against the hand's
+        # ledger instead of filing a second issue when
+        # the first attempt's answer was lost.
+        "op": hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32],
         "title": f"Teeny's model is not answering (since {_when(first)})",
         "body": (
             f"The pinned health check (bin/health) asks the model one short question through the core every"
@@ -524,6 +530,15 @@ def _close_issue(alarm: Mapping[str, Any], comment: str) -> Json:
 def _clear(state: Json, alarm: Json, now: float, holds: int, errors: Mapping[str, int]) -> Json:
     first = state["first_failed_at"] or alarm["opened_at"]
     down = f"about {_span(now - first)}, from {_when(first)} to {_when(now)}"
+    if not alarm.get("issue") and alarm.get("issue_error"):
+        # The alarm's GitHub notice never landed — the
+        # hand could not record its intent while the
+        # model was down — and recovery must not clear
+        # the alarm as though it had: one last attempt
+        # files the notice now, and the close below
+        # records the recovery on it, so the incident
+        # reaches the operators either way.
+        _open_issue(alarm, _issue(state, holds, errors))
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.")
     issue = (f"the alarm issue {_repo()}#{alarm['issue']} was closed." if alarm.get("issue") and not closed
              else "")
