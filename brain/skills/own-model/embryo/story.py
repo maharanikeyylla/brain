@@ -25,6 +25,23 @@ from clean import explicit, harmful, tidy  # noqa: E402
 from sample import ask, candidates, load  # noqa: E402
 
 
+def _bounded(low: int, high: int, what: str):
+    def parse(value: str) -> int:
+        # Plain digits only: int() also reads "1_0", "+5", " 5" and other
+        # scripts' digits, and past Python's digit limit it raises a
+        # ValueError argparse echoes whole. A value wider than `high`
+        # is out of range without ever being converted.
+        if not value.isascii() or not value.isdigit():
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        stripped = value.lstrip("0") or "0"
+        if len(stripped) > len(str(high)):
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        number = int(stripped)
+        if not low <= number <= high:
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        return number
+    return parse
+
 def words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9']+", text.lower()))
 
@@ -42,7 +59,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("beats", nargs="*")
     ap.add_argument("--beats", dest="beats_file")
-    ap.add_argument("-n", type=int, default=6)
+    ap.add_argument("-n", type=_bounded(1, 100, "-n"), default=6)
     args = ap.parse_args(argv)
     beats = list(args.beats)
     if args.beats_file:

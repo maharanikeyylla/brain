@@ -34,6 +34,23 @@ ASKS = {
 }
 
 
+def _bounded(low: int, high: int, what: str):
+    def parse(value: str) -> int:
+        # Plain digits only: int() also reads "1_0", "+5", " 5" and other
+        # scripts' digits, and past Python's digit limit it raises a
+        # ValueError argparse echoes whole. A value wider than `high`
+        # is out of range without ever being converted.
+        if not value.isascii() or not value.isdigit():
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        stripped = value.lstrip("0") or "0"
+        if len(stripped) > len(str(high)):
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        number = int(stripped)
+        if not low <= number <= high:
+            raise argparse.ArgumentTypeError(f"{what} is {low}..{high}")
+        return number
+    return parse
+
 def ask(mode: str, text: str) -> str:
     return ASKS[mode].format(setup(text))
 
@@ -71,7 +88,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=sorted(ASKS))
     ap.add_argument("text", nargs="*")
-    ap.add_argument("-n", type=int, default=8)
+    ap.add_argument("-n", type=_bounded(1, 100, "-n"), default=8)
     args = ap.parse_args(argv)
     model, tok = load()
     for text in args.text or [""]:

@@ -52,10 +52,39 @@ export function realDate(value: unknown): value is string {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value
 }
 
+// True when any object in TEXT names a key twice (an escaped spelling counts). JSON.parse alone keeps the last value, so a snapshot that names a field twice is ambiguous about which value was meant.
+function hasDuplicateKeys(text: string): boolean {
+  const stack: Array<Set<string> | null> = []
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i] as string
+    if (ch === '"') {
+      let j = i + 1
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1
+      const token = text.slice(i, j + 1)
+      let k = j + 1
+      while (k < text.length && /\s/.test(text[k] as string)) k += 1
+      const top = stack[stack.length - 1]
+      if (top && text[k] === ':') {
+        let key: string
+        try { key = JSON.parse(token) as string } catch { return true }
+        if (top.has(key)) return true
+        top.add(key)
+      }
+      i = j + 1
+    } else if (ch === '{') { stack.push(new Set()); i += 1 }
+    else if (ch === '[') { stack.push(null); i += 1 }
+    else if (ch === '}' || ch === ']') { stack.pop(); i += 1 }
+    else i += 1
+  }
+  return false
+}
+
 /** stats/latest.json as the site may show it; undefined when it is not well-formed or holds nothing allowed. */
 export function parseStats(text: string): Snapshot | undefined {
   let parsed: unknown
   try {
+    if (hasDuplicateKeys(text)) return undefined
     parsed = JSON.parse(text)
   } catch {
     return undefined
