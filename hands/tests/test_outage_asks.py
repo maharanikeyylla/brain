@@ -77,6 +77,13 @@ if sys.argv[1] == "gh":
             answer["omitted"] = 2
         print(json.dumps(answer))
         sys.exit(0)
+    if verb == "create-outcome":
+        outcome = os.environ.get("FAKE_CREATE_OUTCOME", "not_sent")
+        if outcome == "garbage":
+            print("not json"); sys.exit(0)
+        if outcome == "error":
+            print(json.dumps({"status": "error"})); sys.exit(0)
+        print(json.dumps({"status": "ok", "result": {"repo": body["repo"], "outcome": outcome}})); sys.exit(0)
     if verb == "open-issue":
         if os.environ.get("FAKE_OPEN") == "refuse":
             # The broker's definitive refusal: answered before
@@ -701,6 +708,75 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
                          ("ask_failed", 3, False))
         self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def _lost_create_state(self, phase="down"):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": phase, "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa", "pending_outcome": "unknown",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text("[]")
+
+    def test_a_lost_reply_after_a_rejected_create_keeps_its_attempt(self):
+        # The hand sent this create and GitHub rejected it,
+        # but the reply was lost: the empty listing looks
+        # like an unsent create, yet the ledger's failed
+        # record keeps the attempt charged, so repeated
+        # lost replies still reach the cap.
+        self._lost_create_state()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="failed")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("ask_failed", 3, False))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_create_that_never_reached_the_hand_refunds(self):
+        # No ledger row carries the nonce after the whole
+        # window: the hand ledgers every create it
+        # receives, so this one never arrived and its
+        # attempt is restored.
+        self._lost_create_state()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="no_record")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("asked", 2, False))
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+
+    def test_an_unreadable_create_outcome_keeps_the_pending_marks(self):
+        # The ledger cannot be read this run: nothing is
+        # refunded on a guess, the nonce survives for the
+        # next run, and no new create overwrites it.
+        self._lost_create_state()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="garbage")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["attempts"], record["pending_open"], record["pending_nonce"]),
+                         (3, True, "aaaaaaaaaaaaaaaa"))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_refund_below_the_cap_restores_a_failed_lane_to_down(self):
+        # The third create's answer was lost, so the lane
+        # sits in ask_failed at the cap. The ledger proves
+        # the create never sent: the refund run restores
+        # down without creating (the caller dispatched
+        # this lane read-only), and the next down run
+        # opens the ask.
+        self._lost_create_state(phase="ask_failed")
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="not_sent")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("down", 2, False))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CREATE_OUTCOME="not_sent")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual(record["phase"], "asked")
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
 
     def test_an_ask_carrying_the_pending_nonce_refunds_the_attempt(self):
         # The ask that appears carries this attempt's own

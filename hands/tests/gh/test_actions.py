@@ -626,6 +626,36 @@ class IssueTest(Scratch):
             actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
                                 "not_after": "tomorrow"})
 
+    def test_create_outcome_reads_the_ledger_by_nonce(self):
+        # Every create the hand receives ends ledgered
+        # under its title: opened, failed, or refused
+        # unsent. create-outcome finds that row by the
+        # nonce the title carried; a nonce with no row
+        # proves the create never reached the hand.
+        actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:aaaaaaaaaaaaaaaa]", "body": "b"})
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "aaaaaaaaaaaaaaaa"})["outcome"], "opened")
+        actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:bbbbbbbbbbbbbbbb]", "body": "b",
+                            "not_after": "2026-09-14T06:15:00Z"})
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "bbbbbbbbbbbbbbbb"})["outcome"], "not_sent")
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "cccccccccccccccc"})["outcome"], "no_record")
+        with self.assertRaises(hand.HandError):
+            actions.create_outcome({"repo": "tiny-terminal/brain", "nonce": "not hex!"})
+
+    def test_a_rejected_create_is_ledgered_as_failed(self):
+        # GitHub rejects the POST: the failure is ledgered
+        # under the title before the error propagates, so
+        # a lost reply still reconciles as sent-and-failed.
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues",
+                      {"message": "Validation Failed"}, status=422)
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:dddddddddddddddd]", "body": "b"})
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-failed"])
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "dddddddddddddddd"})["outcome"], "failed")
+
     def test_an_issue_opens_even_when_the_cache_cannot_be_forgotten(self):
         # The issue is already open on GitHub when the cache is
         # invalidated; a store that cannot be written must not

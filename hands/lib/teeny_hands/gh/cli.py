@@ -21,6 +21,7 @@ and DRY_RUN itself.
   A  comment       {repo, number, body}
   A  fork          {repo}
   A  open-issue    {repo, title, body, labels?}         disclosure footer on others' repos (5 a day)
+  A  create-outcome {repo, nonce}                       ledger proof for one earlier create: opened, failed, not_sent or no_record
   A  close-issue   {repo, number, comment?, survivor?, expect_title_prefix?, expect_creator?, reopen_owed?, close_not_before?, close_not_after?}
                                                on an own repo only; survivor must still be open
      ingest                              notifications and new stars into the mind's inbox,
@@ -117,6 +118,7 @@ def parser() -> argparse.ArgumentParser:
         ("comment", actions.comment, "comment on an issue or pull request (JSON on stdin)"),
         ("fork", actions.fork, "fork a repository (JSON on stdin)"),
         ("open-issue", actions.open_issue, "open an issue (JSON on stdin)"),
+        ("create-outcome", actions.create_outcome, "what the ledger proves about an earlier create (JSON on stdin)"),
         ("close-issue", actions.close_issue, "close an issue on an own repository (JSON on stdin)"),
     ):
         verb(name, lambda args, body, handler=handler: handler(body), help, body=True)

@@ -525,14 +525,22 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # was refused unsent, by the title it sent.
         _record("open-issue-not-sent", repo, False, None, title=fields["title"])
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
-    opened = gh.open_issue(owner, name, fields["title"], fields["body"])
+    try:
+        opened = gh.open_issue(owner, name, fields["title"], fields["body"])
+    except Exception:
+        # The create reached GitHub and was rejected: ledger
+        # it under its title, so a caller whose answer was
+        # lost can still tell a sent-and-rejected create
+        # (attempt stands) from one refused unsent.
+        _record("open-issue-failed", repo, False, None, title=fields["title"])
+        raise
     try:
         # The next listing of THIS repository must see this issue
         # at once; other repositories' listings are untouched.
         cache.forget("issues", f"{owner.lower()}/{name.lower()}")
     except Exception:  # noqa: BLE001 - the issue is open either way; a stale listing only delays seeing it
         pass
-    _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"))
+    _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"), title=fields["title"])
     out = {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url")}
     if labels and opened.get("number"):
         # Asked for, never required (as hands/ladder labels its proposals): a
@@ -583,9 +591,53 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
         if _deadline_passed(deadline):
             _record("open-issue-not-sent", repo, True, None, title=fields["title"])
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
-        opened = gh.open_issue(owner, name, fields["title"], text)
-        _record("open-issue", repo, True, opened.get("number"), url=opened.get("html_url"))
+        try:
+            opened = gh.open_issue(owner, name, fields["title"], text)
+        except Exception:
+            _record("open-issue-failed", repo, True, None, title=fields["title"])
+            raise
+        _record("open-issue", repo, True, opened.get("number"), url=opened.get("html_url"), title=fields["title"])
         return {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url"), "external": True}
+
+
+def create_outcome(body: Any) -> Json:
+    """What the ledger proves about one earlier create, found
+    by the nonce its title carried (`[oa:<nonce>]`): every
+    create the hand receives ends ledgered — `open-issue`
+    (sent, GitHub accepted), `open-issue-failed` (sent,
+    GitHub rejected) or `open-issue-not-sent` (refused
+    unsent past its deadline) — so `no_record`, read after
+    the hand's own time limit has passed, proves the create
+    never reached the hand. A caller whose create answer
+    was lost reconciles its attempt against this instead of
+    guessing from an empty listing, which cannot tell a
+    rejected create from an unsent one."""
+    body = _body(body, ("repo", "nonce"), ())
+    repo = body["repo"]
+    split_repo(repo)
+    nonce = _string(body, "nonce")
+    if not (8 <= len(nonce) <= 64 and all(c in "0123456789abcdef" for c in nonce)):
+        raise hand.HandError('"nonce" is the hex mark the create title carried')
+    mark = f"[oa:{nonce}]"
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT verb, detail FROM gh_actions WHERE repo = ? AND verb IN "
+            "('open-issue', 'open-issue-failed', 'open-issue-not-sent') ORDER BY at DESC, rowid DESC",
+            (repo,),
+        ).fetchall()
+    finally:
+        conn.close()
+    outcome = {"open-issue": "opened", "open-issue-failed": "failed",
+               "open-issue-not-sent": "not_sent"}
+    for verb, detail in rows:
+        try:
+            title = json.loads(detail or "{}").get("title") or ""
+        except ValueError:
+            continue
+        if mark in title:
+            return {"repo": repo, "outcome": outcome[verb]}
+    return {"repo": repo, "outcome": "no_record"}
 
 
 def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
