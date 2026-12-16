@@ -786,11 +786,15 @@ class IssueTest(Scratch):
                          {"state": "closed", "state_reason": "completed"})
         self.assertEqual([r["verb"] for r in ledger()], ["comment", "close-issue"])
 
-    def standing(self, number, state="open"):
+    def standing(self, number, state="open", closed_by="tiny-terminal"):
+        closed = state == "closed"
         self.gh.route("GET", f"/repos/tiny-terminal/brain/issues/{number}",
                       {"number": number, "state": state, "title": "the standing ask",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
-                       "created_at": "2026-12-16T11:59:00Z", "html_url": f"u{number}", "body": "b"})
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "closed_at": "2026-12-16T12:01:00Z" if closed else None,
+                       "closed_by": {"login": closed_by} if closed else None,
+                       "html_url": f"u{number}", "body": "b"})
 
     def tracked(self, number, title="the duplicate"):
         """An issue whose GET reflects its PATCHes: the close
@@ -1160,7 +1164,10 @@ class IssueTest(Scratch):
                       {"number": 41, "state": "open", "html_url": "u41"},
                       when=lambda seen: seen.json().get("state") == "open")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True})
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "open"}])
@@ -1171,8 +1178,52 @@ class IssueTest(Scratch):
         self.standing(41, state="closed")
         self.standing(40)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True})
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal"})
         self.assertEqual((out["closed_issue"], out["already_closed"]), ("tiny-terminal/brain", True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_rejects_non_boolean_and_unbound_recovery(self):
+        # The string "true" must not silently select the
+        # ordinary close path, and recovery without the
+        # classification it recovers under is refused before
+        # any write.
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                 "reopen_owed": "true"})
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                 "reopen_owed": True})
+        self.assertEqual(self.gh.seen, [])
+
+    def test_reopen_owed_never_reopens_a_persons_closure(self):
+        # Recovery owns the closure this token made, not the
+        # issue number: a target a person closed (after
+        # reopening the duplicate, say) stays closed even
+        # though the survivor no longer stands.
+        self.standing(41, state="closed", closed_by="a-person")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_reports_target_open_instead_of_already_closed(self):
+        # A checkpoint whose close never landed leaves both
+        # issues open: recovery must not claim the target
+        # closed on the survivor's read alone.
+        self.standing(41)
+        self.standing(40)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["survivor_stands"], out["target_open"]), (True, True))
+        self.assertNotIn("already_closed", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
 
     def test_confirmed_state_changes_forget_the_ordinary_listing(self):

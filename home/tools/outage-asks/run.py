@@ -220,6 +220,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO = "tiny-terminal/brain"
@@ -242,6 +243,23 @@ PENDING_WINDOW_SECONDS = 15 * 60
 #: many seconds a page; a listing that still cannot finish
 #: proves nothing and opens nothing, exactly as before.
 LISTING_TIMEOUT = 240
+#: The box gives the whole run 240s; the run keeps its own
+#: deadline inside it so a listing never starts without time
+#: to finish and the report/state save always runs.
+RUN_BUDGET_SECONDS = 225
+_RUN_END = None
+
+
+def _listing_timeout():
+    """Seconds a listing may still take, or None when the run
+    has no time to start one: a listing that cannot finish
+    before the run deadline authorizes nothing."""
+    if _RUN_END is None:
+        return LISTING_TIMEOUT
+    remaining = _RUN_END - time.monotonic()
+    if remaining < 20:
+        return None
+    return min(LISTING_TIMEOUT, remaining - 10)
 #: Clock skew allowed before the mark: GitHub's created_at and
 #: this clock need not agree to the second.
 PENDING_SKEW_SECONDS = 120
@@ -599,7 +617,7 @@ def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
             "reopens": 0, "pending_open": False, "pending_since": None,
             "pending_nonce": None,
-            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "since": None,
+            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_since": None, "since": None,
             "recovered_at": None, "silent_since": None}
 
 
@@ -620,7 +638,7 @@ def _valid_lane(record):
     for owed in ("dup_undo", "dup_survivor"):
         if record.get(owed) is not None and type(record.get(owed)) is not int:
             return False
-    for stamp in ("since", "recovered_at", "silent_since", "pending_since"):
+    for stamp in ("since", "recovered_at", "silent_since", "pending_since", "dup_since"):
         if record.get(stamp) is not None and not isinstance(record.get(stamp), str):
             return False
     nonce = record.get("pending_nonce")
@@ -642,6 +660,12 @@ def load_state(path, at, dry_run=False):
             raise ValueError("state is not an object with lanes")
         if not all(_valid_lane(record) for record in value["lanes"].values()):
             raise ValueError("state holds an invalid lane record")
+        for record in value["lanes"].values():
+            # A checkpointed close pair is cleanup owed even
+            # when an older state saved it without the pending
+            # mark: both pulse paths dispatch on dup_pending.
+            if record.get("dup_undo") is not None:
+                record["dup_pending"] = True
         return value, False
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         if not dry_run:
@@ -702,9 +726,12 @@ def find_asks(lane, since, login):
     duplicate reconciliation agree on which ask stands."""
     if login is None:
         return "unreadable", []
+    budget = _listing_timeout()
+    if budget is None:
+        return "unreadable", []
     listing, omitted, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
                                              "compact": True, "all": True},
-                                  timeout=LISTING_TIMEOUT)
+                                  timeout=budget)
     if listing is None or not isinstance(listing.get("issues"), list) or omitted:
         return "unreadable", []
     started = parse_time(since)
@@ -737,7 +764,11 @@ def find_ask(lane, since, login):
 
 def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=None, checkpoint=None):
     """Close own asks beyond the oldest; (kept, kept_stale,
-    kept_created, kept_nonce, closed, remaining). `kept` is
+    kept_created, kept_nonce, closed, remaining, refund_ok).
+    `refund_ok` is False when a refund judged against a fresh
+    listing inside reconciliation could not be saved, so the
+    caller keeps the pending refund instead of clearing it on
+    its first listing's verdict. `kept` is
     None when a fresh listing proves no ask stands at all:
     there is no survivor to record, and the caller must not
     save a closed issue as the lane's ask.
@@ -771,12 +802,15 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
     kept, kept_stale, kept_created, kept_nonce = matches[0]
     closed = []
     remaining = max(0, len(matches) - 1)
+    refund_ok = True
 
     def checkpoint_intent(number, survivor):
         if record is None:
             return True
         record["dup_undo"] = number
         record["dup_survivor"] = survivor
+        record["dup_pending"] = True
+        record["dup_since"] = fmt_time(now())
         if checkpoint is None:
             return True
         try:
@@ -790,6 +824,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             return
         record["dup_undo"] = None
         record["dup_survivor"] = None
+        record["dup_since"] = None
         if checkpoint is not None:
             try:
                 checkpoint()
@@ -815,6 +850,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 remaining = 0
                 break
             if record is not None and not settle_pending_refund(record, matches, checkpoint):
+                refund_ok = False
                 errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
                 remaining = max(1, len(matches) - 1)
                 break
@@ -831,7 +867,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             body["expect_title_prefix"] = PREFIXES[lane]
             body["expect_creator"] = login
         result, _, _ = gh_call("close-issue", body)
-        if result is not None and result.get("classification_changed") and not result.get("reopened"):
+        if result is not None and result.get("classification_changed") and not result.get("reopened") and not result.get("survivor_closed"):
             # The pair no longer matches the classification
             # this listing selected under (a retitle between
             # listing and close): nothing closed. Re-listing
@@ -902,7 +938,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 break
     else:
         remaining = max(1, len(matches) - 1)
-    return kept, kept_stale, kept_created, kept_nonce, closed, remaining
+    return kept, kept_stale, kept_created, kept_nonce, closed, remaining, refund_ok
 
 
 def settle_pending_refund(record, matches, checkpoint=None):
@@ -971,20 +1007,24 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
         if found == "found" and any(match[0] == owed for match in matches):
             record["dup_undo"] = None
             record["dup_survivor"] = None
+            record["dup_since"] = None
         elif found == "found":
             # A survivor stands and the owed target is closed:
             # the close stands, whoever's it was.
             record["dup_undo"] = None
             record["dup_survivor"] = None
+            record["dup_since"] = None
         elif survivor is None:
             record["dup_undo"] = None
         else:
             body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True}
+            if record.get("dup_since"):
+                body["close_not_before"] = record["dup_since"]
             if login is not None:
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
             result, _, _ = gh_call("close-issue", body)
-            if result is not None and result.get("reopened"):
+            if result is not None and (result.get("reopened") or result.get("target_open")):
                 record["dup_undo"] = None
                 record["dup_survivor"] = None
                 record["dup_pending"] = False
@@ -1011,9 +1051,9 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
     if not settle_pending_refund(record, matches, checkpoint):
         errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
         return
-    kept, kept_stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
+    kept, kept_stale, _created, _nonce, _closed, remaining, refund_ok = reconcile_duplicates(
         lane, matches, errors, record.get("since"), login, record=record, checkpoint=checkpoint)
-    record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None
+    record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None or not refund_ok
     if kept is None:
         # No ask stands: the tracked issue is closed, not a
         # survivor. The record keeps naming it as the tracked
@@ -1081,9 +1121,10 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             record["dup_pending"] = True
         if len(matches) > 1:
             if allow_write and settled:
-                number, stale, created, nonce, _closed, remaining = reconcile_duplicates(
+                number, stale, created, nonce, _closed, remaining, refund_ok = reconcile_duplicates(
                     lane, matches, errors, record.get("since"), login, record=record, checkpoint=checkpoint)
-                record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None
+                settled = settled and refund_ok
+                record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None or not refund_ok
             else:
                 # The write cap forbids closing here, but the
                 # cleanup is still owed: it stays pending for a
@@ -1245,9 +1286,9 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
     # recovered or not.
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "found" and len(matches) > 1:
-        kept, kept_stale, _created, _nonce, closed, remaining = reconcile_duplicates(
+        kept, kept_stale, _created, _nonce, closed, remaining, refund_ok = reconcile_duplicates(
             lane, matches, errors, record.get("since"), login, record=record, checkpoint=checkpoint)
-        record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None
+        record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None or not refund_ok
         if kept is None and record.get("dup_undo") is not None:
             errors.append(f"{lane}: recovery of ask #{record['dup_undo']} is still pending; no ask stands yet")
         elif kept is None:
@@ -1289,6 +1330,8 @@ def write_work_copy(result):
 
 
 def run(dry_run=False):
+    global _RUN_END
+    _RUN_END = time.monotonic() + RUN_BUDGET_SECONDS
     at = now()
     errors = []
     opened = []
@@ -1396,10 +1439,10 @@ def run(dry_run=False):
                         elif settle_pending_refund(
                                 record, matches,
                                 checkpoint=lambda: save_state(directory / "state.json", state)):
-                            number, stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
+                            number, stale, _created, _nonce, _closed, remaining, refund_ok = reconcile_duplicates(
                                 lane, matches, errors, record.get("since"), login, record=record,
                                 checkpoint=lambda: save_state(directory / "state.json", state))
-                            record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None
+                            record["dup_pending"] = remaining > 0 or record.get("dup_undo") is not None or not refund_ok
                         else:
                             errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
                             record["dup_pending"] = True

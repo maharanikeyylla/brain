@@ -605,7 +605,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     same ask. A rehearsal asks GitHub nothing and cannot
     tell, as with every read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
-                 ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed"))
+                 ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
+                  "close_not_before"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
     survivor = _number(body, "survivor") if "survivor" in body else None
@@ -613,9 +614,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         raise hand.HandError('"survivor" must name a different issue than "number"')
     expect_prefix = _string(body, "expect_title_prefix") if "expect_title_prefix" in body else None
     expect_creator = _string(body, "expect_creator") if "expect_creator" in body else None
+    if "reopen_owed" in body and not isinstance(body["reopen_owed"], bool):
+        raise hand.HandError('"reopen_owed" must be true or false')
     reopen_owed = body.get("reopen_owed") is True
+    close_not_before = _string(body, "close_not_before") if "close_not_before" in body else None
     if reopen_owed and survivor is None:
         raise hand.HandError('"reopen_owed" needs a "survivor" to check the close against')
+    if reopen_owed and (expect_prefix is None or expect_creator is None):
+        # Recovery reopens, so it is bound to the classification
+        # the pair was selected under: without both fields a
+        # caller could reopen any issue its token can mutate by
+        # asserting a recovery the hand cannot tie to an
+        # outage-asks close.
+        raise hand.HandError('"reopen_owed" needs "expect_title_prefix" and "expect_creator"')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]
@@ -736,9 +747,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     _forget_issues()
                     return finish({**base, "reopened": True, "already_open": True})
                 mark_now = None
+                closed_now = None
                 if standing_now is not None:
                     mark_now = standing_now.get("updated_at") or standing_now.get("closed_at")
-                if standing_now is None or standing_now.get("state") != "closed" or mark_now != close_mark:
+                    closed_now = standing_now.get("closed_at")
+                if (standing_now is None or standing_now.get("state") != "closed"
+                        or (mark_now != close_mark and closed_now != close_mark)):
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
                 reopened = gh.reopen_issue(owner, name, number)
@@ -767,20 +781,67 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             standing, classified = survivor_read()
             if standing is None:
                 raise hand.HandError(f"could not tell whether survivor #{survivor} is open; nothing reopened")
-            if standing and classified:
-                _forget_issues()
-                return {"closed_issue": repo, "number": number, "already_closed": True}
             try:
                 target_now = gh.issue(owner, name, number)
             except Exception:  # noqa: BLE001 - recovery cannot tell; nothing written
                 return {"survivor_closed": True, "reopen_failed": True, "undo_unconfirmed": True,
+                        "number": number, "survivor": survivor}
+            if standing and classified:
+                # The survivor stands, so nothing reopens — but
+                # `already_closed` is a claim about the target,
+                # and only a read of the target earns it: a
+                # checkpoint whose close never landed leaves
+                # both issues open.
+                _forget_issues()
+                if target_now is not None and target_now.get("state") == "closed":
+                    return {"closed_issue": repo, "number": number, "already_closed": True}
+                if target_now is not None and target_now.get("state") == "open":
+                    return {"survivor_stands": True, "target_open": True,
+                            "number": number, "survivor": survivor}
+                return {"survivor_stands": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
             if target_now is not None and target_now.get("state") == "open":
                 _forget_issues()
                 return {"survivor_closed": True, "reopened": True, "already_open": True,
                         "number": number, "survivor": survivor,
                         **({"classification_changed": True} if standing is True else {})}
-            return undo_close(unconfirmed=False, classification_changed=standing is True)
+            # Recovery owns one specific closure, not the issue
+            # number: the target must still read as the same
+            # ask, its latest close must be this token's own
+            # (closed_by the expected creator — the identity
+            # that filed and closes these asks), and, when the
+            # caller checkpointed when its close was sent, that
+            # close must not predate the checkpoint. A closure
+            # a person made after reopening the duplicate is a
+            # different closure and is never undone here.
+            closed_by = (target_now or {}).get("closed_by")
+            closed_at = (target_now or {}).get("closed_at")
+            def _not_before(closed: str, floor: str) -> bool:
+                try:
+                    closed_t = datetime.fromisoformat(closed.replace("Z", "+00:00"))
+                    floor_t = datetime.fromisoformat(floor.replace("Z", "+00:00"))
+                except ValueError:
+                    return closed >= floor
+                # Five minutes of clock skew between the
+                # caller's checkpoint and GitHub's stamp.
+                return (closed_t - floor_t).total_seconds() >= -300
+
+            bound = (
+                target_now is not None
+                and target_now.get("state") == "closed"
+                and _classified(target_now)
+                and isinstance(closed_by, str)
+                and expect_creator is not None
+                and closed_by.lower() == expect_creator.lower()
+                and isinstance(closed_at, str)
+                and (close_not_before is None or _not_before(closed_at, close_not_before))
+            )
+            if not bound:
+                return {"survivor_closed": True, "reopen_failed": True, "undo_unconfirmed": True,
+                        "number": number, "survivor": survivor,
+                        **({"classification_changed": True} if standing is True else {})}
+            return undo_close(unconfirmed=False, classification_changed=standing is True,
+                              close_mark=closed_at)
 
         standing, classified = survivor_read()
         if standing is None:

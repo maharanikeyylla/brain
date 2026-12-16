@@ -317,13 +317,18 @@ class GitHubApi:
         row's number, title, user and created_at: a title edited
         between passes changes what the listing proves without
         moving any row. A listing that moved raises instead of
-        answering, so no caller reads it as proof of absence."""
+        answering. One move stays invisible: an older issue
+        reopening behind the cursor, after both passes passed
+        its creation position, is returned by neither pass and
+        the passes still agree — so agreement proves absence
+        only up to that reopening gap, never absence at the
+        moment the listing completes."""
         query = (
             "query($owner:String!,$name:String!,$n:Int!,$cursor:String,$creator:String,$labels:[String!]){"
             " repository(owner:$owner,name:$name){"
             " issues(first:$n, after:$cursor, states:[OPEN],"
             " orderBy:{field:CREATED_AT,direction:ASC},"
-            " filterBy:{creator:$creator, labels:$labels}){"
+            " filterBy:{createdBy:$creator, labels:$labels}){"
             " nodes{ number title createdAt updatedAt closedAt state url body"
             " author{login} labels(first:20){nodes{name}} comments{totalCount} }"
             " pageInfo{hasNextPage endCursor} } } }"
@@ -608,6 +613,7 @@ def to_issue(got: Mapping[str, Any]) -> Json:
         "created_at": got.get("created_at"),
         "updated_at": got.get("updated_at"),
         "closed_at": got.get("closed_at"),
+        "closed_by": _login(got.get("closed_by")),
         "html_url": got.get("html_url"),
         "body": _clip(got.get("body")),
     }

@@ -508,7 +508,7 @@ command = "bin/box originals-count days=7 until=yesterday log"
 # `Needs a person: ...` issue per down lane — X credits out
 # (silence plus an x_paused/402 refusal), my receipts job failing,
 # or Moltbook writes locked while reads still move. Two clean
-# hourly runs count as recovery; it never closes its own issues.
+# hourly runs count as recovery; it closes duplicate asks beyond the oldest open ask for a lane.
 [jobs.outage-asks]
 schedule = "17 * * * *"
 tz = "UTC"
