@@ -59,6 +59,21 @@ class NoLabelPublisher(FakePublisher):
         return super().open_issue(repo, title, body, judge=judge)
 
 
+class HandsPublisherNotSent(unittest.TestCase):
+    def test_an_issue_the_hand_did_not_send_is_a_failure_not_a_filing(self):
+        # The hand could not record its intent and sent
+        # nothing: the publisher raises, so raise_problem
+        # and file_issue record the failure and retry
+        # instead of filing an issue number that does
+        # not exist.
+        publisher = evolve.HandsPublisher()
+        stub = SimpleNamespace(open_issue=lambda body, judge=False: {
+            "open_not_sent": True, "ledger_unavailable": True, "repo": body["repo"]})
+        with unittest.mock.patch.object(evolve.HandsPublisher, "_actions", return_value=stub):
+            with self.assertRaises(evolve.EvolveError):
+                publisher.open_issue("tiny-terminal/brain", "t", "b")
+
+
 class RoutedCase(EvolveCase):
     """A scratch box with the ask ledger and a guard that passes every
     brief; the helpers, no tests (test_evolve_worse.py builds on it)."""

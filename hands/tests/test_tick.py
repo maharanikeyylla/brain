@@ -693,6 +693,26 @@ class TickTest(unittest.TestCase):
         self.tick()
         self.assertNotIn("what you said on X lately", self.chats()[0]["message"])
 
+    def test_an_issue_the_hand_did_not_send_is_held_for_the_next_beat(self):
+        # The hand could not record its intent and sent
+        # nothing, answering open_not_sent with a zero
+        # exit: the intent is deferred, never landed as
+        # done, so the next beat sends it again.
+        import time as _time
+
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        import tick  # noqa: E402
+
+        out = {"status": "ok", "result": {"open_not_sent": True, "ledger_unavailable": True,
+                                          "repo": "tiny-terminal/brain"}}
+        with mock.patch.object(tick, "_run_hand", return_value=(0, out)), \
+                mock.patch.object(tick, "_count_capped"):
+            code, got, paced = tick._send("open_issue", "gh", ["open-issue"], {}, _time.monotonic() + 60)
+        self.assertEqual((code, paced), (0, {"rule": "open_not_sent", "deferred": True}))
+        entry = {}
+        tick._landed(entry, "open_issue", {}, code, got, [], [])
+        self.assertEqual(entry["status"], "error")
+
     def test_the_journal_says_what_landed(self):
         os.environ["FAKE_EXIT_MOLTBOOK"] = "1"
         stimuli.add("moltbook", "comment", "c1", "where is my answer?", who="nyna")

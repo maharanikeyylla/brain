@@ -514,6 +514,14 @@ def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
             out.setdefault("refused", []).append({"digest": kind, "reason": refused.reason,
                                                   "hold_id": refused.detail.get("hold_id")})
             continue
+        if isinstance(got, Mapping) and got.get("open_not_sent"):
+            # Nothing was sent (the hand could not record
+            # its intent): not delivered, so the next run
+            # files the digest instead of this one
+            # reporting a send that never happened.
+            out.setdefault("not_sent", []).append({"digest": kind,
+                                                   "reason": "the hand could not record its intent"})
+            continue
         out.update(sent=kind, result=got)
         return out
     out["sent"] = None

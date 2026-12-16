@@ -357,6 +357,21 @@ class DeliverTest(Fixture):
         self.assertEqual((code, json.loads(out)["sent"]), (1, None))
         self.assertEqual(self.gh.writes(), [])
 
+    def test_an_issue_the_hand_did_not_send_is_not_delivered(self):
+        # The hand could not record its intent and sent
+        # nothing: the digest is not delivered, so the
+        # next run files it instead of this one reporting
+        # a send that never happened.
+        from unittest import mock
+
+        self.github()
+        with mock.patch.object(digest.gh_actions, "_record_intent", return_value=False):
+            code, out = self.run_main()
+        got = json.loads(out)
+        self.assertEqual((code, got["sent"]), (1, None))
+        self.assertEqual([n["digest"] for n in got["not_sent"]], ["full", "short"])
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def test_dry_run_writes_nothing(self):
         self.configure(GITHUB_USER="tiny-terminal", DRY_RUN="1")
         self.github(digest_issue=31)

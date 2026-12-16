@@ -2209,6 +2209,12 @@ def _send(do: str, name: str, argv: list[str], body: Any, deadline: float) -> tu
     if do in MIND_CAPS:
         _count_capped(do)
     code, out = _run_hand(name, argv, body)
+    result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if do == "open_issue" and code == 0 and result.get("open_not_sent"):
+        # The hand sent nothing (its ledger could not
+        # record the create's intent): held for the next
+        # beat, never landed as done.
+        return code, out, {"rule": "open_not_sent", "deferred": True}
     if do in RETRIED and _judge_failed(code, out):
         return code, out, {"rule": JUDGE_OUTAGE, "deferred": True}
     wait = _paced_wait(do, code, out)
@@ -2257,9 +2263,11 @@ def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Jso
             parked: list[str], set_now: list[int]) -> None:
     """Writes a hand's answer into the intent's entry and tells the surface's
     queue; an answer that went out resolves its waiting follow-ups."""
-    entry["status"] = "done" if code == 0 else "refused" if code == 2 else "error"
+    landed_result = out.get("result") if isinstance(out.get("result"), dict) else out
+    not_sent = do == "open_issue" and code == 0 and bool(landed_result.get("open_not_sent"))
+    entry["status"] = "error" if not_sent else "done" if code == 0 else "refused" if code == 2 else "error"
     entry["result"] = out
-    if code == 0 and not out.get("dry_run"):
+    if code == 0 and not not_sent and not out.get("dry_run"):
         _mark(do, intent, "replied")
         if do == "reply_x":
             learned = _learn_x_regular(intent)
@@ -2271,7 +2279,7 @@ def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Jso
             resolved = stimuli.resolve(refs, keep=set_now)
             if resolved:
                 entry["resolved"] = resolved
-    elif code == 0:
+    elif code == 0 and not not_sent:
         _mark(do, intent, "drafted")
     elif code == 2:
         _mark(do, intent, "refused")

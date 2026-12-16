@@ -1175,6 +1175,33 @@ class OutageAsksTest(unittest.TestCase):
                          ("asked", 4243, 0, False, None))
         self.assertEqual(self.gh_calls("open-issue"), [])
 
+    def test_a_different_open_ask_does_not_clear_a_checkpointed_undo(self):
+        # The recorded survivor disappeared and a
+        # different matching ask stands open: that ask
+        # proves nothing about this pair, so the undo
+        # obligation is not discarded on its word — the
+        # hand's named-survivor check runs (reopen_owed),
+        # reopens the owed target, and only then does
+        # ordinary duplicate cleanup settle the lane.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 4244, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual((recoveries[0]["body"]["number"], recoveries[0]["body"]["survivor"]), (4243, 4242))
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["issue"], record["dup_undo"], record["dup_pending"]), (4244, None, False))
+
     def test_a_failed_recovery_keeps_the_obligation_and_spends_nothing(self):
         # Recovery itself fails this run: the obligation
         # stays checkpointed, the missing ask is not read as

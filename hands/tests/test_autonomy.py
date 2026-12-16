@@ -406,3 +406,21 @@ class ModelChangeTest(Scratch):
         self.assertTrue(title.startswith("Model changed: rerun the fence tests"))
         self.assertEqual(autonomy.open_issue(self.root, self.secrets, gh)["why"], "nothing pending")
         self.assertEqual(gh.open_issue.call_count, 1)
+
+    def test_a_create_the_hand_did_not_send_stays_pending(self):
+        # The hand could not record its intent, so it sent
+        # nothing and answered open_not_sent: the request
+        # is not recorded as opened and not deleted, so
+        # the next run retries it.
+        autonomy.record_models(self.root, self.secrets, at=1795000000)
+        self.change_model("model-b")
+        self.env("teeny.env", LADDER_ISSUES="1", DRY_RUN="0", GITHUB_TOKEN="<redacted>")
+        hand._ENV_CACHE = None
+        gh = mock.Mock()
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            out = autonomy.open_issue(self.root, self.secrets, gh)
+        self.assertFalse(out["opened"])
+        self.assertIn("stays pending", out["why"])
+        gh.open_issue.assert_not_called()
+        self.assertTrue((self.secrets / "autonomy" / "issue-pending.json").exists())
+        self.assertFalse((self.secrets / "autonomy" / "issues.jsonl").exists())

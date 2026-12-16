@@ -134,6 +134,19 @@ class LadderTest(unittest.TestCase):
             os.environ.pop("TEENY_NOW")
         self.assertEqual(len(gh.opened), 2)
 
+    def test_a_create_the_hand_did_not_send_records_no_proposal(self):
+        # The hand could not record its intent, so it sent
+        # nothing: the proposal is not recorded, the
+        # weekly cap is not spent, and a retry opens.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        gh = FakeGitHub()
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            with self.assertRaises(hand.HandError):
+                cli.propose(None, dict(PROPOSAL), gh)
+        self.assertEqual(gh.opened, [])
+        out = cli.propose(None, dict(PROPOSAL), gh)
+        self.assertEqual(out["number"], 41)
+
     def test_the_playbook_parses_and_can_only_propose(self):
         got = playbook.load(REPO / "brain", "fence-proposal", REPO / "hands")
         self.assertEqual(got["output"], "hand:ladder propose")

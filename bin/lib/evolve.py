@@ -6127,6 +6127,12 @@ class HandsPublisher:
                    ) -> Json:
         got = self._actions().open_issue({"repo": repo, "title": title, "body": body,
                                           **({"labels": list(labels)} if labels else {})}, judge=judge)
+        if got.get("open_not_sent"):
+            # Nothing was sent (the hand could not record
+            # its intent): raise, so the caller records
+            # the failure and retries instead of filing
+            # an issue number that does not exist.
+            raise EvolveError("the issue was not sent: the hand could not record its intent")
         return {"number": got.get("number"), "html_url": got.get("html_url")}
 
     def comment_issue(self, repo: str, number: int, body: str, judge: bool = False) -> Json:

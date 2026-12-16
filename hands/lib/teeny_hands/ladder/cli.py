@@ -160,6 +160,13 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
             if got.get("dry_run"):
                 return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],
                         "title": got["title"], "body": got["body"]}
+            if got.get("open_not_sent"):
+                # Nothing was sent (the hand could not
+                # record its intent): record no proposal,
+                # so the weekly cap is not spent on an
+                # issue that never opened.
+                raise hand.HandError("the fence proposal was not sent: the hand could not record its intent; "
+                                     "nothing was recorded, try again")
             with hand.transaction(conn):
                 conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
                              (hand.now(), fields["fence"], repo, got.get("number")))

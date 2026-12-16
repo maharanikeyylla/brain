@@ -559,6 +559,15 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # Nothing was sent, so the answer is the same
         # not-sent shape a passed deadline returns.
         return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
+    if _deadline_passed(deadline):
+        # The intent write itself can wait on other
+        # writers past the deadline: the POST is this
+        # hand's to initiate, so it is rechecked here,
+        # immediately before sending. The not-sent row
+        # lands after the intent, so create-outcome
+        # still proves the create unsent.
+        _record("open-issue-not-sent", repo, False, None, title=fields["title"])
+        return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     try:
         opened = gh.open_issue(owner, name, fields["title"], fields["body"])
     except Exception:
@@ -631,6 +640,12 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # account for instead of a sent create the
             # ledger cannot prove.
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
+        if _deadline_passed(deadline):
+            # As on the own-repo path: the intent write
+            # can outlast the deadline, so the POST is
+            # rechecked immediately before it is sent.
+            _record("open-issue-not-sent", repo, True, None, title=fields["title"])
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         try:
             opened = gh.open_issue(owner, name, fields["title"], text)
         except Exception:

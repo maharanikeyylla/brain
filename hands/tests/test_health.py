@@ -277,6 +277,20 @@ class HealthTest(unittest.TestCase):
         self.assertEqual((out["alarm"], out["issue"]), ("open", 41))
         self.assertEqual(len(self.inbox()), 1)
 
+    def test_an_issue_the_hand_did_not_send_is_tried_again_on_the_next_check(self):
+        # The hand could not record its intent and sent
+        # nothing: the alarm records the failure and the
+        # next check opens the issue, instead of the
+        # alarm standing as though it had opened.
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            out = self.outage(2)[-1]
+        self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
+        self.assertIn("not sent", out["issue_error"])
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("open", 41))
+
     def test_what_is_made_public_carries_no_secret_and_no_url(self):
         leaky = {"jsonrpc": "2.0", "id": 1, "error": {
             "message": "provider at http://10.0.0.5:8080/v1 said: Incorrect API key provided: sk-proj-abcdEFGH1234ijklMNOP5678"}}

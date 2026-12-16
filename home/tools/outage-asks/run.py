@@ -1258,9 +1258,15 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
 
         if found == "found" and any(match[0] == owed for match in matches):
             clear_pair()
-        elif found == "found":
-            # A survivor stands and the owed target is closed:
-            # the close stands, whoever's it was.
+        elif found == "found" and survivor is not None and any(match[0] == survivor for match in matches):
+            # The recorded survivor stands and the owed
+            # target is closed: the close stands,
+            # whoever's it was. Any other matching ask
+            # standing proves nothing about this pair —
+            # the survivor may have disappeared while a
+            # different ask opened — so that case falls
+            # through to the hand's named-survivor check
+            # below instead of discarding the obligation.
             clear_pair()
         elif survivor is None:
             record["dup_undo"] = None

@@ -698,6 +698,54 @@ class IssueTest(Scratch):
         self.assertEqual((out["open_not_sent"], out["ledger_unavailable"], out["external"]), (True, True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
 
+    def test_a_create_whose_intent_write_outlasts_its_deadline_is_not_sent(self):
+        # The intent write can wait on other writers: it
+        # starts before the deadline and lands after it.
+        # The POST is the hand's to initiate, so the
+        # deadline is rechecked after the intent lands —
+        # no POST goes out on expired evidence, and the
+        # not-sent row after the intent still proves the
+        # create unsent to a caller whose answer was lost.
+        import os
+
+        real = actions._record_intent
+
+        def slow_intent(*args):
+            wrote = real(*args)
+            os.environ["TEENY_NOW"] = str(T0 + 3600)
+            return wrote
+
+        self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
+        with mock.patch.object(actions, "_record_intent", side_effect=slow_intent):
+            out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:2222222222222222]",
+                                      "body": "b", "not_after": "2026-09-14T07:15:00Z"})
+        self.assertEqual((out["open_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue-not-sent"])
+        self.assertEqual(actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "2222222222222222"})["outcome"], "not_sent")
+
+    def test_a_create_elsewhere_whose_intent_write_outlasts_its_deadline_is_not_sent(self):
+        # The external path rechecks inside its lock the
+        # same way: a slow intent write past the deadline
+        # sends no POST to somebody else's repository.
+        import os
+
+        self.external_issue()
+        real = actions._record_intent
+
+        def slow_intent(*args):
+            wrote = real(*args)
+            os.environ["TEENY_NOW"] = str(T0 + 3600)
+            return wrote
+
+        self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
+        with mock.patch.object(actions, "_record_intent", side_effect=slow_intent):
+            out = actions.open_issue({"repo": "a/b", "title": "t [oa:3333333333333333]", "body": "b",
+                                      "not_after": "2026-09-14T07:15:00Z"})
+        self.assertEqual((out["open_not_sent"], out["deadline_passed"], out["external"]), (True, True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
+
     def test_an_issue_opens_even_when_the_cache_cannot_be_forgotten(self):
         # The issue is already open on GitHub when the cache is
         # invalidated; a store that cannot be written must not

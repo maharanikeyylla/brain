@@ -476,6 +476,13 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
         return {"opened": False, "why": f"refused: {getattr(exc, 'reason', exc)}", "title": issue["title"]}
     if got.get("dry_run"):
         return {"opened": False, "dry_run": True, "would_open_issue": repo, "title": issue["title"]}
+    if got.get("open_not_sent"):
+        # The hand sent nothing (its ledger could not
+        # record the create's intent): the request stays
+        # pending, so the next run retries it instead of
+        # recording an issue that never opened.
+        return {"opened": False, "why": "not sent: the hand could not record its intent; the issue stays pending",
+                "title": issue["title"]}
     with (secrets / "autonomy" / "issues.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"key": issue["key"], "repo": repo, "number": got.get("number"),
                              "at": issue["at"]}) + "\n")

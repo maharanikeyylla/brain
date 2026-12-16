@@ -169,6 +169,19 @@ class RevertTest(RollbackScratch):
         # it went through the guard, like every issue hands/gh opens
         self.assertEqual(len(self.guard.calls), 1)
 
+    def test_an_issue_the_hand_did_not_send_is_tried_again_next_run(self):
+        # The hand could not record its intent and sent
+        # nothing: no revert is recorded, so the next
+        # sweep still owes the issue.
+        self.bad()
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            out = rollback.check()
+        self.assertIn("not sent", out["reverts"][0]["error"])
+        self.assertEqual(self.rows("deploy_revert"), [])
+        self.at(25 * 60)
+        self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
+        self.assertEqual(len(self.rows("deploy_revert")), 1)
+
     def test_an_issue_that_did_not_open_is_tried_again_next_run(self):
         self.gh.route("POST", f"/repos/{REPO}/issues", {"message": "boom"}, status=502)
         self.bad()

@@ -260,6 +260,11 @@ def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
         return {"number": None, "refused": refused.reason}
     except hand.HandError as exc:
         return {"number": None, "error": str(exc)[:300]}
+    if opened.get("open_not_sent"):
+        # Nothing was sent (the hand could not record
+        # its intent): record no revert, so the next
+        # sweep still owes this issue.
+        return {"number": None, "error": "the revert issue was not sent: the hand could not record its intent"}
     ledger.record_action("deploy_revert", repo, number, sha, issue=opened.get("number"), url=opened.get("html_url"))
     return {"number": opened.get("number"), "html_url": opened.get("html_url")}
 

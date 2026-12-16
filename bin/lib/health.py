@@ -474,7 +474,13 @@ def _open_issue(alarm: Json, issue: Json) -> None:
     except hand.HandError as error:
         alarm["issue_error"] = scrub(str(error))
         return
-    if got.get("dry_run"):
+    if got.get("open_not_sent"):
+        # The hand sent nothing (its ledger could not
+        # record the create's intent): an error, so the
+        # next check tries again instead of the alarm
+        # standing as though its issue had opened.
+        alarm["issue_error"] = "not sent: the hand could not record its intent"
+    elif got.get("dry_run"):
         alarm["issue_dry_run"] = True
     else:
         alarm["issue"] = got.get("number")
