@@ -87,10 +87,18 @@ class XRefusals(PulseDeepLines):
         conn.commit()
         conn.close()
 
-    def refused(self, at):
-        self.write("act", "xpost", "runs.jsonl", text=json.dumps(
-            {"at": at, "ok": True,
-             "actions": [{"status": "refused", "result": {"rule": "x_paused"}}]}) + "\n")
+    def refused(self, at, prev_at=None, action_at=None):
+        # A run record is stamped at completion, so `at` only bounds
+        # the refusal from above; `prev_at` writes the previous run
+        # of the same playbook, whose completion bounds it below.
+        action = {"status": "refused", "result": {"rule": "x_paused"}}
+        if action_at is not None:
+            action["at"] = action_at
+        lines = ""
+        if prev_at is not None:
+            lines += json.dumps({"at": prev_at, "ok": True, "actions": []}) + "\n"
+        lines += json.dumps({"at": at, "ok": True, "actions": [action]}) + "\n"
+        self.write("act", "xpost", "runs.jsonl", text=lines)
 
     def test_a_standing_pause_row_is_the_wall(self):
         self.db(paused=True)
@@ -110,10 +118,11 @@ class XRefusals(PulseDeepLines):
 
     def test_a_fresh_refusal_after_the_last_landing_is_a_wall(self):
         # No row, but calls keep reaching X and keep being refused:
-        # the newest refusal postdates the last landing and is
-        # fresh, so the wall stands.
+        # the refusal is known to postdate the last landing (the
+        # previous run finished after it) and is fresh, so the wall
+        # stands.
         self.db(paused=False, landed_at=T0 - 3600)
-        self.refused(T0 - 600)
+        self.refused(T0 - 600, prev_at=T0 - 1800)
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual(got["codes"], ["x_paused"])
 
@@ -134,10 +143,43 @@ class XRefusals(PulseDeepLines):
         self.assertIn("last_probe_ok_at", got)
 
     def test_a_refusal_after_the_last_probe_still_stands(self):
-        # The wall whose store could not keep its row: the newest
-        # refusal postdates the last successful probe, so it stands.
+        # The wall whose store could not keep its row: the refusal
+        # is known to postdate the last successful probe (the
+        # previous run finished after it), so it stands.
+        self.db(paused=False, probe_ok_at=T0 - 1800)
+        self.refused(T0 - 600, prev_at=T0 - 1200)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], ["x_paused"])
+
+    def test_a_refusal_whose_run_merely_finished_after_the_probe_settles(self):
+        # The run record is stamped at completion: this refusal's
+        # run finished after the probe answered, but the previous
+        # run finished before it, so the refusal itself may predate
+        # the probe. Ambiguous legacy timing is not proof of a
+        # post-probe refusal, and no false outage is raised.
+        self.db(paused=False, probe_ok_at=T0 - 1800)
+        self.refused(T0 - 600, prev_at=T0 - 3600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["refused"]), ([], 1))
+
+    def test_a_lone_refusal_run_after_the_probe_settles_without_a_bound(self):
+        # No previous run in the ledger bounds the refusal below,
+        # so a run finishing after the probe proves nothing about
+        # when inside it the refusal happened.
         self.db(paused=False, probe_ok_at=T0 - 1800)
         self.refused(T0 - 600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["refused"]), ([], 1))
+
+    def test_an_action_timestamp_decides_over_the_run_completion(self):
+        # Where a record keeps the action's own time, that time is
+        # compared: a refusal before the probe settles even though
+        # its run finished after it, and one after the probe stands.
+        self.db(paused=False, probe_ok_at=T0 - 1800)
+        self.refused(T0 - 600, action_at=T0 - 2400)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], [])
+        self.refused(T0 - 600, action_at=T0 - 900)
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual(got["codes"], ["x_paused"])
 

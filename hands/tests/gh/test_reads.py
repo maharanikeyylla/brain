@@ -113,6 +113,20 @@ class ReadsTest(Scratch):
         self.assertEqual([i["number"] for i in out], [1, 3, 4])
         self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
 
+    def test_an_ordinary_listing_stops_after_three_raw_pages(self):
+        # The ordinary read's cost is bounded: pull requests fill
+        # the early pages, and the read returns what it found
+        # after three pages instead of paging to ten. The --max
+        # top-up across diluted pages still works within the bound
+        # (see the test above); completeness is --all's contract.
+        prs = [{"number": n, "title": "a pr", "pull_request": {}} for n in range(1, 4)]
+        for page in ("1", "2", "3", "4"):
+            self.gh.route("GET", "/repos/a/b/issues", prs,
+                          when=lambda seen, p=page: seen.query.get("page") == p)
+        out = reads.issues("a/b", None, 3)["issues"]
+        self.assertEqual(out, [])
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 3)
+
     def test_issues_all_pages_through_every_issue_compact_by_creator(self):
         # The outage-asks search shape: one author's whole listing,
         # index fields only, so it fits the broker's budget.

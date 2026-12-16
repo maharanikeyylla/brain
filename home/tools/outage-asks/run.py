@@ -109,8 +109,20 @@ lane likewise re-checks that its ask is still open every run:
 closing the ask while the lane is still down earns one fresh
 ask, and only a second close in the same outage is read as the
 person acknowledging it (`acknowledged` — no more asks until
-recovery). A broker rehearsal (`dry_run`) created nothing and
-counts no attempt.
+recovery). Closing an ask never resets the attempt count: the
+3-failed-open budget belongs to the outage, so a lane whose
+budget is spent when its ask closes goes `ask_failed` instead
+of opening again. A broker rehearsal (`dry_run`) created
+nothing and counts no attempt.
+
+GitHub owns the issues but only the state file owns the
+counters, so an open is write-ahead: before the create call,
+the state is saved with the attempt pre-counted and a
+`pending_open` mark. A run interrupted after GitHub created
+the issue but before the final save therefore still records
+the replacement and the budget as spent; the next run adopts
+the created ask, un-counts the attempt that produced it, and
+a later close acknowledges instead of asking a third time.
 
 Recovery takes two consecutive runs with the condition false —
 the pause flaps, so one clean probe is not recovery, and an
@@ -134,9 +146,10 @@ Stdout is one JSON object, also written to the work copy:
 
 Exit codes: 0 the run finished (lanes may be down or unknown);
 1 pulse failed, timed out after 60s, or was not JSON — nothing
-opened, state unchanged; 2 state could not be written (any
-issue opened this run is listed on stderr); 3 another run
-holds the lock.
+opened, state.json unchanged, and the unknown report still
+replaces the work copy so a stale "up" never stands there;
+2 state could not be written (any issue opened this run is
+listed on stderr); 3 another run holds the lock.
 """
 import datetime as dt
 import fcntl
@@ -485,7 +498,8 @@ JUDGES = {"x": judge_x, "receipts": judge_receipts, "moltbook": judge_moltbook}
 
 def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
-            "reopens": 0, "since": None, "recovered_at": None, "silent_since": None}
+            "reopens": 0, "pending_open": False, "since": None,
+            "recovered_at": None, "silent_since": None}
 
 
 def _valid_lane(record):
@@ -498,6 +512,8 @@ def _valid_lane(record):
     for counter in ("attempts", "clean_runs", "reopens"):
         if type(record.get(counter, 0)) is not int or record.get(counter, 0) < 0:
             return False
+    if not isinstance(record.get("pending_open", False), bool):
+        return False
     for stamp in ("since", "recovered_at", "silent_since"):
         if record.get(stamp) is not None and not isinstance(record.get(stamp), str):
             return False
@@ -596,9 +612,14 @@ def ask_body(lane, evidence):
             "I will stop asking once this lane recovers.")
 
 
-def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=True):
+def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=True, checkpoint=None):
     found, number, stale = find_ask(lane, record.get("since"), login)
     if found == "found":
+        if record.get("pending_open"):
+            # The pre-counted attempt produced this ask: it was
+            # not a failed open, so it leaves the budget again.
+            record["attempts"] = max(0, record.get("attempts", 0) - 1)
+            record["pending_open"] = False
         record["issue"] = number
         record["phase"] = "asked"
         record["adopted_stale"] = stale
@@ -606,24 +627,55 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
     if found == "unreadable":
         errors.append(f"{lane}: open-issue search could not prove absence; nothing opened")
         return
+    if record.get("pending_open"):
+        # A complete listing proves the interrupted create never
+        # landed: its pre-counted attempt stands as a failed open.
+        record["pending_open"] = False
+        if record.get("attempts", 0) >= MAX_ATTEMPTS:
+            record["phase"] = "ask_failed"
+            return
     if not allow_write:
         # The write cap stands, but the read above already ran: a
         # create whose answer was lost would have been adopted.
         return
+    if checkpoint is not None:
+        # Write-ahead: the counters only exist in the state file,
+        # so the attempt (and a replacement already counted in
+        # `reopens`) is saved durably BEFORE GitHub is asked to
+        # create. An interruption after the create then adopts
+        # the ask with the counters already spent, instead of
+        # forgetting the replacement was used.
+        record["attempts"] = record.get("attempts", 0) + 1
+        record["pending_open"] = True
+        try:
+            checkpoint()
+        except OSError as exc:
+            record["attempts"] -= 1
+            record["pending_open"] = False
+            errors.append(f"{lane}: state could not be checkpointed before opening ({exc}); nothing opened")
+            return
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
     result, _ = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
     if result is not None and result.get("dry_run"):
         # The broker is rehearsing: GitHub received no create, so
         # the live retry budget is untouched.
+        if record.get("pending_open"):
+            record["attempts"] -= 1
+            record["pending_open"] = False
         errors.append(f"{lane}: broker rehearsing (dry-run); ask not attempted")
         return
     number = result.get("number") if result else None
     if result is None or type(number) is not int:
-        record["attempts"] += 1
+        if not record.get("pending_open"):
+            record["attempts"] += 1
+        record["pending_open"] = False
         errors.append(f"{lane}: open-issue refused or failed (attempt {record['attempts']})")
         if record["attempts"] >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
         return
+    if record.get("pending_open"):
+        record["attempts"] -= 1  # the attempt produced the ask
+        record["pending_open"] = False
     record["issue"] = number
     record["phase"] = "asked"
     record["adopted_stale"] = False
@@ -636,6 +688,15 @@ def report(at, lanes_out, opened, errors):
     return {"ran_at": fmt_time(at), "lanes": lanes_out, "opened": opened, "errors": errors}
 
 
+def write_work_copy(result):
+    """The work copy, replaced atomically: readers never see partial JSON."""
+    target = work_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}-{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    temporary.replace(target)
+
+
 def run(dry_run=False):
     at = now()
     errors = []
@@ -645,7 +706,16 @@ def run(dry_run=False):
     except PulseUnreadable as exc:
         lanes_out = {lane: {"status": "unknown", "since": None, "evidence": str(exc),
                             "issue": None, "attempts": 0} for lane in JUDGES}
-        print(json.dumps(report(at, lanes_out, opened, [str(exc)])))
+        result = report(at, lanes_out, opened, [str(exc)])
+        if not dry_run:
+            # The work copy is what the mind reads: an unknown run
+            # must replace a stale "up" there, not just print. The
+            # state file stays untouched — nothing was judged.
+            try:
+                write_work_copy(result)
+            except OSError as write_exc:
+                print(f"outage-asks: work copy could not be written: {write_exc}", file=sys.stderr)
+        print(json.dumps(result))
         return 1
     directory = own_dir()
     state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
@@ -659,8 +729,8 @@ def run(dry_run=False):
         if status == "down":
             record["clean_runs"] = 0
             if record["phase"] in ("up", "recovered"):
-                record.update(phase="down", issue=None, attempts=0, reopens=0, since=fmt_time(at),
-                              silent_since=facts.get("silent_since"))
+                record.update(phase="down", issue=None, attempts=0, reopens=0, pending_open=False,
+                              since=fmt_time(at), silent_since=facts.get("silent_since"))
             if record["phase"] == "asked":
                 # The local asked state never outranks GitHub: the
                 # ask must still be open. A close while the lane is
@@ -671,8 +741,17 @@ def run(dry_run=False):
                     record["issue"] = number
                     record["adopted_stale"] = stale
                 elif found == "absent" and not dry_run:
-                    if record.get("reopens", 0) < 1:
-                        record.update(phase="down", issue=None, attempts=0,
+                    if record.get("attempts", 0) >= MAX_ATTEMPTS:
+                        # The failed-open budget belongs to the
+                        # outage, not to the ask: a close does not
+                        # refill it. The lane keeps reconciling
+                        # read-only instead of opening again.
+                        record["phase"] = "ask_failed"
+                        evidence += (f"; ask #{record.get('issue')} was closed while the lane is still "
+                                     "down, but the failed-open budget for this outage is spent; "
+                                     "no fresh ask")
+                    elif record.get("reopens", 0) < 1:
+                        record.update(phase="down", issue=None,
                                       reopens=record.get("reopens", 0) + 1)
                         evidence += "; the ask was closed while the lane is still down, opening one fresh ask"
                     else:
@@ -682,7 +761,8 @@ def run(dry_run=False):
                 elif found == "absent":
                     evidence += "; the ask is no longer open (dry run: nothing reopened)"
             if record["phase"] == "down" and not dry_run:
-                try_ask(lane, record, evidence, facts, login, errors, opened)
+                try_ask(lane, record, evidence, facts, login, errors, opened,
+                        checkpoint=lambda: save_state(directory / "state.json", state))
             elif record["phase"] == "ask_failed" and not dry_run:
                 try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=False)
             elif record["phase"] in ("down", "ask_failed") and dry_run:
@@ -697,7 +777,7 @@ def run(dry_run=False):
                 record["clean_runs"] += 1
                 if record["clean_runs"] >= RECOVERY_RUNS:
                     record.update(phase="up", issue=None, attempts=0, clean_runs=0, reopens=0,
-                                  since=None, recovered_at=fmt_time(at))
+                                  pending_open=False, since=None, recovered_at=fmt_time(at))
         out_status = status
         if status == "up" and record["phase"] in ("down", "asked", "ask_failed", "acknowledged"):
             out_status = "down"  # one clean run is not recovery yet
@@ -712,11 +792,7 @@ def run(dry_run=False):
     if not dry_run:
         try:
             save_state(directory / "state.json", state)
-            target = work_file()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(f".{target.name}-{os.getpid()}.tmp")
-            temporary.write_text(json.dumps(result, indent=1), encoding="utf-8")
-            temporary.replace(target)  # atomic: readers never see partial JSON
+            write_work_copy(result)
         except OSError as exc:
             print(f"outage-asks: state could not be written: {exc}", file=sys.stderr)
             if opened:

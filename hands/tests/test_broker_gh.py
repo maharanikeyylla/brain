@@ -134,6 +134,14 @@ class GhVerbsTest(GhCase):
             ("issues", {"repo": "a/b", "creator": "--help"}, "teeny gh issues"),
             ("issues", {"repo": "a/b", "compact": "yes"}, "teeny gh issues"),
             ("issues", {"repo": "a/b", "all": 1}, "teeny gh issues"),
+            # An exhaustive read is priced like the absence proof it
+            # is: "all" without one author's compact index is
+            # refused here, before any upstream paging happens.
+            ("issues", {"repo": "a/b", "all": True}, "teeny gh issues"),
+            ("issues", {"repo": "a/b", "all": True, "compact": True}, "teeny gh issues"),
+            ("issues", {"repo": "a/b", "all": True, "creator": "tiny-terminal"}, "teeny gh issues"),
+            ("issues", {"repo": "a/b", "all": True, "creator": "tiny-terminal", "compact": False},
+             "teeny gh issues"),
             ("open-pr", {"repo": "a/b", "title": "t", "body": "b"}, "teeny gh open-pr '{\"repo\": \"owner/name\""),
             ("fork", {}, "teeny gh fork '{\"repo\": \"owner/name\"}'"),
         ]

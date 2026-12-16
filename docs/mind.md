@@ -905,10 +905,18 @@ recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one
 fresh ask, and a second close in the same outage is read as the
-person acknowledging it, so no more asks open until recovery. The
+person acknowledging it, so no more asks open until recovery. A
+close never refills the failed-open budget — it belongs to the
+outage — so a lane whose three attempts are spent when its ask
+closes stops opening instead. The
 three-attempt cap on failed opens caps writes only: an
 `ask_failed` lane still re-reads the open listing, so a create
-that committed while its answer was lost is adopted. The tool
+that committed while its answer was lost is adopted. Opens are
+write-ahead: the state file records the attempt (and the one
+replacement) before GitHub is asked to create, so a run
+interrupted after the create still adopts the ask with its
+counters spent. When pulse itself cannot be read, the work copy
+says `unknown` rather than leaving a stale `up` standing. The tool
 publishes only when its verified login owns the destination
 repository; another installation's status is never sent here.
 

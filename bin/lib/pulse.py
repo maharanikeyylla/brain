@@ -225,12 +225,17 @@ def _x_refusals(since: float) -> Json:
     probe already answered 2xx and deleted it, so a refusal recorded
     before that probe is history, not a live wall. Historical
     refusals only stand for a live wall when the row cannot be read
-    at all, or when the newest refusal postdates every proof X
+    at all, or when a refusal is known to postdate every proof X
     answered — a landed post or reply, a seen mention, or the last
     successful credit probe (`x_credit_probe`, kept by the probe
     that deletes the pause row) — and is still fresh: the shape of
     a wall whose store could not keep its row,
-    where calls keep reaching X and keep being refused. Deferred
+    where calls keep reaching X and keep being refused. A run
+    record is stamped at completion, so the comparison uses the
+    refusal action's own time where a record keeps one, else the
+    lower bound the previous run of the same playbook gives it;
+    a refusal that merely finished after the proof is ambiguous
+    and settles. Deferred
     intents are counted and reported, but tick re-holds them only
     while the pause holds, so with the row readable and absent they
     are residue the next beat clears, not a wall. A ledger
@@ -240,6 +245,7 @@ def _x_refusals(since: float) -> Json:
     out: Json = {"codes": codes, "refused": 0, "deferred": 0, "paused": False}
     unreadable = False
     last_refusal: float | None = None
+    refusal_after_proof = False
     last_ok: float | None = None
     last_probe_ok: float | None = None
     pause_known = False
@@ -277,12 +283,25 @@ def _x_refusals(since: float) -> Json:
             unreadable = True
     else:
         pause_known = True  # no store yet: the X hand never kept a pause
+    settled_by = max((t for t in (last_ok, last_probe_ok) if t is not None), default=None)
     for runs in sorted((hand.state_dir() / "act").glob("*/runs.jsonl")):
         try:
             fh = runs.open(encoding="utf-8")
         except OSError:
             unreadable = True
             continue
+        # A run record is stamped when the run completes (bin/act's
+        # record()), so its `at` is the LATEST a refusal inside it can
+        # have happened, not when it did. The runs of one playbook
+        # never overlap (bin/act holds its lock for the whole run),
+        # so the previous record's completion is a lower bound: this
+        # run's actions all happened after it. A refusal is known to
+        # postdate the last proof X answered only when that lower
+        # bound (or the action's own timestamp, when a record keeps
+        # one) does; a legacy refusal whose run merely FINISHED after
+        # the probe may still predate it, and ambiguous timing never
+        # proves a post-probe refusal.
+        prev_when: float | None = None
         with fh:
             try:
                 for line in fh:
@@ -294,7 +313,11 @@ def _x_refusals(since: float) -> Json:
                         continue
                     when = next((w for w in (evolve_evidence.epoch(run.get(k)) for k in ("at", "ts", "date", "time"))
                                  if w is not None), None)
-                    if when is None or when < since:
+                    if when is None:
+                        prev_when = None  # an undated run breaks the chain of bounds
+                        continue
+                    before, prev_when = prev_when, when
+                    if when < since:
                         continue
                     for a in run.get("actions") or []:
                         if not isinstance(a, dict) or a.get("status") != "refused":
@@ -303,6 +326,17 @@ def _x_refusals(since: float) -> Json:
                         if result.get("rule") == "x_paused" or "x_paused" in str(result.get("refused") or ""):
                             out["refused"] += 1
                             last_refusal = when if last_refusal is None else max(last_refusal, when)
+                            if settled_by is not None and not refusal_after_proof:
+                                action_at = next((w for w in (evolve_evidence.epoch(a.get(k))
+                                                               for k in ("at", "ts", "date", "time"))
+                                                  if w is not None and w <= when), None)
+                                if action_at is not None:
+                                    refusal_after_proof = action_at > settled_by
+                                elif before is not None and before <= when:
+                                    # The action ran after `before`, so a
+                                    # bound at or past the proof puts the
+                                    # refusal itself after the proof.
+                                    refusal_after_proof = before >= settled_by
             except (OSError, UnicodeDecodeError):
                 unreadable = True
     deferred_path = hand.state_dir() / "tick" / "deferred.json"
@@ -319,9 +353,8 @@ def _x_refusals(since: float) -> Json:
     if last_refusal is not None:
         out["last_refusal_at"] = _iso(last_refusal * 1000)
     now = hand.now()
-    settled_by = max((t for t in (last_ok, last_probe_ok) if t is not None), default=None)
     fresh_refusal = (last_refusal is not None and now - last_refusal <= X_REFUSAL_FRESH_SECONDS
-                     and (settled_by is None or last_refusal > settled_by))
+                     and (settled_by is None or refusal_after_proof))
     if out["paused"] or fresh_refusal or (not pause_known and (out["refused"] or out["deferred"])):
         codes.append("x_paused")
     if unreadable:

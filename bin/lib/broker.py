@@ -1202,9 +1202,9 @@ GH_EXAMPLES = {
     "whoami": "teeny gh whoami",
     "repo": 'teeny gh repo \'{"repo": "owner/name"}\'',
     "issues": ('teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100, "creator", '
-               '"compact" and "all" true/false: "max" caps the count unless "all" pages through every '
-               'open issue, "compact" keeps only number/title/user/created_at so a whole listing fits '
-               'the answer budget)'),
+               '"compact" and "all" true/false: "max" caps the count; "all" pages through every open '
+               'issue only together with "creator" and "compact": true, and "compact" keeps only '
+               'number/title/user/created_at so a whole listing fits the answer budget)'),
     "pr": 'teeny gh pr \'{"repo": "owner/name", "number": 12}\'',
     "checks": 'teeny gh checks \'{"repo": "owner/name", "number": 12}\'',
     "contributing": 'teeny gh contributing \'{"repo": "owner/name"}\'',
@@ -1293,6 +1293,14 @@ def _gh_argv(verb: str, args: Json) -> list[str]:
                 raise _gh_shape(verb, f'"{key}" is true or false')
             if args[key]:
                 argv.append(f"--{key}")
+    if verb == "issues" and args.get("all") is True and not (args.get("creator") and args.get("compact") is True):
+        # An exhaustive read is an absence proof, and it is priced
+        # like one: paging a whole repository fresh under the
+        # shared request lock is only spent on one author's compact
+        # index, the shape a title search needs and the answer
+        # budget can hold. A whole-repo exhaustive read in full
+        # bodies would burn upstream pages only to be clipped here.
+        raise _gh_shape(verb, '"all" pages through every open issue only with "creator" and "compact": true')
     for key in ("max", "days"):
         if key in args:
             argv.append(f"--{key}={_gh_int(verb, args, key)}")

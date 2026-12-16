@@ -227,14 +227,21 @@ class GitHubApi:
         pages are fetched only until that many issues are in hand or
         a short raw page ends the listing (GitHub mixes pull requests
         into this endpoint, so completeness is judged on the raw
-        page, before filtering). `exhaustive` lifts the cap for a
-        caller that must see every open issue — `max_results` then
-        only sizes each page, and a listing still unfinished after
-        ten pages is an error, never a partial answer that could be
-        mistaken for the whole. `creator` asks GitHub for one
-        author's issues only. `compact` returns just number, title,
-        user and created_at — the index a search needs, small enough
-        for the broker's budget where full bodies are not.
+        page, before filtering). An ordinary read's cost is bounded
+        too: it stops after three raw pages, returning the issues
+        found so far — enough to top `max_results` up across pages
+        diluted by pull requests in any realistic listing, without
+        letting a pull-request-heavy repository turn one listing
+        into ten upstream requests. A short ordinary answer proves
+        nothing about later issues; completeness is `exhaustive`'s
+        contract. `exhaustive` lifts the cap for a caller that must
+        see every open issue — `max_results` then only sizes each
+        page, and a listing still unfinished after ten pages is an
+        error, never a partial answer that could be mistaken for
+        the whole. `creator` asks GitHub for one author's issues
+        only. `compact` returns just number, title, user and
+        created_at — the index a search needs, small enough for the
+        broker's budget where full bodies are not.
 
         A page that is not a list, or holds an entry that is not an
         object, is malformed: it raises instead of quietly dropping
@@ -242,7 +249,7 @@ class GitHubApi:
         that an issue is absent."""
         out: list[Json] = []
         page_size = min(max_results, 100)
-        for page in range(1, 11):
+        for page in range(1, 11 if exhaustive else 4):
             query = [("state", "open"), ("per_page", str(page_size)), ("page", str(page))]
             if label:
                 query.append(("labels", label))

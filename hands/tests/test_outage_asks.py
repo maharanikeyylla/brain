@@ -30,8 +30,14 @@ if sys.argv[1] == "pulse":
     print(Path(os.environ["FAKE_PULSE"]).read_text()); sys.exit(0)
 if sys.argv[1] == "gh":
     verb, body = sys.argv[2], json.loads(sys.argv[3])
+    entry = {"verb": verb, "body": body}
+    if verb == "open-issue":
+        # What the state file held at the moment GitHub was asked:
+        # the write-ahead checkpoint must already be durable here.
+        state_path = Path(os.environ["OUTAGE_ASKS_DIR"]) / "state.json"
+        entry["state_at_open"] = json.loads(state_path.read_text()) if state_path.exists() else None
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
-        fh.write(json.dumps({"verb": verb, "body": body}) + "\\n")
+        fh.write(json.dumps(entry) + "\\n")
     if verb == "whoami":
         if os.environ.get("FAKE_WHOAMI") == "foreign":
             print(json.dumps({"status": "ok", "result": {"login": "other-owner",
@@ -278,6 +284,27 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(self.gh_calls("open-issue"), [])
         self.assertFalse((self.state_dir / "state.json").exists())
 
+    def test_pulse_failure_replaces_a_stale_up_in_the_work_copy(self):
+        # The mind reads the work copy, not stdout: an unreadable
+        # pulse must replace a stale "up" there with unknown,
+        # while state.json stays untouched and nothing opens.
+        self.run_tool(all_up_pulse())
+        self.assertEqual(json.loads(self.work.read_text())["lanes"]["x"]["status"], "up")
+        state_before = (self.state_dir / "state.json").read_bytes()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_PULSE_MODE="exit1")
+        self.assertEqual(code, 1)
+        work = json.loads(self.work.read_text())
+        self.assertTrue(all(lane["status"] == "unknown" for lane in work["lanes"].values()))
+        self.assertEqual(work["ran_at"], out["ran_at"])
+        self.assertEqual((self.state_dir / "state.json").read_bytes(), state_before)
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_pulse_failure_on_a_dry_run_writes_no_work_copy(self):
+        code, out, _ = self.run_tool(x_down_pulse(), "--dry-run", FAKE_PULSE_MODE="garbage")
+        self.assertEqual(code, 1)
+        self.assertFalse(self.work.exists())
+        self.assertFalse((self.state_dir / "state.json").exists())
+
     def test_missing_pulse_field_is_unknown_and_opens_nothing(self):
         fixture = pulse(x=x_section("2026-12-14"))  # no jobs row, no refusal fields
         fixture.pop("jobs")
@@ -328,6 +355,99 @@ class OutageAsksTest(unittest.TestCase):
         self.run_tool(all_up_pulse())
         code, out, _ = self.run_tool(all_up_pulse())
         self.assertEqual(out["lanes"]["x"]["status"], "up")
+
+    def test_closing_an_ask_keeps_the_failed_open_budget(self):
+        # Two failed opens, then a success: attempts stays 2 while
+        # asked. Closing the ask must not refill the budget — one
+        # more failed open spends it, and the lane goes ask_failed
+        # instead of opening a sixth time in the outage.
+        self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [4242])
+        self.assertEqual(self.state()["lanes"]["x"]["attempts"], 2)
+        self.issues_file.write_text("[]")  # a person closes it while still down
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(self.state()["lanes"]["x"]["attempts"], 3)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        self.assertEqual(len(self.gh_calls("open-issue")), 4)
+        self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.assertEqual(len(self.gh_calls("open-issue")), 4)  # read-only now
+
+    def test_closing_an_adopted_ask_with_a_spent_budget_opens_nothing(self):
+        # The budget was spent before the ask was adopted, so its
+        # close goes straight to ask_failed: no fresh ask.
+        for _ in range(3):
+            self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"}]))
+        self.run_tool(x_down_pulse())  # adopts 555
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+        self.issues_file.write_text("[]")  # closed while still down
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        self.assertIn("budget", out["lanes"]["x"]["evidence"])
+        self.assertEqual(len(self.gh_calls("open-issue")), 3)
+
+    def test_the_open_is_write_ahead_in_the_state_file(self):
+        # At the moment GitHub is asked to create, the state file
+        # already holds the pre-counted attempt and the pending
+        # mark, so an interruption after the create cannot lose
+        # the counter. After the run, the successful attempt is
+        # un-counted again.
+        self.run_tool(x_down_pulse())
+        opens = self.gh_calls("open-issue")
+        self.assertEqual(len(opens), 1)
+        at_open = opens[0]["state_at_open"]["lanes"]["x"]
+        self.assertEqual((at_open["attempts"], at_open["pending_open"]), (1, True))
+        settled = self.state()["lanes"]["x"]
+        self.assertEqual((settled["attempts"], settled["pending_open"]), (0, False))
+
+    def test_an_interrupted_replacement_is_adopted_with_its_counter(self):
+        # The state a write-ahead checkpoint leaves when a run is
+        # interrupted after GitHub created the replacement but
+        # before the final save: reopens already 1, the attempt
+        # pre-counted, pending_open set. The next run adopts the
+        # replacement without resetting the counter, so closing it
+        # acknowledges instead of asking a third time.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 1, "clean_runs": 0, "reopens": 1,
+            "pending_open": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 999, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:30:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["issue"], 999)
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["reopens"], record["attempts"], record["pending_open"]), (1, 0, False))
+        self.issues_file.write_text("[]")  # the replacement is closed while still down
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "acknowledged")
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_an_interrupted_create_that_never_landed_spends_its_attempt(self):
+        # pending_open with a complete listing proving absence:
+        # the pre-counted attempt stands as the third failed open,
+        # so no further create is tried.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["attempts"], record["pending_open"]),
+                         ("ask_failed", 3, False))
 
     def test_a_foreign_installation_publishes_nothing_here(self):
         # whoami matches its own configured account, but that
