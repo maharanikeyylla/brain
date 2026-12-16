@@ -205,12 +205,20 @@ class RevertTest(RollbackScratch):
         self.gh.route("POST", f"/repos/{REPO}/issues", {"number": 99, "html_url": "https://github.com/i/99"})
         # The 502 left the first create uncertain: the
         # retry reconciles under the same identity, and
-        # GitHub's whole listing holds nothing that
-        # could be the landed create, so it sends.
+        # an empty listing does not prove the POST
+        # failed (it may have landed and been deleted),
+        # so the hand stays uncertain and sends nothing.
         self.gh.route("GET", f"/repos/{REPO}/issues", [])
         self.at(25 * 60)
-        self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
+        self.assertIn("error", rollback.check()["reverts"][0])
+        self.assertEqual(len(self.rows("deploy_revert")), 0)
+        # After two sweeps reconciling under that
+        # identity, rollback files under a fresh one:
+        # the operator still needs a live notice, and
+        # the hand's same-title check guards the send.
         self.at(45 * 60)
+        self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
+        self.at(65 * 60)
         rollback.check()
         self.assertEqual(len(self.rows("deploy_revert")), 1)
         self.assertEqual(len(self.rows("deploy_bad")), 1)

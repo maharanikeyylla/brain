@@ -24,6 +24,7 @@ The rules:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -204,15 +205,18 @@ def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
 
 
 def _record_close_sending(repo: str, number: int, survivor: int, intent_at: float) -> bool:
-    """Durable evidence, written after the deadline check and
-    immediately before the PATCH, that this hand may send the
-    close INTENT_AT prepared. A preparation row alone never
-    attributes a closure: recovery accepts an intent only
-    once its sending row stands, so a close refused unsent
-    after its intent — even when the best-effort not-sent row
-    that follows it is lost — can never be reopened as this
-    hand's. Not best-effort: when it cannot be written the
-    caller sends nothing."""
+    """Durable evidence, written only after the final
+    deadline decision passes and immediately before the
+    PATCH, that this hand sends the close INTENT_AT
+    prepared. Publishing it is the deadline decision:
+    an attempt the deadline refuses never writes it,
+    so recovery — which accepts an intent only once
+    its sending row stands — can never attribute a
+    closure to an expired attempt, whether or not a
+    cancellation row follows it and whether or not
+    the process stops in between. A preparation row
+    alone attributes nothing. Not best-effort: when
+    it cannot be written the caller sends nothing."""
     try:
         conn = _db()
         try:
@@ -230,13 +234,16 @@ def _record_close_sending(repo: str, number: int, survivor: int, intent_at: floa
 
 
 def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: float) -> bool:
-    """Durable cancellation of the close INTENT_AT prepared,
-    written when the deadline passes after its sending row
-    stands: recovery excludes a cancelled intent even with
-    its sending row present, so this attempt — which sent
-    nothing — can never be mistaken for one that did. Not
-    best-effort like `_record`: when it cannot be written
-    the caller still sends nothing and says so."""
+    """Durable cancellation of the close INTENT_AT
+    prepared, written when the deadline refuses the
+    attempt before its sending row is published.
+    Belt-and-braces only: recovery already excludes
+    an intent with no sending row, so this row's
+    absence — its write failing, or the process
+    stopping before it — changes nothing about
+    eligibility; it records the refusal for readers
+    of the ledger. When it cannot be written the
+    caller still sends nothing and says so."""
     try:
         conn = _db()
         try:
@@ -275,9 +282,13 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
     # it is applied before the timestamp cutoff: a not-sent
     # row stamped after NOT_AFTER still cancels its intent,
     # and a not-sent row naming a different intent cancels
-    # nothing here. An intent is eligible only once its
-    # sending row stands — the preparation row alone, whose
-    # cancelling row may have been lost, attributes nothing.
+    # nothing here. Eligibility never depends on that
+    # cancellation: an intent is eligible only once its
+    # sending row stands, and the sending row is published
+    # only after the final deadline decision passes — an
+    # expired attempt never writes one, so its intent
+    # attributes nothing even when its cancellation write
+    # fails or never happens.
     cancelled: set[float] = set()
     sending: set[float] = set()
     intents: list[tuple[float, bool]] = []
@@ -311,6 +322,52 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
             continue
         return "found", at
     return "none", None
+
+
+def _close_comment_key(repo: str, number: int, text: str) -> str:
+    """One ordinary close's comment identity: the
+    repository, the issue, and the exact words. A
+    retry of the same close — same issue, same
+    comment — names the same key and finds the
+    progress the first attempt recorded; different
+    words are a different comment and post fresh."""
+    return hashlib.sha256(f"{repo}\n{number}\n{text}".encode()).hexdigest()
+
+
+def _close_comment_progress(repo: str, number: int, key: str) -> Json | None:
+    """The comment an earlier attempt at this close
+    already posted — {"id", "url"} — or None when no
+    attempt has, or a completed close has superseded
+    it: progress stands only until a `close-issue`
+    row for the issue lands after it, so an issue
+    reopened and closed again with the same words
+    posts its comment again. An unreadable ledger
+    answers None: progress only spares a duplicate
+    comment, it never gates the close, so the caller
+    posts as it would have without it."""
+    try:
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+                "('comment', 'close-issue') ORDER BY rowid DESC", (repo,)).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - progress is an optimisation, never a gate
+        return None
+    for verb, ref, detail in rows:
+        if verb == "close-issue":
+            if ref == str(number):
+                return None
+            continue
+        try:
+            named = json.loads(detail or "{}")
+        except ValueError:
+            continue
+        if named.get("number") == number and named.get("close_key") == key:
+            return {"id": _valid_issue_number(ref) if ref is not None else None,
+                    "url": named.get("url")}
+    return None
 
 
 def _day_start() -> float:
@@ -684,58 +741,177 @@ def _create_identity(body: Mapping[str, Any], title: str) -> str | None:
     return mark.group(1) if mark else None
 
 
-def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, Json]:
-    """What the ledger proves about the create IDENTITY
-    named TITLE on REPO: ("opened", {number, html_url})
-    when a completion row stands, ("uncertain", {at}) when
-    only its intent row does, ("failed"/"not_sent", {})
-    when its newest row proves the POST was rejected or
-    never sent, (None, {}) when nothing names it. The
+def _valid_issue_number(value: Any) -> int | None:
+    """VALUE as a GitHub issue number, or None when it
+    cannot name one: only a positive integer (or its
+    decimal spelling, as the ledger's `ref` holds) does.
+    An empty success reply carries no number, and a
+    create recorded `opened` without one can never be
+    answered or reconciled — so no completion is ever
+    recorded on a number this refuses."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isdigit():
+        number = int(value)
+        return number if number > 0 else None
+    return None
+
+
+_CREATE_VERBS = ("open-issue", "open-issue-failed", "open-issue-not-sent",
+                 "open-issue-intent", "open-issue-sending")
+
+
+def _create_rows(conn: Any, repo: str, identity: str, title: str) -> list[Json]:
+    """The ledger rows naming the create IDENTITY titled
+    TITLE on REPO, oldest first, details parsed. The
     title must match exactly beside the identity: an
     identity reused for different words is a different
-    create, never this one's answer."""
-    conn = _db()
-    try:
-        rows = conn.execute(
-            "SELECT at, verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
-            "('open-issue', 'open-issue-failed', 'open-issue-not-sent', 'open-issue-intent') "
-            "ORDER BY at DESC, rowid DESC",
-            (repo,),
-        ).fetchall()
-    finally:
-        conn.close()
-    outcome = {"open-issue": "opened", "open-issue-failed": "failed",
-               "open-issue-not-sent": "not_sent", "open-issue-intent": "uncertain"}
+    create, never this one's answer. A row that names
+    its operation answers only to that name — its title
+    may carry another create's mark, and answering that
+    create with this row's issue would hand one
+    operation another's result; the title mark names a
+    row only when the row carries no operation of its
+    own (an older row)."""
+    rows = conn.execute(
+        "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+        f"({', '.join('?' for _ in _CREATE_VERBS)}) ORDER BY rowid ASC",
+        (repo, *_CREATE_VERBS),
+    ).fetchall()
     mark = f"[oa:{identity}]"
-    for at, verb, ref, detail in rows:
+    matched: list[Json] = []
+    for rowid, at, verb, ref, detail in rows:
         try:
             named = json.loads(detail or "{}")
         except ValueError:
             continue
         if named.get("title") != title:
             continue
-        # A row that names its operation answers only to
-        # that name: its title may carry another create's
-        # mark, and answering that create with this row's
-        # issue would hand one operation another's result.
-        # The title mark names a row only when the row
-        # carries no operation of its own (an older row).
         if named.get("op") is not None:
             if named.get("op") != identity:
                 continue
         elif mark not in (named.get("title") or ""):
             continue
-        state = outcome[verb]
-        if state == "opened":
-            try:
-                number = int(ref) if ref is not None else None
-            except ValueError:
-                number = None
-            return state, {"number": number, "html_url": named.get("url")}
-        if state == "uncertain":
-            return state, {"at": float(at), "marked": bool(named.get("marked"))}
-        return state, {}
-    return None, {}
+        matched.append({"rowid": int(rowid), "at": float(at), "verb": verb,
+                        "ref": ref, "detail": named})
+    return matched
+
+
+def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
+    """What matching ledger ROWS (oldest first) prove
+    about one create: ("opened", {number, html_url})
+    when a completion row with a usable issue number
+    stands, ("uncertain", {at, sending}) when an intent
+    stands unresolved — `at` its earliest intent time,
+    `sending` whether a sending marker stands for it,
+    so a POST may already be in flight or landed —
+    ("failed"/"not_sent", {}) when the newest outcome
+    row proves the POST was rejected or never sent,
+    (None, {}) when nothing names it. A completion row
+    without a usable number proves a POST was sent but
+    names no issue, so it reads as uncertain with
+    `sending` set: the create reconciles against
+    GitHub instead of answering with a number it does
+    not have."""
+    outcomes = [row for row in rows if row["verb"] != "open-issue-sending"]
+    if not outcomes:
+        return None, {}
+    newest = outcomes[-1]
+    settled = [row for row in outcomes if row["verb"] != "open-issue-intent"]
+    boundary = settled[-1]["rowid"] if settled else 0
+    if newest["verb"] == "open-issue":
+        number = _valid_issue_number(newest["ref"])
+        if number is not None:
+            return "opened", {"number": number, "html_url": newest["detail"].get("url")}
+        intents = [row for row in outcomes
+                   if row["verb"] == "open-issue-intent" and row["rowid"] < newest["rowid"]]
+        at = min((row["at"] for row in intents), default=newest["at"])
+        return "uncertain", {"at": at, "sending": True}
+    if newest["verb"] == "open-issue-failed":
+        return "failed", {}
+    if newest["verb"] == "open-issue-not-sent":
+        return "not_sent", {}
+    intents = [row for row in outcomes
+               if row["verb"] == "open-issue-intent" and row["rowid"] > boundary]
+    intent_ids = {row["rowid"] for row in intents}
+    sending = any(row["verb"] == "open-issue-sending" and row["rowid"] > boundary
+                  and row["detail"].get("intent_rowid") in intent_ids for row in rows)
+    return "uncertain", {"at": min(row["at"] for row in intents), "sending": sending}
+
+
+def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, Json]:
+    """What the ledger proves about the create IDENTITY
+    named TITLE on REPO (see `_create_state`). Raises
+    when the ledger cannot be read: an unreadable
+    ledger is not an empty one, and callers fail
+    closed on it."""
+    conn = _db()
+    try:
+        rows = _create_rows(conn, repo, identity, title)
+    finally:
+        conn.close()
+    return _create_state(rows)
+
+
+def _claim_create_send(repo: str, external: bool, title: str, identity: str) -> tuple[str, Json]:
+    """Publishes this call as the one sender of the
+    create IDENTITY, atomically: under the ledger's
+    write lock (`BEGIN IMMEDIATE`, so no other process
+    interleaves) it reads the create's rows and, when
+    no sending marker stands for its unresolved
+    intent, appends one naming that intent. The first
+    writer wins; every later writer reads the marker
+    and is told the outcome is ("uncertain", {at,
+    sending}) instead of sending a second POST beside
+    the first. ("send", {}) means the marker now
+    stands and this call — and only this call — sends
+    the POST immediately; ("opened", {number,
+    html_url}) means a concurrent call already landed
+    it. The caller records the intent first
+    (`_record_intent`), so an intent always stands to
+    name; a missing one is written here rather than
+    sending unrecorded. ("ledger_unavailable", {})
+    means nothing was published and nothing may be
+    sent."""
+    try:
+        conn = _db()
+        try:
+            with hand.transaction(conn):
+                rows = _create_rows(conn, repo, identity, title)
+                state, info = _create_state(rows)
+                if state == "opened":
+                    return "opened", info
+                if state == "uncertain" and info.get("sending"):
+                    return "uncertain", info
+                intents = [row for row in rows if row["verb"] == "open-issue-intent"]
+                if state == "uncertain" and intents:
+                    intent = intents[-1]
+                else:
+                    at = hand.now()
+                    cursor = conn.execute(
+                        "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (at, "open-issue-intent", repo, int(external), None,
+                         json.dumps({"title": title, "op": identity, "marked": True},
+                                    ensure_ascii=False)),
+                    )
+                    intent = {"rowid": int(cursor.lastrowid), "at": at}
+                conn.execute(
+                    "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (hand.now(), "open-issue-sending", repo, int(external), None,
+                     json.dumps({"title": title, "op": identity,
+                                 "intent_rowid": intent["rowid"], "intent_at": intent["at"]},
+                                ensure_ascii=False)),
+                )
+                return "send", {}
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - nothing published, nothing sent
+        print(f"hands/gh: could not claim a create send on {repo}: {type(exc).__name__}", file=sys.stderr)
+        return "ledger_unavailable", {}
 
 
 def _op_mark(identity: str) -> str:
@@ -779,7 +955,7 @@ def _all_issues_by_creator(gh: GitHubApi, owner: str, name: str) -> list[Json]:
 
 def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
                                 identity: str, title: str, intent_at: float,
-                                marked: bool, external: bool) -> Json | None:
+                                sending: bool, external: bool) -> Json | None:
     """An intent with no completion: the POST may have
     landed and its record been lost. GitHub itself
     settles it before any second POST, by the operation
@@ -787,32 +963,51 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     alone, which another create can share, and across
     closed issues too, since a landed issue closed or
     retitled before the replay is still the create's
-    answer. A marked create absent from the whole
-    listing stays uncertain all the same: its mark
-    lived in the issue body, and a body edit can remove
-    it after GitHub accepted the create, so absence
-    from the listing cannot prove the POST never
-    landed. An unmarked one (sent before marks) whose
-    title matches nothing proves nothing either way —
-    its issue may have been
-    retitled — so it stays uncertain and nothing is sent.
-    A listing that cannot be read whole proves nothing
-    and answers the same retryable uncertainty. The
+    answer. A listing that cannot be read whole proves
+    nothing and answers retryable uncertainty. The
     answer is `open_uncertain`, never `open_not_sent`:
     the POST may have landed, so no caller may read
-    this as "nothing was sent"."""
+    this as "nothing was sent".
+
+    None — the one answer that lets the caller send —
+    needs two proofs together: the whole listing holds
+    no candidate (below), and no sending marker stands
+    for the intent. The marker is claimed atomically
+    immediately before the POST (`_claim_create_send`),
+    so its absence proves no POST was ever attempted
+    for this intent: the writer died before sending,
+    and the caller may claim the marker and send. With
+    a marker standing, an empty listing proves
+    nothing — the first POST may still be in flight,
+    or its issue may have been deleted or transferred
+    before this read — so the outcome stays uncertain
+    rather than risking a duplicate. A landed create
+    whose completion record was lost and whose issue
+    was then deleted therefore stays uncertain for
+    good; that is the accepted price of never
+    publishing the same create twice."""
+    uncertain: Json = {"open_uncertain": True, "repo": repo, "op": identity,
+                       **({"external": True} if external else {})}
     try:
         listing = _all_issues_by_creator(gh, owner, name)
     except Exception:  # noqa: BLE001 - unreadable is retryable, never absence
-        return {"open_uncertain": True, "repo": repo, "op": identity,
-                **({"external": True} if external else {})}
+        return uncertain
     mark = _op_mark(identity)
     for issue in listing:
         if mark not in (issue.get("body") or ""):
             continue
-        _record("open-issue", repo, external, issue.get("number"), url=issue.get("html_url"),
+        number = _valid_issue_number(issue.get("number"))
+        if number is None:
+            # The mark names this create, but the listing
+            # cannot name its issue: recording a
+            # completion without a number would strand
+            # every later replay on an unusable answer,
+            # so the intent stands and the outcome stays
+            # uncertain.
+            return uncertain
+        _record("open-issue", repo, external, number, url=issue.get("html_url"),
                 title=title, op=identity, reconciled=True)
-        return {"opened_issue": repo, "number": issue.get("number"),
+        return {"opened_issue": repo, "number": number,
                 "html_url": issue.get("html_url"), "already_opened": True,
                 **({"external": True} if external else {})}
     # No issue carries the mark. That alone is not proof
@@ -826,18 +1021,19 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     # a candidate, mark or no mark, same title or
     # retitled, keeps the outcome uncertain and no
     # second POST goes out under this identity. No
-    # candidate at all proves the POST never landed —
-    # there is no issue for a body edit to have
-    # stripped — so the create may be sent.
+    # candidate at all settles it only beside the
+    # sending marker's absence (see the docstring): a
+    # marker standing means a POST may be in flight or
+    # its issue already gone, and an empty listing
+    # cannot tell those from a POST that never landed.
     for issue in listing:
         try:
             created = datetime.fromisoformat(str(issue.get("created_at")).replace("Z", "+00:00"))
         except ValueError:
             created = None
         if created is None or created.tzinfo is None or created.timestamp() >= intent_at - 300:
-            return {"open_uncertain": True, "repo": repo, "op": identity,
-                    **({"external": True} if external else {})}
-    return None
+            return uncertain
+    return uncertain if sending else None
 
 
 def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
@@ -891,9 +1087,12 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         if state == "uncertain":
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
-                bool(recorded.get("marked")), False)
+                bool(recorded.get("sending")), False)
             if reconciled is not None:
                 return reconciled
+            # No candidate and no sending marker: the
+            # earlier writer died before sending, so
+            # this call may claim the send below.
     if _deadline_passed(deadline):
         # Recorded like a landed write: a caller whose
         # answer was lost can still find proof this create
@@ -919,6 +1118,23 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         _record("open-issue-not-sent", repo, False, None, title=fields["title"],
                 **({"op": identity} if identity else {}))
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
+    if identity is not None:
+        # The sending marker is claimed atomically, so
+        # two overlapping calls with this identity
+        # cannot both send: the loser reads the marker
+        # and reconciles instead of POSTing beside the
+        # winner. The deadline decision stands at the
+        # claim — no refusal follows it, so a marker
+        # standing always means its POST was attempted.
+        claim, claimed = _claim_create_send(repo, False, fields["title"], identity)
+        if claim == "opened":
+            return {"opened_issue": repo, "number": claimed.get("number"),
+                    "html_url": claimed.get("html_url"), "already_opened": True}
+        if claim == "uncertain":
+            return _reconcile_uncertain_create(
+                gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False)
+        if claim != "send":
+            return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
     sent_body = fields["body"] + (f"\n\n{_op_mark(identity)}" if identity else "")
     try:
         opened = gh.open_issue(owner, name, fields["title"], sent_body)
@@ -948,14 +1164,26 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         cache.forget("issues", f"{owner.lower()}/{name.lower()}")
     except Exception:  # noqa: BLE001 - the issue is open either way; a stale listing only delays seeing it
         pass
-    _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"), title=fields["title"],
+    number = _valid_issue_number(opened.get("number"))
+    if number is None:
+        # GitHub answered success without naming the
+        # issue (an empty reply): the create may have
+        # landed, but nothing here can name it, so no
+        # completion is recorded — the intent and its
+        # sending marker stand, the outcome stays
+        # uncertain, and a retry reconciles by the
+        # operation mark instead of answering with a
+        # number this reply never gave.
+        return {"open_uncertain": True, "repo": repo,
+                **({"op": identity} if identity else {})}
+    _record("open-issue", repo, False, number, url=opened.get("html_url"), title=fields["title"],
             **({"op": identity} if identity else {}))
-    out = {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url")}
-    if labels and opened.get("number"):
+    out = {"opened_issue": repo, "number": number, "html_url": opened.get("html_url")}
+    if labels:
         # Asked for, never required (as hands/ladder labels its proposals): a
         # label the repository does not have leaves the issue open, unlabelled.
         try:
-            gh.call("POST", f"/repos/{owner}/{name}/issues/{int(opened['number'])}/labels", body={"labels": labels})
+            gh.call("POST", f"/repos/{owner}/{name}/issues/{number}/labels", body={"labels": labels})
             out["labelled"] = list(labels)
         except Exception:  # noqa: BLE001 - the issue is open either way
             out["labelled"] = []
@@ -1002,9 +1230,12 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             if state == "uncertain":
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
-                    bool(recorded.get("marked")), True)
+                    bool(recorded.get("sending")), True)
                 if reconciled is not None:
                     return reconciled
+                # No candidate and no sending marker: the
+                # earlier writer died before sending, so
+                # this call may claim the send below.
         if _deadline_passed(deadline):
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
@@ -1039,6 +1270,20 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
+        if identity is not None:
+            # As on the own-repo path: the sending
+            # marker is claimed atomically, so an
+            # overlapping call with this identity
+            # reconciles instead of POSTing twice.
+            claim, claimed = _claim_create_send(repo, True, fields["title"], identity)
+            if claim == "opened":
+                return {"opened_issue": repo, "number": claimed.get("number"),
+                        "html_url": claimed.get("html_url"), "already_opened": True, "external": True}
+            if claim == "uncertain":
+                return _reconcile_uncertain_create(
+                    gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True)
+            if claim != "send":
+                return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
         try:
             opened = gh.open_issue(owner, name, fields["title"], text)
         except Exception as exc:
@@ -1052,9 +1297,17 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             _record("open-issue-failed", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
             raise
-        _record("open-issue", repo, True, opened.get("number"), url=opened.get("html_url"), title=fields["title"],
+        number = _valid_issue_number(opened.get("number"))
+        if number is None:
+            # As on the own-repo path: a success reply
+            # that names no issue records no completion;
+            # the intent stands and the outcome stays
+            # uncertain for a retry to reconcile.
+            return {"open_uncertain": True, "repo": repo, "external": True,
+                    **({"op": identity} if identity else {})}
+        _record("open-issue", repo, True, number, url=opened.get("html_url"), title=fields["title"],
                 **({"op": identity} if identity else {}))
-        return {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url"), "external": True}
+        return {"opened_issue": repo, "number": number, "html_url": opened.get("html_url"), "external": True}
 
 
 def create_outcome(body: Any) -> Json:
@@ -1120,11 +1373,16 @@ def create_outcome(body: Any) -> Json:
             if outcome[verb] == "opened":
                 # The issue itself, so a caller reconciling
                 # a replay can land the create it already
-                # made instead of sending it again.
-                try:
-                    found["number"] = int(ref) if ref is not None else None
-                except ValueError:
-                    found["number"] = None
+                # made instead of sending it again. A
+                # completion row without a usable number
+                # names no issue, so it proves only that a
+                # POST was sent: the outcome stays
+                # uncertain, never an opened create with
+                # no number to land.
+                number = _valid_issue_number(ref)
+                if number is None:
+                    return {"repo": repo, "outcome": "uncertain"}
+                found["number"] = number
                 found["html_url"] = named.get("url")
             return found
     return {"repo": repo, "outcome": "no_record"}
@@ -1206,7 +1464,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     comment has posted; the answer then carries
     `comment_posted` with the comment's id and url, so
     the caller knows the comment is already public and
-    never posts it twice, while the PATCH stays unsent. A rehearsal
+    never posts it twice, while the PATCH stays unsent.
+    The posted comment is also ledgered under the
+    close's key (repository, issue, and the comment's
+    exact words), so a retry of the same close after
+    its PATCH failed skips the comment and retries
+    only the PATCH. A rehearsal
     asks GitHub nothing and cannot tell, as with every
     read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
@@ -1276,20 +1539,31 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         return sent_seconds > window_seconds
 
     if survivor is None:
+        # The comment posts before the PATCH, so a PATCH
+        # that fails leaves the comment public and the
+        # close owed: the comment's ledger row carries
+        # this close's key, and a retry that finds it
+        # skips the comment and retries only the PATCH
+        # instead of posting the words twice.
+        comment_key = _close_comment_key(repo, number, text) if text is not None else None
+        progress = _close_comment_progress(repo, number, comment_key) if comment_key else None
         if _close_deadline_passed():
-            return {"close_not_sent": True, "deadline_passed": True, "number": number}
-        made = None
-        if text is not None:
+            return {"close_not_sent": True, "deadline_passed": True, "number": number,
+                    **({"comment_posted": True, "comment_id": progress["id"],
+                        "comment_url": progress["url"]} if progress is not None else {})}
+        if text is not None and progress is None:
             made = gh.comment(owner, name, number, text)
-            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"),
+                    close_key=comment_key)
+            progress = {"id": made.get("id"), "url": made.get("html_url")}
         if _close_deadline_passed():
             # The comment is already public when the deadline
             # trips here: say so, with its id and url, so the
             # caller never posts it twice. The close PATCH
             # itself stays unsent.
             return {"close_not_sent": True, "deadline_passed": True, "number": number,
-                    **({"comment_posted": True, "comment_id": made.get("id"),
-                        "comment_url": made.get("html_url")} if made is not None else {})}
+                    **({"comment_posted": True, "comment_id": progress["id"],
+                        "comment_url": progress["url"]} if progress is not None else {})}
         closed = gh.close_issue(owner, name, number)
     else:
         def _forget_issues() -> None:
@@ -1697,12 +1971,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # paths' intent writes can: the PATCH is this
             # hand's to initiate, so the deadline is
             # rechecked here, immediately before sending.
-            # The not-sent row supersedes the intent, so
-            # recovery never attributes a successor's
-            # closure stamped beside an attempt that sent
-            # nothing.
-            _record("close-issue-not-sent", repo, False, str(number), survivor=survivor,
-                    intent_at=intent_at)
+            # This is the final deadline decision, and
+            # it precedes the sending row: an attempt
+            # refused here never publishes recovery
+            # eligibility, so no successor's closure can
+            # be attributed to it even when the
+            # cancellation row below cannot be written
+            # or the process stops before it. The
+            # cancellation is belt-and-braces for ledger
+            # readers; eligibility does not depend on it.
+            _record_close_not_sent(repo, number, survivor, intent_at)
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
         if not _record_close_sending(repo, number, survivor, intent_at):
@@ -1710,21 +1988,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # intent only once this row stands, so a close
             # sent without it could never be attributed —
             # and this attempt, which sent nothing, can
-            # never be mistaken for one that did.
+            # never be mistaken for one that did. The
+            # deadline decision stands at this
+            # publication: the PATCH follows immediately,
+            # with no refusal in between, so a sending
+            # row standing always names an attempt that
+            # was timely when it published.
             return {"close_not_sent": True, "ledger_unwritable": True,
-                    "number": number, "survivor": survivor}
-        if _close_deadline_passed():
-            # The sending write itself can wait on other
-            # writers past the deadline, as the intent
-            # write can: the PATCH is this hand's to
-            # initiate, so the deadline is rechecked here,
-            # immediately before sending. The cancellation
-            # row excludes this intent from recovery even
-            # though its sending row stands, so a close
-            # refused here can never make a successor's
-            # closure eligible for undo.
-            _record_close_not_sent(repo, number, survivor, intent_at)
-            return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
         try:
             closed = gh.close_issue(owner, name, number)

@@ -5,6 +5,7 @@ run (again, up to three attempts, after a failure that may pass); two
 failed checks in a row raise one alarm, as a `health` stimulus and one issue
 on tiny-terminal/brain, and the first answer after that closes both. Against a fake core, a fake GitHub and a pinned clock."""
 
+import hashlib
 import json
 import os
 
@@ -272,13 +273,28 @@ class HealthTest(unittest.TestCase):
         self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
         self.assertIn("uncertain", out["issue_error"])
         self.gh.routes.pop(0)
-        # The retry first reconciles the uncertain
-        # attempt by its operation mark: the whole
-        # listing holds no such issue, so it sends.
+        # The retry reconciles the uncertain attempt by
+        # its operation mark. An empty listing proves
+        # nothing while the first POST may still have
+        # landed, so the alarm stays uncertain and no
+        # second POST goes out.
         self.gh.route("GET", ISSUES, [])
         self.at(2 * QUARTER)
         out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("open", None))
+        self.assertIn("uncertain", out["issue_error"])
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        # The listing now shows the issue GitHub
+        # accepted, carrying the first attempt's mark:
+        # the same stored identity reconciles to it.
+        landed = self.gh.requests("POST", ISSUES)[0].json()
+        self.gh.route("GET", ISSUES, [{"number": 41, "body": landed["body"],
+                                        "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+                                        "created_at": "2026-11-11T12:15:00Z"}])
+        self.at(3 * QUARTER)
+        out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("open", 41))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
         self.assertEqual(len(self.inbox()), 1)
 
     def test_an_issue_the_hand_did_not_send_is_tried_again_on_the_next_check(self):
@@ -355,6 +371,185 @@ class HealthTest(unittest.TestCase):
         out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
         self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+
+    def test_a_successor_outage_gets_its_own_alarm_while_the_first_notice_is_pending(self):
+        # The first incident recovers with its notice
+        # still unfiled, and a new outage starts before
+        # the notice lands: the successor raises its
+        # own alarm (its own ref, stimulus and notice)
+        # instead of reusing the old record, and the
+        # first incident's notice is still filed and
+        # closed under its original identity.
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            self.outage(2)
+            self.model(ALIVE)
+            self.at(2 * QUARTER)
+            out = health.check()
+        self.assertEqual(out["alarm"], "clear_pending")
+        self.model(DEAD)
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            self.at(3 * QUARTER)
+            self.assertEqual(health.check()["alarm"], None)
+            self.at(4 * QUARTER)
+            out = health.check()
+        self.assertEqual(out["alarm"], "raised")
+        alarms = [row for row in self.inbox() if row["kind"] == "alarm"]
+        self.assertEqual([row["ref"] for row in alarms],
+                         [f"outage:{int(T0)}", f"outage:{int(T0 + 3 * QUARTER)}"])
+        self.assertEqual(self.state()["alarm"]["ref"], f"outage:{int(T0 + 3 * QUARTER)}")
+        self.assertEqual([row["ref"] for row in self.state()["pending_recovery"]], [f"outage:{int(T0)}"])
+        # The ledger records intents again: the next
+        # failing check files the successor's notice
+        # and, independently, the first incident's —
+        # each under its own title — and closes the
+        # first incident's issue.
+        self.at(5 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "open")
+        titles = [row.json()["title"] for row in self.gh.requests("POST", ISSUES)]
+        self.assertEqual(titles, ["Teeny's model is not answering (since 2026-11-11 12:45 UTC)",
+                                  "Teeny's model is not answering (since 2026-11-11 12:00 UTC)"])
+        self.assertEqual(self.state()["pending_recovery"], [])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.model(ALIVE)
+        self.at(6 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "cleared")
+        recovered = [row["ref"] for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertEqual(recovered, [f"outage:{int(T0)}", f"outage:{int(T0 + 3 * QUARTER)}"])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 2)
+
+    def test_a_model_notice_retry_after_recovery_keeps_its_first_identity(self):
+        # The notice's POST may have landed (500), and
+        # the model recovers before the retry: recovery
+        # resets the state's first failure, but the
+        # retry reconciles the stored first notice —
+        # same title, same op — instead of substituting
+        # the alarm's opening time and filing a second
+        # operation.
+        self.gh.route("POST", ISSUES, {"message": "Server Error"}, status=500)
+        self.outage(2)
+        self.gh.routes.pop(0)
+        self.gh.route("GET", ISSUES, [])
+        self.model(ALIVE)
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "clear_pending")
+        notice = self.state()["alarm"]["notice"]
+        self.assertEqual(notice["title"], "Teeny's model is not answering (since 2026-11-11 12:00 UTC)")
+        self.assertEqual(notice["op"], hashlib.sha256(f"outage:{int(T0)}".encode()).hexdigest()[:32])
+        landed = self.gh.requests("POST", ISSUES)[0].json()
+        self.gh.route("GET", ISSUES, [{"number": 41, "body": landed["body"],
+                                        "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+                                        "created_at": "2026-11-11T12:15:00Z"}])
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+
+    def test_a_legacy_model_alarm_without_a_notice_files_the_original_incident(self):
+        # An alarm saved before notices were stored,
+        # with a create error and no issue: recovery
+        # rebuilds the notice from the alarm's own ref
+        # (the outage's first failure), not from the
+        # reset state, and files and closes it.
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "alarm": {"ref": f"outage:{int(T0)}", "opened_at": T0 + QUARTER, "issue": None,
+                      "issue_error": "not sent: the hand could not record its intent"}}))
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        (opened,) = self.gh.requests("POST", ISSUES)
+        self.assertIn("2026-11-11 12:00 UTC", opened.json()["title"])
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+
+    def test_a_dry_run_close_preview_keeps_the_live_close_pending(self):
+        # A live close fails, then the operator enables
+        # DRY_RUN: the rehearsal's would_close_issue
+        # sends no PATCH and must not clear the alarm
+        # or its error — the next live check still has
+        # the issue number to retry.
+        self.outage(3)
+        self.model(ALIVE)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"message": "Server Error"}, status=500)
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "clear_pending")
+        live_error = self.state()["alarm"]["issue_error"]
+        self.assertTrue(live_error)
+        self.configure(DRY_RUN="1")
+        self.at(4 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", 41))
+        self.assertEqual(self.state()["alarm"]["issue"], 41)
+        self.assertEqual(self.state()["alarm"]["issue_error"], live_error)
+        self.assertEqual(self.state()["alarm"]["pending"], "close")
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.configure(DRY_RUN="0")
+        self.gh.routes.pop(0)
+        self.at(5 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[-1].json()["state"], "closed")
+
+    def test_a_dry_run_notice_preview_keeps_the_live_notice_pending(self):
+        # A live notice attempt fails, then DRY_RUN
+        # previews the retry: the preview clears
+        # nothing — the error stands, recovery stays
+        # pending, and the next live check files the
+        # stored notice.
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            self.outage(2)
+        self.configure(DRY_RUN="1")
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "open")
+        self.assertIn("not sent", self.state()["alarm"]["issue_error"])
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.model(ALIVE)
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["alarm"], "clear_pending")
+        self.assertIsNotNone(self.state()["alarm"])
+        self.configure(DRY_RUN="0")
+        self.at(4 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+
+    def test_a_recovery_comment_is_not_reposted_when_only_the_close_fails(self):
+        # The recovery comment lands and the close
+        # PATCH fails: retries retry the close alone,
+        # never a second copy of the comment.
+        self.outage(3)
+        self.model(ALIVE)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"message": "Server Error"}, status=500)
+        self.at(3 * QUARTER)
+        self.assertEqual(health.check()["alarm"], "clear_pending")
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
+        self.at(4 * QUARTER)
+        self.assertEqual(health.check()["alarm"], "clear_pending")
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 2)
+        self.gh.routes.pop(0)
+        self.at(5 * QUARTER)
+        self.assertEqual(health.check()["alarm"], "cleared")
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
+
+    def test_a_failed_recovery_comment_is_retried_before_the_close(self):
+        # The comment itself fails: nothing is marked
+        # commented, no close is attempted, and the
+        # retry posts the comment and then closes.
+        self.outage(3)
+        self.model(ALIVE)
+        self.gh.route("POST", f"{ISSUES}/41/comments", {"message": "Server Error"}, status=500)
+        self.at(3 * QUARTER)
+        self.assertEqual(health.check()["alarm"], "clear_pending")
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+        self.gh.routes.pop(0)
+        self.at(4 * QUARTER)
+        self.assertEqual(health.check()["alarm"], "cleared")
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 2)
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
 
     def test_what_is_made_public_carries_no_secret_and_no_url(self):
@@ -710,6 +905,96 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
         recovered = [row for row in self.inbox() if row["kind"] == "recovered"]
         self.assertEqual(len(recovered), 1)
+
+    def test_a_successor_cron_outage_gets_its_own_alarm_while_the_first_close_is_pending(self):
+        # The schedule recovers but the alarm issue
+        # will not close, and the jobs stick again: the
+        # successor raises its own alarm and notice,
+        # the first incident's close keeps retrying
+        # from the pending list (without reposting its
+        # confirmed comment), and each incident gets
+        # its own recovery stimulus.
+        self.storage([("j1", "teeny.mail-inbound", -4500, True)])
+        self.assertEqual(health.check()["cron_alarm"], "raised")
+        self.storage([("j1", "teeny.mail-inbound", 3600, True)])
+        self.gh.route("PATCH", f"{ISSUES}/41", {"message": "Server Error"}, status=500)
+        self.at(QUARTER)
+        self.assertEqual(health.check()["cron_alarm"], "clear_pending")
+        self.storage([("j1", "teeny.mail-inbound", -1800, True)])
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "raised")
+        alarms = [row["ref"] for row in self.inbox() if row["kind"] == "alarm"]
+        self.assertEqual(alarms, [f"cron:{int(T0)}", f"cron:{int(T0 + 2 * QUARTER)}"])
+        titles = [row.json()["title"] for row in self.gh.requests("POST", ISSUES)]
+        self.assertEqual(titles, ["Teeny's cron jobs stopped running (since 2026-11-11T10:45:00Z)",
+                                  "Teeny's cron jobs stopped running (since 2026-11-11T11:30:00Z)"])
+        self.assertEqual(len(self.state()["cron_pending_recovery"]), 1)
+        self.gh.routes.pop(0)
+        self.storage([("j1", "teeny.mail-inbound", 7200, True)])
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "cleared")
+        self.assertEqual(self.state()["cron_pending_recovery"], [])
+        recovered = [row["ref"] for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertEqual(recovered, [f"cron:{int(T0)}", f"cron:{int(T0 + 2 * QUARTER)}"])
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 2)
+
+    def test_a_cron_notice_retry_keeps_its_title_when_the_oldest_stuck_job_recovers(self):
+        # Two jobs are stuck and the notice cannot be
+        # filed; the older job recovers first. The
+        # retry files the stored first notice — titled
+        # by the oldest job as first seen — instead of
+        # regenerating a title the hand would read as
+        # a new operation.
+        self.storage([("j1", "teeny.mail-inbound", -4500, True), ("j2", "teeny.tick", -3600, True)])
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            self.assertEqual(health.check()["cron_alarm"], "raised")
+        self.storage([("j1", "teeny.mail-inbound", 7200, True), ("j2", "teeny.tick", -3600, True)])
+        self.at(QUARTER)
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "open")
+        (opened,) = self.gh.requests("POST", ISSUES)
+        self.assertIn("2026-11-11T10:45:00Z", opened.json()["title"])
+        self.assertIn("2026-11-11T10:45:00Z", self.state()["cron_alarm"]["notice"]["title"])
+
+    def test_a_legacy_cron_alarm_without_a_notice_files_a_reconstructed_one(self):
+        # Saved by the old watcher: a create error, no
+        # issue, no notice — and the error proves no
+        # POST was sent. Recovery files a reconstructed
+        # notice (titled by the alarm's opening) and
+        # closes it, instead of pending forever with
+        # nothing to retry.
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "cron_alarm": {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
+                           "issue_error": "not sent: the hand could not record its intent"}}))
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "cleared")
+        (opened,) = self.gh.requests("POST", ISSUES)
+        self.assertIn("2026-11-11 12:00 UTC", opened.json()["title"])
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+        self.assertIsNone(self.state()["cron_alarm"])
+
+    def test_a_legacy_cron_alarm_with_an_uncertain_create_ends_explicitly(self):
+        # The stored error leaves the create's outcome
+        # uncertain and the original title is gone:
+        # filing a different title could duplicate a
+        # landed POST, so the obligation ends
+        # explicitly — the alarm clears, the recovery
+        # stimulus records why, and no later check is
+        # stuck pending.
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "cron_alarm": {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
+                           "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it"}}))
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "cleared")
+        self.assertTrue(out["legacy_notice_dropped"])
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.assertIsNone(self.state()["cron_alarm"])
+        (back,) = [row for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertIn("no notice payload", back["text"])
+        self.at(QUARTER)
+        self.assertIsNone(health.check()["cron_alarm"])
 
     def test_a_stuck_job_is_watched_while_the_model_is_down(self):
         self.storage([("j1", "teeny.mail-inbound", -4500, True)])

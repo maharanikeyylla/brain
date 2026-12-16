@@ -400,7 +400,12 @@ def rearm(stale: list[Json]) -> tuple[list[str], dict[str, str]]:
 # --- state ------------------------------------------------------------------------------------
 
 FRESH: Json = {"failures": 0, "first_failed_at": None, "last_failed_at": None, "last_ok_at": None,
-               "last_error": None, "alarm": None, "cron_alarm": None, "act_alarm": None}
+               "last_error": None, "alarm": None, "cron_alarm": None, "act_alarm": None,
+               # Recovery GitHub work of incidents whose alarm slot a
+               # successor incident has taken: each record is a retired
+               # alarm dict, retried on its own until its notice and
+               # close settle, independently of the active alarm.
+               "pending_recovery": [], "cron_pending_recovery": []}
 
 
 def _path() -> Path:
@@ -443,6 +448,53 @@ def _repo() -> str:
     return hand.setting("HEALTH_ISSUE_REPO", DEFAULT_REPO) or DEFAULT_REPO
 
 
+def _is_preview(got: Mapping[str, Any]) -> bool:
+    """Whether a hand answer is a DRY_RUN rehearsal (`would_*`): it
+    sent nothing live, so it confirms no create, comment or close."""
+    return bool(got.get("dry_run")) or any(str(k).startswith("would_") for k in got)
+
+
+def _alarm_repo(alarm: Mapping[str, Any]) -> str:
+    """The repository an alarm's issue work belongs to: the one its
+    stored notice was first attempted on, so a retry or a close
+    never drifts to a repository the setting moved to meanwhile."""
+    notice = alarm.get("notice")
+    if isinstance(notice, Mapping) and notice.get("repo"):
+        return str(notice["repo"])
+    return str(alarm.get("repo") or _repo())
+
+
+def _pending_list(state: Json, key: str) -> list[Json]:
+    """The retired-alarm records under KEY, made a list in place: a
+    state file from before the key existed (or one hand-edited into
+    another shape) reads as no pending work, never a crash."""
+    records = state.get(key)
+    if not isinstance(records, list):
+        records = []
+        state[key] = records
+    records[:] = [r for r in records if isinstance(r, dict)]
+    return records
+
+
+def _stored_notice(alarm: Mapping[str, Any]) -> Json | None:
+    """The alarm's stored first notice, when it is one: a dict
+    naming its repository, title and body. Anything else (an
+    alarm saved before notices were stored, a hand-edited state
+    file) reads as no notice, so the caller builds and stores
+    one instead of retrying a payload the hand must refuse."""
+    notice = alarm.get("notice")
+    if isinstance(notice, dict) and notice.get("repo") and notice.get("title") and "body" in notice:
+        return notice
+    return None
+
+
+def _is_pending_recovery(alarm: Mapping[str, Any] | None) -> bool:
+    """Whether an alarm's incident has recovered and only its GitHub
+    side (an unfiled notice or an unclosed issue) is unfinished:
+    such an alarm is a previous incident, never the active one."""
+    return bool(alarm) and alarm.get("recovered_at") is not None
+
+
 def _issue(state: Mapping[str, Any], holds: int, errors: Mapping[str, int]) -> Json:
     first = state["first_failed_at"]
     return {
@@ -469,16 +521,29 @@ def _issue(state: Mapping[str, Any], holds: int, errors: Mapping[str, int]) -> J
 
 
 def _open_issue(alarm: Json, issue: Json) -> None:
-    """Opens the alarm's issue, once; what happened goes on the alarm."""
-    alarm["issue_error"] = None
-    alarm["issue_dry_run"] = False
+    """Opens the alarm's issue, once; what happened goes on the alarm.
+
+    The first notice attempted is stored on the alarm and reused
+    verbatim on every retry until the create settles: the hand
+    reconciles a create by its repository, title and `op` together,
+    so recomputing any of them (a recovered model alarm whose
+    `first_failed_at` was reset, a cron alarm whose oldest stuck
+    job changed) would name a new operation and could file a
+    second issue for one incident."""
+    notice = _stored_notice(alarm)
+    if notice is None:
+        notice = dict(issue)
+        alarm["notice"] = notice
+    prior_error = alarm.get("issue_error")
     try:
-        got = gh.open_issue(issue, judge=False)
+        got = gh.open_issue(notice, judge=False)
     except hand.Refused as refused:
         alarm["issue_error"] = scrub(f"refused: {refused.reason}")
+        alarm["issue_dry_run"] = False
         return
     except hand.HandError as error:
         alarm["issue_error"] = scrub(str(error))
+        alarm["issue_dry_run"] = False
         return
     if got.get("open_uncertain"):
         # GitHub may have accepted the notice and lost
@@ -486,30 +551,98 @@ def _open_issue(alarm: Json, issue: Json) -> None:
         # again under the same identity and the hand
         # reconciles it instead of filing a second one.
         alarm["issue_error"] = "uncertain: GitHub may have accepted it; the next check reconciles it"
+        alarm["issue_dry_run"] = False
     elif got.get("open_not_sent"):
         # The hand sent nothing (its ledger could not
         # record the create's intent): an error, so the
         # next check tries again instead of the alarm
         # standing as though its issue had opened.
         alarm["issue_error"] = "not sent: the hand could not record its intent"
-    elif got.get("dry_run"):
-        alarm["issue_dry_run"] = True
+        alarm["issue_dry_run"] = False
+    elif _is_preview(got):
+        if prior_error or alarm.get("pending"):
+            # A live obligation stands (an earlier live
+            # attempt failed): the rehearsal sent
+            # nothing, so it settles nothing. The error
+            # and the pending state stay exactly as the
+            # live attempt left them, and the next live
+            # check retries the stored notice.
+            alarm["issue_error"] = prior_error
+        else:
+            # No live attempt was ever made: this alarm
+            # was born in rehearsal and carries no live
+            # obligation to preserve.
+            alarm["issue_dry_run"] = True
+            alarm["issue_error"] = None
     else:
-        alarm["issue"] = got.get("number")
+        number = got.get("number")
+        if isinstance(number, int) and number > 0:
+            alarm["issue"] = number
+            alarm["issue_error"] = None
+            alarm["issue_dry_run"] = False
+        else:
+            # An answer that names no issue settles
+            # nothing: GitHub may have accepted the
+            # notice, so the create stays uncertain and
+            # the next check reconciles the stored
+            # identity instead of the alarm clearing
+            # over a number nobody recorded.
+            alarm["issue_error"] = "uncertain: GitHub answered without an issue number; the next check reconciles it"
+            alarm["issue_dry_run"] = False
 
 
 def _issue_line(alarm: Mapping[str, Any]) -> str:
     if alarm.get("issue"):
-        return f"the health check opened {_repo()}#{alarm['issue']} so the operators see it."
+        return f"the health check opened {_alarm_repo(alarm)}#{alarm['issue']} so the operators see it."
     if alarm.get("issue_dry_run"):
         return "no issue was opened: DRY_RUN is on."
     return f"opening an issue failed ({alarm.get('issue_error')}); the next check tries again."
 
 
+def _model_first(alarm: Json, state: Mapping[str, Any]) -> float:
+    """When the alarm's own outage first failed, from the alarm
+    itself: stored at the raise, or read back from its `ref`
+    (`outage:<first>`) for an alarm saved before the field
+    existed. The state's `first_failed_at` is only a last resort
+    before `opened_at`: by the time a retired alarm is retried it
+    may name a successor outage, and substituting it would change
+    the notice's title and `op` under the hand's reconciliation."""
+    first = alarm.get("first_failed_at")
+    if not first:
+        ref = str(alarm.get("ref") or "")
+        if ref.startswith("outage:"):
+            try:
+                first = float(ref.split(":", 1)[1])
+            except ValueError:
+                first = None
+    first = first or state.get("first_failed_at") or alarm["opened_at"]
+    alarm["first_failed_at"] = first
+    return float(first)
+
+
+def _model_notice(state: Mapping[str, Any], alarm: Json, holds: int, errors: Mapping[str, int]) -> Json:
+    """The model alarm's GitHub notice: the stored first attempt
+    verbatim once one exists, else built from the alarm's own
+    first failure (never the state's, which recovery resets) and
+    stored, so every retry — during the outage, at recovery, and
+    from the pending-recovery list — reconciles one identity."""
+    notice = _stored_notice(alarm)
+    if notice is not None:
+        return notice
+    first = _model_first(alarm, state)
+    notice = _issue({"first_failed_at": first,
+                     "failures": alarm.get("failures") or state.get("failures") or FAILURES_TO_ALARM,
+                     "last_error": alarm.get("last_error") or state.get("last_error") or "the model did not answer"},
+                    holds, errors)
+    alarm["notice"] = notice
+    return notice
+
+
 def _raise(state: Json, now: float, holds: int, errors: Mapping[str, int]) -> Json:
     first = state["first_failed_at"]
-    alarm: Json = {"ref": f"outage:{int(first)}", "opened_at": now, "issue": None}
-    _open_issue(alarm, _issue(state, holds, errors))
+    alarm: Json = {"ref": f"outage:{int(first)}", "opened_at": now, "issue": None,
+                   "first_failed_at": first, "failures": state["failures"], "last_error": state["last_error"]}
+    _open_issue(alarm, _model_notice(state, alarm, holds, errors))
     stimuli.add(
         "health", "alarm", alarm["ref"],
         f"health alarm: your model has not answered for {_span(now - first)} ({state['failures']} checks in a row"
@@ -522,71 +655,133 @@ def _raise(state: Json, now: float, holds: int, errors: Mapping[str, int]) -> Js
     return alarm
 
 
-def _close_issue(alarm: Mapping[str, Any], comment: str) -> Json:
-    """Closes the alarm's issue, if it opened one; `{issue_error}` when that failed."""
+def _close_issue(alarm: Json, comment: str) -> Json:
+    """Closes the alarm's issue, if it opened one; `{issue_error}`
+    when that failed, `{preview, issue_error}` when a DRY_RUN
+    rehearsal sent nothing live.
+
+    The recovery comment and the close are separate hand calls,
+    comment first: a confirmed comment sets `recovery_commented`
+    on the alarm, so a retry after a failed close PATCH retries
+    the close alone and never posts the comment twice. One call
+    doing both could not tell health which half had landed. The
+    close counts only when the hand confirms it (`closed_issue`):
+    a rehearsal's `would_close_issue`, an unsent or unconfirmed
+    close, and an answer naming no confirmation all keep the
+    alarm's live obligation standing."""
     if not alarm.get("issue"):
         return {}
+    repo, number = _alarm_repo(alarm), alarm["issue"]
+    if comment and not alarm.get("recovery_commented"):
+        try:
+            made = gh.comment({"repo": repo, "number": number, "body": comment}, judge=False)
+        except (hand.Refused, hand.HandError) as error:
+            return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
+        if _is_preview(made):
+            return {"preview": True, "issue_error": "dry-run preview: the recovery comment was rehearsed, not sent"}
+        if not made.get("commented"):
+            return {"issue_error": "the recovery comment was not confirmed; the next check tries again"}
+        alarm["recovery_commented"] = True
     try:
-        gh.close_issue({"repo": _repo(), "number": alarm["issue"], "comment": comment}, judge=False)
+        got = gh.close_issue({"repo": repo, "number": number}, judge=False)
     except (hand.Refused, hand.HandError) as error:
         return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
-    return {}
+    if got.get("comment_posted"):
+        alarm["recovery_commented"] = True
+    if _is_preview(got):
+        return {"preview": True, "issue_error": "dry-run preview: the close was rehearsed, not sent"}
+    if got.get("closed_issue"):
+        return {}
+    if got.get("close_not_sent"):
+        return {"issue_error": "the close was not sent; the next check tries again"}
+    return {"issue_error": "the close was not confirmed; the next check tries again"}
 
 
-def _clear(state: Json, alarm: Json, now: float, holds: int, errors: Mapping[str, int]) -> Json:
+def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, errors: Mapping[str, int]) -> bool:
+    """Finishes one recovered model alarm's GitHub side: files its
+    stored notice if a live attempt left it unfiled, then closes
+    its issue. True when nothing live is owed any more. The record
+    is one incident's own — the active alarm at its recovery, or a
+    retired record from `pending_recovery` — and every value it
+    needs (first failure, recovery moment, notice, comment
+    progress) is stored on the record, so a successor outage
+    starting meanwhile changes none of them. A DRY_RUN preview
+    settles nothing: the record keeps its issue number, its
+    `issue_error` and its pending state for the next live check."""
     # The recovery moment is the first healthy check's:
     # retries of a pending close or notice keep it, so
     # the span the operators read does not grow with
     # every retry.
-    first = state["first_failed_at"] or alarm["opened_at"]
+    first = _model_first(alarm, state)
     recovered_at = alarm.setdefault("recovered_at", now)
-    if recovered_at < first:
-        # A new outage began while the last recovery was
-        # still pending: this recovery is its own, with
-        # its own moment and its own stimulus.
-        recovered_at = alarm["recovered_at"] = now
-        alarm["recovered_noted"] = False
-        alarm.pop("failures", None)
     down = f"about {_span(recovered_at - first)}, from {_when(first)} to {_when(recovered_at)}"
-    if not alarm.get("issue") and alarm.get("issue_error") and not alarm.get("issue_dry_run"):
+    if not alarm.get("issue") and alarm.get("issue_error"):
         # The alarm's GitHub notice never landed — the
         # hand could not record its intent while the
         # model was down — and recovery must not clear
         # the alarm as though it had: one attempt files
-        # the notice now, and the close below records
-        # the recovery on it, so the incident reaches
-        # the operators either way. An attempt that
-        # still cannot file it keeps the alarm pending:
-        # the next healthy check tries again instead of
-        # the notice being dropped with the alarm.
-        # The notice names the outage as first seen:
-        # a retry after the state reset still files the
-        # same incident, not a fresh one with no start.
-        _open_issue(alarm, _issue({**state, "first_failed_at": first,
-                                   "failures": alarm.setdefault("failures", state.get("failures"))},
-                                  holds, errors))
-        if not alarm.get("issue") and alarm.get("issue_error") and not alarm.get("issue_dry_run"):
+        # the stored notice now, and the close below
+        # records the recovery on it, so the incident
+        # reaches the operators either way. An attempt
+        # that still cannot file it (or only previews
+        # it under DRY_RUN, which preserves the error)
+        # keeps the record pending: the next check
+        # tries again instead of the notice being
+        # dropped with the alarm.
+        _open_issue(alarm, _model_notice(state, alarm, holds, errors))
+        if not alarm.get("issue") and alarm.get("issue_error"):
             alarm["pending"] = "notice"
             _recovered_once(alarm, first, recovered_at, holds, errors,
                             f"the alarm's GitHub notice could not be filed ({alarm['issue_error']});"
                             " the next check tries again.")
-            return {"issue_error": alarm["issue_error"]}
+            return False
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.")
     if closed:
         # The issue is open and its number is on the
-        # alarm: keep the alarm pending so a later
-        # healthy check retries the close — without
-        # opening anything again — instead of the
+        # record: keep the record pending so a later
+        # check retries the close — without opening
+        # anything again, and without reposting a
+        # confirmed recovery comment — instead of the
         # number surviving only in this check's output.
+        # A preview keeps the earlier live error: the
+        # rehearsal neither closed anything nor failed
+        # at anything new.
         alarm["pending"] = "close"
+        if not closed.get("preview") or not alarm.get("issue_error"):
+            alarm["issue_error"] = closed["issue_error"]
         _recovered_once(alarm, first, recovered_at, holds, errors,
-                        f"closing the alarm issue {_repo()}#{alarm['issue']} failed"
-                        f" ({closed['issue_error']}); the next check tries again.")
-        return closed
+                        f"closing the alarm issue {_alarm_repo(alarm)}#{alarm['issue']} failed"
+                        f" ({alarm['issue_error']}); the next check tries again.")
+        return False
     alarm["pending"] = None
-    issue = f"the alarm issue {_repo()}#{alarm['issue']} was closed." if alarm.get("issue") else ""
+    alarm["issue_error"] = None
+    issue = f"the alarm issue {_alarm_repo(alarm)}#{alarm['issue']} was closed." if alarm.get("issue") else ""
     _recovered_once(alarm, first, recovered_at, holds, errors, issue)
-    return closed
+    return True
+
+
+def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[str, int],
+                          include_slot: bool) -> tuple[Json | None, list[Json], list[Json]]:
+    """Retries the GitHub work of model incidents already
+    recovered: the retired records in `pending_recovery`, and —
+    when INCLUDE_SLOT — the alarm slot itself while it holds a
+    pending recovery (a failing check below the successor's alarm
+    threshold still owes the old incident its retries). Each
+    record settles or stays on its own; settled records leave the
+    list, and a settled slot is freed. The settled slot record (or
+    None), the records still pending, and the records this call
+    settled."""
+    settled_slot = None
+    if include_slot and _is_pending_recovery(state.get("alarm")):
+        slot = state["alarm"]
+        if _settle_model_record(state, slot, now, holds, errors):
+            settled_slot = slot
+            state["alarm"] = None
+    records = _pending_list(state, "pending_recovery")
+    settled = [r for r in records if _settle_model_record(state, r, now, holds, errors)]
+    done = {id(r) for r in settled}
+    records[:] = [r for r in records if id(r) not in done]
+    return settled_slot, records, settled
 
 
 def _recovered_once(alarm: Json, first: float, recovered_at: float, holds: int,
@@ -701,6 +896,100 @@ def _cron_recovered_once(alarm: Json, recovered_at: float, closed_line: str) -> 
                          "issue": alarm.get("issue")})
 
 
+def _legacy_cron_notice(alarm: Mapping[str, Any]) -> Json:
+    """A retryable notice for a cron alarm saved before notices
+    were stored: the stuck jobs' names and times were never kept,
+    so the title names the alarm's own opening and the body says
+    the details are gone. The `op` derives from the alarm's `ref`
+    exactly as the old watcher derived it, so the identity is the
+    incident's own."""
+    return {
+        "repo": _repo(),
+        "op": hashlib.sha256(str(alarm["ref"]).encode()).hexdigest()[:32],
+        "title": f"Teeny's cron jobs stopped running (since {_when(alarm['opened_at'])})",
+        "body": (
+            "The pinned health check (bin/health) found enabled cron jobs whose next run was more than"
+            f" {STALE_SECS // 60} minutes in the past with no run holding their slot. This alarm was"
+            " saved by an older check that did not store its notice, so which jobs were stuck is no"
+            " longer recorded; the notice is filed at recovery so the incident still reaches the"
+            " operators.\n\n"
+            "This issue is closed by the same check once every enabled job is current again."
+        ),
+    }
+
+
+def _settle_cron_record(alarm: Json, now: float) -> bool:
+    """Finishes one recovered cron alarm's GitHub side, as
+    `_settle_model_record` does for the model's: files the stored
+    notice if a live attempt left it unfiled, then closes its
+    issue. True when nothing live is owed any more.
+
+    A legacy alarm (saved before notices were stored) with a
+    create error and no notice is migrated, never left pending
+    with nothing to retry: when the stored error proves no POST
+    was sent (`not sent`, `refused`), a reconstructed notice is
+    filed and closed with the recovery; when the outcome is
+    uncertain, the original title is unrecoverable and filing a
+    different one could duplicate a POST that landed, so the
+    notice obligation ends explicitly — `legacy_no_payload` on
+    the record, the error kept in the recovery stimulus, and the
+    alarm clears instead of waiting forever."""
+    recovered_at = alarm.setdefault("recovered_at", now)
+    if not alarm.get("issue") and alarm.get("issue_error"):
+        notice = _stored_notice(alarm)
+        if notice is None:
+            error = str(alarm.get("issue_error") or "")
+            if error.startswith(("not sent", "refused")):
+                notice = _legacy_cron_notice(alarm)
+                alarm["notice"] = notice
+            else:
+                alarm["pending"] = None
+                alarm["legacy_no_payload"] = True
+                _cron_recovered_once(
+                    alarm, recovered_at,
+                    f" the alarm's GitHub notice was never filed ({error}) and no notice payload"
+                    " survived the upgrade, so it cannot be retried without risking a duplicate;"
+                    " this stimulus is its record.")
+                return True
+        _open_issue(alarm, notice)
+        if not alarm.get("issue") and alarm.get("issue_error"):
+            alarm["pending"] = "notice"
+            _cron_recovered_once(alarm, recovered_at,
+                                 f" the alarm's GitHub notice could not be filed ({alarm['issue_error']});"
+                                 " the next check tries again.")
+            return False
+    closed = _close_issue(alarm, "Every enabled cron job is on schedule again. Closing.")
+    if closed:
+        # Keep the record and its issue number: a later
+        # check retries the close (never reposting a
+        # confirmed comment) instead of the issue
+        # standing open with nothing left to close it.
+        # A preview keeps the earlier live error.
+        alarm["pending"] = "close"
+        if not closed.get("preview") or not alarm.get("issue_error"):
+            alarm["issue_error"] = closed["issue_error"]
+        _cron_recovered_once(alarm, recovered_at,
+                             f" closing the alarm issue failed ({alarm['issue_error']});"
+                             " the next check tries again.")
+        return False
+    alarm["pending"] = None
+    alarm["issue_error"] = None
+    closed_line = " the alarm issue was closed." if alarm.get("issue") else ""
+    _cron_recovered_once(alarm, recovered_at, closed_line)
+    return True
+
+
+def _drive_cron_pendings(state: Json, now: float) -> tuple[list[Json], list[Json]]:
+    """Retries the retired cron records in
+    `cron_pending_recovery`, each on its own. The records still
+    pending, and the ones this check settled."""
+    records = _pending_list(state, "cron_pending_recovery")
+    settled = [r for r in records if _settle_cron_record(r, now)]
+    done = {id(r) for r in settled}
+    records[:] = [r for r in records if id(r) not in done]
+    return records, settled
+
+
 def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
     """Finds and re-arms stuck cron jobs, and raises, keeps or clears their
     alarm. What goes on the check's line."""
@@ -718,10 +1007,28 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         if caught.get(key):
             out[f"catch_up_{key}"] = caught[key]
     alarm = state.get("cron_alarm")
+    if stale and _is_pending_recovery(alarm):
+        # The slot holds a previous incident whose
+        # GitHub recovery is unfinished, and the jobs
+        # are stuck again: retire that record to
+        # `cron_pending_recovery`, where its notice
+        # and close keep retrying on their own, and
+        # let the new incident raise its own alarm —
+        # its own ref, stimulus and notice — instead
+        # of reusing the old record and overwriting
+        # its unfiled notice.
+        _pending_list(state, "cron_pending_recovery").append(alarm)
+        alarm = None
+    pending, settled = _drive_cron_pendings(state, now)
     if stale and alarm:
         if not alarm.get("issue"):
-            alarm["notice"] = _cron_notice(alarm, stale, rearmed, rearm_errors, caught)
-            _open_issue(alarm, alarm["notice"])
+            # The stored first notice, verbatim: the
+            # oldest stuck job recovering first must
+            # not retitle the retry under the hand's
+            # reconciliation. A legacy alarm with no
+            # stored notice gets one built (and stored)
+            # from the jobs stuck now.
+            _open_issue(alarm, _stored_notice(alarm) or _cron_notice(alarm, stale, rearmed, rearm_errors, caught))
         out["cron_alarm"] = "open"
     elif stale:
         alarm = {"ref": f"cron:{int(now)}", "opened_at": now, "issue": None}
@@ -736,45 +1043,24 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         )
         out["cron_alarm"] = "raised"
     elif alarm:
-        recovered_at = alarm.setdefault("recovered_at", now)
-        if not alarm.get("issue") and alarm.get("issue_error") and not alarm.get("issue_dry_run") \
-                and alarm.get("notice"):
-            # The notice never landed while the jobs
-            # were stuck (the hand could not record its
-            # intent): recovery files it now, under the
-            # identity it was first attempted with, and
-            # the close below records the recovery on
-            # it — the schedule recovering first does
-            # not drop the incident's only GitHub record.
-            _open_issue(alarm, alarm["notice"])
-        if not alarm.get("issue") and alarm.get("issue_error") and not alarm.get("issue_dry_run"):
-            alarm["pending"] = "notice"
-            out["issue_error"] = alarm["issue_error"]
-            _cron_recovered_once(alarm, recovered_at,
-                                 f" the alarm's GitHub notice could not be filed ({alarm['issue_error']});"
-                                 " the next check tries again.")
-            out["cron_alarm"] = "clear_pending"
+        if _settle_cron_record(alarm, now):
+            if alarm.get("legacy_no_payload"):
+                out["legacy_notice_dropped"] = True
+                out["cron_issue_error"] = alarm.get("issue_error")
+            out["cron_alarm"] = "clear_pending" if pending else "cleared"
+            alarm = None
         else:
-            closed = _close_issue(alarm, "Every enabled cron job is on schedule again. Closing.")
-            if closed:
-                # Keep the alarm and its issue number:
-                # a later check retries the close
-                # instead of the issue standing open
-                # with nothing left to close it.
-                alarm["pending"] = "close"
-                out.update(closed)
-                _cron_recovered_once(alarm, recovered_at,
-                                     f" closing the alarm issue failed ({closed['issue_error']});"
-                                     " the next check tries again.")
-                out["cron_alarm"] = "clear_pending"
-            else:
-                closed_line = " the alarm issue was closed." if alarm.get("issue") else ""
-                _cron_recovered_once(alarm, recovered_at, closed_line)
-                out["cron_alarm"] = "cleared"
-                alarm = None
+            out["issue_error"] = alarm.get("issue_error")
+            out["cron_alarm"] = "clear_pending"
+    elif pending or settled:
+        out["cron_alarm"] = "clear_pending" if pending else "cleared"
+    if pending:
+        out["cron_pending_recovery"] = len(pending)
     state["cron_alarm"] = alarm
     if alarm:
         out.update(cron_issue=alarm.get("issue"), cron_issue_error=alarm.get("issue_error"))
+    elif pending:
+        out.update(cron_issue=pending[0].get("issue"), cron_issue_error=pending[0].get("issue_error"))
     return out
 
 
@@ -1426,19 +1712,33 @@ def check() -> Json:
             state.update(last_retried_at=now, last_retried_error=failed[0])
         alarm = state.get("alarm")
         if error is None:
+            slot_settled = False
+            settled_issue = None
             if alarm:
-                out.update(_clear(state, alarm, now, holds, errors))
-                if alarm.get("pending"):
+                if _settle_model_record(state, alarm, now, holds, errors):
+                    slot_settled = True
+                    settled_issue = alarm.get("issue")
+                    alarm = None
+                else:
                     # The recovery is real but its GitHub
                     # side is not finished (the notice
                     # unfiled or the issue unclosed): the
-                    # alarm stays, so the next healthy
-                    # check retries it instead of the
-                    # incident ending unrecorded.
-                    out.update(alarm="clear_pending", issue=alarm.get("issue"))
-                else:
-                    out.update(alarm="cleared", issue=alarm.get("issue"))
-                    alarm = None
+                    # alarm stays, so the next check
+                    # retries it instead of the incident
+                    # ending unrecorded.
+                    out.update(alarm="clear_pending", issue=alarm.get("issue"),
+                               issue_error=alarm.get("issue_error"))
+            state["alarm"] = alarm
+            _, pending, settled = _drive_model_pendings(state, now, holds, errors, include_slot=False)
+            if pending:
+                out["pending_recovery"] = len(pending)
+                if not alarm:
+                    out.update(alarm="clear_pending", issue=pending[0].get("issue"),
+                               issue_error=pending[0].get("issue_error"))
+            elif slot_settled:
+                out.update(alarm="cleared", issue=settled_issue)
+            elif settled:
+                out.update(alarm="cleared", issue=settled[-1].get("issue"))
             state.update(failures=0, first_failed_at=None, last_ok_at=now, last_error=None, alarm=alarm)
             out.update(_rescreen())
         else:
@@ -1446,9 +1746,24 @@ def check() -> Json:
             state["first_failed_at"] = state.get("first_failed_at") or now
             out["error"] = error
             if state["failures"] >= FAILURES_TO_ALARM:
+                if _is_pending_recovery(alarm):
+                    # A new outage reached the alarm
+                    # threshold while the last incident's
+                    # GitHub recovery is unfinished:
+                    # retire that record to
+                    # `pending_recovery`, where its
+                    # notice and close keep retrying on
+                    # their own, and raise the new
+                    # incident with its own ref, stimulus
+                    # and notice instead of reusing the
+                    # old alarm (whose ref would make
+                    # `stimuli.add` drop the new alarm
+                    # and recovery as duplicates).
+                    _pending_list(state, "pending_recovery").append(alarm)
+                    alarm = None
                 if alarm:
                     if not alarm.get("issue"):
-                        _open_issue(alarm, _issue(state, holds, errors))
+                        _open_issue(alarm, _model_notice(state, alarm, holds, errors))
                     out["alarm"] = "open"
                 else:
                     alarm = _raise(state, now, holds, errors)
@@ -1456,6 +1771,15 @@ def check() -> Json:
                 state["alarm"] = alarm
                 out.update(issue=alarm.get("issue"), issue_error=alarm.get("issue_error"),
                            issue_dry_run=alarm.get("issue_dry_run"))
+            # Recovered incidents' GitHub work retries
+            # on failing checks too: a successor outage
+            # (or a blip below its threshold) never
+            # pauses the old incident's notice or close.
+            _, pending, _ = _drive_model_pendings(state, now, holds, errors, include_slot=True)
+            alarm = state.get("alarm")
+            if pending:
+                out["pending_recovery"] = len(pending)
+                out.setdefault("pending_issue_error", pending[0].get("issue_error"))
         out["failures"] = state["failures"]
         out.update(reroute(state, error, now))
         watched, outage = _watch_act(state, now)

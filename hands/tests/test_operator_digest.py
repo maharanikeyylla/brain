@@ -372,6 +372,63 @@ class DeliverTest(Fixture):
         self.assertEqual([n["digest"] for n in got["not_sent"]], ["full", "short"])
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
+    def test_an_uncertain_create_stops_delivery_instead_of_sending_the_short_one(self):
+        # The full digest's POST may have landed and its
+        # reply been lost: the short digest must not go
+        # out under a second identity, and the run must
+        # not report success.
+        from unittest import mock
+
+        self.github()
+        calls = []
+
+        def uncertain(body, gh=None, judge=True):
+            calls.append(body)
+            return {"open_uncertain": True, "repo": body["repo"], "op": body["op"]}
+
+        with mock.patch.object(digest.gh_actions, "open_issue", side_effect=uncertain):
+            code, out = self.run_main()
+        got = json.loads(out)
+        self.assertEqual((code, got["sent"], got["uncertain"]), (1, None, True))
+        self.assertEqual(len(calls), 1)  # no short POST under another identity
+        self.assertEqual([n["digest"] for n in got["not_sent"]], ["full"])
+        self.assertEqual(digest._load_pending()["op"], calls[0]["op"])  # kept for the next run
+
+    def test_an_uncertain_create_is_reconciled_under_its_saved_identity(self):
+        # The next run's build stamp has moved on, so a
+        # fresh render would hash to a new identity: the
+        # saved one reconciles instead, the recovered
+        # issue gets its label, and no second issue opens.
+        from unittest import mock
+
+        self.github()
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/40", {"number": 40, "html_url": "u"})
+        calls = []
+
+        def hand(body, gh=None, judge=True):
+            calls.append(body)
+            if len(calls) == 1:
+                return {"open_uncertain": True, "repo": body["repo"], "op": body["op"]}
+            # The hand recovers the landed create from its
+            # ledger: the number, but no label (its
+            # recovery paths never label).
+            return {"opened_issue": body["repo"], "number": 40,
+                    "html_url": "https://github.com/tiny-terminal/brain/issues/40", "already_opened": True}
+
+        with mock.patch.object(digest.gh_actions, "open_issue", side_effect=hand):
+            code, out = self.run_main()
+            self.assertEqual((code, json.loads(out)["sent"]), (1, None))
+            os.environ["TEENY_NOW"] = str(T0 + 3600)  # a new build stamp: a new render
+            code, out = self.run_main()
+        got = json.loads(out)
+        self.assertEqual((code, got["sent"]), (0, "full"), out)
+        self.assertEqual([c["op"] for c in calls], [calls[0]["op"]] * 2)
+        self.assertNotEqual(calls[0]["body"], calls[1]["body"])  # the render moved on; the identity did not
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/40/labels")[0].json(),
+                         {"labels": [digest.LABEL]})
+        self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/40")), 1)
+        self.assertIsNone(digest._load_pending())
+
     def test_dry_run_writes_nothing(self):
         self.configure(GITHUB_USER="tiny-terminal", DRY_RUN="1")
         self.github(digest_issue=31)

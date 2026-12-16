@@ -258,9 +258,25 @@ def _open_reverts(gh: Callable[[], PullsApi]) -> list[Json]:
 
 def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
     repo, number, sha = str(bad["repo"]), int(bad["number"]), bad["head_sha"]
+    # One identity gets two sweeps of reconciliation:
+    # the hand checks GitHub's whole listing under it
+    # each time, so a create that landed is found. An
+    # identity still uncertain after that may name a
+    # POST that never landed — or one whose issue was
+    # deleted or transferred, which no listing can
+    # reconcile — and the operator still needs a live
+    # notice, so the next generation files under a
+    # fresh identity (the hand's same-title candidate
+    # check still guards against a duplicate).
+    uncertain = [a for a in ledger.actions_since(
+        "deploy_revert_uncertain", hand.now() - REVERT_ISSUE_LOOKBACK_HOURS * 3600)
+        if a["repo"] == repo and int(a["number"]) == number and a["head_sha"] == sha]
+    generation = len(uncertain) // 2
+    seed = f"{repo}\n{number}\n{sha}" + (f"\ngen{generation}" if generation else "")
+    op = hashlib.sha256(seed.encode()).hexdigest()[:32]
     try:
         opened = gh_actions.open_issue({"repo": repo, "title": title(number), "body": body(bad),
-                                        "op": hashlib.sha256(f"{repo}\n{number}\n{sha}".encode()).hexdigest()[:32]},
+                                        "op": op},
                                        gh().gh, judge=False)
     except hand.Refused as refused:
         if "hold_id" in refused.detail and not refused.detail.get("judge_failed"):
@@ -274,7 +290,10 @@ def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
         # GitHub may have accepted it: record no revert
         # yet, so the next sweep retries under the same
         # identity and reconciles instead of filing a
-        # second revert issue.
+        # second revert issue. The uncertain attempt is
+        # ledgered so a later sweep can tell a wedged
+        # identity from a fresh one (above).
+        ledger.record_action("deploy_revert_uncertain", repo, number, sha, op=op, generation=generation)
         return {"number": None, "error": "whether GitHub accepted the revert issue is unknown; "
                                          "the next sweep reconciles it"}
     if opened.get("open_not_sent"):

@@ -854,7 +854,20 @@ def _hand_to_mind(intent: Mapping[str, Any], tick: str) -> Json:
 
 def _open_issue(i):
     _within_cap("open_issue")
-    return "gh", ["open-issue"], {"repo": _id(i, "repo"), "title": _text(i, "title"), "body": _text(i)}
+    body = {"repo": _id(i, "repo"), "title": _text(i, "title"), "body": _text(i)}
+    op = i.get("op")
+    if op is not None:
+        # A caller retrying a create whose answer was
+        # lost names the operation it is retrying: the
+        # identity reaches the hand, whose ledger
+        # reconciles it instead of filing a second
+        # issue. The beat's own sends overwrite it with
+        # their stable per-intent identity.
+        if not isinstance(op, str) or not re.fullmatch(r"[0-9a-f]{8,64}", op):
+            raise ValueError('"op" is the hex identity of one create operation: '
+                             "retry a lost create under the op its first answer named")
+        body["op"] = op
+    return "gh", ["open-issue"], body
 
 
 def _queue_task(i):
@@ -2325,6 +2338,14 @@ def _reconciled_create(op: str, repo: Any) -> Json | None:
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if code == 0 and result.get("outcome") == "uncertain":
         return {"uncertain": True}
+    if code == 0 and result.get("outcome") in ("not_sent", "failed"):
+        # The ledger proves this attempt published
+        # nothing (refused unsent, or GitHub rejected
+        # it): a queued uncertainty recorded earlier is
+        # settled by this proof, and only by it — an
+        # unreadable lookup or no record proves neither
+        # way and leaves the queued state standing.
+        return {"unsent": True}
     if code != 0 or result.get("outcome") != "opened":
         return None
     return {"status": "ok", "result": {"opened_issue": repo, "number": result.get("number"),
@@ -2336,6 +2357,23 @@ def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Jso
     """Writes a hand's answer into the intent's entry and tells the surface's
     queue; an answer that went out resolves its waiting follow-ups."""
     landed_result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if do == "open_issue" and code == 0 and landed_result.get("open_uncertain"):
+        # The hand cannot tell whether GitHub accepted
+        # the create. However this answer reaches the
+        # completion path — a replay whose hold expired
+        # while the send was in flight, a held create
+        # displaced by another — expiry stops further
+        # sends; it never converts uncertainty into a
+        # confirmed success. The create is refused as
+        # unresolved (never marked replied, never
+        # resolving follow-ups), and its identity stays
+        # in the hand's ledger for reconciliation.
+        entry["status"] = "refused"
+        entry["result"] = {**out, "uncertain": True,
+                           "refused": out.get("refused") or (
+                               "whether GitHub accepted it is still unknown: the issue may "
+                               "already have been published, so it was not sent again")}
+        return
     not_sent = do == "open_issue" and code == 0 and bool(landed_result.get("open_not_sent"))
     entry["status"] = "error" if not_sent else "done" if code == 0 else "refused" if code == 2 else "error"
     entry["result"] = out
@@ -2383,7 +2421,12 @@ def resume(deadline: float) -> list[Json]:
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
         entry: Json = {"do": do}
-        create_uncertain = False
+        # A create already queued as uncertain keeps
+        # that state until reconciliation proves an
+        # outcome: a lookup that cannot be read proves
+        # nothing, so the expiry and off-switch refusals
+        # below must not re-report it as unsent.
+        create_uncertain = item.get("rule") == "open_uncertain"
         try:
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2428,6 +2471,13 @@ def resume(deadline: float) -> list[Json]:
                     # refusal must keep the uncertainty
                     # visible instead of calling it unsent.
                     create_uncertain = True
+                    landed = None
+                if landed is not None and landed.get("unsent"):
+                    # The ledger proves the earlier attempt
+                    # published nothing: the queued
+                    # uncertainty is settled, and the hold
+                    # checks below may refuse it as unsent.
+                    create_uncertain = False
                     landed = None
                 if landed is not None:
                     entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),

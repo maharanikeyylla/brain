@@ -432,5 +432,76 @@ class AttemptsSort(unittest.TestCase):
                              ["b", "a"])
 
 
+class FilingPublisher(FakePublisher):
+    """hands/gh's create identity: an op answers with the issue it
+    opened, and a reply can be lost after the issue lands."""
+
+    def __init__(self):
+        super().__init__()
+        self.by_op = {}
+        self.ops = []
+        self.lose_next_reply = False
+
+    def open_issue(self, repo, title, body, judge=False, labels=None, op=None):
+        self.ops.append(op)
+        if op in self.by_op:
+            return {"number": self.by_op[op], "html_url": f"https://github.com/{repo}/issues/{self.by_op[op]}"}
+        got = super().open_issue(repo, title, body, judge, labels)
+        self.by_op[op] = got["number"]
+        if self.lose_next_reply:
+            self.lose_next_reply = False
+            raise evolve.EvolveError("whether GitHub accepted the issue is unknown; a retry reconciles it")
+        return got
+
+
+class ProblemFilingIdentity(EvolveCase):
+    """A problem filing's create identity (raise_problem): allocated
+    per filing, kept while the filing is unresolved, never inherited
+    by the next filing."""
+
+    def setUp(self):
+        super().setUp()
+        self.live()
+
+    def problem(self, hours):
+        return evolve.Problem("doctor", "doctor", "bin/evolve: the doctor has been red for a day",
+                              f"the doctor has been red for {hours} hours")
+
+    def test_a_lost_reply_reconciles_under_the_saved_identity_when_the_text_moves(self):
+        cfg = evolve.load_config()
+        pub = FilingPublisher()
+        pub.lose_next_reply = True
+        first = evolve.raise_problem(cfg, self.problem(24), pub)
+        self.assertIn("issue_error", first)
+        self.assertEqual(len(pub.issues), 1)  # it landed; only the reply was lost
+        second = evolve.raise_problem(cfg, self.problem(25), pub)  # the rounded hours moved on
+        self.assertEqual(second["issue"], 101)
+        self.assertEqual(len(pub.issues), 1)  # reconciled, not filed twice
+        self.assertTrue(pub.ops[0])
+        self.assertEqual(pub.ops[0], pub.ops[1])
+
+    def test_a_filing_after_the_issue_closed_gets_a_fresh_identity(self):
+        cfg = evolve.load_config()
+        pub = FilingPublisher()
+        self.assertEqual(evolve.raise_problem(cfg, self.problem(24), pub)["issue"], 101)
+        pub.closed.add(101)
+        again = evolve.raise_problem(cfg, self.problem(24), pub)  # same text, same rounded hour
+        self.assertEqual(again["issue"], 102)
+        self.assertEqual(len(pub.issues), 2)
+        self.assertNotEqual(pub.ops[0], pub.ops[1])
+
+    def test_a_reconciled_filing_that_landed_closed_opens_a_fresh_one(self):
+        cfg = evolve.load_config()
+        pub = FilingPublisher()
+        pub.lose_next_reply = True
+        evolve.raise_problem(cfg, self.problem(24), pub)
+        pub.closed.add(101)  # a person closed the issue the lost reply opened
+        got = evolve.raise_problem(cfg, self.problem(24), pub)
+        self.assertEqual(got["issue"], 102)
+        self.assertEqual(len(pub.issues), 2)
+        self.assertEqual(pub.ops[0], pub.ops[1])  # the reconcile kept the saved identity
+        self.assertNotEqual(pub.ops[1], pub.ops[2])  # the fresh filing did not
+
+
 if __name__ == "__main__":
     unittest.main()

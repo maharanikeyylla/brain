@@ -475,10 +475,52 @@ def do(body: Json, entry: Json) -> Json:
         raise Refused(SCRIPTS_ONLY_MESSAGE)
     if not isinstance(verb, str) or verb not in tick.ROUTES:
         raise Refused(f"no such verb {_clipped(verb)!r}; the broker verbs are {', '.join(mind_verbs())}")
+    create_op = None
+    counted_retry = False
+    if verb == "open_issue":
+        # Every admitted create carries a stable retry
+        # identity: the caller's op when it names one
+        # (a retry of a create whose answer was lost),
+        # else a fresh one this answer names back, so
+        # a retry reconciles under the same identity
+        # instead of filing a second issue. A named op
+        # is reconciled against the hand's ledger
+        # BEFORE the daily cap is checked: a retry
+        # whose first attempt already spent the day's
+        # last slot must still learn what landed, and
+        # a recorded identity is sent again without
+        # being charged as a new create (the off
+        # switch still refuses it). A rehearsal never
+        # reconciles: it must not report live ledger
+        # state as its own outcome.
+        caller_op = body.get("op")
+        if isinstance(caller_op, str) and re.fullmatch(r"[0-9a-f]{8,64}", caller_op):
+            create_op = caller_op
+            if not hand.dry_run():
+                try:
+                    repo = tick._id(body, "repo")
+                    tick._text(body, "title")
+                    tick._text(body)
+                except ValueError as exc:
+                    raise Refused(str(exc)) from None
+                landed = tick._reconciled_create(create_op, repo)
+                if landed is not None and landed.get("status") == "ok":
+                    answer = _hand_answer(0, landed, entry)
+                    answer["op"] = create_op
+                    return _say_filed(answer, entry, "gh", {"repo": repo, "op": create_op})
+                counted_retry = landed is not None
+        elif "op" not in body:
+            create_op = secrets.token_hex(16)
+    token = tick._counted_replay.set(True) if counted_retry else None
     try:
         name, argv, hand_body = tick.ROUTES[verb](body)
     except ValueError as exc:
         raise Refused(str(exc)) from None
+    finally:
+        if token is not None:
+            tick._counted_replay.reset(token)
+    if verb == "open_issue" and create_op is not None:
+        hand_body = {**hand_body, "op": create_op}
     if hand.dry_run() and name not in REHEARSING_HANDS:
         # This hand has no dry run of its own: what it writes is real, and a
         # live worker would act on it (a queued browser task, a build
@@ -492,14 +534,19 @@ def do(body: Json, entry: Json) -> Json:
         # send, and the live allowance is still there for the real one.
         code, out = tick._run_hand(name, argv, hand_body)
         _settle_reply(verb, body, code, out)
-        return _say_filed(_hand_answer(code, out, entry), entry, name, hand_body)
+        answer = _hand_answer(code, out, entry)
+        if create_op is not None:
+            answer["op"] = create_op
+        return _say_filed(answer, entry, name, hand_body)
     try:
-        code, out, held = tick._send(verb, name, argv, hand_body, 0.0)
+        code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
     except ValueError as exc:  # the day's cap, spent between the check and the count
         raise Refused(str(exc)) from None
     if not held:
         _settle_reply(verb, body, code, out)
     answer = _hand_answer(code, out, entry)
+    if create_op is not None:
+        answer["op"] = create_op
     if held:
         answer["held"] = {k: held[k] for k in ("rule", "wait_seconds") if k in held}
     result = out.get("result") if isinstance(out.get("result"), dict) else out
@@ -511,8 +558,8 @@ def do(body: Json, entry: Json) -> Json:
         # identity, so the retry reconciles instead.
         answer["status"] = "error"
         answer["retry"] = True
-        answer["error"] = ("whether GitHub accepted the create is unknown: retry it under the same "
-                           "op identity so the hand reconciles it instead of filing it twice")
+        answer["error"] = ("whether GitHub accepted the create is unknown: retry it with "
+                           f'"op": "{create_op}" so the hand reconciles it instead of filing it twice')
     elif code == 0 and isinstance(result, dict) and result.get("open_not_sent"):
         # The hand sent nothing and /do queues nothing
         # (tick's held marking defers only inside a
@@ -523,7 +570,8 @@ def do(body: Json, entry: Json) -> Json:
         answer["status"] = "error"
         answer["retry"] = True
         answer["error"] = ("the hand sent nothing (it could not record the create, "
-                           "or the create's deadline passed): retry the create")
+                           "or the create's deadline passed): retry the create with "
+                           f'"op": "{create_op}"')
     return _say_filed(answer, entry, name, hand_body)
 
 

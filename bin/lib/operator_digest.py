@@ -34,7 +34,9 @@ bin/lib/operator_notes.py reads the inbox. The issue goes out through
 hands/gh (`teeny_hands.gh.actions`), so the guard, DRY_RUN and the gh ledger
 apply. `judge=False`, as for bin/lib/health.py's alarm: every word is a fixed
 sentence of this file or a number. When the guard holds or refuses the full
-digest, a short one (the counts alone) goes instead.
+digest, a short one (the counts alone) goes instead; a create GitHub may
+have accepted stops delivery, its identity kept in
+state/operator-digest.json for the next run to reconcile.
 
   bin/operator-digest            build it and file or edit the issue (a rehearsal under DRY_RUN)
   bin/operator-digest --print    print the digest, file nothing
@@ -496,48 +498,219 @@ def find_issue(gh: GitHubApi, repo: str) -> int | None:
     return min(numbers) if numbers else None
 
 
-def _send(repo: str, number: int | None, text: str, gh: GitHubApi | None) -> Json:
-    if number is None:
-        return gh_actions.open_issue({"repo": repo, "title": TITLE, "body": text, "labels": [LABEL],
-                                      "op": hashlib.sha256(f"{repo}\n{TITLE}\n{text}".encode()).hexdigest()[:32]},
-                                     gh, judge=False)
-    return gh_actions.edit_issue({"repo": repo, "number": number, "title": TITLE, "body": text}, gh, judge=False)
+def _op(repo: str, text: str) -> str:
+    """One create's identity: the digest it carries, hashed."""
+    return hashlib.sha256(f"{repo}\n{TITLE}\n{text}".encode()).hexdigest()[:32]
 
 
-def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
-    """Opens the digest's issue or edits it in place; the short digest when
-    the guard holds or refuses the full one. Under DRY_RUN nothing is
-    written (hands/gh says what it would have done)."""
-    number = find_issue(gh, repo) if gh is not None else None
-    out: Json = {"repo": repo, "issue": number}
+def _pending_path() -> Path:
+    return hand.state_dir() / "operator-digest.json"
+
+
+def _load_pending() -> Json | None:
+    """The unresolved digest create a past run left ({repo, title, op}),
+    or None when no create is unresolved."""
+    try:
+        state = json.loads(_pending_path().read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    pending = state.get("pending_create") if isinstance(state, Mapping) else None
+    if isinstance(pending, Mapping) and all(isinstance(pending.get(k), str) and pending[k]
+                                             for k in ("repo", "title", "op")):
+        return {"repo": pending["repo"], "title": pending["title"], "op": pending["op"]}
+    return None
+
+
+def _save_pending(pending: Json | None) -> bool:
+    """Saves (or clears, with None) the unresolved create's identity;
+    False when it could not be saved."""
+    path = _pending_path()
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pending_create": pending}, indent=2, sort_keys=True) + "\n")
+        tmp.replace(path)
+    except OSError:
+        return False
+    return True
+
+
+def _create(repo: str, title: str, text: str, op: str, gh: GitHubApi | None) -> Json:
+    return gh_actions.open_issue({"repo": repo, "title": title, "body": text, "labels": [LABEL], "op": op},
+                                 gh, judge=False)
+
+
+def _ensure_label(gh: GitHubApi | None, repo: str, number: int) -> bool:
+    """The digest label on issue NUMBER; False when GitHub would not say
+    it stuck. The hand labels a create it just posted, but a create it
+    recovers from its ledger comes back unlabelled, and the label is how
+    every later run finds the issue."""
+    if gh is None:
+        return False
+    owner, name = split_repo(repo)
+    try:
+        gh.call("POST", f"/repos/{owner}/{name}/issues/{number}/labels", body={"labels": [LABEL]})
+    except Exception:  # noqa: BLE001 - the issue stands either way; the next run asks again
+        return False
+    return True
+
+
+def _refused(out: Json, kind: str, refused: hand.Refused) -> None:
+    out.setdefault("refused", []).append({"digest": kind, "reason": refused.reason,
+                                          "hold_id": refused.detail.get("hold_id")})
+
+
+def _uncertain(out: Json, kind: str) -> Json:
+    """Delivery stops: GitHub may have accepted the create, so no second
+    variant goes out under another identity this run."""
+    out["uncertain"] = True
+    out.setdefault("not_sent", []).append(
+        {"digest": kind, "reason": "whether GitHub accepted it is unknown; the next run reconciles it"})
+    out["sent"] = None
+    return out
+
+
+def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool]:
+    """Settles a past run's unresolved create before any new one is
+    tried: the same identity goes to the hand again, so it answers with
+    the issue the lost reply opened (labelled here, as its recovery
+    leaves it unlabelled) or proves none landed and posts this text.
+    (number, settled): settled False leaves delivery stopped, the
+    identity still saved for the next run."""
+    repo, title, op = pending["repo"], pending["title"], pending["op"]
     for kind, text in (("full", full), ("short", short)):
         try:
-            got = _send(repo, number, text, gh)
+            got = _create(repo, title, text, op, gh)
         except hand.Refused as refused:
-            out.setdefault("refused", []).append({"digest": kind, "reason": refused.reason,
-                                                  "hold_id": refused.detail.get("hold_id")})
+            # The guard refused this text before the hand
+            # could ask its ledger: nothing about the old
+            # create is proven, so the other variant goes
+            # under the same identity, never a new one.
+            _refused(out, kind, refused)
             continue
         if isinstance(got, Mapping) and got.get("open_uncertain"):
-            # GitHub may have accepted it: not counted
-            # delivered, and the next run finds the
-            # issue (or reconciles under the same
-            # identity) instead of this one reporting a
-            # send it cannot prove.
-            out.setdefault("not_sent", []).append(
-                {"digest": kind, "reason": "whether GitHub accepted it is unknown; the next run reconciles it"})
+            _uncertain(out, kind)
+            return None, False
+        if isinstance(got, Mapping) and got.get("open_not_sent"):
+            # This retry sent nothing (the ledger could
+            # not be read), which proves nothing about
+            # the create whose reply was lost: stop,
+            # identity kept, rather than open a second
+            # issue under a fresh identity.
+            out.setdefault("not_sent", []).append({"digest": kind,
+                                                   "reason": "the hand could not record its intent"})
+            out["sent"] = None
+            return None, False
+        number = got.get("number") if isinstance(got, Mapping) else None
+        if not isinstance(number, int):
+            _uncertain(out, kind)
+            return None, False
+        if _ensure_label(gh, repo, number):
+            _save_pending(None)
+        # Unlabelled still: the identity stays saved, so
+        # the next run reconciles again and retries the
+        # label instead of opening a second issue its
+        # label-filtered lookup cannot see.
+        return number, True
+    out["sent"] = None
+    return None, False
+
+
+def _open(repo: str, full: str, short: str, gh: GitHubApi | None, live: bool, out: Json) -> Json:
+    """A fresh digest issue: the full digest, the short one when the
+    guard refuses the full or the hand confirms it sent nothing. The
+    create's identity is saved before it is sent and cleared only when
+    the create settles, so a lost reply reconciles next run instead of
+    duplicating; an uncertain create stops delivery at once."""
+    for kind, text in (("full", full), ("short", short)):
+        op = _op(repo, text)
+        if live and not _save_pending({"repo": repo, "title": TITLE, "op": op}):
+            # No saved identity, no POST: a create whose
+            # reply was lost would leave nothing to
+            # reconcile under.
+            out.setdefault("not_sent", []).append({"digest": kind,
+                                                   "reason": "the create identity could not be saved"})
+            out["sent"] = None
+            return out
+        try:
+            got = _create(repo, TITLE, text, op, gh)
+        except hand.Refused as refused:
+            # Refused before any POST: this identity is
+            # settled as not sent, and the short digest
+            # may go instead.
+            if live:
+                _save_pending(None)
+            _refused(out, kind, refused)
             continue
+        if isinstance(got, Mapping) and got.get("dry_run"):
+            out.update(sent=kind, result=got)
+            return out
+        if isinstance(got, Mapping) and got.get("open_uncertain"):
+            return _uncertain(out, kind)
         if isinstance(got, Mapping) and got.get("open_not_sent"):
             # Nothing was sent (the hand could not record
-            # its intent): not delivered, so the next run
-            # files the digest instead of this one
-            # reporting a send that never happened.
+            # its intent): settled as not sent, so the
+            # short digest may still go.
+            if live:
+                _save_pending(None)
             out.setdefault("not_sent", []).append({"digest": kind,
                                                    "reason": "the hand could not record its intent"})
             continue
+        number = got.get("number") if isinstance(got, Mapping) else None
+        if not isinstance(number, int):
+            return _uncertain(out, kind)
+        if live:
+            if got.get("labelled") == [LABEL] or _ensure_label(gh, repo, number):
+                _save_pending(None)
+            # Else the identity stays saved: the next run
+            # reconciles to this issue and retries the
+            # label rather than opening a second one.
+        out.update(sent=kind, result=got, issue=number)
+        return out
+    out["sent"] = None
+    return out
+
+
+def _edit(repo: str, number: int, full: str, short: str, gh: GitHubApi | None, out: Json) -> Json:
+    """The open digest issue, edited in place; the short digest when the
+    guard holds or refuses the full one."""
+    for kind, text in (("full", full), ("short", short)):
+        try:
+            got = gh_actions.edit_issue({"repo": repo, "number": number, "title": TITLE, "body": text},
+                                        gh, judge=False)
+        except hand.Refused as refused:
+            _refused(out, kind, refused)
+            continue
+        if isinstance(got, Mapping) and got.get("open_uncertain"):
+            return _uncertain(out, kind)
         out.update(sent=kind, result=got)
         return out
     out["sent"] = None
     return out
+
+
+def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
+    """Opens the digest's issue or edits it in place; the short digest
+    when the guard holds or refuses the full one. A create GitHub may
+    have accepted stops delivery instead: its identity is saved
+    (state/operator-digest.json) and the next run reconciles it before
+    any new create, so a lost reply never opens a second issue. Under
+    DRY_RUN nothing is written (hands/gh says what it would have done)."""
+    out: Json = {"repo": repo, "issue": None}
+    live = gh is not None and not hand.dry_run()
+    number = None
+    pending = _load_pending() if live else None
+    if pending is not None:
+        number, settled = _reconcile(pending, full, short, gh, out)
+        if not settled:
+            return out
+        if pending["repo"] != repo:
+            number = None  # settled on the repository it was filed on; this run's digest goes to REPO
+    if number is None:
+        number = find_issue(gh, repo) if gh is not None else None
+    out["issue"] = number
+    if number is not None:
+        return _edit(repo, number, full, short, gh, out)
+    return _open(repo, full, short, gh, live, out)
 
 
 def _gh(offline: bool) -> GitHubApi | None:

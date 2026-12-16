@@ -162,12 +162,18 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
             # a retry before anything is recorded
             # reconciles under the same identity, while
             # next week's proposal of the same words is a
-            # new create.
+            # new create. The identity is the proposer's
+            # own words alone: the ladder's numbers in the
+            # body are read fresh on every build, and
+            # evidence moving between an uncertain create
+            # and its retry (0/5 to 1/5) must not rename
+            # the operation and file the proposal twice.
             occasion = conn.execute("SELECT COUNT(*) FROM fence_proposals").fetchone()[0]
             got = actions.open_issue({"repo": repo, **issue,
                                       "op": hashlib.sha256(
-                                          f"{repo}\n{fields['fence']}\n{occasion}\n{issue['title']}\n{issue['body']}"
-                                          .encode()).hexdigest()[:32]}, gh)
+                                          f"{repo}\n{fields['fence']}\n{occasion}\n{fields['title']}\n"
+                                          f"{fields['ask']}\n{fields['evidence']}\n{fields['would_do']}\n"
+                                          f"{fields['risk']}".encode()).hexdigest()[:32]}, gh)
             if got.get("dry_run"):
                 return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],
                         "title": got["title"], "body": got["body"]}

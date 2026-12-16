@@ -5610,13 +5610,48 @@ def refresh_problems(cfg: Config, publisher: "Publisher | None") -> list[int]:
     return closed
 
 
+def _pending_filing(seen: list[Json]) -> tuple[str, str] | None:
+    """(op, title) of a key's unresolved problem filing: the newest
+    filing record no settled outcome answers (a filed entry carrying
+    its issue number). The title is kept with the identity because the
+    hand's lookup names a create by both."""
+    settled = {r.get("filing_op") for r in seen if r.get("filed") and isinstance(r.get("issue"), int)}
+    for record in reversed(seen):
+        op = record.get("filing_op")
+        if record.get("filing") and isinstance(op, str) and op and op not in settled:
+            return op, str(record.get("filing_title") or "")
+    return None
+
+
+def _open_problem_issue(publisher: "Publisher", repo: str, title: str, body: str, judge: bool, op: str) -> Json:
+    """One problem filing through PUBLISHER, under filing identity OP
+    where the publisher takes one (hands/gh does; an older shape is
+    called as it always was)."""
+    try:
+        return publisher.open_issue(repo, title, body, judge=judge, labels=list(PROBLEM_LABELS), op=op)
+    except TypeError:  # a publisher that takes no identity (or no labels, as evolve_route.file_issue)
+        pass
+    try:
+        return publisher.open_issue(repo, title, body, judge=judge, labels=list(PROBLEM_LABELS))
+    except TypeError:
+        return publisher.open_issue(repo, title, body, judge=judge)
+
+
 def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") -> Json:
     """PROBLEM's public issue on EVOLVE_ISSUE_REPO, one per key while it is
     open: the first time it opens (labelled PROBLEM_LABELS), later it is
     commented on at most once a day with the new body, and once a person
     closes it the next one opens a new issue. The loop never waits on it.
     problems_log keeps the key and the issue, never the body. Under DRY_RUN
-    it says what it would have done."""
+    it says what it would have done.
+
+    Each new filing is allocated its own create identity, recorded in
+    problems_log before anything is sent and reused only while that
+    filing is unresolved: a create whose reply was lost reconciles
+    under its saved identity even when the body's rounded hours have
+    moved on, and a filing after a settled one (its issue closed since)
+    never inherits the settled identity, which the hand would answer
+    with the old, closed issue."""
     repo = cfg["EVOLVE_ISSUE_REPO"]
     entry: Json = {"key": problem.key, "kind": problem.kind, "at": iso(now())}
     seen = [r for r in read_jsonl(problems_log()) if r.get("key") == problem.key and not r.get("resumed")]
@@ -5645,12 +5680,34 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
                                             judge=problem.judge)
                     entry["update"] = "commented"
             else:
-                try:
-                    opened = publisher.open_issue(repo, problem.title, problem.body, judge=problem.judge,
-                                                  labels=list(PROBLEM_LABELS))
-                except TypeError:  # a publisher that takes no labels (as evolve_route.file_issue)
-                    opened = publisher.open_issue(repo, problem.title, problem.body, judge=problem.judge)
-                entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"))
+                # At most two filings a run: reconcile the
+                # unresolved one, and, when it lands on an
+                # issue a person has since closed, settle it
+                # and open a fresh one under a new identity.
+                for _ in range(2):
+                    pending = _pending_filing(seen)
+                    if pending is None:
+                        seq = 1 + sum(1 for r in seen if r.get("filing"))
+                        op = hashlib.sha256(f"{repo}\nproblem:{problem.key}\n{seq}".encode()).hexdigest()[:32]
+                        filing = {"key": problem.key, "kind": problem.kind, "at": iso(now()), "filing": True,
+                                  "filing_op": op, "filing_title": problem.title}
+                        # The identity is recorded before
+                        # anything is sent: no record, no
+                        # filing, so a lost reply always
+                        # leaves an identity to reconcile.
+                        append_jsonl(problems_log(), filing)
+                        seen.append(filing)
+                        pending = (op, problem.title)
+                    op, title = pending
+                    opened = _open_problem_issue(publisher, repo, title, problem.body, problem.judge, op)
+                    entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"),
+                                 filing_op=op)
+                    number = opened.get("number")
+                    if not (isinstance(number, int) and not _issue_open(publisher, repo, number)):
+                        break
+                    append_jsonl(problems_log(), entry)
+                    seen.append(dict(entry))
+                    entry = {"key": problem.key, "kind": problem.kind, "at": iso(now())}
         except Exception as exc:  # noqa: BLE001 - the problem is told whether or not GitHub answers
             entry["issue_error"] = str(getattr(exc, "reason", None) or exc)[:300]
     if entry.get("update") != "already told today":
@@ -6123,15 +6180,19 @@ class HandsPublisher:
         return self._actions().set_status({"repo": self._repo(), "sha": sha, "state": state,
                                            "context": STATUS_CONTEXT, "description": description})
 
-    def open_issue(self, repo: str, title: str, body: str, judge: bool = False, labels: list[str] | None = None
-                   ) -> Json:
+    def open_issue(self, repo: str, title: str, body: str, judge: bool = False, labels: list[str] | None = None,
+                   op: str | None = None) -> Json:
+        # OP is the caller's filing identity (raise_problem
+        # allocates one per filing and keeps it across
+        # retries); without one, the text itself names the
+        # create, as file_issue's once-ever filings do.
         got = self._actions().open_issue({"repo": repo, "title": title, "body": body,
-                                          "op": hashlib.sha256(f"{repo}\n{title}\n{body}".encode()).hexdigest()[:32],
+                                          "op": op or hashlib.sha256(f"{repo}\n{title}\n{body}".encode()).hexdigest()[:32],
                                           **({"labels": list(labels)} if labels else {})}, judge=judge)
         if got.get("open_uncertain"):
             # GitHub may have accepted it: raise, so the
             # caller records the failure and its retry —
-            # under the same identity above — reconciles
+            # under the same identity — reconciles
             # instead of filing a second issue.
             raise EvolveError("whether GitHub accepted the issue is unknown; a retry reconciles it")
         if got.get("open_not_sent"):

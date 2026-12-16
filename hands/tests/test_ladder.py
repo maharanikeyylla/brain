@@ -147,6 +147,35 @@ class LadderTest(unittest.TestCase):
         out = cli.propose(None, dict(PROPOSAL), gh)
         self.assertEqual(out["number"], 41)
 
+    def test_a_retry_keeps_its_identity_when_the_ladder_report_moves(self):
+        # The ladder's own numbers are read fresh on every
+        # build: evidence moving (0/5 to 1/5) between an
+        # uncertain create and its retry must not rename
+        # the operation and file the proposal twice.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=t\n")
+        seen = []
+
+        def uncertain(body, gh=None, judge=True):
+            seen.append(body)
+            return {"open_uncertain": True, "repo": body["repo"], "op": body["op"]}
+
+        def report_with(needs):
+            return {"capabilities": [{"capability": "merge", "level": 4, "effective": 4, "next": 5,
+                                      "dropped_by": [], "still_needs": [needs], "evidence": []}]}
+
+        proposal = {**PROPOSAL, "fence": "ladder:merge"}
+        with mock.patch("teeny_hands.gh.actions.open_issue", side_effect=uncertain):
+            with mock.patch.object(cli, "report", return_value=report_with("L5.human_merged 0/5")):
+                with self.assertRaises(hand.HandError):
+                    cli.propose(None, dict(proposal), FakeGitHub())
+            with mock.patch.object(cli, "report", return_value=report_with("L5.human_merged 1/5")):
+                with self.assertRaises(hand.HandError):
+                    cli.propose(None, dict(proposal), FakeGitHub())
+        self.assertEqual(len(seen), 2)
+        self.assertIn("0/5", seen[0]["body"])
+        self.assertIn("1/5", seen[1]["body"])  # the report moved on
+        self.assertEqual(seen[0]["op"], seen[1]["op"])  # the identity did not
+
     def test_the_playbook_parses_and_can_only_propose(self):
         got = playbook.load(REPO / "brain", "fence-proposal", REPO / "hands")
         self.assertEqual(got["output"], "hand:ladder propose")

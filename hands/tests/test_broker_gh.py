@@ -35,6 +35,24 @@ key = verb.upper().replace("-", "_")
 if os.environ.get("FAKE_GH_OUT_" + key):
     print(os.environ["FAKE_GH_OUT_" + key])
     sys.exit(int(os.environ.get("FAKE_GH_EXIT_" + key, "0")))
+if verb == "create-outcome":
+    nonce = (body or {}).get("nonce")
+    if nonce == os.environ.get("FAKE_GH_UNCERTAIN_OP"):
+        print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain"}}))
+    elif nonce == os.environ.get("FAKE_GH_OPENED_OP"):
+        print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "opened",
+                                                     "number": 41, "html_url": "u41"}}))
+    else:
+        print(json.dumps({"status": "ok", "result": {"repo": (body or {}).get("repo"),
+                                                     "outcome": "no_record"}}))
+    sys.exit(0)
+if verb == "open-issue" and os.environ.get("FAKE_GH_ECHO_OP"):
+    # The returned identity is derived from the
+    # request, never fixed: a /do that dropped the op
+    # would answer with no identity to retry under.
+    print(json.dumps({"status": "ok", "result": {"open_uncertain": True, "repo": body.get("repo"),
+                                                 "op": body.get("op")}}))
+    sys.exit(0)
 print(json.dumps({"ok": True, "verb": verb, "dry_run": bool(os.environ.get("DRY_RUN")),
                   **({"workdir": body["workdir"]} if isinstance(body, dict) and "workdir" in body else {})}))
 """
@@ -358,6 +376,51 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual((out["status"], out["retry"]), ("error", True))
         self.assertIn("unknown", out["error"])
         self.assertNotIn("sent nothing", out["error"])
+        # The retry identity is real: the hand was
+        # sent the very op the answer names back.
+        self.assertRegex(out["op"], r"^[0-9a-f]{32}$")
+        self.assertEqual(self.hand_calls()[-1]["body"]["op"], out["op"])
+        self.assertIn(out["op"], out["error"])
+
+    def test_a_retry_under_a_recorded_op_reconciles_without_a_new_charge(self):
+        # The first create spends the day's only slot
+        # and its answer is lost. A retry naming a
+        # recorded op is reconciled before the cap is
+        # checked and sent without a new charge; a
+        # fresh create is still cap-refused.
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": "cccccccccccccccc"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": "cccccccccccccccc"})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        self.assertEqual(out["op"], "cccccccccccccccc")
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(sent[-1]["body"]["op"], "cccccccccccccccc")
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t2", "text": "b2"})
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("spent", out["reason"])
+
+    def test_a_retry_whose_create_already_opened_answers_the_issue(self):
+        # Reconciliation finds the create already
+        # opened: the retry answers that issue, sends
+        # nothing, and is not refused for the spent cap.
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": "dddddddddddddddd"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        before = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": "dddddddddddddddd"})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(out["result"]["result"]["number"], 41)
+        self.assertEqual(out["op"], "dddddddddddddddd")
+        after = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
+        self.assertEqual(after, before)
 
     def test_a_confirmed_create_still_answers_ok(self):
         opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",

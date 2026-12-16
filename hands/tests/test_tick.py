@@ -2104,6 +2104,90 @@ class TickTest(unittest.TestCase):
         self.assertEqual(kept[0]["rule"], "open_uncertain")
         self.assertTrue(kept[0].get("op"))
 
+    def test_an_uncertain_answer_arriving_after_expiry_is_not_marked_done(self):
+        # The replay starts inside its hour but the
+        # hand's uncertain answer lands after it: expiry
+        # stops further sends, but the completion path
+        # must not convert uncertainty into a confirmed
+        # success ("done", identity dropped, the mind
+        # told the issue went out).
+        self.held_issue(T0)
+        self.at(3500)
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "uncertain"}
+            self.at(3700)  # the send outlasts the hold
+            return 0, {"status": "ok", "result": {"open_uncertain": True, "repo": body["repo"]}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
+        self.assertEqual(self.tick_module._load_deferred(), [])
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertTrue(any("whether it was published is unknown" in t for t in told), told)
+        self.assertFalse(any(t.rstrip().endswith("; not sent") for t in told), told)
+
+    def test_queued_uncertainty_survives_an_unreadable_lookup_at_expiry(self):
+        # The item was queued as open_uncertain and the
+        # create-outcome lookup cannot be read: that
+        # proves nothing, so the expiry refusal keeps
+        # the uncertainty instead of reporting the
+        # create as not sent.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef"}])
+        self.at(3700)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertFalse(any(t.rstrip().endswith("; not sent") for t in told), told)
+
+    def test_queued_uncertainty_survives_an_unreadable_lookup_at_the_off_switch(self):
+        # Same unreadable lookup, but the terminal
+        # route is the off switch (MIND_ISSUES_PER_DAY=0)
+        # instead of expiry: the refusal still may not
+        # call the create unsent.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef"}])
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=0\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("is off", got[0]["result"]["refused"])
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertFalse(any(t.rstrip().endswith("; not sent") for t in told), told)
+
+    def test_a_proven_not_sent_outcome_settles_queued_uncertainty(self):
+        # Only proof settles the queued uncertainty: a
+        # ledger outcome of not_sent lets the expiry
+        # refusal say the create was not sent.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef"}])
+        self.at(3700)
+        with mock.patch.object(self.tick_module, "_run_hand",
+                               return_value=(0, {"outcome": "not_sent"})):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertNotIn("uncertain", got[0]["result"])
+
     def test_a_reconciled_issue_is_reported_as_already_open_not_sent_this_beat(self):
         # The ledger already held the create: this beat
         # sent nothing, and the report says so instead of
