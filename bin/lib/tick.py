@@ -116,6 +116,7 @@ not learn.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime as dt
 import fcntl
 import hashlib
@@ -784,7 +785,16 @@ def _count_capped(do: str, limit: int | None = None) -> None:
             raise
 
 
+#: True while `resume` replays a deferred intent whose daily
+#: allowance was already charged when it was first admitted:
+#: the replay is the same intent, so neither the cap check nor
+#: the charge runs again for it.
+_counted_replay: contextvars.ContextVar[bool] = contextvars.ContextVar("tick_counted_replay", default=False)
+
+
 def _within_cap(do: str) -> None:
+    if _counted_replay.get():
+        return
     cap = mind_cap(do)
     name = MIND_CAPS[do][0]
     if cap == 0:
@@ -2200,13 +2210,17 @@ def _rewrite(do: str, intent: Mapping[str, Any], length: int, limit: int, deadli
     return {**intent, "text": text}, log
 
 
-def _send(do: str, name: str, argv: list[str], body: Any, deadline: float) -> tuple[int, Json, Json | None]:
+def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
+          charge: bool = True) -> tuple[int, Json, Json | None]:
     """The hand call, and once more after a short pacing wait when the beat
     has the time. The third value says how it was held back (None when it
     was not): its `rule` (the pacing's, or JUDGE_OUTAGE), and `deferred` when
     it is still held and should wait for the next beat. A judge outage is
-    never retried in the same beat: the judge has just spent its own asks."""
-    if do in MIND_CAPS:
+    never retried in the same beat: the judge has just spent its own asks.
+    CHARGE is False when this call replays an intent the daily allowance
+    already counted (a deferred replay, a same-beat rewrite): one admitted
+    intent is charged once, however often its send is retried."""
+    if charge and do in MIND_CAPS:
         _count_capped(do)
     code, out = _run_hand(name, argv, body)
     result = out.get("result") if isinstance(out.get("result"), dict) else out
@@ -2288,17 +2302,24 @@ def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Jso
 def resume(deadline: float) -> list[Json]:
     """Sends what the last beat deferred, first and as the mind decided it,
     without asking again: the outcome reaches the mind in this beat's batch.
-    The list is cleared before anything is sent (a beat that dies halfway
-    never sends it twice; the hands' ledgers refuse a second answer anyway).
-    One still held is kept for the next beat, until DEFERRED_MAX_AGE_SECS,
-    and then goes back to the mind as refused. Once the beat is past its
+    The queue is rewritten after each item, never cleared up front: an item
+    leaves it only once its outcome — sent, refused, or kept for the next
+    beat — is persisted, so a beat that dies halfway drops nothing (a replay
+    of an item whose send may have landed is safe: the hands' ledgers refuse
+    a second answer, and the gh hand refuses a second open issue). An item
+    held past its age limit (DEFERRED_MAX_AGE_SECS, or X_PAUSE_MAX_AGE_SECS
+    for a credit pause) is refused before anything is sent, never published
+    late; an issue create also carries that limit to the hand as `not_after`,
+    so a send queued past it is refused unsent there too. A replay of an
+    intent the daily allowance already counted (`counted`) is neither
+    re-checked against the cap nor charged again. Once the beat is past its
     budget (TEENY_TICK_BUDGET_SECS) the rest are kept unsent for the next."""
     items = _load_deferred()
     if not items:
         return []
-    _save_deferred([])
     results: list[Json] = []
-    for item in items:
+    kept: list[Json] = []
+    for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
         entry: Json = {"do": do}
         try:
@@ -2306,15 +2327,44 @@ def resume(deadline: float) -> list[Json]:
                 # Out of time (a judge that times out takes up to two minutes an
                 # ask): nothing more is sent this beat; the next one sends it.
                 entry.update(status="deferred", result={"kept": "the beat ran out of time"})
-                _defer(item)
+                kept.append(item)
                 entry["intent"] = dict(intent)
                 results.append(entry)
+                _save_deferred([*items[index + 1:], *kept])
                 continue
             if _paused_since(item) is not None and hand.now() - _paused_since(item) >= X_PAUSE_MAX_AGE_SECS:
                 # Held for X's credits longer than that and the beat was not there to send it (it was stopped): the thread
                 # has moved on, so it goes back to the mind as refused instead of going out late as written.
                 raise ValueError("held more than a day because X's API credits had run out: too old to send as it was written")
-            name, argv, body = ROUTES[do](intent)
+            deferred_at = float(item.get("deferred_at") or 0)
+            keep_limit = X_PAUSE_MAX_AGE_SECS if item.get("rule") == X_PAUSED else DEFERRED_MAX_AGE_SECS
+            if hand.now() - deferred_at >= keep_limit:
+                # The hold has run out: refused before the hand is
+                # called, so an old decision is never published
+                # after the hour it was held for. The refusal
+                # names what held it, as the hand's own answer
+                # used to.
+                held_by = item.get("rule") or PACED.get(do)
+                if held_by == JUDGE_OUTAGE:
+                    raise ValueError("held an hour: the content guard's judge could not be reached "
+                                     "(a model outage, not your words), so it was not sent")
+                if held_by == "open_not_sent":
+                    raise ValueError("held an hour: the hand could not record its intent, "
+                                     "so the issue was not sent")
+                raise ValueError(f"{held_by or 'held'}: held {keep_limit // 60} minutes without going out; "
+                                 "too old to send as it was written")
+            counted = bool(item.get("counted"))
+            token = _counted_replay.set(counted)
+            try:
+                name, argv, body = ROUTES[do](intent)
+            finally:
+                _counted_replay.reset(token)
+            if do == "open_issue":
+                # The hand enforces the same deadline at send
+                # time: a create that reaches it past the hold
+                # is refused unsent instead of publishing late.
+                body = {**body, "not_after": dt.datetime.fromtimestamp(
+                    deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
             held_now = None
@@ -2333,15 +2383,17 @@ def resume(deadline: float) -> list[Json]:
                         if made:
                             body = {**body, "media_ids": made}
                             item = {**item, "media_ids": made}
-            code, out, paced = held_now or _send(do, name, argv, body, deadline)
+            code, out, paced = held_now or _send(do, name, argv, body, deadline, charge=not counted)
             entry["paced"] = {**(paced or {}), "resumed": True, "deferred_at": item.get("deferred_at"),
                               "held_by": item.get("rule") or PACED.get(do)}
             held = bool(paced and paced.get("deferred"))
             keep = X_PAUSE_MAX_AGE_SECS if held and paced["rule"] == X_PAUSED else DEFERRED_MAX_AGE_SECS
-            if held and hand.now() - float(item.get("deferred_at") or 0) < keep:
+            if held and hand.now() - deferred_at < keep:
                 entry.update(status="deferred", result=out)
                 since = _paused_since(item) if paced["rule"] != X_PAUSED else (_paused_since(item) or hand.now())
-                _defer({**item, "rule": paced["rule"], **({"paused_at": since} if since is not None else {})})
+                kept.append({**item, "rule": paced["rule"],
+                             **({"counted": True} if held_now is None and do in MIND_CAPS else {}),
+                             **({"paused_at": since} if since is not None else {})})
             else:
                 entry["paced"].pop("deferred", None)
                 _landed(entry, do, intent, code, out, [], [])
@@ -2351,6 +2403,9 @@ def resume(deadline: float) -> list[Json]:
             entry.update(status="error", result={"error": str(exc)[:300]})
         entry["intent"] = dict(intent)
         results.append(entry)
+        # This item's outcome is decided; only now does it
+        # leave the durable queue (kept items ride along).
+        _save_deferred([*items[index + 1:], *kept])
         if entry["status"] != "deferred":
             _report(str(item.get("tick")), item.get("n", 0), entry)
     return results
@@ -2432,6 +2487,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                             elif media_ids:
                                 body = {**body, "media_ids": media_ids}
                     code, out, paced = held_now or _send(do, name, argv, body, deadline)
+                    counted = held_now is None and do in MIND_CAPS
                     over = _too_long(code, out) if do in REWRITTEN else None
                     if over:
                         # One rewrite, same beat, same intent (not another
@@ -2443,7 +2499,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                             name, argv, body = ROUTES[do](intent)
                             if media_ids:
                                 body = {**body, "media_ids": media_ids}
-                            code, out, paced = _send(do, name, argv, body, deadline)
+                            code, out, paced = _send(do, name, argv, body, deadline, charge=False)
                     if paced:
                         entry["paced"] = paced
                     if paced and paced.get("deferred") and do in HELD_ONE and any(
@@ -2457,6 +2513,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         entry.update(status="deferred", result=out)
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent), "deferred_at": hand.now(),
                                 "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
+                                **({"counted": True} if counted else {}),
                                 **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
                                 **({"media_ids": media_ids} if media_ids else {}),
                                 **({"media_later": True} if media_later else {})})

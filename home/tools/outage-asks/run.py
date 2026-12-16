@@ -1294,7 +1294,13 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             result, _, close_refused, _, _ = gh_call("close-issue", body)
             if result is not None and (result.get("reopened") or result.get("target_open")):
                 clear_pair()
-                record["dup_pending"] = False
+                # The reopen may have landed beside another
+                # matching ask (the listing this run read
+                # predates it), so duplicate cleanup stays
+                # owed: `dup_pending` clears only when a
+                # fresh listing and reconciliation confirm
+                # at most one matching ask stands.
+                record["dup_pending"] = True
                 if record.get("phase") == "asked":
                     record["issue"] = owed
                     record["adopted_stale"] = False

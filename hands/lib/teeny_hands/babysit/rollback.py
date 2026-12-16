@@ -66,6 +66,14 @@ Json = dict[str, Any]
 
 ROLLBACK_WINDOW_MINUTES = 60
 ROLLBACK_BLOCK_HOURS = 24
+#: How far back the revert-issue sweep looks for a bad deploy
+#: whose operator notice was never sent. Wider than the 24-hour
+#: path hold: the hold expiring must not silently retire a
+#: notice the hand could not send (an unwritable ledger sends
+#: nothing), so an unnotified bad deploy stays eligible for
+#: the next sweep for a week; the hold and the revert pull
+#: request keep their own 24-hour window.
+REVERT_ISSUE_LOOKBACK_HOURS = 24 * 7
 DOCTOR = "doctor.json"
 DOCTOR_FAILURES = "doctor-failures.jsonl"
 #: The most paths an issue lists; a `deploy_bad` row keeps every one, for the hold.
@@ -239,7 +247,7 @@ def _paths(api: PullsApi, repo: str, numbers: list[int]) -> tuple[list[str], boo
 
 def _open_reverts(gh: Callable[[], PullsApi]) -> list[Json]:
     out = []
-    for bad in reversed(ledger.actions_since("deploy_bad", hand.now() - ROLLBACK_BLOCK_HOURS * 3600)):
+    for bad in reversed(ledger.actions_since("deploy_bad", hand.now() - REVERT_ISSUE_LOOKBACK_HOURS * 3600)):
         repo, number, sha = str(bad["repo"]), int(bad["number"]), bad["head_sha"]
         if any(ledger.acted(verb, repo, number, sha) for verb in ("deploy_revert", "deploy_revert_held")):
             continue

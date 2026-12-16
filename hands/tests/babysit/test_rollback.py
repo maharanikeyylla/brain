@@ -182,6 +182,20 @@ class RevertTest(RollbackScratch):
         self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
         self.assertEqual(len(self.rows("deploy_revert")), 1)
 
+    def test_an_unsent_revert_issue_is_still_sent_after_the_hold_expires(self):
+        # The hand could not send for longer than the
+        # 24-hour path hold: restoring it afterwards still
+        # sends the operator's notice, because an
+        # unnotified bad deploy stays eligible for the
+        # revert sweep past the hold's window.
+        self.bad()
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            rollback.check()
+        self.assertEqual(self.rows("deploy_revert"), [])
+        self.at(rollback.ROLLBACK_BLOCK_HOURS * 3600 + 600)
+        self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
+        self.assertEqual(len(self.rows("deploy_revert")), 1)
+
     def test_an_issue_that_did_not_open_is_tried_again_next_run(self):
         self.gh.route("POST", f"/repos/{REPO}/issues", {"message": "boom"}, status=502)
         self.bad()

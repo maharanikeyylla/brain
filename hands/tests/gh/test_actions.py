@@ -4,7 +4,9 @@ remotes."""
 
 from __future__ import annotations
 
+import os
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1034,7 +1036,7 @@ class IssueTest(Scratch):
         comments = [r.json()["body"] for r in self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")]
         self.assertEqual(len(comments), 1)
         self.assertIn("#40 was closed while this duplicate was being closed", comments[0])
-        self.assertEqual([r["verb"] for r in ledger()], ["reopen-issue", "comment"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "reopen-issue", "comment"])
 
     def test_a_target_a_person_already_closed_is_never_reopened(self):
         # The person closed the duplicate themselves before the
@@ -1129,7 +1131,7 @@ class IssueTest(Scratch):
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["closed_issue"], out["comment_failed"]), ("tiny-terminal/brain", True))
-        self.assertEqual([r["verb"] for r in ledger()], ["close-issue"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue"])
 
     def test_a_failed_reopening_note_still_returns_the_confirmed_reopen(self):
         # GitHub reopens the duplicate and then refuses the
@@ -1149,7 +1151,7 @@ class IssueTest(Scratch):
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["comment_failed"]),
                          (True, True, True))
-        self.assertEqual([r["verb"] for r in ledger()], ["reopen-issue"])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "reopen-issue"])
 
     def test_an_unconfirmed_reopen_is_reported_as_failed(self):
         # The reopen PATCH answers without confirming the
@@ -1172,7 +1174,9 @@ class IssueTest(Scratch):
                                    "survivor": 40, "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopen_failed"]), (True, True))
         self.assertEqual(self.gh.requests("POST"), [])
-        self.assertEqual(ledger(), [])
+        # Only the close's write-ahead intent stands: no
+        # success was recorded for the unconfirmed reopen.
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent"])
 
     def test_a_newer_closure_of_the_duplicate_is_not_undone(self):
         # The hand closes the duplicate; a person reopens and
@@ -1207,7 +1211,7 @@ class IssueTest(Scratch):
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
         self.assertEqual(self.gh.requests("POST"), [])
-        self.assertEqual(ledger(), [])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent"])
 
     def test_an_ambiguous_close_is_reconciled_not_reopened(self):
         # The close commits but its reply is a 500: the hand
@@ -1295,11 +1299,20 @@ class IssueTest(Scratch):
         self.assertEqual(out["classification_changed"], True)
         self.assertEqual(self.gh.requests("PATCH"), [])
 
+    def _close_intent(self, at="2026-12-16T12:00:30Z", number=41, survivor=40):
+        # The write-ahead row the lost close recorded just
+        # before its PATCH: recovery attributes the closure
+        # to that close only beside such a row.
+        stamp = datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
+        with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
+            self.assertIsNotNone(actions._record_close_intent("tiny-terminal/brain", number, survivor))
+
     def test_reopen_owed_recovers_a_close_whose_answer_was_lost(self):
         # The caller checkpointed this pair before a close
         # whose answer never arrived; both issues are closed
         # now. Recovery reopens the target — and only because
         # the survivor no longer stands.
+        self._close_intent()
         self.standing(41, state="closed")
         self.standing(40, state="closed")
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
@@ -1382,6 +1395,58 @@ class IssueTest(Scratch):
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "close_outside_checkpoint_window"))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_refuses_a_successor_close_inside_the_window(self):
+        # The original close recorded its intent at 12:00:30
+        # and its answer was lost; the closure standing now
+        # is stamped 12:10 — inside the checkpoint window,
+        # by the same identity, but minutes after the intent
+        # row the original close preceded. That is a
+        # successor's closure, not the close recovery owns:
+        # refused terminally, never reopened.
+        self._close_intent()
+        self._closed_target("2026-12-16T12:10:00Z")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z",
+                                   "close_not_after": "2026-12-16T12:15:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "successor_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_without_a_close_intent_is_terminal(self):
+        # The closure stands inside the window by the right
+        # identity, but the ledger holds no close-intent row
+        # for this pair: nothing attributes the close to the
+        # checkpointed call, so recovery refuses it as
+        # unidentified instead of undoing it.
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "unidentified_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_survivor_close_without_a_writable_intent_sends_nothing(self):
+        # The close-intent row is write-ahead like the create
+        # intent: a ledger that cannot record it means the
+        # PATCH is never sent, so no unattributable close
+        # can land for recovery to be asked about later.
+        self.tracked(41)
+        self.standing(40)
+        with mock.patch.object(actions, "_record_close_intent", return_value=None):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                       "survivor": 40, "comment": "duplicate of #40"})
+        self.assertEqual((out["close_not_sent"], out["ledger_unwritable"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(self.gh.requests("POST"), [])
 
     def test_reopen_owed_refuses_a_close_predating_its_checkpoint(self):
         # The standing close was stamped before the caller

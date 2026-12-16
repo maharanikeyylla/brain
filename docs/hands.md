@@ -670,7 +670,12 @@ become `BABYSIT_MERGES_PER_DAY` and `BABYSIT_SELF_MERGES_PER_DAY` (12 each),
 and each run starts with the rollback watch (`rollback.py`): a deploy
 followed within an hour by a red `state/doctor.json` or a last-good fallback
 is recorded `deploy_bad`, a "revert #N" issue is opened once, and the paths
-it changed are held for 24 hours. When `origin/main` is still the deployed
+it changed are held for 24 hours. A revert issue the `gh` hand could not
+send (its ledger could not record the create's intent, so nothing was
+posted) is not recorded as sent: the bad deploy stays eligible, and a
+later sweep opens the issue once the hand can send again — the sweep
+looks back a week for unnotified bad deploys, so the 24-hour hold
+expiring never retires the operator's notice by itself. When `origin/main` is still the deployed
 commit, a revert pull request (`teeny/revert-N-<sha>`, one commit whose tree
 is the one before the deploy, built in Teeny's own clone's git directory) is
 opened once too (`deploy_revert_pr`); otherwise the reason is recorded
@@ -4236,7 +4241,7 @@ Teeny's; how one is built and capped is the operator's.
 |---|---|---|
 | `report` | R | Each capability's level, its effective level after a drop (with the kinds of event only), what the next level still needs and the proof counts (`bin/lib/autonomy.py`). |
 | `fences` | R | The fence ids and fences `docs/governance.md` names, and `ladder:<capability>` for each level. |
-| `propose` | A | `{fence, title, ask, evidence, would_do, risk}`, each required and length-capped, nothing else. `fence` is an id from `fences`; anything else is refused (`rule: fence`). The body is built here: the fence in the charter's words, Teeny's ask, evidence, plan and risk in their own sections, and for `ladder:<capability>` the ladder's own count from frozen code. It opens through `gh open-issue` (guard on title and body) on `LADDER_ISSUE_REPO` (`tiny-terminal/brain`), titled `fence-proposal: ...`, then adds the label `fence-proposal`. One in seven days (`fence_proposals`; `rule: weekly`). Under `DRY_RUN` it answers with the issue it would open and records nothing. |
+| `propose` | A | `{fence, title, ask, evidence, would_do, risk}`, each required and length-capped, nothing else. `fence` is an id from `fences`; anything else is refused (`rule: fence`). The body is built here: the fence in the charter's words, Teeny's ask, evidence, plan and risk in their own sections, and for `ladder:<capability>` the ladder's own count from frozen code. It opens through `gh open-issue` (guard on title and body) on `LADDER_ISSUE_REPO` (`tiny-terminal/brain`), titled `fence-proposal: ...`, then adds the label `fence-proposal`. One in seven days (`fence_proposals`; `rule: weekly`). When the `gh` hand cannot send the issue at all (its ledger could not record the create's intent, so nothing was posted), `propose` fails with that error, records no proposal and spends none of the weekly allowance, so the same proposal can simply be retried. Under `DRY_RUN` it answers with the issue it would open and records nothing. |
 
 ## `upstream`: openclaw releases against the pin
 

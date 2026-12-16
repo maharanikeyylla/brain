@@ -1920,6 +1920,63 @@ class TickTest(unittest.TestCase):
         kept = tick._load_deferred()[0]
         self.assertTrue(kept.get("media_later") and not kept.get("media_ids"), kept)
 
+    def held_issue(self, deferred_at: float, counted: bool = True) -> dict:
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        item = {"tick": "t", "n": 0, "do": "open_issue",
+                "intent": {"do": "open_issue", "repo": "tiny-terminal/brain", "title": "a thing", "text": "words"},
+                "deferred_at": deferred_at, "rule": "open_not_sent", **({"counted": True} if counted else {})}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([item])
+        return item
+
+    def test_a_held_issue_past_its_hour_is_refused_before_the_hand_is_called(self):
+        # The ledger recovered, but the hold has run out: the
+        # old decision must not publish late.
+        self.held_issue(T0)
+        self.at(3700)
+        with mock.patch.object(self.tick_module, "_run_hand") as run_hand:
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        run_hand.assert_not_called()
+        self.assertEqual(self.tick_module._load_deferred(), [])
+
+    def test_a_held_issue_replay_is_not_charged_twice_and_carries_its_deadline(self):
+        # The intent spent the day's only issue slot when it
+        # was admitted; its replay neither re-checks the cap
+        # nor charges again, and the hand gets the hold's
+        # end as not_after.
+        self.held_issue(T0)
+        self.tick_module._count_capped("open_issue")
+        self.at(600)
+        seen = {}
+
+        def fake_run_hand(name, argv, body):
+            seen.update(name=name, argv=argv, body=body)
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00Z")
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def test_a_held_issue_survives_a_beat_that_dies_mid_send(self):
+        # The queue is rewritten after each item, never
+        # cleared up front: a beat killed during the hand
+        # call leaves the item queued for the next beat
+        # instead of dropping the unsent issue silently.
+        self.held_issue(T0)
+        self.at(600)
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual([k["do"] for k in kept], ["open_issue"])
+
     def test_a_held_post_resumed_after_the_studio_took_over_is_a_pitch_with_no_picture(self):
         item = self.held_with_picture()
         self.studio(True)
@@ -1988,7 +2045,9 @@ class TickTest(unittest.TestCase):
         self.assertIn("your reply_x on 111: refused: pacing", self.chats()[-1]["message"])
         self.at(4000)
         self.tick()
-        self.assertEqual(len(self.x_replies()), 3)
+        # Refused before the hand is called once the hour is
+        # out: no third send is attempted.
+        self.assertEqual(len(self.x_replies()), 2)
 
     def test_a_deferred_reply_refused_for_another_reason_next_beat_says_why(self):
         replied = {"refused": "already replied to post 111 (reply 9); a post gets one reply", "rule": "replied"}
@@ -2130,7 +2189,9 @@ class TickTest(unittest.TestCase):
         self.assertIn("the content guard's judge could not be reached", message)
         self.at(4000)
         self.tick()
-        self.assertEqual(len(self.x_replies()), 3)
+        # The hour ran out before this beat: refused without
+        # asking the judge (or the hand) a third time.
+        self.assertEqual(len(self.x_replies()), 2)
 
     def test_a_retried_reply_the_judge_then_reads_and_holds_says_so(self):
         os.environ["FAKE_REFUSALS_X"] = json.dumps([self.judge_down(), {"refused": "held", "category": "hate", "hold_id": 8}])

@@ -1202,6 +1202,39 @@ class OutageAsksTest(unittest.TestCase):
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["issue"], record["dup_undo"], record["dup_pending"]), (4244, None, False))
 
+    def test_a_reopen_beside_another_ask_keeps_cleanup_pending(self):
+        # Recovery reopens the owed target while a different
+        # matching ask stands: two asks now stand, so the
+        # duplicate cleanup the reopen just created stays
+        # owed until a fresh listing reconciles them — the
+        # reopen itself must not clear `dup_pending`.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 4244, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:00:00Z"}]))
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual(record["dup_undo"], None)
+        # Both asks stand and cleanup is still owed; the
+        # next run's listing settles the pair.
+        self.assertEqual(sorted(i["number"] for i in json.loads(self.issues_file.read_text())),
+                         [4243, 4244])
+        self.assertTrue(record["dup_pending"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4244])
+        self.assertFalse(self.state()["lanes"]["x"]["dup_pending"])
+
     def test_a_failed_recovery_keeps_the_obligation_and_spends_nothing(self):
         # Recovery itself fails this run: the obligation
         # stays checkpointed, the missing ask is not read as

@@ -172,6 +172,64 @@ def _record_intent(repo: str, external: bool, title: str) -> bool:
     return True
 
 
+def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
+    """Writes the close-intent row a survivor close's PATCH is
+    about to need, before the PATCH is sent, and answers the
+    ledger time it was written at. Recovery (`reopen_owed`)
+    attributes a closure to this hand only when a close-intent
+    row names the same target and survivor and GitHub's
+    `closed_at` falls within the clock skew of that row's time:
+    the checkpoint window alone cannot tell this hand's close
+    from a later same-identity writer's close of the same
+    issue, but a closure stamped minutes after the intent row
+    was written is not the close the row preceded. Like the
+    create intent this is not best-effort: when it cannot be
+    written the caller must not send the PATCH, or recovery
+    would later be asked to undo a close nothing attributes."""
+    at = hand.now()
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (at, "close-issue-intent", repo, 0, str(number),
+                 json.dumps({"survivor": survivor}, ensure_ascii=False)),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"hands/gh: could not record a close intent on {repo}: {type(exc).__name__}", file=sys.stderr)
+        return None
+    return at
+
+
+def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) -> tuple[str, float | None]:
+    """The newest close-intent time for this target and survivor
+    at or before NOT_AFTER: ("found", at), ("none", None) when
+    the ledger holds no such row, ("unreadable", None) when the
+    ledger cannot be read — recovery refuses terminally on
+    "none" (nothing attributes the close) and stays retryable
+    on "unreadable"."""
+    try:
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT at, detail FROM gh_actions WHERE verb = 'close-issue-intent' AND repo = ? AND ref = ? "
+                "ORDER BY at DESC", (repo, str(number))).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - reported as unreadable, never as absence
+        return "unreadable", None
+    for at, detail in rows:
+        try:
+            named = json.loads(detail or "{}").get("survivor")
+        except ValueError:
+            continue
+        if named == survivor and float(at) <= not_after:
+            return "found", float(at)
+    return "none", None
+
+
 def _day_start() -> float:
     now = datetime.fromtimestamp(hand.now(), timezone.utc)
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -758,7 +816,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     reopens only when the survivor no longer stands as the
     same ask and the target's close is the caller's own —
     closed by the expected creator inside the checkpoint
-    window (`close_not_before`..`close_not_after`). A close
+    window (`close_not_before`..`close_not_after`) and
+    attributed by the write-ahead close-intent row the
+    original close recorded immediately before its PATCH:
+    the window alone would also accept a successor closure
+    another same-identity writer stamped inside it, so the
+    closure must fall within the clock skew of that row's
+    time, and a survivor close whose intent row cannot be
+    written is refused `close_not_sent` unsent. A close
     the read proves can never be the caller's to undo (a
     different login's close, one outside the window, a
     retitled target, no checkpointed window, a target
@@ -1170,6 +1235,32 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 past_ceiling = since_floor > 15 * 60 + skew_seconds
             if past_ceiling:
                 return _refuse("close_outside_checkpoint_window")
+            # The window ties the closure to the checkpointed
+            # call, but not to the close that call sent: the
+            # original PATCH's answer can be lost while a
+            # later same-identity writer closes the same
+            # still-matching issue inside the window, and the
+            # window would accept that successor closure.
+            # Attribution needs the write-ahead close-intent
+            # row the original close recorded immediately
+            # before its PATCH: this closure is recovery's to
+            # undo only when such a row names this target and
+            # survivor and GitHub's stamp falls within the
+            # skew of the row's time — a close stamped
+            # minutes after the row was written is a
+            # successor's, and no row at all attributes
+            # nothing. A ledger that cannot be read stays
+            # retryable; a readable ledger with no matching
+            # row is terminal, like a missing window.
+            intent_status, intent_at = _close_intent_at(repo, number, survivor,
+                                                        closed_t.timestamp() + skew_seconds)
+            if intent_status == "unreadable":
+                return _refuse(None)
+            if intent_status == "none" or intent_at is None:
+                return _refuse("unidentified_close")
+            intent_lag = closed_t.timestamp() - intent_at
+            if intent_lag < -skew_seconds or intent_lag > skew_seconds:
+                return _refuse("successor_close")
             return undo_close(unconfirmed=False, classification_changed=standing is True,
                               close_mark=closed_at)
 
@@ -1225,6 +1316,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # disown; recovery keeps its `closed_t` window
             # check for closes that did land inside it.
             return {"close_not_sent": True, "deadline_passed": True,
+                    "number": number, "survivor": survivor}
+        if _record_close_intent(repo, number, survivor) is None:
+            # No intent row, no PATCH: a close sent without
+            # one could never be attributed by recovery, and
+            # recovery must never undo a close it cannot
+            # attribute. Nothing was sent.
+            return {"close_not_sent": True, "ledger_unwritable": True,
                     "number": number, "survivor": survivor}
         try:
             closed = gh.close_issue(owner, name, number)
