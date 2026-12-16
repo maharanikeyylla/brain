@@ -56,10 +56,29 @@ class CliTest(Scratch):
         self.assertEqual((code, out["error"]), (1, "GitHub GET /user answered 401: Bad credentials"))
 
     def test_issues_takes_creator_compact_and_all(self):
+        # `--all` pages by GraphQL cursor and reads the
+        # listing twice; both passes must agree. The REST
+        # route belongs to the non-exhaustive test below.
+        self.gh.route("POST", "/graphql", {"data": {"repository": {"issues": {
+            "nodes": [{"number": 1, "title": "mine", "createdAt": "2026-12-16T00:00:00Z",
+                       "updatedAt": "2026-12-16T00:00:00Z", "closedAt": None, "state": "OPEN",
+                       "url": "u1", "body": "long body", "author": {"login": "tiny-terminal"},
+                       "labels": {"nodes": []}, "comments": {"totalCount": 0}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}})
+        code, out = self.run_gh("issues", "a/b", "--creator=tiny-terminal", "--compact", "--all", "--max=100")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["issues"], [{"number": 1, "title": "mine", "user": "tiny-terminal",
+                                          "created_at": "2026-12-16T00:00:00Z"}])
+        passes = self.gh.requests("POST", "/graphql")
+        self.assertEqual(len(passes), 2)
+        for seen in passes:
+            self.assertEqual(seen.json()["variables"]["creator"], "tiny-terminal")
+
+    def test_issues_takes_creator_and_compact_over_rest(self):
         self.gh.route("GET", "/repos/a/b/issues",
                       [{"number": 1, "title": "mine", "user": {"login": "tiny-terminal"},
                         "created_at": "2026-12-16T00:00:00Z", "body": "long body"}])
-        code, out = self.run_gh("issues", "a/b", "--creator=tiny-terminal", "--compact", "--all", "--max=100")
+        code, out = self.run_gh("issues", "a/b", "--creator=tiny-terminal", "--compact", "--max=100")
         self.assertEqual(code, 0)
         self.assertEqual(out["issues"], [{"number": 1, "title": "mine", "user": "tiny-terminal",
                                           "created_at": "2026-12-16T00:00:00Z"}])

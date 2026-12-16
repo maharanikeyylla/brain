@@ -832,11 +832,16 @@ class OutageAsksTest(unittest.TestCase):
 
         def fake_gh_call(verb, body, timeout=None):
             seen["timeout"] = timeout
-            return {"issues": []}, False, False
+            seen["body"] = body
+            return {"issues": []}, False, False, True
 
         module.gh_call = fake_gh_call
         self.assertEqual(module.find_asks("x", None, "tiny-terminal"), ("absent", []))
         self.assertEqual(seen["timeout"], module.LISTING_TIMEOUT)
+        # The listing names its title prefix, so the broker
+        # can bound the exhaustive read to the matching set
+        # before its answer budget clips it.
+        self.assertEqual(seen["body"]["title_prefix"], module.PREFIXES["x"])
 
     def test_the_refund_is_judged_against_the_listing_that_selects_the_duplicate(self):
         # The first listing shows two non-nonce asks, so no
@@ -890,9 +895,9 @@ class OutageAsksTest(unittest.TestCase):
 
         def fake_gh_call(verb, body, timeout=None):
             if verb == "issues":
-                return {"issues": [match]}, False, False
+                return {"issues": [match]}, False, False, True
             closes.append(body)
-            return {"closed_issue": body["repo"], "number": body["number"]}, False, False
+            return {"closed_issue": body["repo"], "number": body["number"]}, False, False, True
 
         module.gh_call = fake_gh_call
         record = module.fresh_lane()
@@ -1047,7 +1052,7 @@ class OutageAsksTest(unittest.TestCase):
 
         with mock.patch.object(module.subprocess, "run", fake_run):
             module._RUN_END = module.time.monotonic() + 100
-            result, _, _ = module.gh_call("open-issue", {"repo": "tiny-terminal/brain"})
+            result, _, _, _ = module.gh_call("open-issue", {"repo": "tiny-terminal/brain"})
             self.assertEqual(result, {"number": 1})
             self.assertLessEqual(seen["timeout"], 60)
             module._RUN_END = module.time.monotonic() + 30
@@ -1057,8 +1062,58 @@ class OutageAsksTest(unittest.TestCase):
             module._RUN_END = module.time.monotonic() + 5
             seen.clear()
             self.assertEqual(module.gh_call("open-issue", {"repo": "tiny-terminal/brain"}),
-                             (None, 0, False))
+                             (None, 0, False, False))
             self.assertEqual(seen, {})
+
+    def test_a_create_the_deadline_prevents_from_starting_charges_no_attempt(self):
+        # Caller level: the absence listing finishes with
+        # time to spare, but the write-ahead checkpoint
+        # consumes the rest of the call budget. The create
+        # is never sent, so the pre-counted attempt and the
+        # pending marks are restored (and the restoration
+        # checkpointed) instead of the lane going
+        # `ask_failed` on its third "failure".
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        verbs = []
+
+        class Done:
+            def __init__(self, result):
+                self.stdout = json.dumps({"status": "ok", "result": result})
+
+        def fake_run(argv, **kwargs):
+            verbs.append(argv[2])
+            return Done({"issues": []})
+
+        saves = []
+
+        def checkpoint():
+            saves.append((record["attempts"], record["pending_open"]))
+            module._RUN_END = module.time.monotonic() + 5  # only the save margin remains
+
+        record = module.fresh_lane()
+        record.update(phase="down", attempts=2, since="2026-12-16T10:00:00Z",
+                      silent_since="2026-12-14")
+        errors, opened = [], []
+        with mock.patch.object(module.subprocess, "run", fake_run):
+            module._RUN_END = module.time.monotonic() + 3600
+            outcome = module.try_ask("x", record, "x is silent", {}, "tiny-terminal",
+                                     errors, opened, checkpoint=checkpoint,
+                                     at=module.parse_time("2026-12-16T12:00:00Z"))
+        self.assertEqual(outcome, "not_started")
+        self.assertEqual(verbs, ["issues"])  # the create was never sent
+        self.assertEqual((record["attempts"], record["pending_open"], record["phase"]),
+                         (2, False, "down"))
+        self.assertEqual(record["pending_nonce"], None)
+        self.assertEqual(opened, [])
+        # Write-ahead save carried the pre-count; the
+        # restoration save carries it back.
+        self.assertEqual(saves, [(3, True), (2, False)])
+        self.assertTrue(any("not started" in error for error in errors))
 
     def test_an_ambiguous_close_checkpoints_its_pair_for_recovery(self):
         # The hand's close commits, the survivor closes too,
@@ -1083,6 +1138,13 @@ class OutageAsksTest(unittest.TestCase):
         # The checkpoint names the window its close was sent
         # in, so recovery can tie itself to that one close.
         self.assertEqual((record["dup_since"], record["dup_until"]),
+                         ("2026-12-16T12:00:00Z", "2026-12-16T12:15:00Z"))
+        # And the close itself carried that window as its
+        # execution deadline, so a close queued past it is
+        # refused instead of landing late.
+        closes = self.gh_calls("close-issue")
+        self.assertEqual((closes[0]["body"].get("close_not_before"),
+                          closes[0]["body"].get("close_not_after")),
                          ("2026-12-16T12:00:00Z", "2026-12-16T12:15:00Z"))
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(code, 0)
@@ -1427,7 +1489,8 @@ class OutageAsksTest(unittest.TestCase):
         for search in searches:
             self.assertEqual(search["body"], {"repo": "tiny-terminal/brain", "max": 100,
                                               "creator": "tiny-terminal",
-                                              "compact": True, "all": True})
+                                              "compact": True, "all": True,
+                                              "title_prefix": "Needs a person: top up the X API credits"})
 
     def test_an_unverified_identity_adopts_nothing_and_opens_nothing(self):
         # whoami's `expected` is configuration, not proof: with

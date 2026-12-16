@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -607,13 +607,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     window (`close_not_before`..`close_not_after`). A close
     the read proves can never be the caller's to undo (a
     different login's close, one outside the window, a
-    retitled target, no checkpointed window) answers
-    `recovery_terminal` with its `terminal_reason`, so the
-    caller can retire the obligation instead of retrying a
-    refusal forever; a close the read cannot attribute
-    stays a retryable `undo_unconfirmed`. A rehearsal asks
-    GitHub nothing and cannot tell, as with every read a
-    rehearsal skips."""
+    retitled target, no checkpointed window, a target
+    confirmed deleted) answers `recovery_terminal` with
+    its `terminal_reason`, so the caller can retire the
+    obligation instead of retrying a refusal forever; a
+    close the read cannot attribute stays a retryable
+    `undo_unconfirmed`. The window bounds the original
+    close too: a close carrying one is refused
+    `close_not_sent` when its deadline has passed before
+    the PATCH, so a close queued past its window never
+    lands as a close recovery would disown. A rehearsal
+    asks GitHub nothing and cannot tell, as with every
+    read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
                  ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                   "close_not_before", "close_not_after"))
@@ -771,8 +776,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
                 if standing_now is not None and standing_now.get("state") == "open":
+                    if not _classified(standing_now):
+                        # Open again, but retitled out of the
+                        # classification this close was made
+                        # under: it is not the ask standing
+                        # again, and claiming a reopen would
+                        # name a different issue as the ask.
+                        return {**base, "reopen_failed": True, "undo_unconfirmed": True}
                     _forget_issues()
-                    return finish({**base, "reopened": True, "already_open": True})
+                    # Standing again, but not by this verb's
+                    # hand: `already_open` says so without
+                    # claiming the reopen.
+                    return finish({**base, "already_open": True, "target_open": True})
                 mark_now = None
                 closed_now = None
                 if standing_now is not None:
@@ -822,6 +837,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             except Exception:  # noqa: BLE001 - recovery cannot tell; nothing written
                 return {"survivor_closed": True, "reopen_failed": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
+            def _repo_accessible() -> bool:
+                # A 404 for the target reads as "gone" only
+                # when the repository itself answers: GitHub
+                # also answers 404 for a repository the token
+                # cannot see, and that absence proves nothing.
+                try:
+                    return gh.repo(owner, name) is not None
+                except Exception:  # noqa: BLE001 - unverified access stays retryable, below
+                    return False
+
             if standing and classified:
                 # The survivor stands, so nothing reopens — but
                 # `already_closed` is a claim about the target,
@@ -831,14 +856,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _forget_issues()
                 if target_now is not None and target_now.get("state") == "closed":
                     return {"closed_issue": repo, "number": number, "already_closed": True}
-                if target_now is not None and target_now.get("state") == "open":
+                if target_now is None and _repo_accessible():
+                    # The duplicate is gone and the survivor
+                    # stands: the cleanup's end state holds,
+                    # and nothing is owed a reopen.
+                    return {"closed_issue": repo, "number": number, "already_closed": True}
+                if target_now is not None and target_now.get("state") == "open" \
+                        and _classified(target_now):
                     return {"survivor_stands": True, "target_open": True,
                             "number": number, "survivor": survivor}
                 return {"survivor_stands": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
             if target_now is not None and target_now.get("state") == "open":
+                if not _classified(target_now):
+                    # Open, but retitled out of the selected
+                    # classification: not the ask standing
+                    # again, and never this recovery's reopen.
+                    # The read proves the pair can never be
+                    # restored as selected, so it is terminal.
+                    return {"survivor_closed": True, "reopen_failed": True,
+                            "undo_unconfirmed": True, "recovery_terminal": True,
+                            "terminal_reason": "target_retitled",
+                            "number": number, "survivor": survivor,
+                            **({"classification_changed": True} if standing is True else {})}
                 _forget_issues()
-                return {"survivor_closed": True, "reopened": True, "already_open": True,
+                # Standing again without this hand reopening
+                # it: say so, and do not claim the reopen.
+                return {"survivor_closed": True, "already_open": True, "target_open": True,
                         "number": number, "survivor": survivor,
                         **({"classification_changed": True} if standing is True else {})}
             # Recovery owns one specific closure, not the issue
@@ -863,16 +907,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # when the read proves this close can never be the
             # caller's to undo: a different login closed it, it
             # predates or postdates the checkpoint window, the
-            # target no longer reads as the selected ask, or
-            # the caller checkpointed no window at all (an
-            # unidentified close is never undone). The caller
+            # target no longer reads as the selected ask, the
+            # caller checkpointed no window at all (an
+            # unidentified close is never undone), or the
+            # target is confirmed gone (GitHub's 404 beside a
+            # repository that still answers). The caller
             # retires the obligation on a confirmed terminal
             # refusal instead of retrying it forever, without
             # reopening a person's issue. Anything the read
-            # cannot attribute — no closer, no close time, an
-            # unreadable target — stays a retryable
-            # `undo_unconfirmed`: an ambiguous failure is never
-            # read as acknowledgement.
+            # cannot attribute — no closer or no close time
+            # beside a window, an unreadable target, a 404
+            # whose repository does not answer either — stays
+            # a retryable `undo_unconfirmed`: an ambiguous
+            # failure is never read as acknowledgement.
             closed_by = (target_now or {}).get("closed_by")
             closed_at = (target_now or {}).get("closed_at")
 
@@ -886,17 +933,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     out["terminal_reason"] = reason
                 return out
 
-            if target_now is None or target_now.get("state") != "closed":
+            if target_now is None:
+                # The client answers None only for GitHub's
+                # 404; every transport or permission failure
+                # raises and was answered retryable above. A
+                # 404 beside a repository that still answers
+                # is a confirmed deletion: nothing stands to
+                # reopen, and repeated confirmations retire
+                # the pair instead of blocking fresh asks
+                # behind an issue that no longer exists.
+                return _refuse("target_missing" if _repo_accessible() else None)
+            if target_now.get("state") != "closed":
                 return _refuse(None)
             if not _classified(target_now):
                 return _refuse("target_retitled")
+            if close_floor is None:
+                # No checkpoint window identifies this close,
+                # whoever closed it: terminal before the
+                # closure metadata is required, so a close
+                # GitHub leaves unattributed cannot reset the
+                # retirement count forever. With a window, a
+                # missing closer stays retryable below.
+                return _refuse("unidentified_close")
             if not isinstance(closed_by, str) or not isinstance(closed_at, str) \
                     or expect_creator is None:
                 return _refuse(None)
             if closed_by.lower() != expect_creator.lower():
                 return _refuse("foreign_close")
-            if close_floor is None:
-                return _refuse("unidentified_close")
             try:
                 closed_t = datetime.fromisoformat(closed_at.replace("Z", "+00:00"))
             except ValueError:
@@ -905,11 +968,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 return _refuse(None)
             # Five minutes of clock skew between the caller's
             # checkpoint and GitHub's stamp, at both ends.
-            skew = timedelta(seconds=300)
-            ceiling = close_ceiling if close_ceiling is not None else close_floor + timedelta(minutes=15)
-            if closed_t < close_floor - skew:
+            # The bounds are compared as differences, never
+            # shifted: adding the skew (or the default
+            # fifteen-minute ceiling) to a floor at Python's
+            # datetime limits overflows instead of answering.
+            skew_seconds = 300
+            since_floor = (closed_t - close_floor).total_seconds()
+            if since_floor < -skew_seconds:
                 return _refuse("close_predates_checkpoint")
-            if closed_t > ceiling + skew:
+            if close_ceiling is not None:
+                past_ceiling = (closed_t - close_ceiling).total_seconds() > skew_seconds
+            else:
+                past_ceiling = since_floor > 15 * 60 + skew_seconds
+            if past_ceiling:
                 return _refuse("close_outside_checkpoint_window")
             return undo_close(unconfirmed=False, classification_changed=standing is True,
                               close_mark=closed_at)
@@ -959,6 +1030,24 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     "survivor_closed": standing is not True or not classified,
                     **({"classification_changed": True} if standing is True and not classified else {})}
 
+        if close_floor is not None:
+            # The checkpoint window is also this close's
+            # execution deadline: a close queued behind the
+            # broker's lock past its window must not land
+            # late and then read as a stranger's close to
+            # recovery. The deadline is enforced here, after
+            # the reads and immediately before the PATCH;
+            # recovery keeps its `closed_t` window check for
+            # closes that did land inside it. Compared as a
+            # difference, as in recovery, so a floor at the
+            # datetime limits cannot overflow the check.
+            sent_seconds = (datetime.fromtimestamp(hand.now(), timezone.utc)
+                            - close_floor).total_seconds()
+            window_seconds = ((close_ceiling - close_floor).total_seconds()
+                              if close_ceiling is not None else 15 * 60)
+            if sent_seconds > window_seconds:
+                return {"close_not_sent": True, "deadline_passed": True,
+                        "number": number, "survivor": survivor}
         try:
             closed = gh.close_issue(owner, name, number)
             if closed.get("state") != "closed":

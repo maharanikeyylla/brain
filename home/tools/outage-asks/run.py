@@ -416,37 +416,39 @@ def read_pulse():
 
 def gh_call(verb, body, timeout=None):
     """One broker GitHub verb; (result dict or None, omitted
-    count, refused). `refused` is the broker's definitive
-    refusal — its `refused` status, answered before the hand
-    writes anything — as opposed to an answer lost in transit
-    or a failure mid-call, where a write may still have
-    landed. Only a create's accounting cares, but the
-    distinction is the broker's own, so it is kept whole.
-    The call runs inside the run's remaining deadline (see
-    `_call_timeout`): `timeout` only caps it further, and
-    when nothing but the save margin remains the call is
-    not started at all — it wrote nothing, so its caller
-    reconciles exactly as for an answer that never came,
-    with the final save still ahead of it."""
+    count, refused, started). `refused` is the broker's
+    definitive refusal — its `refused` status, answered
+    before the hand writes anything — as opposed to an
+    answer lost in transit or a failure mid-call, where a
+    write may still have landed. Only a create's accounting
+    cares, but the distinction is the broker's own, so it
+    is kept whole. `started` is False only when the run's
+    deadline left nothing but the save margin and the call
+    was never sent: it wrote nothing and nothing was
+    attempted, so a caller that pre-counted an attempt for
+    it restores the count instead of charging a create the
+    deadline prevented. The call runs inside the run's
+    remaining deadline (see `_call_timeout`): `timeout`
+    only caps it further."""
     budget = _call_timeout(timeout if timeout is not None else 60)
     if budget is None:
-        return None, 0, False
+        return None, 0, False, False
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
                               capture_output=True, text=True, encoding="utf-8", timeout=budget)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
-        return None, 0, False
+        return None, 0, False, True
     if not isinstance(answer, dict):
-        return None, 0, False
+        return None, 0, False, True
     if answer.get("status") == "refused":
-        return None, 0, True
+        return None, 0, True, True
     if answer.get("status") != "ok":
-        return None, 0, False
+        return None, 0, False, True
     result = answer.get("result")
     omitted = answer.get("omitted")
     return (result if isinstance(result, dict) else None,
-            omitted if type(omitted) is int and omitted > 0 else 0, False)
+            omitted if type(omitted) is int and omitted > 0 else 0, False, True)
 
 
 # --- lane judges -------------------------------------------------------------------
@@ -761,7 +763,7 @@ def own_login(errors):
     repository's owner: a different installation whose token
     matches its own configured account still publishes nothing
     here, because this repository is not its destination."""
-    result, _, _ = gh_call("whoami", {})
+    result, _, _, _ = gh_call("whoami", {})
     if not result or result.get("matches") is not True:
         return None
     login = result.get("login")
@@ -795,8 +797,14 @@ def find_asks(lane, since, login):
     budget = _listing_timeout()
     if budget is None:
         return "unreadable", []
-    listing, omitted, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
-                                             "compact": True, "all": True},
+    # The broker bounds the exhaustive listing to this
+    # lane's title prefix before its answer budget applies,
+    # so a repository with hundreds of the creator's open
+    # issues still returns the complete matching set whole
+    # instead of a clipped listing that proves nothing.
+    listing, omitted, _, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
+                                             "compact": True, "all": True,
+                                             "title_prefix": PREFIXES[lane]},
                                   timeout=budget)
     if listing is None or not isinstance(listing.get("issues"), list) or omitted:
         return "unreadable", []
@@ -941,7 +949,36 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         if login is not None:
             body["expect_title_prefix"] = PREFIXES[lane]
             body["expect_creator"] = login
-        result, _, _ = gh_call("close-issue", body)
+        if record is not None and record.get("dup_since"):
+            # The checkpoint window rides with the close
+            # itself, not only with its recovery: the broker
+            # refuses a close queued past the window and the
+            # hand re-checks the deadline before its PATCH,
+            # so a late close never lands outside the window
+            # recovery is entitled to undo.
+            body["close_not_before"] = record["dup_since"]
+            if record.get("dup_until"):
+                body["close_not_after"] = record["dup_until"]
+        result, _, close_refused, _ = gh_call("close-issue", body)
+        window_until = parse_time(record.get("dup_until")) if record is not None else None
+        window_passed = window_until is not None and now() > window_until
+        if (result is not None and result.get("close_not_sent")) or (close_refused and window_passed):
+            # Nothing was sent: the close's deadline passed
+            # in the broker's queue (its refusal, beside a
+            # window this run can see has passed) or at the
+            # hand's PATCH gate. The intent clears and the
+            # next round re-lists and checkpoints a fresh
+            # window; no recovery is owed for a close that
+            # never left. A refusal beside a live window is
+            # some other definitive refusal and keeps the
+            # checkpointed intent below.
+            errors.append(f"{lane}: duplicate ask #{number} was not closed: its checkpoint "
+                          f"window passed before the close could be sent; re-listing")
+            clear_intent()
+            if login is None:
+                remaining = max(1, len(matches) - 1)
+                break
+            continue
         if result is not None and result.get("classification_changed") and not result.get("reopened") and not result.get("survivor_closed"):
             # The pair no longer matches the classification
             # this listing selected under (a retitle between
@@ -1126,7 +1163,7 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             if login is not None:
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
-            result, _, _ = gh_call("close-issue", body)
+            result, _, close_refused, _ = gh_call("close-issue", body)
             if result is not None and (result.get("reopened") or result.get("target_open")):
                 clear_pair()
                 record["dup_pending"] = False
@@ -1335,6 +1372,7 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         # The write cap stands, but the read above already ran: a
         # create whose answer was lost would have been adopted.
         return
+    dup_pending_before = record.get("dup_pending", False)
     if checkpoint is not None:
         # Write-ahead: the counters only exist in the state file,
         # so the attempt (and a replacement already counted in
@@ -1369,7 +1407,31 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["pending_nonce"] = nonce
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
     title = f"{title} [oa:{nonce}]"
-    result, _, refused = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
+    result, _, refused, started = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
+    if not started:
+        # The run's deadline left only the save margin
+        # after the write-ahead checkpoint, so no create
+        # was ever sent: the pre-counted attempt and the
+        # pending marks are restored, and the restoration
+        # is checkpointed so the state file does not keep
+        # charging a create that never began. This is not
+        # an uncertain failed create — nothing may have
+        # landed — so the lane keeps its remaining attempts
+        # for the next run instead of going `ask_failed`.
+        if record.get("pending_open"):
+            record["attempts"] -= 1
+            record["pending_open"] = False
+            record["pending_since"] = None
+            record["pending_nonce"] = None
+        record["dup_pending"] = dup_pending_before
+        if checkpoint is not None:
+            try:
+                checkpoint()
+            except OSError:
+                pass  # the run's final save still carries the restoration
+        errors.append(f"{lane}: open-issue not started (the run deadline left only "
+                      f"the save margin); no attempt charged")
+        return "not_started"
     if result is not None and result.get("dry_run"):
         # The broker is rehearsing: GitHub received no create, so
         # the live retry budget is untouched.

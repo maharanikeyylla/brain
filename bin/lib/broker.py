@@ -1176,7 +1176,7 @@ PULSE_NOTE = ("Your subconscious: the scripts that run without you. `yours` jobs
 GH_READS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "whoami": ((), ()),
     "repo": (("repo",), ()),
-    "issues": (("repo",), ("label", "max", "creator", "compact", "all")),
+    "issues": (("repo",), ("label", "max", "creator", "compact", "all", "title_prefix")),
     "pr": (("repo", "number"), ()),
     "checks": (("repo", "number"), ()),
     "contributing": (("repo",), ()),
@@ -1205,7 +1205,9 @@ GH_EXAMPLES = {
     "issues": ('teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100, "creator", '
                '"compact" and "all" true/false: "max" caps the count; "all" pages through every open '
                'issue only together with "creator" and "compact": true, and "compact" keeps only '
-               'number/title/user/created_at so a whole listing fits the answer budget)'),
+               'number/title/user/created_at so a whole listing fits the answer budget; '
+               '"title_prefix" with that exhaustive shape returns only the titles starting with it, '
+               'whole, instead of the budget clipping rows the search would discard)'),
     "pr": 'teeny gh pr \'{"repo": "owner/name", "number": 12}\'',
     "checks": 'teeny gh checks \'{"repo": "owner/name", "number": 12}\'',
     "contributing": 'teeny gh contributing \'{"repo": "owner/name"}\'',
@@ -1223,7 +1225,9 @@ GH_EXAMPLES = {
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
                     '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
                     '"reopen_owed": recover a checkpointed close whose answer was lost, with '
-                    '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in)'),
+                    '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in; '
+                    'the same window on an original close is its execution deadline — past it, the close is '
+                    'refused unsent)'),
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -1306,6 +1310,17 @@ def _gh_argv(verb: str, args: Json) -> list[str]:
         # budget can hold. A whole-repo exhaustive read in full
         # bodies would burn upstream pages only to be clipped here.
         raise _gh_shape(verb, '"all" pages through every open issue only with "creator" and "compact": true')
+    if "title_prefix" in args:
+        prefix = args["title_prefix"]
+        if not isinstance(prefix, str) or not 0 < len(prefix) <= 200 or "\n" in prefix:
+            raise _gh_shape(verb, '"title_prefix" is a title prefix')
+        if not (args.get("all") is True and args.get("compact") is True and args.get("creator")):
+            # The prefix bounds an exhaustive absence proof to
+            # its matching set before the answer budget is
+            # applied; on any other listing it would only
+            # hide rows the caller asked to see whole.
+            raise _gh_shape(verb, '"title_prefix" bounds an exhaustive listing only with "all", '
+                                  '"compact": true and "creator"')
     for key in ("max", "days"):
         if key in args:
             argv.append(f"--{key}={_gh_int(verb, args, key)}")
@@ -1553,6 +1568,18 @@ def gh(body: Json, entry: Json) -> Json:
             raise _gh_shape(verb, '"close_not_after" is not before "close_not_before"')
         if "close_not_after" in args and "close_not_before" not in args:
             raise _gh_shape(verb, '"close_not_after" needs "close_not_before"')
+        if args.get("reopen_owed") is not True and "close_not_after" in window \
+                and dt.datetime.now(dt.timezone.utc) > window["close_not_after"]:
+            # This call runs under the shared request lock, so
+            # a close that queued here past its checkpoint
+            # window is refused before the hand can send it:
+            # a late close would land outside the window its
+            # recovery is entitled to undo. Recovery calls
+            # (`reopen_owed`) name a window already past by
+            # design and pass through untouched; the hand
+            # re-checks the deadline before its PATCH.
+            raise Refused('"close_not_after" has passed: this close was not sent; '
+                          "checkpoint a fresh window and close again")
     own = mindclone.selfclone.repo().lower()
     if verb in ("push", "open-pr") and isinstance(args.get("repo"), str) and args["repo"].lower() == own:
         raise Refused(f"{args['repo']} is your own repository: change it with teeny repo, edits in repo/, then "
@@ -1561,6 +1588,25 @@ def gh(body: Json, entry: Json) -> Json:
         code, out = tick._run_hand("gh", _gh_argv(verb, args), None)
         answer = _hand_answer(code, out, entry)
         if answer["status"] == "ok":
+            if verb == "issues" and isinstance(args.get("title_prefix"), str) \
+                    and isinstance(out, dict) and isinstance(out.get("issues"), list):
+                # Bound the exhaustive listing to its matching
+                # set before the answer budget is applied: a
+                # whole compact listing can outgrow GH_BUDGET
+                # on rows the caller's title search would
+                # discard anyway, and clipping those would
+                # report `omitted` for a listing the hand read
+                # whole. Rows that cannot be judged (no title
+                # string) are kept, so the caller's own
+                # malformed-row refusal still fires; an
+                # incomplete upstream listing never reaches
+                # here, because the hand raises instead of
+                # answering.
+                prefix = args["title_prefix"]
+                out = {**out, "issues": [row for row in out["issues"]
+                                         if not (isinstance(row, dict)
+                                                 and isinstance(row.get("title"), str)
+                                                 and not row["title"].startswith(prefix))]}
             answer["result"], omitted = _gh_data(out)
             answer["note"] = GH_NOTE
             if omitted:

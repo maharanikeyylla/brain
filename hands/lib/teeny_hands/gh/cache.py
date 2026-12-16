@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS gh_cache (
     value      TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS gh_cache_gen (
+    kind  TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    gen   INTEGER NOT NULL,
+    PRIMARY KEY (kind, scope)
+);
 """
 
 _MISS = object()
@@ -63,16 +69,43 @@ def _read(key: str) -> Any:
         return _MISS
 
 
-def _write(key: str, kind: str, value: Any) -> None:
+def _generation(conn: sqlite3.Connection, kind: str, scope: str | None) -> int:
+    """KIND's invalidation generation for SCOPE, plus the
+    whole-kind one: a write bumps its scope's (or the kind's),
+    and a fetch publishes only into the generation it began
+    in, so a listing fetched before a write cannot restore
+    the pre-write answer after the write forgot it."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(gen), 0) FROM gh_cache_gen WHERE kind = ? AND scope IN ('', ?)",
+        (kind, scope or ""),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _write(key: str, kind: str, value: Any, scope: str | None = None,
+           generation: int | None = None) -> None:
     try:
         conn = open_db(_SCHEMA)
         try:
-            at = hand.now()
-            conn.execute(
-                "INSERT OR REPLACE INTO gh_cache (key, kind, value, expires_at) VALUES (?, ?, ?, ?)",
-                (key, kind, json.dumps(value, ensure_ascii=False), at + TTL[kind]),
-            )
-            conn.execute("DELETE FROM gh_cache WHERE expires_at <= ?", (at,))
+            # The generation check and the insert share one
+            # write transaction: an invalidation landing
+            # between them would otherwise be overwritten by
+            # the stale value this fetch began with.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if generation is not None and _generation(conn, kind, scope) != generation:
+                    conn.execute("ROLLBACK")
+                    return
+                at = hand.now()
+                conn.execute(
+                    "INSERT OR REPLACE INTO gh_cache (key, kind, value, expires_at) VALUES (?, ?, ?, ?)",
+                    (key, kind, json.dumps(value, ensure_ascii=False), at + TTL[kind]),
+                )
+                conn.execute("DELETE FROM gh_cache WHERE expires_at <= ?", (at,))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
@@ -92,12 +125,28 @@ def forget(kind: str, scope: str | None = None) -> None:
     try:
         conn = open_db(_SCHEMA)
         try:
-            if scope is None:
-                conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
-            else:
-                prefix = f"{kind}:{scope}:"
-                conn.execute("DELETE FROM gh_cache WHERE kind = ? AND substr(key, 1, ?) = ?",
-                             (kind, len(prefix), prefix))
+            # Bump the generation in the same transaction as
+            # the delete: a fetch already in flight for this
+            # scope began in the old generation, and its
+            # publish is refused instead of restoring the
+            # answer this write just made stale.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO gh_cache_gen (kind, scope, gen) VALUES (?, ?, 1) "
+                    "ON CONFLICT(kind, scope) DO UPDATE SET gen = gen + 1",
+                    (kind, scope or ""),
+                )
+                if scope is None:
+                    conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
+                else:
+                    prefix = f"{kind}:{scope}:"
+                    conn.execute("DELETE FROM gh_cache WHERE kind = ? AND substr(key, 1, ?) = ?",
+                                 (kind, len(prefix), prefix))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
@@ -113,6 +162,15 @@ def cached(kind: str, parts: tuple[Any, ...], fetch: Callable[[], Any],
     hit = _read(key)
     if hit is not _MISS:
         return hit
+    generation = None
+    try:
+        conn = open_db(_SCHEMA)
+        try:
+            generation = _generation(conn, kind, scope)
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        generation = -1  # unreadable generation never matches: fetch, but publish nothing
     value = fetch()
-    _write(key, kind, value)
+    _write(key, kind, value, scope=scope, generation=generation)
     return value

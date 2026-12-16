@@ -268,6 +268,31 @@ class ReadsTest(Scratch):
         self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
         self.assertEqual(len(self.gh.requests("GET", "/repos/a/c/issues")), 1)
 
+    def test_an_in_flight_fetch_cannot_restore_a_forgotten_listing(self):
+        # A listing fetch begins, a write forgets the scope
+        # while the fetch is in flight, and the fetch then
+        # publishes its pre-write answer: without a
+        # generation check the stale entry returns with a
+        # fresh TTL and the next ordinary listing misses the
+        # write for ten minutes.
+        fetches = []
+
+        def stale_fetch():
+            fetches.append(1)
+            cache.forget("issues", "a/b")  # the write lands mid-fetch
+            return [{"number": 1}]
+
+        self.assertEqual(cache.cached("issues", ("a/b",), stale_fetch, scope="a/b"),
+                         [{"number": 1}])
+        # The fetched value was returned to its caller but
+        # not published: the next read fetches again.
+        self.assertEqual(cache.cached("issues", ("a/b",), lambda: [{"number": 2}], scope="a/b"),
+                         [{"number": 2}])
+        # And that second fetch, undisturbed, does publish.
+        self.assertEqual(cache.cached("issues", ("a/b",), lambda: [{"number": 3}], scope="a/b"),
+                         [{"number": 2}])
+        self.assertEqual(len(fetches), 1)
+
     def test_cache_forget_survives_a_store_that_cannot_be_written(self):
         from unittest import mock
 

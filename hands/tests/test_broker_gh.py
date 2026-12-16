@@ -91,6 +91,14 @@ class GhVerbsTest(GhCase):
                          "expect_creator": "tiny-terminal",
                          "close_not_before": "2026-12-16T12:00:00Z",
                          "close_not_after": "2026-12-16T12:15:00Z"}),
+        # The original close carries its checkpoint window
+        # too, as its execution deadline; a window still
+        # open passes through untouched.
+        ("close-issue", {"repo": "tiny-terminal/brain", "number": 4, "survivor": 2,
+                         "expect_title_prefix": "Needs a person:",
+                         "expect_creator": "tiny-terminal",
+                         "close_not_before": "2999-01-01T00:00:00Z",
+                         "close_not_after": "2999-01-01T00:15:00Z"}),
     ]
 
     def test_every_read_reaches_the_hand_as_its_argv(self):
@@ -215,6 +223,56 @@ class GhAnswersTest(GhCase):
         self.assertLessEqual(len(json.dumps(out["result"])), 40_000)
         self.assertEqual(out["omitted"], 25 - len(kept))
         self.assertEqual([i["number"] for i in kept], list(range(1, len(kept) + 1)), "the first ones are kept")
+
+    def test_an_exhaustive_listing_is_bounded_by_its_title_prefix_before_the_budget(self):
+        # 200 compact rows outgrow GH_BUDGET whole, and the
+        # clipping loop would report `omitted` for a listing
+        # the hand read complete — which an absence proof
+        # must reject. With a title prefix the broker keeps
+        # the complete matching set and the budget only
+        # judges that set.
+        rows = [{"number": n, "title": f"some other issue number {n} with a longish title",
+                 "user": "tiny-terminal", "created_at": "2026-12-16T00:00:00Z"}
+                for n in range(1, 201)]
+        rows += [{"number": 900 + n, "title": f"Needs a person: ask {n}",
+                  "user": "tiny-terminal", "created_at": "2026-12-16T00:00:00Z"}
+                 for n in range(3)]
+        self.start(env={"FAKE_GH_OUT_ISSUES": json.dumps({"ok": True, "issues": rows})})
+        args = {"repo": "a/b", "creator": "tiny-terminal", "compact": True, "all": True,
+                "max": 100, "title_prefix": "Needs a person:"}
+        code, out = self.gh("issues", args)
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertNotIn("omitted", out)
+        self.assertEqual([i["number"] for i in out["result"]["issues"]], [900, 901, 902])
+        # The prefix is the broker's bound, never the hand's:
+        # the hand still reads the whole listing.
+        call = self.hand_calls()[-1]
+        self.assertEqual(call["argv"], ["issues", "a/b", "--creator=tiny-terminal",
+                                        "--compact", "--all", "--max=100"])
+
+    def test_a_title_prefix_without_the_exhaustive_shape_is_refused(self):
+        self.start()
+        code, out = self.gh("issues", {"repo": "a/b", "title_prefix": "Needs a person:"})
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"title_prefix" bounds an exhaustive listing', out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+
+    def test_a_close_past_its_checkpoint_window_is_refused_before_the_hand(self):
+        # The broker holds the shared request lock while it
+        # answers: a close whose window passed in that queue
+        # is refused here, before the hand can send it late.
+        # A recovery call names a past window by design and
+        # still passes through (the WRITES table covers it).
+        self.start()
+        code, out = self.gh("close-issue", {"repo": "tiny-terminal/brain", "number": 3,
+                                            "survivor": 2,
+                                            "expect_title_prefix": "Needs a person:",
+                                            "expect_creator": "tiny-terminal",
+                                            "close_not_before": "2020-01-01T00:00:00Z",
+                                            "close_not_after": "2020-01-01T00:15:00Z"})
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"close_not_after" has passed', out["reason"])
+        self.assertEqual(self.hand_calls(), [])
 
     def test_a_rehearsal_runs_the_hand_which_rehearses_itself(self):
         self.start(MIND_DRY_RUN=None)

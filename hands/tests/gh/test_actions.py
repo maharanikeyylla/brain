@@ -1359,6 +1359,129 @@ class IssueTest(Scratch):
         self.assertNotIn("already_closed", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
 
+    def test_reopen_owed_confirmed_missing_target_is_terminal(self):
+        # The duplicate was deleted after the checkpoint and
+        # the survivor closed too: GitHub answers 404 for the
+        # target while the repository still answers, so the
+        # absence is confirmed and the pair can retire
+        # instead of blocking fresh asks forever.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "Not Found"}, status=404)
+        self.gh.route("GET", "/repos/tiny-terminal/brain",
+                      {"full_name": "tiny-terminal/brain", "private": False})
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "target_missing"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_missing_target_without_repo_access_stays_retryable(self):
+        # The same 404 beside a repository that does not
+        # answer either proves nothing about the target:
+        # the refusal stays a plain retryable unconfirmed.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "Not Found"}, status=404)
+        self.gh.route("GET", "/repos/tiny-terminal/brain",
+                      {"message": "Not Found"}, status=404)
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("recovery_terminal", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_windowless_unattributed_close_is_terminal(self):
+        # No checkpoint window and no closer on the read:
+        # the missing floor decides before the missing
+        # metadata, so the pair reaches `unidentified_close`
+        # instead of resetting its retirement count on
+        # every retry. (With a window, the same unattributed
+        # read stays retryable — see the test above.)
+        self._closed_target("2026-12-16T12:01:00Z", closed_by=None)
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "unidentified_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_window_bounds_at_datetime_limits_answer(self):
+        # A floor at Python's datetime minimum must answer
+        # the window check, not raise OverflowError from
+        # shifting the bound by the clock skew.
+        self._closed_target("2026-12-16T12:01:00Z")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "0001-01-01T00:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "close_outside_checkpoint_window"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_open_retitled_target_is_not_a_reopen(self):
+        # The survivor fell and the target stands open, but
+        # retitled out of the selected classification: the
+        # recovery shortcut must not report a reopen of a
+        # different ask; the pair retires terminally.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "something else entirely",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u41", "body": "b"})
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "target_retitled"))
+        self.assertNotIn("reopened", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_open_target_stands_without_claiming_the_reopen(self):
+        # The target stands open as the same ask again, but
+        # this hand did not reopen it: the answer names it
+        # standing (`already_open`, `target_open`) without a
+        # `reopened` claim.
+        self.standing(41)
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["already_open"], out["target_open"]), (True, True))
+        self.assertNotIn("reopened", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_close_past_its_checkpoint_deadline_is_not_sent(self):
+        # The window is the close's execution deadline: a
+        # close that reaches the hand after its ceiling
+        # answers `close_not_sent` and sends no PATCH, so it
+        # cannot land as a close recovery would disown.
+        self.standing(41)
+        self.standing(40)
+        # The scratch clock stands at 2026-09-14T07:00:00Z:
+        # this window closed three quarters of an hour ago.
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-09-14T06:00:00Z",
+                                   "close_not_after": "2026-09-14T06:15:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
     def test_confirmed_state_changes_forget_the_ordinary_listing(self):
         # A confirmed reopen and an already-closed answer both
         # forget the repository's ordinary listing cache, so
