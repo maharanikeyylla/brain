@@ -900,8 +900,17 @@ creator listing, read whole) so no duplicate opens. A lane whose
 evidence pulse could not read whole is `unknown`, never recovered
 on missing evidence. Two consecutive
 clean runs count as recovery (the pause flaps); the tool records
-`recovered_at` and never closes its issues, so a later outage opens
-a fresh ask.
+`recovered_at` and never closes its issues. An ask still open after
+recovery is re-adopted by the next outage rather than replaced — a
+person closes the old ask for a fresh one. While a lane is down the
+tool re-checks that its ask is still open: closing it earns one
+fresh ask, and a second close in the same outage is read as the
+person acknowledging it, so no more asks open until recovery. The
+three-attempt cap on failed opens caps writes only: an
+`ask_failed` lane still re-reads the open listing, so a create
+that committed while its answer was lost is adopted. The tool
+publishes only when its verified login owns the destination
+repository; another installation's status is never sent here.
 
 ## Who talks to it
 

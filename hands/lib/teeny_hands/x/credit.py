@@ -10,9 +10,12 @@ ran out (issue #686).
 - When the wait ends, the first caller to ask makes one cheap read ("who am
   I"). It holds a lease in the row, so nobody else probes or calls meanwhile,
   and a prober that dies only costs its lease.
-- The probe answers 2xx: the pause is deleted and the caller goes on. 402: the
-  next wait doubles, from FIRST_WAIT up to MAX_WAIT. Anything else (X down, a
-  429) proves nothing, so the pause stands for another FIRST_WAIT.
+- The probe answers 2xx: the pause is deleted, the probe's time is kept
+  (`x_credit_probe`), and the caller goes on. The kept time is what lets
+  pulse tell a refusal the probe settled from a live wall whose store
+  could not keep its row. 402: the next wait doubles, from FIRST_WAIT up
+  to MAX_WAIT. Anything else (X down, a 429) proves nothing, so the pause
+  stands for another FIRST_WAIT.
 - Calls already under way when a pause starts neither lengthen nor end it:
   only the probe does.
 
@@ -41,6 +44,10 @@ MAX_WAIT = 60 * 60.0
 PROBE_LEASE = 120.0
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS x_credit_probe (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    last_ok REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS x_credit_pause (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
     since       REAL NOT NULL,
@@ -136,6 +143,7 @@ def probed(token: str, status: int | None) -> float | None:
                 if row["probe"] != token:
                     return max(now + 1, _next_at(row, now))
                 if status == 200:
+                    conn.execute("INSERT OR REPLACE INTO x_credit_probe (id, last_ok) VALUES (1, ?)", (now,))
                     conn.execute("DELETE FROM x_credit_pause WHERE id = 1")
                     return None
                 strikes = row["strikes"] + (status == 402)

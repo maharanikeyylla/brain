@@ -65,7 +65,7 @@ class XRefusals(PulseDeepLines):
     """pulse._x_refusals: `codes` stands only while the credit wall
     stands now, and a ledger that cannot be read says so."""
 
-    def db(self, *, paused=False, landed_at=None, malformed=False):
+    def db(self, *, paused=False, landed_at=None, malformed=False, probe_ok_at=None):
         path = self.root / "state" / "hands.db"
         path.parent.mkdir(parents=True, exist_ok=True)
         if malformed:
@@ -79,6 +79,9 @@ class XRefusals(PulseDeepLines):
             "CREATE TABLE x_mentions (id TEXT PRIMARY KEY, seen_at REAL);")
         if paused:
             conn.execute("INSERT INTO x_credit_pause VALUES (1, ?, 2, ?, NULL, 0)", (T0 - 7200, T0 + 900))
+        if probe_ok_at is not None:
+            conn.execute("CREATE TABLE x_credit_probe (id INTEGER PRIMARY KEY CHECK (id = 1), last_ok REAL NOT NULL)")
+            conn.execute("INSERT INTO x_credit_probe VALUES (1, ?)", (probe_ok_at,))
         if landed_at is not None:
             conn.execute("INSERT INTO x_posts VALUES ('p1', 'post', 'gm', ?)", (landed_at,))
         conn.commit()
@@ -119,6 +122,29 @@ class XRefusals(PulseDeepLines):
         self.refused(T0 - 1800)
         got = pulse._x_refusals(T0 - 2 * 86400)
         self.assertEqual(got["codes"], [])
+
+    def test_a_successful_probe_settles_a_fresh_refusal(self):
+        # The refusal is fresh and no landing followed it, but the
+        # credit probe answered 2xx after it and deleted the pause
+        # row: the refusal is settled history, not a live wall.
+        self.db(paused=False, probe_ok_at=T0 - 600)
+        self.refused(T0 - 1800)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], [])
+        self.assertIn("last_probe_ok_at", got)
+
+    def test_a_refusal_after_the_last_probe_still_stands(self):
+        # The wall whose store could not keep its row: the newest
+        # refusal postdates the last successful probe, so it stands.
+        self.db(paused=False, probe_ok_at=T0 - 1800)
+        self.refused(T0 - 600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], ["x_paused"])
+
+    def test_a_standing_pause_row_outranks_an_old_probe(self):
+        self.db(paused=True, probe_ok_at=T0 - 86400)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
 
     def test_a_malformed_deferred_file_is_unreadable_not_a_crash(self):
         self.db(paused=True)

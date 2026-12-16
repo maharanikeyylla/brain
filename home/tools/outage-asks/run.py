@@ -87,9 +87,12 @@ bodies would be cut; the hand pages through every one of them,
 so a listing the broker passed on whole (`omitted` absent)
 proves absence, and a listing cut by the budget, or too long to
 read whole, proves nothing. Only an issue Teeny itself authored
-is adopted: `teeny gh whoami` must report `matches` true, and
-its verified `login` names the author — a matching title from
-another author is not Teeny's ask and does not suppress one. Otherwise one issue opens through
+is adopted: `teeny gh whoami` must report `matches` true for the
+owner of the fixed destination repository, and its verified
+`login` names the author — a matching title from another author
+is not Teeny's ask and does not suppress one, and an installation
+whose verified login is some other account publishes nothing
+here: its status is not this repository's to receive. Otherwise one issue opens through
 `teeny gh open-issue` (the same verb the mind's open_issue
 intent lands on, bin/lib/tick.py) with the lane's fixed title.
 There is never more than one open ask per lane: a still-open
@@ -98,8 +101,16 @@ the evidence, and a fresh ask opens only when none stands. A
 search that cannot prove absence opens nothing that run: an
 ask is never opened blind after a failed search. A refused or
 failed open counts an attempt; after 3 failed attempts in one
-outage the lane stops trying until it recovers. A broker
-rehearsal (`dry_run`) created nothing and counts no attempt.
+outage the lane stops opening until it recovers — but the cap is
+on writes, not on looking: an `ask_failed` lane still re-checks
+the open listing every run, so a create that committed at GitHub
+while its answer was lost is adopted when it appears. An asked
+lane likewise re-checks that its ask is still open every run:
+closing the ask while the lane is still down earns one fresh
+ask, and only a second close in the same outage is read as the
+person acknowledging it (`acknowledged` — no more asks until
+recovery). A broker rehearsal (`dry_run`) created nothing and
+counts no attempt.
 
 Recovery takes two consecutive runs with the condition false —
 the pause flaps, so one clean probe is not recovery, and an
@@ -474,7 +485,7 @@ JUDGES = {"x": judge_x, "receipts": judge_receipts, "moltbook": judge_moltbook}
 
 def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
-            "since": None, "recovered_at": None, "silent_since": None}
+            "reopens": 0, "since": None, "recovered_at": None, "silent_since": None}
 
 
 def _valid_lane(record):
@@ -484,7 +495,7 @@ def _valid_lane(record):
         return False
     if record.get("issue") is not None and type(record.get("issue")) is not int:
         return False
-    for counter in ("attempts", "clean_runs"):
+    for counter in ("attempts", "clean_runs", "reopens"):
         if type(record.get(counter, 0)) is not int or record.get(counter, 0) < 0:
             return False
     for stamp in ("since", "recovered_at", "silent_since"):
@@ -526,16 +537,28 @@ def save_state(path, state):
 
 # --- asks --------------------------------------------------------------------------
 
-def own_login():
+def own_login(errors):
     """Teeny's verified GitHub login from the broker's whoami read,
     or None. `expected` is only the configured name: the token's
     own `login` counts, and only when whoami says it `matches` —
-    an unverified identity adopts nothing."""
+    an unverified identity adopts nothing. The destination is the
+    fixed REPO, so the verified login must also be that
+    repository's owner: a different installation whose token
+    matches its own configured account still publishes nothing
+    here, because this repository is not its destination."""
     result, _ = gh_call("whoami", {})
     if not result or result.get("matches") is not True:
         return None
     login = result.get("login")
-    return login.lower() if isinstance(login, str) and login else None
+    if not isinstance(login, str) or not login:
+        return None
+    login = login.lower()
+    owner = REPO.split("/", 1)[0].lower()
+    if login != owner:
+        errors.append(f"verified login {login} is not the owner of {REPO}; "
+                      "this installation's outage status is not published there")
+        return None
+    return login
 
 
 def find_ask(lane, since, login):
@@ -573,7 +596,7 @@ def ask_body(lane, evidence):
             "I will stop asking once this lane recovers.")
 
 
-def try_ask(lane, record, evidence, facts, login, errors, opened):
+def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=True):
     found, number, stale = find_ask(lane, record.get("since"), login)
     if found == "found":
         record["issue"] = number
@@ -582,6 +605,10 @@ def try_ask(lane, record, evidence, facts, login, errors, opened):
         return
     if found == "unreadable":
         errors.append(f"{lane}: open-issue search could not prove absence; nothing opened")
+        return
+    if not allow_write:
+        # The write cap stands, but the read above already ran: a
+        # create whose answer was lost would have been adopted.
         return
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
     result, _ = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
@@ -622,7 +649,7 @@ def run(dry_run=False):
         return 1
     directory = own_dir()
     state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
-    login = own_login()
+    login = own_login(errors)
     lanes_out = {}
     for lane, judge in JUDGES.items():
         record = state["lanes"].setdefault(lane, fresh_lane())
@@ -632,11 +659,33 @@ def run(dry_run=False):
         if status == "down":
             record["clean_runs"] = 0
             if record["phase"] in ("up", "recovered"):
-                record.update(phase="down", issue=None, attempts=0, since=fmt_time(at),
+                record.update(phase="down", issue=None, attempts=0, reopens=0, since=fmt_time(at),
                               silent_since=facts.get("silent_since"))
+            if record["phase"] == "asked":
+                # The local asked state never outranks GitHub: the
+                # ask must still be open. A close while the lane is
+                # down earns one fresh ask; a second close in the
+                # same outage is the person's acknowledgement.
+                found, number, stale = find_ask(lane, record.get("since"), login)
+                if found == "found":
+                    record["issue"] = number
+                    record["adopted_stale"] = stale
+                elif found == "absent" and not dry_run:
+                    if record.get("reopens", 0) < 1:
+                        record.update(phase="down", issue=None, attempts=0,
+                                      reopens=record.get("reopens", 0) + 1)
+                        evidence += "; the ask was closed while the lane is still down, opening one fresh ask"
+                    else:
+                        record["phase"] = "acknowledged"
+                        evidence += (f"; ask #{record.get('issue')} was closed again while the lane "
+                                     "is still down; read as acknowledged, no more asks this outage")
+                elif found == "absent":
+                    evidence += "; the ask is no longer open (dry run: nothing reopened)"
             if record["phase"] == "down" and not dry_run:
                 try_ask(lane, record, evidence, facts, login, errors, opened)
-            elif record["phase"] == "down" and dry_run:
+            elif record["phase"] == "ask_failed" and not dry_run:
+                try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=False)
+            elif record["phase"] in ("down", "ask_failed") and dry_run:
                 found, number, stale = find_ask(lane, record.get("since"), login)
                 if found == "found":
                     record["issue"] = number
@@ -644,13 +693,13 @@ def run(dry_run=False):
         elif status == "unknown":
             record["clean_runs"] = 0  # an unknown run breaks the recovery count
         elif status == "up":
-            if record["phase"] in ("down", "asked", "ask_failed"):
+            if record["phase"] in ("down", "asked", "ask_failed", "acknowledged"):
                 record["clean_runs"] += 1
                 if record["clean_runs"] >= RECOVERY_RUNS:
-                    record.update(phase="up", issue=None, attempts=0, clean_runs=0,
+                    record.update(phase="up", issue=None, attempts=0, clean_runs=0, reopens=0,
                                   since=None, recovered_at=fmt_time(at))
         out_status = status
-        if status == "up" and record["phase"] in ("down", "asked", "ask_failed"):
+        if status == "up" and record["phase"] in ("down", "asked", "ask_failed", "acknowledged"):
             out_status = "down"  # one clean run is not recovery yet
             evidence += f"; clean run {record['clean_runs']} of {RECOVERY_RUNS} toward recovery"
         if record.get("phase") == "asked" and record.get("adopted_stale"):

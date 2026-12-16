@@ -225,9 +225,11 @@ def _x_refusals(since: float) -> Json:
     probe already answered 2xx and deleted it, so a refusal recorded
     before that probe is history, not a live wall. Historical
     refusals only stand for a live wall when the row cannot be read
-    at all, or when the newest refusal postdates the last proof X
-    answered (a landed post or reply, a seen mention) and is still
-    fresh — the shape of a wall whose store could not keep its row,
+    at all, or when the newest refusal postdates every proof X
+    answered — a landed post or reply, a seen mention, or the last
+    successful credit probe (`x_credit_probe`, kept by the probe
+    that deletes the pause row) — and is still fresh: the shape of
+    a wall whose store could not keep its row,
     where calls keep reaching X and keep being refused. Deferred
     intents are counted and reported, but tick re-holds them only
     while the pause holds, so with the row readable and absent they
@@ -239,6 +241,7 @@ def _x_refusals(since: float) -> Json:
     unreadable = False
     last_refusal: float | None = None
     last_ok: float | None = None
+    last_probe_ok: float | None = None
     pause_known = False
     path = hand.state_dir() / "hands.db"
     if path.is_file():
@@ -253,6 +256,11 @@ def _x_refusals(since: float) -> Json:
                         out["strikes"] = row[1]
                         out["next_try_at"] = _iso(row[2] * 1000 if isinstance(row[2], (int, float)) else None)
                 pause_known = True
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_probe'").fetchone():
+                    probe = conn.execute("SELECT last_ok FROM x_credit_probe WHERE id = 1").fetchone()
+                    if probe and isinstance(probe[0], (int, float)):
+                        last_probe_ok = float(probe[0])
+                        out["last_probe_ok_at"] = _iso(last_probe_ok * 1000)
                 for sql in ("SELECT max(created_at) FROM x_posts WHERE created_at >= ?",
                             "SELECT max(seen_at) FROM x_mentions WHERE seen_at >= ?"):
                     try:
@@ -311,8 +319,9 @@ def _x_refusals(since: float) -> Json:
     if last_refusal is not None:
         out["last_refusal_at"] = _iso(last_refusal * 1000)
     now = hand.now()
+    settled_by = max((t for t in (last_ok, last_probe_ok) if t is not None), default=None)
     fresh_refusal = (last_refusal is not None and now - last_refusal <= X_REFUSAL_FRESH_SECONDS
-                     and (last_ok is None or last_refusal > last_ok))
+                     and (settled_by is None or last_refusal > settled_by))
     if out["paused"] or fresh_refusal or (not pause_known and (out["refused"] or out["deferred"])):
         codes.append("x_paused")
     if unreadable:

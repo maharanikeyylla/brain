@@ -33,7 +33,10 @@ if sys.argv[1] == "gh":
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
         fh.write(json.dumps({"verb": verb, "body": body}) + "\\n")
     if verb == "whoami":
-        if os.environ.get("FAKE_WHOAMI") == "mismatch":
+        if os.environ.get("FAKE_WHOAMI") == "foreign":
+            print(json.dumps({"status": "ok", "result": {"login": "other-owner",
+                                                         "expected": "other-owner", "matches": True}}))
+        elif os.environ.get("FAKE_WHOAMI") == "mismatch":
             print(json.dumps({"status": "ok", "result": {"login": "someone-else",
                                                          "expected": "tiny-terminal", "matches": False}}))
         else:
@@ -60,7 +63,12 @@ if sys.argv[1] == "gh":
             print(json.dumps({"status": "ok", "result": {"dry_run": True,
                                                          "would_open_issue": body["repo"]}}))
             sys.exit(0)
-        print(json.dumps({"status": "ok", "result": {"number": 4242}})); sys.exit(0)
+        issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
+        number = max([i.get("number", 4241) for i in issues] + [4241]) + 1
+        issues.append({"number": number, "title": body["title"], "user": "tiny-terminal",
+                       "created_at": os.environ.get("OUTAGE_ASKS_NOW", "2026-12-16T12:00:00Z")})
+        Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+        print(json.dumps({"status": "ok", "result": {"number": number}})); sys.exit(0)
 print(json.dumps({"status": "error"}))
 '''
 
@@ -288,6 +296,48 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["lanes"]["x"]["attempts"], 3)
         self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
 
+    def test_ask_failed_still_reconciles_a_create_whose_answer_was_lost(self):
+        # Three refused opens exhaust the write cap, but the cap
+        # is on writes, not on looking: when the listing later
+        # shows the ask (the third create had committed while its
+        # answer was lost), it is adopted with no new write.
+        for _ in range(3):
+            self.run_tool(x_down_pulse(), FAKE_OPEN="refuse")
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["issue"], 555)
+        self.assertEqual(len(self.gh_calls("open-issue")), 3)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+
+    def test_a_closed_ask_reopens_once_then_a_second_close_acknowledges(self):
+        self.run_tool(x_down_pulse())  # opens 4242
+        self.issues_file.write_text("[]")  # a person closes it while still down
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [4242])
+        self.assertIn("closed while the lane is still down", out["lanes"]["x"]["evidence"])
+        self.issues_file.write_text("[]")  # closed again in the same outage
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [])
+        self.assertIn("acknowledged", out["lanes"]["x"]["evidence"])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "acknowledged")
+        self.assertEqual(len(self.gh_calls("open-issue")), 2)
+        self.run_tool(all_up_pulse())
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+
+    def test_a_foreign_installation_publishes_nothing_here(self):
+        # whoami matches its own configured account, but that
+        # account does not own the destination repository.
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_WHOAMI="foreign")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        self.assertIsNone(out["lanes"]["x"]["issue"])
+        self.assertTrue(any("not the owner" in e for e in out["errors"]))
+
     def test_corrupt_state_is_renamed_and_the_open_ask_is_adopted(self):
         self.state_dir.mkdir(parents=True)
         (self.state_dir / "state.json").write_text("{corrupt")
@@ -330,6 +380,16 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["lanes"]["x"]["status"], "up")
         self.assertIsNone(out["lanes"]["x"]["issue"])
         self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
+        # The old ask is still open, so the new outage re-adopts
+        # it instead of opening a duplicate.
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(out["lanes"]["x"]["issue"], 4242)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+        # A person closes the old ask; the next outage opens fresh.
+        self.issues_file.write_text("[]")
+        self.run_tool(all_up_pulse())
+        self.run_tool(all_up_pulse())
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(out["opened"], [4242])
         self.assertEqual(len(self.gh_calls("open-issue")), 2)

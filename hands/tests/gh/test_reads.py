@@ -128,6 +128,19 @@ class ReadsTest(Scratch):
         query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
         self.assertEqual(query["creator"], "tiny-terminal")
 
+    def test_exhaustive_issues_bypass_the_cache_but_ordinary_reads_keep_it(self):
+        # An exhaustive listing is an absence proof: a cached empty
+        # listing (a create whose invalidation failed) must never
+        # be served as that proof. Ordinary listings stay cached.
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "one", "user": {"login": "x"}}])
+        reads.issues("a/b", None, 5, exhaustive=True)
+        reads.issues("a/b", None, 5, exhaustive=True)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
+        reads.issues("a/b", None, 5)
+        reads.issues("a/b", None, 5)
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 3)
+
     def test_issues_reject_a_malformed_page_instead_of_dropping_it(self):
         # A dropped entry would let a caller read a broken listing
         # as proof an issue is absent.
