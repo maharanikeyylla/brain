@@ -36,13 +36,22 @@ bin/lib/evolve_evidence.py):
   evidence of the credit pause — the `x_credit_pause` row the
   X hand keeps when X answers 402, refused act actions carrying
   the `x_paused` rule, and tick intents deferred under it.
-  Normal credit refusals never reach pulse's failure summaries
-  (bin/act records them inside ok runs), so the summaries are
-  only a fallback for a pulse without `x_refusals`, and there a
-  bare `402` counts only from an X-scoped source (a held draft
-  on the x surface); the `x_paused` rule token is X-specific
-  wherever it stands. If no refusal evidence field is present
-  at all, the lane is unknown, not up.
+  `codes` stands only while the wall stands now: a successful
+  probe deletes the row, and a refusal recorded before it is
+  history. `x_refusals.unreadable` (a ledger pulse could not
+  read) makes the lane unknown, never up or down on counts that
+  prove neither. Normal credit refusals never reach pulse's
+  failure summaries (bin/act records them inside ok runs), so
+  the summaries are only a fallback for a pulse without
+  `x_refusals`, and there a bare `402` counts only from an
+  X-scoped source (a held draft on the x surface); the
+  `x_paused` rule token is X-specific wherever it stands. If
+  no refusal evidence field is present at all, the lane is
+  unknown, not up. `outcomes.evidence_errors` (a ledger behind
+  the outcomes could not be read) likewise makes any silence
+  conclusion unknown: a missing section may mean the reader
+  failed, not that nothing landed. A landing dated inside the
+  window is positive proof and still reads up.
 - receipts: the `jobs[]` row with `job == "receipts"` —
   `last_failures[].at` for the error times (the row caps them
   at the newest five, which still proves two) and
@@ -66,17 +75,21 @@ bin/lib/evolve_evidence.py):
 A lane whose fields pulse lacks is `unknown`: no issue opens for
 it, and the missing field is named in its evidence.
 
-When a lane is down and no open ask stands for it, the open
-issues are searched first through the broker's GitHub read verb
-(`teeny gh issues`) for the lane's fixed title prefix — the
-`call` verb cannot reach GitHub issues (evals/services.toml
-lists only moltbook). The hand pages through every open issue,
+When a lane is down and no open ask stands for it, Teeny's own
+open issues are searched first through the broker's GitHub read
+verb (`teeny gh issues` with `creator`, `compact` and `all`) for
+the lane's fixed title prefix — the `call` verb cannot reach
+GitHub issues (evals/services.toml lists only moltbook). Only
+Teeny's own issues can be its ask, so the search reads that
+listing alone, in the compact index shape (number, title, user,
+created_at) that fits the broker's answer budget where full
+bodies would be cut; the hand pages through every one of them,
 so a listing the broker passed on whole (`omitted` absent)
-proves absence; a listing cut by the broker's budget proves
-nothing. Only an issue Teeny itself authored (the read carries
-`user`; `teeny gh whoami` names Teeny's login) is adopted — a
-matching title from another author is not Teeny's ask and does
-not suppress one. Otherwise one issue opens through
+proves absence, and a listing cut by the budget, or too long to
+read whole, proves nothing. Only an issue Teeny itself authored
+is adopted: `teeny gh whoami` must report `matches` true, and
+its verified `login` names the author — a matching title from
+another author is not Teeny's ask and does not suppress one. Otherwise one issue opens through
 `teeny gh open-issue` (the same verb the mind's open_issue
 intent lands on, bin/lib/tick.py) with the lane's fixed title.
 There is never more than one open ask per lane: a still-open
@@ -259,6 +272,8 @@ def _refusal_code(pulse):
     wherever it stands."""
     structured = pulse.get("x_refusals")
     if isinstance(structured, dict) and isinstance(structured.get("codes"), list):
+        if structured.get("unreadable"):
+            return None, False  # the refusal ledgers could not be read whole
         codes = [c for c in structured["codes"] if isinstance(c, str)]
         if "x_paused" in codes:
             return "x_paused", True
@@ -335,6 +350,9 @@ def judge_x(pulse, at):
         last_landed = landed_at.date().isoformat()
     if silent_hours < 24:
         return "up", f"X landed on {last_landed}, inside 24 hours", {"last_landed": last_landed}
+    if outcomes.get("evidence_errors"):
+        return "unknown", ("X looks silent, but pulse could not read a ledger behind "
+                           "outcomes.x (evidence_errors), so the silence is not proven"), {}
     code, present = _refusal_code(pulse)
     since_date = last_landed or (at - dt.timedelta(days=PULSE_DAYS)).date().isoformat()
     if code:
@@ -342,6 +360,9 @@ def judge_x(pulse, at):
                         f"(last landed {last_landed or 'before the window'}); refusal {code}"), \
             {"last_landed": last_landed, "refusal": code, "silent_since": since_date}
     if not present:
+        structured = pulse.get("x_refusals")
+        if isinstance(structured, dict) and structured.get("unreadable"):
+            return "unknown", "X is silent but pulse could not read the refusal ledgers whole", {}
         return "unknown", ("X is silent but pulse carries no refusal evidence "
                            "(x_refusals, outcomes.failing, jobs, outcomes.held_drafts all absent)"), {}
     return "up", (f"X silent for at least {silent_hours:.0f} hours but no x_paused/402 refusal "
@@ -399,6 +420,9 @@ def judge_moltbook(pulse, at):
     if section is None:
         if "moltbook" not in (outcomes.get("nothing_recorded") or []):
             return "unknown", "pulse outcomes.moltbook is missing", {}
+        if outcomes.get("evidence_errors"):
+            return "unknown", ("pulse outcomes.moltbook is missing, but a ledger behind it "
+                               "could not be read (evidence_errors)"), {}
         if moved:
             return "down", ("no Moltbook post or comment landed in 48 hours while moltbook "
                             "followers/karma moved"), {}
@@ -432,6 +456,10 @@ def judge_moltbook(pulse, at):
         newest = landed_at.date().isoformat() if landed_at else \
             max([d for d in (_parse_day(p.get("at")) for p in posts) if d], default=None)
         return "up", f"Moltbook write landed in 48 hours (newest landing {newest})", {}
+    if outcomes.get("evidence_errors"):
+        return "unknown", ("no Moltbook landing stands, but pulse could not read a ledger "
+                           "behind outcomes.moltbook (evidence_errors), so a landing "
+                           "cannot be ruled out"), {}
     if moved or measured or drew > 0 or attempted > 0 or own > 0:
         return "down", (f"no Moltbook post or comment landed in 48 hours; read side alive "
                         f"(followers moved: {moved}, metrics measured: {measured}, "
@@ -499,26 +527,32 @@ def save_state(path, state):
 # --- asks --------------------------------------------------------------------------
 
 def own_login():
-    """Teeny's GitHub login from the broker's whoami read, or None."""
+    """Teeny's verified GitHub login from the broker's whoami read,
+    or None. `expected` is only the configured name: the token's
+    own `login` counts, and only when whoami says it `matches` —
+    an unverified identity adopts nothing."""
     result, _ = gh_call("whoami", {})
-    if not result:
+    if not result or result.get("matches") is not True:
         return None
-    login = result.get("expected") or result.get("login")
+    login = result.get("login")
     return login.lower() if isinstance(login, str) and login else None
 
 
 def find_ask(lane, since, login):
     """("found", n, stale) / ("absent", None, False) /
     ("unreadable", None, False) for the lane's open ask, searched
-    through the broker's gh read verb. The hand pages through
-    every open issue, so absence is proven only by a listing the
-    broker passed on whole. Only Teeny's own issues count: a
-    matching title from another author is not Teeny's ask. An
-    own ask opened before this outage is stale — re-adopted, but
-    named as such."""
+    through the broker's gh read verb. Only Teeny's own issues can
+    be its ask, so the search asks for that creator's listing
+    alone, compact and whole: the hand pages through every one,
+    and the index shape fits the broker's budget where bodies
+    would be cut. Absence is proven only by a listing the broker
+    passed on whole; the author check below still runs on every
+    row. An own ask opened before this outage is stale —
+    re-adopted, but named as such."""
     if login is None:
         return "unreadable", None, False
-    listing, omitted = gh_call("issues", {"repo": REPO, "max": 100})
+    listing, omitted = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
+                                          "compact": True, "all": True})
     if listing is None or not isinstance(listing.get("issues"), list) or omitted:
         return "unreadable", None, False
     started = parse_time(since)

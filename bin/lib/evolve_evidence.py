@@ -74,23 +74,34 @@ X_COUNTERS = ("likes", "reposts", "quotes", "impressions")
 
 
 class Ledgers:
-    """state/hands.db, read-only; a missing file, table or column reads as empty."""
+    """state/hands.db, read-only; a missing file, table or column reads as empty.
+
+    A store that exists but cannot be read (a malformed database, an I/O
+    error) is not empty evidence: the error's class name is kept in
+    `errors`, and `outcomes` passes it on as `evidence_errors`, so a
+    reader that certifies recovery from these sections can tell "nothing
+    recorded" from "could not look". Only class names travel — never a
+    path, a query or a row."""
 
     def __init__(self, path: Path):
         self.conn = None
+        self.errors: list[str] = []
         if path.is_file():
             try:
                 self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
                 self.conn.row_factory = sqlite3.Row
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
                 self.conn = None
+                self.errors.append(type(exc).__name__)
 
     def rows(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         if self.conn is None:
             return []
         try:
             return self.conn.execute(sql, tuple(params)).fetchall()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                self.errors.append(type(exc).__name__)
             return []
 
     def close(self) -> None:
@@ -217,7 +228,11 @@ def moltbook_outcomes(db: Ledgers, since: float) -> Json | None:
     # moltbook_actions; they are read-side life, not write landings.
     landed_posts = db.rows("SELECT count(*) AS n FROM moltbook_posts WHERE at >= ? AND status IN ('posted', 'verified')",
                            (since,))
-    own = db.rows("SELECT count(*) AS n FROM moltbook_actions WHERE at >= ? AND verb IN ('upvote', 'follow')",
+    # The writer stores upvotes as upvote-post / upvote-comment
+    # (hands/lib/teeny_hands/moltbook/actions.py `_simple`); a bare
+    # 'upvote' verb never lands in this ledger.
+    own = db.rows("SELECT count(*) AS n FROM moltbook_actions WHERE at >= ? "
+                  "AND verb IN ('upvote-post', 'upvote-comment', 'follow')",
                   (since,))
     own_actions = own[0]["n"] if own else 0
     if not posts and not comments and not own_actions:
@@ -483,4 +498,10 @@ def outcomes(db_path: Path, since: float, now: float, cron_failures: Mapping[str
     missing = [k for k, v in sections.items() if not v]
     if missing:
         out["nothing_recorded"] = missing
-    return fit(out)
+    fitted = fit(out)
+    if db.errors:
+        # Added after the fit so the size cut can never drop it: a
+        # section above may be missing or short because its ledger
+        # could not be read, not because nothing happened.
+        fitted["evidence_errors"] = sorted(set(db.errors))
+    return fitted

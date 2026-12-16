@@ -1176,7 +1176,7 @@ PULSE_NOTE = ("Your subconscious: the scripts that run without you. `yours` jobs
 GH_READS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "whoami": ((), ()),
     "repo": (("repo",), ()),
-    "issues": (("repo",), ("label", "max")),
+    "issues": (("repo",), ("label", "max", "creator", "compact", "all")),
     "pr": (("repo", "number"), ()),
     "checks": (("repo", "number"), ()),
     "contributing": (("repo",), ()),
@@ -1201,7 +1201,10 @@ GH_WITHHELD = {
 GH_EXAMPLES = {
     "whoami": "teeny gh whoami",
     "repo": 'teeny gh repo \'{"repo": "owner/name"}\'',
-    "issues": 'teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100)',
+    "issues": ('teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100, "creator", '
+               '"compact" and "all" true/false: "max" caps the count unless "all" pages through every '
+               'open issue, "compact" keeps only number/title/user/created_at so a whole listing fits '
+               'the answer budget)'),
     "pr": 'teeny gh pr \'{"repo": "owner/name", "number": 12}\'',
     "checks": 'teeny gh checks \'{"repo": "owner/name", "number": 12}\'',
     "contributing": 'teeny gh contributing \'{"repo": "owner/name"}\'',
@@ -1218,6 +1221,7 @@ GH_EXAMPLES = {
     "close-issue": 'teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\'',
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 #: The most of any one string a read passes on, and of the whole answer:
 #: other people's words (hands/gh's FEEDBACK_CLIP and FEEDBACK_BUDGET).
 GH_CLIP = 1500
@@ -1278,6 +1282,17 @@ def _gh_argv(verb: str, args: Json) -> list[str]:
         if not isinstance(label, str) or not 0 < len(label) <= 50 or "\n" in label:
             raise _gh_shape(verb, '"label" is a label name')
         argv.append(f"--label={label}")
+    if "creator" in args:
+        creator = args["creator"]
+        if not isinstance(creator, str) or not _GH_LOGIN.fullmatch(creator):
+            raise _gh_shape(verb, '"creator" is a GitHub login')
+        argv.append(f"--creator={creator}")
+    for key in ("compact", "all"):
+        if key in args:
+            if not isinstance(args[key], bool):
+                raise _gh_shape(verb, f'"{key}" is true or false')
+            if args[key]:
+                argv.append(f"--{key}")
     for key in ("max", "days"):
         if key in args:
             argv.append(f"--{key}={_gh_int(verb, args, key)}")

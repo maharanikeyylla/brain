@@ -28,10 +28,14 @@ def repo(value: str, gh: GitHubApi | None = None) -> Json:
     return {"repo": cache.cached("repo", (owner.lower(), name.lower()), lambda: _gh(gh).repo(owner, name))}
 
 
-def issues(value: str, label: str | None, max_results: int, gh: GitHubApi | None = None) -> Json:
+def issues(value: str, label: str | None, max_results: int, gh: GitHubApi | None = None, *,
+           creator: str | None = None, compact: bool = False, exhaustive: bool = False) -> Json:
     owner, name = split_repo(value)
-    key = (owner.lower(), name.lower(), label, max_results)
-    return {"issues": cache.cached("issues", key, lambda: _gh(gh).issues(owner, name, label, max_results))}
+    key = (owner.lower(), name.lower(), label, max_results, creator, compact, exhaustive)
+    return {"issues": cache.cached(
+        "issues", key,
+        lambda: _gh(gh).issues(owner, name, label, max_results,
+                                creator=creator, compact=compact, exhaustive=exhaustive))}
 
 
 def pr(value: str, number: int, gh: GitHubApi | None = None) -> Json:

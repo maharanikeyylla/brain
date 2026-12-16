@@ -55,6 +55,17 @@ class CliTest(Scratch):
         code, out = self.run_gh("whoami")
         self.assertEqual((code, out["error"]), (1, "GitHub GET /user answered 401: Bad credentials"))
 
+    def test_issues_takes_creator_compact_and_all(self):
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "mine", "user": {"login": "tiny-terminal"},
+                        "created_at": "2026-12-16T00:00:00Z", "body": "long body"}])
+        code, out = self.run_gh("issues", "a/b", "--creator=tiny-terminal", "--compact", "--all", "--max=100")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["issues"], [{"number": 1, "title": "mine", "user": "tiny-terminal",
+                                          "created_at": "2026-12-16T00:00:00Z"}])
+        query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
+        self.assertEqual(query["creator"], "tiny-terminal")
+
     def test_the_issue_verbs(self):
         self.configure(DRY_RUN="1")
         code, out = self.run_gh("open-issue", body={"repo": "tiny-terminal/brain", "title": "t", "body": "b"})

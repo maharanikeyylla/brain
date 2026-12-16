@@ -33,13 +33,21 @@ if sys.argv[1] == "gh":
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
         fh.write(json.dumps({"verb": verb, "body": body}) + "\\n")
     if verb == "whoami":
-        print(json.dumps({"status": "ok", "result": {"login": "tiny-terminal",
-                                                     "expected": "tiny-terminal", "matches": True}}))
+        if os.environ.get("FAKE_WHOAMI") == "mismatch":
+            print(json.dumps({"status": "ok", "result": {"login": "someone-else",
+                                                         "expected": "tiny-terminal", "matches": False}}))
+        else:
+            print(json.dumps({"status": "ok", "result": {"login": "tiny-terminal",
+                                                         "expected": "tiny-terminal", "matches": True}}))
         sys.exit(0)
     if verb == "issues":
         if os.environ.get("FAKE_SEARCH") == "fail":
             print(json.dumps({"status": "error"})); sys.exit(0)
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
+        if body.get("creator"):
+            issues = [i for i in issues if str(i.get("user", "")).lower() == body["creator"].lower()]
+        if body.get("compact"):
+            issues = [{k: i.get(k) for k in ("number", "title", "user", "created_at")} for i in issues]
         answer = {"status": "ok", "result": {"issues": issues}}
         if os.environ.get("FAKE_OMITTED"):
             answer["omitted"] = 2
@@ -58,7 +66,7 @@ print(json.dumps({"status": "error"}))
 
 
 def pulse(*, x=None, receipts=None, moltbook=None, followers=None, failing=None, nothing=None,
-          x_refusals=None):
+          x_refusals=None, evidence_errors=None):
     outcomes = {}
     if x is not None:
         outcomes["x"] = x
@@ -70,6 +78,8 @@ def pulse(*, x=None, receipts=None, moltbook=None, followers=None, failing=None,
         outcomes["failing"] = failing
     if nothing:
         outcomes["nothing_recorded"] = nothing
+    if evidence_errors:
+        outcomes["evidence_errors"] = evidence_errors
     out = {"status": "ok", "outcomes": outcomes, "jobs": []}
     if x_refusals is not None:
         out["x_refusals"] = x_refusals
@@ -458,6 +468,75 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out["opened"], [4242])
         self.assertTrue(list(self.state_dir.glob("state.json.bad-*")))
+
+    def test_the_search_asks_for_my_own_compact_listing_read_whole(self):
+        # The Major this pins: a full-body listing of every open
+        # issue is cut by the broker's budget and proves nothing.
+        # The search must ask for Teeny's own issues, compact, all.
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        searches = self.gh_calls("issues")
+        self.assertEqual(len(searches), 1)
+        self.assertEqual(searches[0]["body"], {"repo": "tiny-terminal/brain", "max": 100,
+                                                "creator": "tiny-terminal",
+                                                "compact": True, "all": True})
+
+    def test_an_unverified_identity_adopts_nothing_and_opens_nothing(self):
+        # whoami's `expected` is configuration, not proof: with
+        # matches false the standing ask is not adopted and no new
+        # ask opens blind.
+        self.issues_file.write_text(json.dumps(
+            [{"number": 777, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-15T00:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_WHOAMI="mismatch")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertIsNone(out["lanes"]["x"]["issue"])
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        self.assertTrue(any("search" in e for e in out["errors"]))
+
+    def test_unreadable_refusals_are_unknown_and_break_the_recovery_count(self):
+        self.run_tool(x_down_pulse())
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        blind = pulse(nothing=["x"],
+                      x_refusals={"codes": ["x_paused"], "refused": 2, "deferred": 0,
+                                  "paused": True, "unreadable": True},
+                      receipts={"job": "receipts", "last": "ok",
+                                "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                      moltbook=moltbook_up())
+        code, out, _ = self.run_tool(blind)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertIn("could not read", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+
+    def test_evidence_errors_make_silence_unknown_not_recovery(self):
+        # A ledger pulse could not read: X silence and a missing
+        # Moltbook section prove neither an outage nor a recovery.
+        fixture = pulse(x=x_section("2026-12-14"),
+                        x_refusals={"codes": [], "refused": 0, "deferred": 0, "paused": False},
+                        evidence_errors=["DatabaseError"],
+                        receipts={"job": "receipts", "last": "ok",
+                                  "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                        nothing=["moltbook"],
+                        followers={"moltbook.karma": {"from": 10, "to": 14}})
+        code, out, _ = self.run_tool(fixture)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "unknown")
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_dated_landing_is_still_up_when_a_ledger_failed(self):
+        # Positive proof stands: a landing dated inside 24 hours
+        # is up even when another ledger behind outcomes failed.
+        fixture = pulse(x=x_section("2026-12-16"), evidence_errors=["DatabaseError"],
+                        receipts={"job": "receipts", "last": "ok",
+                                  "last_at": "2026-12-16T11:00:00Z", "runs": 1, "failed": 0},
+                        moltbook=moltbook_up())
+        code, out, _ = self.run_tool(fixture)
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "up")
 
     def test_writes_stay_in_the_tool_folder_and_the_work_copy(self):
         self.run_tool(x_down_pulse())

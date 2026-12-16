@@ -203,6 +203,14 @@ def _act_failures(since: float) -> Json:
     return out
 
 
+#: How fresh a refusal must be to stand for a live credit wall when
+#: the pause row is absent: a live pause re-probes at most hourly
+#: (hands/x credit.py MAX_WAIT), so twice that bounds a wall whose
+#: store could not keep the row; anything older is history a
+#: successful probe already settled.
+X_REFUSAL_FRESH_SECONDS = 2 * 3600
+
+
 def _x_refusals(since: float) -> Json:
     """Structured evidence of the X credit pause (hands/x credit.py:
     X answers 402, the hand keeps an `x_credit_pause` row and refuses
@@ -210,9 +218,28 @@ def _x_refusals(since: float) -> Json:
     refusals never reach the failure summaries — bin/act records a
     refused action inside an ok run — so the pause is read from its
     own ledgers: the pause row, refused act actions carrying the
-    rule, and tick intents deferred under it."""
+    rule, and tick intents deferred under it.
+
+    `codes` says whether the wall stands NOW. The pause row is the
+    hand's current decision: present, the wall stands; absent, a
+    probe already answered 2xx and deleted it, so a refusal recorded
+    before that probe is history, not a live wall. Historical
+    refusals only stand for a live wall when the row cannot be read
+    at all, or when the newest refusal postdates the last proof X
+    answered (a landed post or reply, a seen mention) and is still
+    fresh — the shape of a wall whose store could not keep its row,
+    where calls keep reaching X and keep being refused. Deferred
+    intents are counted and reported, but tick re-holds them only
+    while the pause holds, so with the row readable and absent they
+    are residue the next beat clears, not a wall. A ledger
+    that exists but cannot be read sets `unreadable`: the counts
+    then prove neither a wall nor its absence."""
     codes: list[str] = []
-    out: Json = {"codes": codes, "refused": 0, "deferred": 0}
+    out: Json = {"codes": codes, "refused": 0, "deferred": 0, "paused": False}
+    unreadable = False
+    last_refusal: float | None = None
+    last_ok: float | None = None
+    pause_known = False
     path = hand.state_dir() / "hands.db"
     if path.is_file():
         try:
@@ -221,18 +248,32 @@ def _x_refusals(since: float) -> Json:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'x_credit_pause'").fetchone():
                     row = conn.execute("SELECT since, strikes, until FROM x_credit_pause WHERE id = 1").fetchone()
                     if row:
-                        codes.append("x_paused")
+                        out["paused"] = True
                         out["paused_since"] = _iso(row[0] * 1000 if isinstance(row[0], (int, float)) else None)
                         out["strikes"] = row[1]
                         out["next_try_at"] = _iso(row[2] * 1000 if isinstance(row[2], (int, float)) else None)
+                pause_known = True
+                for sql in ("SELECT max(created_at) FROM x_posts WHERE created_at >= ?",
+                            "SELECT max(seen_at) FROM x_mentions WHERE seen_at >= ?"):
+                    try:
+                        got = conn.execute(sql, (since,)).fetchone()
+                    except sqlite3.Error as exc:
+                        if "no such table" not in str(exc) and "no such column" not in str(exc):
+                            unreadable = True
+                        continue
+                    if got and isinstance(got[0], (int, float)):
+                        last_ok = float(got[0]) if last_ok is None else max(last_ok, float(got[0]))
             finally:
                 conn.close()
         except sqlite3.Error:
-            pass
+            unreadable = True
+    else:
+        pause_known = True  # no store yet: the X hand never kept a pause
     for runs in sorted((hand.state_dir() / "act").glob("*/runs.jsonl")):
         try:
             fh = runs.open(encoding="utf-8")
         except OSError:
+            unreadable = True
             continue
         with fh:
             try:
@@ -253,16 +294,29 @@ def _x_refusals(since: float) -> Json:
                         result = a.get("result") if isinstance(a.get("result"), dict) else {}
                         if result.get("rule") == "x_paused" or "x_paused" in str(result.get("refused") or ""):
                             out["refused"] += 1
+                            last_refusal = when if last_refusal is None else max(last_refusal, when)
             except (OSError, UnicodeDecodeError):
-                pass
-    try:
-        deferred = json.loads((hand.state_dir() / "tick" / "deferred.json").read_text(encoding="utf-8"))
-        items = deferred if isinstance(deferred, list) else deferred.get("items") or []
-        out["deferred"] = sum(1 for i in items if isinstance(i, dict) and i.get("rule") == "x_paused")
-    except (OSError, ValueError, RecursionError, UnicodeDecodeError, AttributeError):
-        pass
-    if (out["refused"] or out["deferred"]) and "x_paused" not in codes:
+                unreadable = True
+    deferred_path = hand.state_dir() / "tick" / "deferred.json"
+    if deferred_path.is_file():
+        try:
+            deferred = json.loads(deferred_path.read_text(encoding="utf-8"))
+            items = deferred if isinstance(deferred, list) else deferred.get("items") if isinstance(deferred, dict) else None
+            if isinstance(items, list):
+                out["deferred"] = sum(1 for i in items if isinstance(i, dict) and i.get("rule") == "x_paused")
+            else:
+                unreadable = True  # a shape tick itself rejects: this source cannot be read
+        except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+            unreadable = True
+    if last_refusal is not None:
+        out["last_refusal_at"] = _iso(last_refusal * 1000)
+    now = hand.now()
+    fresh_refusal = (last_refusal is not None and now - last_refusal <= X_REFUSAL_FRESH_SECONDS
+                     and (last_ok is None or last_refusal > last_ok))
+    if out["paused"] or fresh_refusal or (not pause_known and (out["refused"] or out["deferred"])):
         codes.append("x_paused")
+    if unreadable:
+        out["unreadable"] = True
     return out
 
 

@@ -606,6 +606,19 @@ class IssueTest(Scratch):
                          {"title": "the model, is down", "body": "since noon."})
         self.assertEqual([(r["verb"], r["ref"]) for r in ledger()], [("open-issue", "41")])
 
+    def test_an_issue_opens_even_when_the_cache_cannot_be_forgotten(self):
+        # The issue is already open on GitHub when the cache is
+        # invalidated; a store that cannot be written must not
+        # fail the call or lose the ledger line.
+        from unittest import mock
+
+        from teeny_hands.gh import cache as gh_cache
+
+        with mock.patch.object(gh_cache, "forget", side_effect=OSError("disk gone")):
+            out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b"})
+        self.assertEqual(out["number"], 41)
+        self.assertEqual([(r["verb"], r["ref"]) for r in ledger()], [("open-issue", "41")])
+
     def test_labels_are_added_once_the_issue_is_open_and_a_refused_one_never_fails_it(self):
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/labels", [{"name": "help wanted"}])
         out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b", "labels": ["help wanted"]})

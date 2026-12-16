@@ -219,23 +219,50 @@ class GitHubApi:
             raise
         return to_repo(got)
 
-    def issues(self, owner: str, name: str, label: str | None, max_results: int) -> list[Json]:
-        """Every open issue, paged through until a short page ends the
-        listing (GitHub mixes pull requests into this endpoint, so
-        completeness is judged on the raw page, before filtering).
-        The page cap only guards a runaway listing; the broker's
-        budget still reports what it could not pass on."""
+    def issues(self, owner: str, name: str, label: str | None, max_results: int, *,
+               creator: str | None = None, compact: bool = False, exhaustive: bool = False) -> list[Json]:
+        """Open issues, newest first, pull requests left out.
+
+        `max_results` is the most issues returned, as it always was:
+        pages are fetched only until that many issues are in hand or
+        a short raw page ends the listing (GitHub mixes pull requests
+        into this endpoint, so completeness is judged on the raw
+        page, before filtering). `exhaustive` lifts the cap for a
+        caller that must see every open issue — `max_results` then
+        only sizes each page, and a listing still unfinished after
+        ten pages is an error, never a partial answer that could be
+        mistaken for the whole. `creator` asks GitHub for one
+        author's issues only. `compact` returns just number, title,
+        user and created_at — the index a search needs, small enough
+        for the broker's budget where full bodies are not.
+
+        A page that is not a list, or holds an entry that is not an
+        object, is malformed: it raises instead of quietly dropping
+        the entry, so no caller can read a broken listing as proof
+        that an issue is absent."""
         out: list[Json] = []
+        page_size = min(max_results, 100)
         for page in range(1, 11):
-            query = [("state", "open"), ("per_page", str(max_results)), ("page", str(page))]
+            query = [("state", "open"), ("per_page", str(page_size)), ("page", str(page))]
             if label:
                 query.append(("labels", label))
+            if creator:
+                query.append(("creator", creator))
             got = self.call("GET", self._path("repos", owner, name, "issues"), query)
-            raw = got if isinstance(got, list) else []
-            out += [to_issue(item) for item in raw if isinstance(item, Mapping) and "pull_request" not in item]
-            if len(raw) < max_results:
-                break
-        return out
+            if not isinstance(got, list):
+                raise GitHubError("GitHub's issue listing was not a list")
+            for item in got:
+                if not isinstance(item, Mapping):
+                    raise GitHubError("GitHub's issue listing held a malformed entry")
+                if "pull_request" not in item:
+                    out.append(to_issue_compact(item) if compact else to_issue(item))
+            if len(got) < page_size:
+                return out if exhaustive else out[:max_results]
+            if not exhaustive and len(out) >= max_results:
+                return out[:max_results]
+        if exhaustive:
+            raise GitHubError("the open-issue listing is too long to read whole")
+        return out[:max_results]
 
     def pr(self, owner: str, name: str, number: int) -> Json | None:
         try:
@@ -440,6 +467,17 @@ def to_issue(got: Mapping[str, Any]) -> Json:
         "created_at": got.get("created_at"),
         "html_url": got.get("html_url"),
         "body": _clip(got.get("body")),
+    }
+
+
+def to_issue_compact(got: Mapping[str, Any]) -> Json:
+    """The index fields of an issue — what a title search needs, and
+    nothing a budget must clip or cut: no body, no labels."""
+    return {
+        "number": got.get("number"),
+        "title": got.get("title"),
+        "user": _login(got.get("user")),
+        "created_at": got.get("created_at"),
     }
 
 

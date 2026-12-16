@@ -497,7 +497,10 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                 **({"labels": labels} if labels else {})}
     gh = gh or GitHubApi.from_settings()
     opened = gh.open_issue(owner, name, fields["title"], fields["body"])
-    cache.forget("issues")  # the next listing must see this issue at once
+    try:
+        cache.forget("issues")  # the next listing must see this issue at once
+    except Exception:  # noqa: BLE001 - the issue is open either way; a stale listing only delays seeing it
+        pass
     _record("open-issue", repo, False, opened.get("number"), url=opened.get("html_url"))
     out = {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url")}
     if labels and opened.get("number"):

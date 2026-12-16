@@ -894,8 +894,11 @@ error runs in 24 hours; moltbook when no post or comment landed for
 48 hours while the read side still moves. A down lane gets exactly
 one open `Needs a person: ...` issue naming the one action asked —
 top up the X API credits, find the key the receipts match (see
-#1046), run `hands/moltbook unlock` — searched for first through the
-broker's GitHub read verb so no duplicate opens. Two consecutive
+#1046), run `hands/moltbook unlock` — searched for first among my
+own open issues through the broker's GitHub read verb (the compact
+creator listing, read whole) so no duplicate opens. A lane whose
+evidence pulse could not read whole is `unknown`, never recovered
+on missing evidence. Two consecutive
 clean runs count as recovery (the pause flaps); the tool records
 `recovered_at` and never closes its issues, so a later outage opens
 a fresh ask.

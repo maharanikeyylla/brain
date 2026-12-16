@@ -4,7 +4,7 @@ log, against the fake GitHub."""
 from __future__ import annotations
 
 from .support import TOKEN, Scratch
-from teeny_hands.gh import contributing, reads
+from teeny_hands.gh import cache, contributing, reads
 from teeny_hands.gh.client import GitHubApi, GitHubError, split_repo, where
 
 
@@ -96,6 +96,53 @@ class ReadsTest(Scratch):
         self.assertEqual([(i["number"], i["labels"]) for i in out], [(1, ["good first issue"])])
         query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
         self.assertEqual((query["labels"], query["per_page"], query["state"]), ("good first issue", "5", "open"))
+
+    def test_issues_max_caps_the_count_across_pages(self):
+        # --max is the most issues returned, as it always was: a
+        # first page diluted by a pull request is topped up from
+        # the next page, never past the cap.
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "one", "user": {"login": "x"}},
+                       {"number": 2, "title": "a pr", "pull_request": {}},
+                       {"number": 3, "title": "three", "user": {"login": "x"}}],
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 4, "title": "four", "user": {"login": "x"}}],
+                      when=lambda seen: seen.query.get("page") == "2")
+        out = reads.issues("a/b", None, 3)["issues"]
+        self.assertEqual([i["number"] for i in out], [1, 3, 4])
+        self.assertEqual(len(self.gh.requests("GET", "/repos/a/b/issues")), 2)
+
+    def test_issues_all_pages_through_every_issue_compact_by_creator(self):
+        # The outage-asks search shape: one author's whole listing,
+        # index fields only, so it fits the broker's budget.
+        page = lambda *ns: [{"number": n, "title": f"issue {n}", "user": {"login": "tiny-terminal"},
+                             "created_at": "2026-12-16T00:00:00Z", "body": "x" * 500} for n in ns]
+        self.gh.route("GET", "/repos/a/b/issues", page(1, 2), when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", "/repos/a/b/issues", page(3, 4), when=lambda seen: seen.query.get("page") == "2")
+        self.gh.route("GET", "/repos/a/b/issues", page(5), when=lambda seen: seen.query.get("page") == "3")
+        out = reads.issues("a/b", None, 2, creator="tiny-terminal", compact=True, exhaustive=True)["issues"]
+        self.assertEqual([i["number"] for i in out], [1, 2, 3, 4, 5])
+        self.assertEqual(out[0], {"number": 1, "title": "issue 1", "user": "tiny-terminal",
+                                  "created_at": "2026-12-16T00:00:00Z"})
+        query = self.gh.requests("GET", "/repos/a/b/issues")[0].query
+        self.assertEqual(query["creator"], "tiny-terminal")
+
+    def test_issues_reject_a_malformed_page_instead_of_dropping_it(self):
+        # A dropped entry would let a caller read a broken listing
+        # as proof an issue is absent.
+        self.gh.route("GET", "/repos/a/b/issues", [None])
+        with self.assertRaises(GitHubError):
+            reads.issues("a/b", None, 5)
+        self.gh.route("GET", "/repos/a/c/issues", {"message": "not a list"})
+        with self.assertRaises(GitHubError):
+            reads.issues("a/c", None, 5)
+
+    def test_cache_forget_survives_a_store_that_cannot_be_written(self):
+        from unittest import mock
+
+        with mock.patch.object(cache, "open_db", side_effect=OSError("disk gone")):
+            cache.forget("issues")  # a miss later, never a failed write now
 
     def test_pr(self):
         self.gh.route(

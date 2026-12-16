@@ -9,6 +9,7 @@ would fail before the tool ever saw it.
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -58,6 +59,79 @@ class PulseDeepLines(unittest.TestCase):
         got = pulse.inbox_passes(T0 - 86400)
         self.assertEqual(got, {"wakes_given_the_block": 1, "wakes_that_skipped_it": 1,
                                "last_skipped": ["2026-11-29T10:00:00.000Z"]})
+
+
+class XRefusals(PulseDeepLines):
+    """pulse._x_refusals: `codes` stands only while the credit wall
+    stands now, and a ledger that cannot be read says so."""
+
+    def db(self, *, paused=False, landed_at=None, malformed=False):
+        path = self.root / "state" / "hands.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if malformed:
+            path.write_bytes(b"not a database at all")
+            return
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            "CREATE TABLE x_credit_pause (id INTEGER PRIMARY KEY CHECK (id = 1), since REAL NOT NULL,"
+            " strikes INTEGER NOT NULL, until REAL NOT NULL, probe TEXT, probe_until REAL NOT NULL DEFAULT 0);"
+            "CREATE TABLE x_posts (id TEXT PRIMARY KEY, kind TEXT, text TEXT, created_at REAL);"
+            "CREATE TABLE x_mentions (id TEXT PRIMARY KEY, seen_at REAL);")
+        if paused:
+            conn.execute("INSERT INTO x_credit_pause VALUES (1, ?, 2, ?, NULL, 0)", (T0 - 7200, T0 + 900))
+        if landed_at is not None:
+            conn.execute("INSERT INTO x_posts VALUES ('p1', 'post', 'gm', ?)", (landed_at,))
+        conn.commit()
+        conn.close()
+
+    def refused(self, at):
+        self.write("act", "xpost", "runs.jsonl", text=json.dumps(
+            {"at": at, "ok": True,
+             "actions": [{"status": "refused", "result": {"rule": "x_paused"}}]}) + "\n")
+
+    def test_a_standing_pause_row_is_the_wall(self):
+        self.db(paused=True)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["paused"]), (["x_paused"], True))
+        self.assertNotIn("unreadable", got)
+
+    def test_a_refusal_before_a_successful_probe_is_history(self):
+        # The probe answered 2xx and deleted the row; X has been
+        # quiet since. The day-old refusal must not re-raise the
+        # wall on its own.
+        self.db(paused=False)
+        self.refused(T0 - 30 * 3600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["codes"], got["refused"]), ([], 1))
+        self.assertIn("last_refusal_at", got)
+
+    def test_a_fresh_refusal_after_the_last_landing_is_a_wall(self):
+        # No row, but calls keep reaching X and keep being refused:
+        # the newest refusal postdates the last landing and is
+        # fresh, so the wall stands.
+        self.db(paused=False, landed_at=T0 - 3600)
+        self.refused(T0 - 600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], ["x_paused"])
+
+    def test_a_landing_after_the_refusal_settles_it(self):
+        self.db(paused=False, landed_at=T0 - 300)
+        self.refused(T0 - 1800)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual(got["codes"], [])
+
+    def test_a_malformed_deferred_file_is_unreadable_not_a_crash(self):
+        self.db(paused=True)
+        self.write("tick", "deferred.json", text='{"items": 1}')
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["deferred"], got["unreadable"]), (0, True))
+
+    def test_a_malformed_ledger_is_unreadable_and_refusals_still_count(self):
+        self.db(malformed=True)
+        self.refused(T0 - 30 * 3600)
+        got = pulse._x_refusals(T0 - 2 * 86400)
+        self.assertEqual((got["refused"], got["unreadable"]), (1, True))
+        self.assertEqual(got["codes"], ["x_paused"])  # the row could not be read either way
 
 
 if __name__ == "__main__":

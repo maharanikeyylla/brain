@@ -55,7 +55,7 @@ def _read(key: str) -> Any:
         finally:
             conn.close()
         return _MISS if row is None else json.loads(row[0])
-    except (sqlite3.Error, ValueError) as exc:
+    except (sqlite3.Error, OSError, ValueError) as exc:
         print(f"hands/gh: cache unreadable ({type(exc).__name__}); asking GitHub", file=sys.stderr)
         return _MISS
 
@@ -72,7 +72,7 @@ def _write(key: str, kind: str, value: Any) -> None:
             conn.execute("DELETE FROM gh_cache WHERE expires_at <= ?", (at,))
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         print(f"hands/gh: could not cache ({type(exc).__name__})", file=sys.stderr)
 
 
@@ -87,7 +87,7 @@ def forget(kind: str) -> None:
             conn.execute("DELETE FROM gh_cache WHERE kind = ?", (kind,))
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         print(f"hands/gh: cache forget failed ({type(exc).__name__})", file=sys.stderr)
 
 

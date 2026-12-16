@@ -57,6 +57,8 @@ CREATE TABLE listen_heard (source TEXT NOT NULL, ref TEXT NOT NULL, title TEXT N
 CREATE TABLE x_post_metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id TEXT NOT NULL, checkpoint INTEGER NOT NULL,
                              at REAL NOT NULL, likes INTEGER, replies INTEGER, reposts INTEGER, quotes INTEGER,
                              impressions INTEGER, bookmarks INTEGER, UNIQUE (post_id, checkpoint));
+CREATE TABLE moltbook_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, verb TEXT NOT NULL,
+                               target_id TEXT, status TEXT);
 """
 
 
@@ -261,6 +263,27 @@ class Outcomes(unittest.TestCase):
 
     def test_strangers_words_are_never_quoted(self):
         self.assertNotIn("STRANGER", json.dumps(self.outcomes()))
+
+    def test_my_own_upvotes_count_under_the_verbs_the_writer_stores(self):
+        # moltbook/actions.py `_simple` records upvote-post and
+        # upvote-comment; a bare 'upvote' verb never lands, so
+        # filtering on it reported own_actions 0 for an account
+        # whose only Moltbook life was upvotes.
+        conn = sqlite3.connect(self.db)
+        for verb in ("upvote-post", "upvote-comment", "follow", "upvote"):
+            conn.execute("INSERT INTO moltbook_actions (at, verb) VALUES (?, ?)", (NOW - HOUR, verb))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.outcomes()["moltbook"]["own_actions"], 3)
+
+    def test_a_ledger_that_cannot_be_read_says_so(self):
+        # A malformed store is not an empty one: the outcomes must
+        # carry evidence_errors so no reader certifies recovery
+        # from sections that were never read.
+        self.db.write_bytes(b"not a database at all")
+        out = self.outcomes()
+        self.assertIn("DatabaseError", out["evidence_errors"])
+        self.assertIn("x", out["nothing_recorded"])
 
     def test_no_ledger_says_what_is_missing(self):
         out = ev.outcomes(self.root / "nope.db", NOW - 7 * DAY, NOW, None, {}, self.root / "cron.toml",
