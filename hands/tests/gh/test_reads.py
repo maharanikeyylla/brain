@@ -184,6 +184,28 @@ class ReadsTest(Scratch):
         with self.assertRaises(GitHubError):
             reads.issues("a/b", None, 2, exhaustive=True)
 
+    def test_an_exhaustive_listing_whose_titles_move_between_passes_fails(self):
+        # No row moves, but an issue gains the searched title
+        # prefix between passes: the numbers agree and the
+        # first pass's answer would still prove a false
+        # absence. The compact index fields decide what a
+        # search finds, so they are compared too.
+        state = {"passes": 0}
+
+        def first_pass(seen):
+            state["passes"] += 1
+            return state["passes"] == 1
+
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "Needs a person: top up the X API credits",
+                        "user": {"login": "x"}, "created_at": "2026-12-16T00:00:00Z"}])
+        self.gh.route("GET", "/repos/a/b/issues",
+                      [{"number": 1, "title": "something else entirely",
+                        "user": {"login": "x"}, "created_at": "2026-12-16T00:00:00Z"}],
+                      when=first_pass)
+        with self.assertRaises(GitHubError):
+            reads.issues("a/b", None, 5, exhaustive=True)
+
     def test_issues_reject_a_malformed_page_instead_of_dropping_it(self):
         # A dropped entry would let a caller read a broken listing
         # as proof an issue is absent.

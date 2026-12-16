@@ -705,6 +705,79 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["lanes"]["x"]["status"], "up")
         self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
 
+    def test_a_nonce_on_the_younger_duplicate_refunds_before_it_closes(self):
+        # This create committed and lost its reply beside an
+        # older racing ask: the nonce-bearing issue is the
+        # younger duplicate cleanup closes. The refund must
+        # be judged against it before it closes — checking
+        # only the survivor would charge the successful
+        # create as the third failure and suppress the
+        # replacement the budget still allows.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T09:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14) [oa:aaaaaaaaaaaaaaaa]",
+             "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        # The oldest ask still stands; only the duplicate closed.
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"],
+                          record["pending_open"], record["dup_pending"]),
+                         ("asked", 4242, 2, False, False))
+        # A person closes the survivor while the lane is still
+        # down: the refunded budget allows the one fresh ask.
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "asked")
+
+    def test_checkpointed_cleanup_runs_when_pulse_cannot_be_read(self):
+        # Pulse fails, so no lane is judged and nothing opens;
+        # the owed duplicate cleanup still runs, because its
+        # listing needs GitHub, not pulse.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 0, "clean_runs": 1, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_PULSE_MODE="exit1")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4242])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_pending"], record["clean_runs"]), (False, 0))
+        self.assertEqual(len(self.gh_calls("close-issue")), 1)
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_the_listing_deadline_budgets_for_the_doubled_read(self):
+        # Proving absence reads the listing twice; the wait
+        # for it must cover the doubled read inside the
+        # broker's 300s hand limit, not the 60s a single
+        # broker call gets.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertGreater(module.LISTING_TIMEOUT, 60)
+        self.assertLessEqual(module.LISTING_TIMEOUT, 300)
+
     def test_a_dry_run_reports_pending_cleanup_and_closes_nothing(self):
         # --dry-run preserves the debt without acting on it:
         # no close is attempted and the state file is untouched.

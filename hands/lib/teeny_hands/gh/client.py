@@ -249,14 +249,29 @@ class GitHubApi:
         that an issue is absent.
 
         An exhaustive listing is read twice and the two passes
-        must name the same raw rows in the same order. Pages are
-        numbered, so an issue closing (or opening) between page
-        reads shifts every later row: a short final page can then
-        hide a row the shift skipped, and the broker omits
-        nothing. Two identical passes are the proof the listing
-        held still while it was read; a listing that moved
-        raises instead of answering, so no caller reads it as
-        proof of absence."""
+        must agree on every raw row in order — not only its
+        number but the compact index fields a search decides
+        on (title, user, created_at, and whether the row is a
+        pull request). Pages are numbered, so an issue closing
+        (or opening) between page reads shifts every later row:
+        a short final page can then hide a row the shift
+        skipped, and the broker omits nothing. A title edited
+        between passes moves no row, yet it changes what the
+        listing proves just the same: an issue that gains the
+        searched title prefix in the second pass was absent
+        from the first pass's answer. Two identical passes are
+        the proof the listing held still while it was read; a
+        listing that moved raises instead of answering, so no
+        caller reads it as proof of absence.
+
+        The two passes cost two reads of every page, so the
+        caller's deadline must budget for the doubled read:
+        the outage tool, the caller that proves absence this
+        way, waits 240 seconds for its listing (the broker
+        allows the hand 300), which covers a two-page listing
+        at many seconds a page with room to spare. What the
+        budget never buys is a weaker proof: a partial or
+        moved listing still proves nothing, at any deadline."""
         page_size = min(max_results, 100)
 
         def read_once() -> tuple[list[Json], list[Any]]:
@@ -274,9 +289,11 @@ class GitHubApi:
                 for item in got:
                     if not isinstance(item, Mapping):
                         raise GitHubError("GitHub's issue listing held a malformed entry")
-                    raw.append(item.get("number"))
+                    index = to_issue_compact(item)
+                    raw.append((index["number"], index["title"], index["user"],
+                                index["created_at"], "pull_request" in item))
                     if "pull_request" not in item:
-                        out.append(to_issue_compact(item) if compact else to_issue(item))
+                        out.append(index if compact else to_issue(item))
                 if len(got) < page_size:
                     return (out, raw) if exhaustive else (out[:max_results], raw)
                 if not exhaustive and len(out) >= max_results:

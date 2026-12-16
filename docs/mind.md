@@ -907,8 +907,14 @@ clean, unreadable, clean is not recovery; the tool records
 writers raced to create one). That cleanup is owed
 independently of lane health: the cleanup debt is recorded
 in the state file before the create is sent, and later runs
-retry it even after the lane recovers until a complete
-listing proves at most one ask stands; the survivor is
+retry it even after the lane recovers — and on a run whose
+pulse cannot be read, which judges nothing and opens
+nothing — until a complete
+listing proves at most one ask stands; the pending refund
+is judged against every standing ask and saved before any
+duplicate closes, so a create that committed and lost its
+reply is never charged as a failure for standing second;
+the survivor is
 re-verified open at close time — the close names it to the
 GitHub hand, which reads it back before and after closing
 and commenting and undoes the close (the duplicate reopens)

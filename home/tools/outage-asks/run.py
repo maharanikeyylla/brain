@@ -158,8 +158,16 @@ ask stands; every later run — down, unknown, or up —
 retries the listing and the close before anything else, so
 a duplicate cannot outlive the outage merely because the
 lane recovered, and recovery never clears the mark on its
-own. Before a duplicate closes, the survivor is
-re-verified open — the listing is read again and the close
+own. A run whose pulse cannot be read is unknown for every
+lane and opens nothing, but it still retries the owed
+cleanup: GitHub's listing needs no pulse evidence, and two
+asks must not stand for as long as pulse happens to fail.
+The pending refund is judged against every standing match
+before any duplicate closes, and checkpointed first: a
+create that committed and lost its reply may be the
+younger duplicate, and discarding it unchecked would
+charge a successful create as a failed open. Before a
+duplicate closes, the survivor is re-verified open — the listing is read again and the close
 names the survivor to the GitHub hand, which reads it back
 before and after closing and after commenting, undoing the
 close (the duplicate reopens, saying why) when the survivor
@@ -197,9 +205,10 @@ Stdout is one JSON object, also written to the work copy:
 
 Exit codes: 0 the run finished (lanes may be down or unknown);
 1 pulse failed, timed out after 60s, or was not JSON — nothing
-opened, no lane is judged (the only state change is that any
-recovery streak is broken), and the unknown report still
-replaces the work copy so a stale "up" never stands there;
+opened, no lane is judged; any recovery streak is broken and
+checkpointed duplicate cleanup still runs (it needs GitHub,
+not pulse), and the unknown report still replaces the work
+copy so a stale "up" never stands there;
 2 state could not be written (any issue opened this run is
 listed on stderr); 3 another run holds the lock.
 """
@@ -224,6 +233,15 @@ RECOVERY_RUNS = 2
 #: write-ahead mark; an ask created later came from another
 #: writer and must not refund the pending attempt.
 PENDING_WINDOW_SECONDS = 15 * 60
+#: How long the tool waits for one exhaustive issue listing.
+#: Proving absence reads the listing twice (the hand refuses
+#: a listing that moved between passes), so the doubled read
+#: needs a doubled budget: at 60s a slow two-page listing
+#: timed out and a down lane opened nothing, run after run.
+#: 240s sits under the broker's 300s hand limit and covers
+#: many seconds a page; a listing that still cannot finish
+#: proves nothing and opens nothing, exactly as before.
+LISTING_TIMEOUT = 240
 #: Clock skew allowed before the mark: GitHub's created_at and
 #: this clock need not agree to the second.
 PENDING_SKEW_SECONDS = 120
@@ -326,7 +344,7 @@ def read_pulse():
     return answer
 
 
-def gh_call(verb, body):
+def gh_call(verb, body, timeout=60):
     """One broker GitHub verb; (result dict or None, omitted
     count, refused). `refused` is the broker's definitive
     refusal — its `refused` status, answered before the hand
@@ -336,7 +354,7 @@ def gh_call(verb, body):
     distinction is the broker's own, so it is kept whole."""
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
-                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+                              capture_output=True, text=True, encoding="utf-8", timeout=timeout)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
         return None, 0, False
@@ -682,7 +700,8 @@ def find_asks(lane, since, login):
     if login is None:
         return "unreadable", []
     listing, omitted, _ = gh_call("issues", {"repo": REPO, "max": 100, "creator": login,
-                                             "compact": True, "all": True})
+                                             "compact": True, "all": True},
+                                  timeout=LISTING_TIMEOUT)
     if listing is None or not isinstance(listing.get("issues"), list) or omitted:
         return "unreadable", []
     started = parse_time(since)
@@ -788,7 +807,48 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None):
     return kept, kept_stale, kept_created, kept_nonce, closed, remaining
 
 
-def cleanup_duplicates(lane, record, login, errors):
+def settle_pending_refund(record, matches, checkpoint=None):
+    """Refund the pending attempt when ANY standing match is
+    its own issue; True when the refund was settled (or none
+    was owed), False when it was owed but could not be saved.
+
+    Provenance is judged against every match, not only the
+    survivor: a create that committed and lost its reply can
+    stand beside an older racing ask, and duplicate cleanup
+    closes the younger one — checking only the survivor
+    would discard the nonce-bearing issue and charge the
+    successful create as a failure, spending a budget that
+    should still allow a replacement. Survivor selection is
+    untouched: the oldest ask still stands, refunded or not.
+    The refund is checkpointed before any duplicate closes,
+    so the evidence is never discarded ahead of the saving;
+    when the checkpoint fails the caller closes nothing this
+    run and the debt stays pending."""
+    if not record.get("pending_open"):
+        return True
+    if not any(pending_produced(record, created, nonce)
+               for _number, _stale, created, nonce in matches):
+        return True
+    attempts = record.get("attempts", 0)
+    since, nonce = record.get("pending_since"), record.get("pending_nonce")
+    record["attempts"] = max(0, attempts - 1)
+    record["pending_open"] = False
+    record["pending_since"] = None
+    record["pending_nonce"] = None
+    if checkpoint is not None:
+        try:
+            checkpoint()
+        except OSError:
+            # The refund exists only in memory; closing the
+            # nonce-bearing duplicate now would destroy the
+            # evidence a later run needs to refund it again.
+            record.update(attempts=attempts, pending_open=True,
+                          pending_since=since, pending_nonce=nonce)
+            return False
+    return True
+
+
+def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
     """Retry an owed duplicate cleanup, whatever the lane's
     health: re-list, close only asks beyond the oldest, and
     clear `dup_pending` only when the listing proves at most
@@ -798,10 +858,16 @@ def cleanup_duplicates(lane, record, login, errors):
         errors.append(f"{lane}: duplicate cleanup could not read the listing; still pending")
         return
     if found == "absent" or len(matches) <= 1:
+        if found == "found" and not settle_pending_refund(record, matches, checkpoint):
+            errors.append(f"{lane}: the pending refund could not be saved; cleanup still pending")
+            return
         record["dup_pending"] = False
         if found == "found" and record.get("phase") == "asked":
             record["issue"] = matches[0][0]
             record["adopted_stale"] = matches[0][1]
+        return
+    if not settle_pending_refund(record, matches, checkpoint):
+        errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
         return
     kept, kept_stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
         lane, matches, errors, record.get("since"), login)
@@ -827,7 +893,7 @@ def pending_produced(record, created, nonce=None):
     opens stay spent. A state written before nonces existed
     carries no mark to test, so its adoption still refunds on
     the window alone — that era cannot prove the ask foreign.
-    The window still bounds both: the broker call times out
+    The window still bounds both: the create call times out
     at 60s, so the pending create's own issue is created
     within minutes of the write-ahead mark."""
     pending_nonce = record.get("pending_nonce")
@@ -852,8 +918,17 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "found":
         number, stale, created, nonce = matches[0]
+        # The refund is judged against every match before any
+        # duplicate closes: this create's own issue may be the
+        # younger duplicate cleanup is about to discard, and
+        # its nonce is the evidence. When the refund cannot be
+        # saved, nothing closes this run.
+        settled = settle_pending_refund(record, matches, checkpoint)
+        if not settled:
+            errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
+            record["dup_pending"] = True
         if len(matches) > 1:
-            if allow_write:
+            if allow_write and settled:
                 number, stale, created, nonce, _closed, remaining = reconcile_duplicates(
                     lane, matches, errors, record.get("since"), login)
                 record["dup_pending"] = remaining > 0
@@ -882,17 +957,16 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             errors.append(f"{lane}: every ask closed before duplicate cleanup finished; no ask stands")
             return
         if record.get("pending_open"):
-            if pending_produced(record, created, nonce):
-                # The pre-counted attempt produced this ask: it
-                # was not a failed open, so it leaves the
-                # budget again.
-                record["attempts"] = max(0, record.get("attempts", 0) - 1)
-            # An ask created outside the pending window came
-            # from another writer: adopted all the same, but
-            # the pending attempt stands as a failed open.
-            record["pending_open"] = False
-            record["pending_since"] = None
-            record["pending_nonce"] = None
+            # No standing match carried this attempt's nonce
+            # (settle_pending_refund judged them all above):
+            # the adopted ask came from another writer, so the
+            # pending attempt stands as a failed open. When
+            # the refund's save failed, the marks stay for the
+            # next run instead of clearing here.
+            if settled:
+                record["pending_open"] = False
+                record["pending_since"] = None
+                record["pending_nonce"] = None
         record["issue"] = number
         record["phase"] = "asked"
         record["adopted_stale"] = stale
@@ -1061,31 +1135,48 @@ def run(dry_run=False):
     except PulseUnreadable as exc:
         lanes_out = {lane: {"status": "unknown", "since": None, "evidence": str(exc),
                             "issue": None, "attempts": 0} for lane in JUDGES}
-        result = report(at, lanes_out, opened, [str(exc)])
         if not dry_run:
             # The work copy is what the mind reads: an unknown run
             # must replace a stale "up" there, not just print. No
             # lane was judged, but the run is unknown for every
             # lane, so it breaks any recovery streak the state
             # file holds — clean, unreadable, clean is not two
-            # consecutive clean runs. Nothing else in the state
-            # changes.
+            # consecutive clean runs. Checkpointed duplicate
+            # cleanup runs anyway: it is owed independently of
+            # pulse, its listing needs only GitHub, and two asks
+            # must not stand for as long as pulse fails. Nothing
+            # opens here — opening needs lane evidence this run
+            # does not have — and the identity, survivor and
+            # refund checks inside the cleanup are unchanged.
             try:
                 state, _rebuilt = load_state(own_dir() / "state.json", at)
-                broken = False
+                changed = False
                 for record in state["lanes"].values():
                     if record.get("clean_runs"):
                         record["clean_runs"] = 0
-                        broken = True
-                if broken:
+                        changed = True
+                if any(record.get("dup_pending") for record in state["lanes"].values()):
+                    login = own_login(errors)
+                    for lane, record in state["lanes"].items():
+                        if record.get("dup_pending"):
+                            cleanup_duplicates(
+                                lane, record, login, errors,
+                                checkpoint=lambda: save_state(own_dir() / "state.json", state))
+                            lanes_out[lane]["issue"] = record.get("issue")
+                            lanes_out[lane]["attempts"] = record.get("attempts", 0)
+                    changed = True
+                if changed:
                     save_state(own_dir() / "state.json", state)
             except OSError as state_exc:
                 print(f"outage-asks: recovery streak could not be broken: {state_exc}",
                       file=sys.stderr)
+            result = report(at, lanes_out, opened, [str(exc), *errors])
             try:
                 write_work_copy(result)
             except OSError as write_exc:
                 print(f"outage-asks: work copy could not be written: {write_exc}", file=sys.stderr)
+        else:
+            result = report(at, lanes_out, opened, [str(exc)])
         print(json.dumps(result))
         return 1
     directory = own_dir()
@@ -1105,7 +1196,8 @@ def run(dry_run=False):
             if dry_run:
                 evidence += "; duplicate cleanup is pending (dry run: nothing closed)"
             else:
-                cleanup_duplicates(lane, record, login, errors)
+                cleanup_duplicates(lane, record, login, errors,
+                                   checkpoint=lambda: save_state(directory / "state.json", state))
         if status == "down":
             record["clean_runs"] = 0
             if record["phase"] in ("up", "recovered"):
@@ -1123,10 +1215,15 @@ def run(dry_run=False):
                     if len(matches) > 1:
                         if dry_run:
                             record["dup_pending"] = True
-                        else:
+                        elif settle_pending_refund(
+                                record, matches,
+                                checkpoint=lambda: save_state(directory / "state.json", state)):
                             number, stale, _created, _nonce, _closed, remaining = reconcile_duplicates(
                                 lane, matches, errors, record.get("since"), login)
                             record["dup_pending"] = remaining > 0
+                        else:
+                            errors.append(f"{lane}: the pending refund could not be saved; no duplicate closed")
+                            record["dup_pending"] = True
                     else:
                         record["dup_pending"] = False
                     if number is None:

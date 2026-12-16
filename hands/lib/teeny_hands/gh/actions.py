@@ -566,7 +566,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     next read, and the close is undone: the issue reopens
     with a comment saying the survivor closed and this ask
     stands again, and the answer says `survivor_closed` with
-    `reopened`. When even the reopen fails the answer says
+    `reopened`. The undo is this verb's alone to make: it
+    reopens only a close it verified as its own — the target
+    read open immediately before the close and the close
+    confirmed closed after it — so an issue a person closed
+    themselves is never reopened on the strength of a close
+    request GitHub accepted against an already-closed target.
+    A survivor that cannot be confirmed open after the close
+    — closed, or its read failed — undoes the close the same
+    way, and a comment that fails after the close does not
+    skip that check: its failure rides along as
+    `comment_failed` beside the confirmed issue state. The
+    reopen itself is confirmed before it is reported: the
+    answer says `reopened` only when GitHub's reply (or a
+    read-back) shows the issue open again, and the
+    explanatory note is screened before the reopen is sent,
+    never after. When even the reopen fails the answer says
     so (`reopen_failed`), and the caller re-lists rather than
     trusting either issue to stand. A rehearsal asks GitHub
     nothing and cannot tell, as with every read a rehearsal
@@ -590,47 +605,107 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
         closed = gh.close_issue(owner, name, number)
     else:
-        def survivor_open() -> bool:
-            standing = gh.issue(owner, name, survivor)
+        def survivor_state() -> bool | None:
+            """True open, False closed or gone, None unreadable:
+            after the close, "cannot tell" must undo it just as
+            "closed" does, so the two are kept apart here."""
+            try:
+                standing = gh.issue(owner, name, survivor)
+            except Exception:  # noqa: BLE001 - unreadable is an answer the caller acts on, below
+                return None
             return standing is not None and standing.get("state") == "open"
 
-        def undo_close() -> Json:
-            # The survivor closed after a read said it stood:
-            # this issue is the ask that stands now, so the
-            # close is undone and the thread says why, instead
-            # of leaving a comment pointing at a closed issue
-            # while no ask remains.
+        def undo_close(unconfirmed: bool = False) -> Json:
+            # The survivor closed (or could not be confirmed
+            # open) after a read said it stood: this issue is
+            # the ask that stands now, so the close is undone
+            # and the thread says why, instead of leaving a
+            # comment pointing at a closed issue while no ask
+            # remains. The note is screened before the reopen
+            # is sent; a note the guard will not pass never
+            # blocks the reopen itself, it only goes unsaid.
+            base: Json = {"survivor_closed": True, "number": number, "survivor": survivor}
+            if unconfirmed:
+                base["survivor_unconfirmed"] = True
+            try:
+                note = guarded({"body": (f"Reopening this ask: #{survivor} was closed while this "
+                                         f"duplicate was being closed in its favour, so this "
+                                         f"issue is the open ask again.")},
+                               "comment", {"repo": repo, "number": number}, judge)["body"]
+            except Exception:  # noqa: BLE001 - reported below as comment_failed; the reopen still runs
+                note = None
             try:
                 reopened = gh.reopen_issue(owner, name, number)
+                if reopened.get("state") != "open":
+                    # The reply does not confirm the reopen:
+                    # read the issue back before claiming it.
+                    standing = gh.issue(owner, name, number)
+                    if standing is None or standing.get("state") != "open":
+                        return {**base, "reopen_failed": True}
+                    reopened = standing
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
-                return {"survivor_closed": True, "reopen_failed": True,
-                        "number": number, "survivor": survivor}
+                return {**base, "reopen_failed": True}
             _record("reopen-issue", repo, False, number, url=reopened.get("html_url"))
-            note = guarded({"body": (f"Reopening this ask: #{survivor} was closed while this "
-                                     f"duplicate was being closed in its favour, so this "
-                                     f"issue is the open ask again.")},
-                           "comment", {"repo": repo, "number": number}, judge)["body"]
-            made = gh.comment(owner, name, number, note)
+            out = {**base, "reopened": True}
+            if note is None:
+                out["comment_failed"] = True
+                return out
+            try:
+                made = gh.comment(owner, name, number, note)
+            except Exception:  # noqa: BLE001 - the reopen is confirmed either way; say the note failed
+                out["comment_failed"] = True
+                return out
             _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
-            return {"survivor_closed": True, "reopened": True,
-                    "number": number, "survivor": survivor}
+            return out
 
-        if not survivor_open():
+        standing = survivor_state()
+        if standing is None:
+            # Nothing has been written yet, so failing here is
+            # safe: the caller retries with both asks standing.
+            raise hand.HandError(f"could not tell whether survivor #{survivor} is open; nothing closed")
+        if not standing:
             return {"survivor_closed": True, "number": number, "survivor": survivor}
+        # Only a close this verb verified as its own may be
+        # undone: the target must read open now, before the
+        # close is sent. A target already closed was closed
+        # by somebody else's hand (or an earlier call), and
+        # reopening it would override that decision — so it
+        # is reported, never reopened.
+        target = gh.issue(owner, name, number)
+        if target is None or target.get("state") != "open":
+            if survivor_state() is True:
+                return {"closed_issue": repo, "number": number, "already_closed": True,
+                        "html_url": (target or {}).get("html_url")}
+            return {"survivor_closed": True, "already_closed": True,
+                    "number": number, "survivor": survivor}
         closed = gh.close_issue(owner, name, number)
-        if not survivor_open():
-            return undo_close()
+        if closed.get("state") != "closed":
+            standing_target = gh.issue(owner, name, number)
+            if standing_target is None or standing_target.get("state") != "closed":
+                raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
+            closed = standing_target
+        state = survivor_state()
+        if state is not True:
+            return undo_close(unconfirmed=state is None)
+        comment_failed = False
         if text is not None:
-            made = gh.comment(owner, name, number, text)
-            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
-            if not survivor_open():
-                return undo_close()
+            try:
+                made = gh.comment(owner, name, number, text)
+                _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+            except Exception:  # noqa: BLE001 - checked below: a failed comment must not skip the survivor re-check
+                comment_failed = True
+            state = survivor_state()
+            if state is not True:
+                return undo_close(unconfirmed=state is None)
         _record("close-issue", repo, False, number, url=closed.get("html_url"))
         try:
             cache.forget("issues", f"{owner.lower()}/{name.lower()}")
         except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
             pass
-        return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
+        out = {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
+        if comment_failed:
+            out["comment_failed"] = True
+        return out
     try:
         cache.forget("issues", f"{owner.lower()}/{name.lower()}")
     except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
