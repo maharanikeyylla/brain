@@ -1201,7 +1201,10 @@ class IssueTest(Scratch):
         # Recovery owns the closure this token made, not the
         # issue number: a target a person closed (after
         # reopening the duplicate, say) stays closed even
-        # though the survivor no longer stands.
+        # though the survivor no longer stands. The refusal
+        # is terminal — a different login's close can never
+        # become this token's — so the caller can retire the
+        # obligation instead of retrying it forever.
         self.standing(41, state="closed", closed_by="a-person")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
@@ -1210,7 +1213,137 @@ class IssueTest(Scratch):
                                    "expect_creator": "tiny-terminal",
                                    "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]), (True, "foreign_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def _closed_target(self, closed_at, closed_by="tiny-terminal", title="the standing ask"):
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": title,
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "closed_at": closed_at,
+                       "closed_by": {"login": closed_by} if closed_by else None,
+                       "html_url": "u41", "body": "b"})
+
+    def test_reopen_owed_binds_the_close_to_its_checkpoint_window(self):
+        # A later closure by the same account passes author,
+        # closer and floor, but it is not the close the
+        # checkpoint sent: outside the window it is refused
+        # terminally, and inside the window recovery reopens.
+        self._closed_target("2026-12-16T13:00:00Z")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z",
+                                   "close_not_after": "2026-12-16T12:15:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "close_outside_checkpoint_window"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_refuses_a_close_predating_its_checkpoint(self):
+        # The standing close was stamped before the caller
+        # checkpointed its own close: a different closure,
+        # refused terminally rather than undone.
+        self._closed_target("2026-12-16T11:30:00Z")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "close_predates_checkpoint"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_without_a_checkpoint_window_is_terminal(self):
+        # A pair checkpointed before windows existed names no
+        # close it is entitled to undo: recovery refuses the
+        # unidentified close terminally instead of undoing
+        # whatever closure stands.
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "unidentified_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_unattributable_close_stays_retryable(self):
+        # No closer on the read: the close cannot be
+        # attributed either way, so the refusal is a plain
+        # retryable unconfirmed — never terminal, never read
+        # as acknowledgement.
+        self._closed_target("2026-12-16T12:01:00Z", closed_by=None)
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("recovery_terminal", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_retitled_target_is_terminal(self):
+        # The target no longer reads as the selected ask:
+        # reopening it would restore a different ask, so the
+        # refusal is terminal and the caller retires the pair.
+        self._closed_target("2026-12-16T12:01:00Z", title="something else entirely")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "target_retitled"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_close_window_shape_is_validated(self):
+        # A malformed or inverted checkpoint window is
+        # refused before any GitHub write.
+        for window in ({"close_not_before": "not-a-time"},
+                       {"close_not_after": "2026-12-16T12:15:00Z"},
+                       {"close_not_before": "2026-12-16T12:15:00Z",
+                        "close_not_after": "2026-12-16T12:00:00Z"}):
+            with self.subTest(window=window), self.assertRaises(hand.HandError):
+                actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                     "reopen_owed": True,
+                                     "expect_title_prefix": "the standing ask",
+                                     "expect_creator": "tiny-terminal", **window})
+        self.assertEqual(self.gh.seen, [])
+
+    def test_the_undo_rechecks_classification_before_reopening(self):
+        # The hand's own close lands and the survivor falls,
+        # but the target is retitled before the undo reads it
+        # back: the timestamps still name this close, yet the
+        # issue no longer reads as the selected ask, so the
+        # undo answers unconfirmed and sends no reopen.
+        box = self.tracked(41)
+        self.standing(40)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
+                      when=lambda seen: box["state"] == "closed")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": "retitled into another ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "updated_at": "2026-12-16T12:01:00Z",
+                       "closed_at": "2026-12-16T12:01:00Z", "html_url": "u41", "body": "b"},
+                      when=lambda seen: box["state"] == "closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "comment": "duplicate of #40",
+                                   "expect_title_prefix": "the ",
+                                   "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["survivor_closed"], out["reopen_failed"], out["undo_unconfirmed"]),
+                         (True, True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+        self.assertEqual(self.gh.requests("POST"), [])
 
     def test_reopen_owed_reports_target_open_instead_of_already_closed(self):
         # A checkpoint whose close never landed leaves both

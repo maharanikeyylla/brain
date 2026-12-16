@@ -1191,7 +1191,8 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
     "open-issue": (("repo", "title", "body"), ("labels",)),
     "comment": (("repo", "number", "body"), ()),
-    "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed")),
+    "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
+                                         "close_not_before", "close_not_after")),
 }
 #: Verbs of hands/gh the mind does not get, and why, naming what it calls instead.
 GH_WITHHELD = {
@@ -1221,7 +1222,8 @@ GH_EXAMPLES = {
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
                     '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
-                    '"reopen_owed": recover a checkpointed close whose answer was lost)'),
+                    '"reopen_owed": recover a checkpointed close whose answer was lost, with '
+                    '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in)'),
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -1528,6 +1530,29 @@ def gh(body: Json, entry: Json) -> Json:
     if unknown or missing:
         raise _gh_shape(verb, "; ".join([*([f"unknown: {', '.join(unknown)}"] if unknown else []),
                                           *([f"needs {', '.join(missing)}"] if missing else [])]))
+    if verb == "close-issue":
+        # The recovery window fields pass through to the hand,
+        # which binds its undo to them; the broker only checks
+        # their shape, so a malformed window is refused here
+        # with the call to make instead of reaching the hand.
+        window = {}
+        for key in ("close_not_before", "close_not_after"):
+            if key in args:
+                value = args[key]
+                stamp = None
+                if isinstance(value, str):
+                    try:
+                        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    except ValueError:
+                        stamp = None
+                if stamp is None or stamp.tzinfo is None:
+                    raise _gh_shape(verb, f'"{key}" is a UTC time like 2026-12-16T12:00:00Z')
+                window[key] = stamp
+        if ("close_not_before" in window and "close_not_after" in window
+                and window["close_not_after"] < window["close_not_before"]):
+            raise _gh_shape(verb, '"close_not_after" is not before "close_not_before"')
+        if "close_not_after" in args and "close_not_before" not in args:
+            raise _gh_shape(verb, '"close_not_after" needs "close_not_before"')
     own = mindclone.selfclone.repo().lower()
     if verb in ("push", "open-pr") and isinstance(args.get("repo"), str) and args["repo"].lower() == own:
         raise Refused(f"{args['repo']} is your own repository: change it with teeny repo, edits in repo/, then "

@@ -177,7 +177,22 @@ withdrawing the lane's last ask, and no comment points at
 a survivor that was already closed. A listing that proves
 no ask stands records no survivor at all: the lane keeps
 its counters and asks again only through the ordinary
-paths.
+paths. Before a duplicate close is sent, its target,
+survivor and the window the close is sent in are
+checkpointed (`dup_undo`/`dup_survivor`/`dup_since`/
+`dup_until`), so a close whose answer is lost is recovered
+against that one close — the hand reopens the target only
+when its close is this tool's own, stamped inside the
+window, and its survivor no longer stands. A close the
+hand proves is not this tool's to undo (a person's
+closure, a later same-account close outside the window, a
+retitled target, a pair checkpointed before windows
+existed) retires the pair after two consecutive
+confirmations, recorded with its reason, instead of
+blocking fresh asks forever; an ambiguous failure keeps
+the obligation and never reads as acknowledgement. Every
+GitHub call runs inside the run's own deadline, keeping a
+margin for the final state and report writes.
 
 Recovery takes two consecutive runs with the condition false —
 the pause flaps, so one clean probe is not recovery, and an
@@ -248,6 +263,40 @@ LISTING_TIMEOUT = 240
 #: to finish and the report/state save always runs.
 RUN_BUDGET_SECONDS = 225
 _RUN_END = None
+#: Seconds kept back from every GitHub call for the run's
+#: final state save and report write: a call that eats the
+#: whole budget would leave its own outcome unsaved.
+SAVE_MARGIN_SECONDS = 10
+#: How long after its checkpoint a duplicate close can still
+#: be the close that checkpoint sent: the broker call times
+#: out at 60s and the hand inside it at 300s, so the close
+#: lands within minutes of the mark; fifteen minutes bounds
+#: the window recovery may undo, the same bound the pending
+#: create's window uses.
+CLOSE_WINDOW_SECONDS = 15 * 60
+#: Consecutive terminal recovery refusals (the hand proved
+#: the close is not this tool's to undo) after which the
+#: checkpointed pair retires: two runs confirm the refusal
+#: independently, so one odd read never retires an
+#: obligation, and an ambiguous failure resets the count.
+RECOVERY_RETIRE_AFTER = 2
+
+
+def _call_timeout(cap=60):
+    """Seconds one GitHub call may still take, or None when
+    only the save margin remains: every blocking call runs
+    inside the run's own deadline, never on an independent
+    timeout that could carry the run past the box's limit
+    and strand its final save. A call that is never started
+    wrote nothing, so refusing to start one needs no
+    reconciliation; a call that times out mid-flight keeps
+    the caller's existing ambiguous-write handling."""
+    if _RUN_END is None:
+        return cap
+    remaining = _RUN_END - time.monotonic() - SAVE_MARGIN_SECONDS
+    if remaining <= 0:
+        return None
+    return min(cap, remaining)
 
 
 def _listing_timeout():
@@ -259,7 +308,7 @@ def _listing_timeout():
     remaining = _RUN_END - time.monotonic()
     if remaining < 20:
         return None
-    return min(LISTING_TIMEOUT, remaining - 10)
+    return min(LISTING_TIMEOUT, remaining - SAVE_MARGIN_SECONDS)
 #: Clock skew allowed before the mark: GitHub's created_at and
 #: this clock need not agree to the second.
 PENDING_SKEW_SECONDS = 120
@@ -343,10 +392,13 @@ def pulse_timeout():
 
 
 def read_pulse():
+    budget = _call_timeout(pulse_timeout())
+    if budget is None:
+        raise PulseUnreadable("no time left in the run to read pulse")
     try:
         proc = subprocess.run([cli_path(), "pulse", json.dumps({"days": PULSE_DAYS})],
                               capture_output=True, text=True, encoding="utf-8",
-                              timeout=pulse_timeout())
+                              timeout=budget)
     except subprocess.TimeoutExpired:
         raise PulseUnreadable(f"pulse timed out after {pulse_timeout():g}s") from None
     except (OSError, UnicodeDecodeError) as exc:
@@ -362,17 +414,26 @@ def read_pulse():
     return answer
 
 
-def gh_call(verb, body, timeout=60):
+def gh_call(verb, body, timeout=None):
     """One broker GitHub verb; (result dict or None, omitted
     count, refused). `refused` is the broker's definitive
     refusal — its `refused` status, answered before the hand
     writes anything — as opposed to an answer lost in transit
     or a failure mid-call, where a write may still have
     landed. Only a create's accounting cares, but the
-    distinction is the broker's own, so it is kept whole."""
+    distinction is the broker's own, so it is kept whole.
+    The call runs inside the run's remaining deadline (see
+    `_call_timeout`): `timeout` only caps it further, and
+    when nothing but the save margin remains the call is
+    not started at all — it wrote nothing, so its caller
+    reconciles exactly as for an answer that never came,
+    with the final save still ahead of it."""
+    budget = _call_timeout(timeout if timeout is not None else 60)
+    if budget is None:
+        return None, 0, False
     try:
         proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
-                              capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+                              capture_output=True, text=True, encoding="utf-8", timeout=budget)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
         return None, 0, False
@@ -617,7 +678,8 @@ def fresh_lane():
     return {"phase": "up", "issue": None, "attempts": 0, "clean_runs": 0,
             "reopens": 0, "pending_open": False, "pending_since": None,
             "pending_nonce": None,
-            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_since": None, "since": None,
+            "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_since": None,
+            "dup_until": None, "dup_refusals": 0, "dup_retired": None, "since": None,
             "recovered_at": None, "silent_since": None}
 
 
@@ -638,9 +700,13 @@ def _valid_lane(record):
     for owed in ("dup_undo", "dup_survivor"):
         if record.get(owed) is not None and type(record.get(owed)) is not int:
             return False
-    for stamp in ("since", "recovered_at", "silent_since", "pending_since", "dup_since"):
+    for stamp in ("since", "recovered_at", "silent_since", "pending_since", "dup_since", "dup_until"):
         if record.get(stamp) is not None and not isinstance(record.get(stamp), str):
             return False
+    if type(record.get("dup_refusals", 0)) is not int or record.get("dup_refusals", 0) < 0:
+        return False
+    if record.get("dup_retired") is not None and not isinstance(record.get("dup_retired"), dict):
+        return False
     nonce = record.get("pending_nonce")
     if nonce is not None and not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{16}", nonce)):
         return False
@@ -810,7 +876,14 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_undo"] = number
         record["dup_survivor"] = survivor
         record["dup_pending"] = True
-        record["dup_since"] = fmt_time(now())
+        # The window identifies the one close this checkpoint
+        # is about to send: recovery may undo only a close
+        # stamped inside it, so a later same-account closure
+        # of the same issue is never mistaken for this one.
+        sent = now()
+        record["dup_since"] = fmt_time(sent)
+        record["dup_until"] = fmt_time(sent + dt.timedelta(seconds=CLOSE_WINDOW_SECONDS))
+        record["dup_refusals"] = 0
         if checkpoint is None:
             return True
         try:
@@ -825,6 +898,8 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_undo"] = None
         record["dup_survivor"] = None
         record["dup_since"] = None
+        record["dup_until"] = None
+        record["dup_refusals"] = 0
         if checkpoint is not None:
             try:
                 checkpoint()
@@ -990,13 +1065,23 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
 
     A checkpointed `dup_undo` is reconciled first: it names
     the exact target an earlier close may have committed
-    without its answer arriving. While it stands, an empty
-    listing proves nothing about acknowledgement — the pair
-    is recovered through the hand's `reopen_owed`, which
-    reopens the target only when its survivor no longer
-    stands as the same ask. A target found open again, or a
-    survivor still standing beside its closed duplicate,
-    clears the intent: the close stands or never landed."""
+    without its answer arriving, and the checkpoint window
+    (`dup_since`..`dup_until`) that close was sent in. While
+    it stands, an empty listing proves nothing about
+    acknowledgement — the pair is recovered through the
+    hand's `reopen_owed`, which reopens the target only when
+    its survivor no longer stands as the same ask and the
+    target's close is this tool's own, stamped inside that
+    window. A target found open again, or a survivor still
+    standing beside its closed duplicate, clears the
+    intent: the close stands or never landed. A close the
+    hand proves is not this tool's to undo (its
+    `recovery_terminal`) retires the pair after
+    `RECOVERY_RETIRE_AFTER` consecutive confirmations —
+    recorded in `dup_retired` with the reason — so a
+    person's closure cannot block fresh asks forever, while
+    an ambiguous failure keeps the obligation and resets
+    the count."""
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "unreadable":
         errors.append(f"{lane}: duplicate cleanup could not read the listing; still pending")
@@ -1004,29 +1089,46 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
     owed = record.get("dup_undo")
     if owed is not None:
         survivor = record.get("dup_survivor")
-        if found == "found" and any(match[0] == owed for match in matches):
+
+        def clear_pair():
             record["dup_undo"] = None
             record["dup_survivor"] = None
             record["dup_since"] = None
+            record["dup_until"] = None
+            record["dup_refusals"] = 0
+
+        if found == "found" and any(match[0] == owed for match in matches):
+            clear_pair()
         elif found == "found":
             # A survivor stands and the owed target is closed:
             # the close stands, whoever's it was.
-            record["dup_undo"] = None
-            record["dup_survivor"] = None
-            record["dup_since"] = None
+            clear_pair()
         elif survivor is None:
             record["dup_undo"] = None
         else:
             body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True}
             if record.get("dup_since"):
                 body["close_not_before"] = record["dup_since"]
+                # A pair checkpointed before windows were
+                # recorded still names its floor; its ceiling
+                # is the same fifteen minutes the close could
+                # have landed in. A pair with no checkpoint
+                # time at all sends no window: the hand
+                # refuses its unidentified close terminally
+                # rather than undoing a close it cannot tie
+                # to this checkpoint.
+                until = record.get("dup_until")
+                if not until:
+                    floor = parse_time(record["dup_since"])
+                    until = fmt_time(floor + dt.timedelta(seconds=CLOSE_WINDOW_SECONDS)) if floor else None
+                if until:
+                    body["close_not_after"] = until
             if login is not None:
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
             result, _, _ = gh_call("close-issue", body)
             if result is not None and (result.get("reopened") or result.get("target_open")):
-                record["dup_undo"] = None
-                record["dup_survivor"] = None
+                clear_pair()
                 record["dup_pending"] = False
                 if record.get("phase") == "asked":
                     record["issue"] = owed
@@ -1034,9 +1136,51 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 errors.append(f"{lane}: ask #{owed} reopened; its duplicate close had lost its survivor")
                 return
             if result is not None and result.get("already_closed"):
-                record["dup_undo"] = None
-                record["dup_survivor"] = None
+                clear_pair()
+            elif result is not None and result.get("recovery_terminal"):
+                # The hand proved this close is not this
+                # tool's to undo — a person's closure, one
+                # outside the checkpoint window, a retitled
+                # target, or no window to identify it by.
+                # Retrying that refusal forever would block
+                # fresh asks behind a pair nothing can
+                # restore, so after RECOVERY_RETIRE_AFTER
+                # consecutive confirmations the obligation
+                # retires: the pair clears without reopening
+                # anyone's issue, the retirement is recorded
+                # with its reason, and the lane's ordinary
+                # paths (one fresh ask, then acknowledgement)
+                # judge the missing ask from there. An
+                # ambiguous failure never counts toward this.
+                reason = result.get("terminal_reason")
+                reason = reason if isinstance(reason, str) and reason else "not_ours_to_undo"
+                record["dup_refusals"] = record.get("dup_refusals", 0) + 1
+                if record["dup_refusals"] >= RECOVERY_RETIRE_AFTER:
+                    record["dup_retired"] = {"target": owed, "survivor": survivor,
+                                             "reason": reason, "at": fmt_time(now())}
+                    clear_pair()
+                    record["dup_pending"] = False
+                    if checkpoint is not None:
+                        try:
+                            checkpoint()
+                        except OSError:
+                            pass  # the run's final save still carries it
+                    errors.append(f"{lane}: recovery of ask #{owed} retired ({reason}); "
+                                  "the close is not this tool's to undo, so the pair no longer blocks a fresh ask")
+                    return
+                if checkpoint is not None:
+                    try:
+                        checkpoint()
+                    except OSError:
+                        pass  # the run's final save still carries the count
+                errors.append(f"{lane}: ask #{owed} recovery refused as not this tool's close ({reason}, "
+                              f"{record['dup_refusals']} of {RECOVERY_RETIRE_AFTER}); still pending")
+                return
             else:
+                # Ambiguous: the refusal count resets, so
+                # retirement needs consecutive confirmations,
+                # and the obligation stays for the next run.
+                record["dup_refusals"] = 0
                 errors.append(f"{lane}: ask #{owed} could not be recovered yet; still pending")
                 return
     if found == "absent" or len(matches) <= 1:

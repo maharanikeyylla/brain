@@ -82,6 +82,15 @@ class GhVerbsTest(GhCase):
         ("fork", {"repo": "a/b"}),
         ("open-issue", {"repo": "a/b", "title": "crash on empty input", "body": "steps"}),
         ("close-issue", {"repo": "tiny-terminal/tool", "number": 2, "comment": "done"}),
+        # Recovery of a checkpointed close whose answer was
+        # lost: the checkpoint window rides through the broker
+        # to the hand untouched, or the scheduled recovery
+        # could never name the close it is entitled to undo.
+        ("close-issue", {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                         "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                         "expect_creator": "tiny-terminal",
+                         "close_not_before": "2026-12-16T12:00:00Z",
+                         "close_not_after": "2026-12-16T12:15:00Z"}),
     ]
 
     def test_every_read_reaches_the_hand_as_its_argv(self):
@@ -144,6 +153,17 @@ class GhVerbsTest(GhCase):
              "teeny gh issues"),
             ("open-pr", {"repo": "a/b", "title": "t", "body": "b"}, "teeny gh open-pr '{\"repo\": \"owner/name\""),
             ("fork", {}, "teeny gh fork '{\"repo\": \"owner/name\"}'"),
+            # The recovery window is shape-checked here: a
+            # malformed, inverted or floor-less window never
+            # reaches the hand.
+            ("close-issue", {"repo": "a/b", "number": 3, "close_not_before": "not-a-time"},
+             "teeny gh close-issue"),
+            ("close-issue", {"repo": "a/b", "number": 3, "close_not_after": "2026-12-16T12:15:00Z"},
+             "teeny gh close-issue"),
+            ("close-issue", {"repo": "a/b", "number": 3,
+                             "close_not_before": "2026-12-16T12:15:00Z",
+                             "close_not_after": "2026-12-16T12:00:00Z"},
+             "teeny gh close-issue"),
         ]
         for verb, args, example in cases:
             with self.subTest(verb=verb, args=args):

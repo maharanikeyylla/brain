@@ -108,6 +108,16 @@ if sys.argv[1] == "gh":
         issues = json.loads(Path(os.environ["FAKE_ISSUES"]).read_text())
         survivor = body.get("survivor")
         if body.get("reopen_owed"):
+            if os.environ.get("FAKE_CLOSE") == "terminal_refusal":
+                # The hand proved the standing close is not
+                # this tool's to undo (a person's closure):
+                # terminal, with its reason.
+                print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
+                                                             "undo_unconfirmed": True,
+                                                             "recovery_terminal": True,
+                                                             "terminal_reason": "foreign_close",
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
             if os.environ.get("FAKE_CLOSE") == "reopen_fail":
                 print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
                                                              "number": body["number"],
@@ -946,6 +956,110 @@ class OutageAsksTest(unittest.TestCase):
                          ("asked", 0, True, 4243))
         self.assertEqual(self.gh_calls("open-issue"), [])
 
+    def test_recovery_names_the_checkpoint_window_to_the_hand(self):
+        # Both asks closed after a checkpointed duplicate
+        # close: recovery through the broker names the exact
+        # window that close was sent in, so the hand can tie
+        # its undo to that close and no later one.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        closes = self.gh_calls("close-issue")
+        self.assertEqual(len(closes), 1)
+        self.assertEqual((closes[0]["body"].get("close_not_before"),
+                          closes[0]["body"].get("close_not_after")),
+                         ("2026-12-16T11:55:00Z", "2026-12-16T12:10:00Z"))
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["issue"], record["dup_undo"], record["dup_until"], record["dup_refusals"]),
+                         (4243, None, None, 0))
+
+    def test_a_terminally_refused_recovery_retires_and_a_fresh_ask_opens(self):
+        # A person closed the duplicate under their own
+        # login and the survivor is gone: the hand refuses
+        # recovery terminally. One confirmation keeps the
+        # obligation, an ambiguous failure resets the count,
+        # and two consecutive confirmations retire the pair
+        # — recorded with its reason — so the lane asks
+        # fresh instead of blocking behind a close nothing
+        # may undo.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="terminal_refusal")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_refusals"], record["dup_pending"]),
+                         (4243, 1, True))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="reopen_fail")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_refusals"]), (4243, 0))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="terminal_refusal")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_refusals"]), (4243, 1))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="terminal_refusal")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_pending"], record["phase"]),
+                         (None, False, "asked"))
+        self.assertEqual((record["dup_retired"]["target"], record["dup_retired"]["reason"]),
+                         (4243, "foreign_close"))
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+        self.assertEqual(out["opened"], [record["issue"]])
+
+    def test_every_github_call_runs_inside_the_run_deadline(self):
+        # Subsequent calls inherit the remaining deadline,
+        # not an independent 60s: a call is capped to what
+        # is left after the save margin, and once only the
+        # margin remains no call starts at all.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        seen = {}
+
+        class Done:
+            stdout = json.dumps({"status": "ok", "result": {"number": 1}})
+
+        def fake_run(argv, **kwargs):
+            seen["timeout"] = kwargs["timeout"]
+            return Done()
+
+        from unittest import mock
+
+        with mock.patch.object(module.subprocess, "run", fake_run):
+            module._RUN_END = module.time.monotonic() + 100
+            result, _, _ = module.gh_call("open-issue", {"repo": "tiny-terminal/brain"})
+            self.assertEqual(result, {"number": 1})
+            self.assertLessEqual(seen["timeout"], 60)
+            module._RUN_END = module.time.monotonic() + 30
+            module.gh_call("close-issue", {"repo": "tiny-terminal/brain"}, timeout=240)
+            self.assertLessEqual(seen["timeout"], 20)
+            self.assertGreater(seen["timeout"], 19)
+            module._RUN_END = module.time.monotonic() + 5
+            seen.clear()
+            self.assertEqual(module.gh_call("open-issue", {"repo": "tiny-terminal/brain"}),
+                             (None, 0, False))
+            self.assertEqual(seen, {})
+
     def test_an_ambiguous_close_checkpoints_its_pair_for_recovery(self):
         # The hand's close commits, the survivor closes too,
         # and the reply is unusable: the run keeps the exact
@@ -966,6 +1080,10 @@ class OutageAsksTest(unittest.TestCase):
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["dup_pending"], record["dup_undo"], record["dup_survivor"]),
                          (True, 4243, 4242))
+        # The checkpoint names the window its close was sent
+        # in, so recovery can tie itself to that one close.
+        self.assertEqual((record["dup_since"], record["dup_until"]),
+                         ("2026-12-16T12:00:00Z", "2026-12-16T12:15:00Z"))
         code, out, _ = self.run_tool(x_down_pulse())
         self.assertEqual(code, 0)
         self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4243])
