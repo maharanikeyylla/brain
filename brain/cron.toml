@@ -500,3 +500,16 @@ catch_up = true
 schedule = "30 9 * * *"
 tz = "UTC"
 command = "bin/box originals-count days=7 until=yesterday log"
+
+# One issue per dead channel, naming the person's fix
+# (home/tools/outage-asks), hourly. It reads pulse's landed counts,
+# job runs and follower movement, writes
+# state/home/work/outage-asks.json for my mind, and opens one
+# `Needs a person: ...` issue per down lane — X credits out
+# (silence plus an x_paused/402 refusal), my receipts job failing,
+# or Moltbook writes locked while reads still move. Two clean
+# hourly runs count as recovery; it never closes its own issues.
+[jobs.outage-asks]
+schedule = "17 * * * *"
+tz = "UTC"
+command = "bin/box outage-asks"

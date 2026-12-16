@@ -883,6 +883,23 @@ the guard wherever it runs. Those change only by a pull request a person
 merges, until the keys sit behind something that enforces the guard for
 them.
 
+One tool asks a person for the fixes only a person can make:
+`outage-asks` runs hourly (`bin/box outage-asks`), reads what pulse
+says landed, and writes `work/outage-asks.json` — three lanes, each
+`down`, `up` or `unknown` with its evidence and the issue it opened.
+The x lane is down when nothing landed on X for 24 hours and an
+`x_paused` or 402 refusal stands (silence alone is not this tool's
+ask); receipts when the receipts job has no ok run and at least two
+error runs in 24 hours; moltbook when no post or comment landed for
+48 hours while the read side still moves. A down lane gets exactly
+one open `Needs a person: ...` issue naming the one action asked —
+top up the X API credits, find the key the receipts match (see
+#1046), run `hands/moltbook unlock` — searched for first through the
+broker's GitHub read verb so no duplicate opens. Two consecutive
+clean runs count as recovery (the pause flaps); the tool records
+`recovered_at` and never closes its issues, so a later outage opens
+a fresh ask.
+
 ## Who talks to it
 
 - **The operator**: `deploy/tell.sh --mind "..."` leaves
