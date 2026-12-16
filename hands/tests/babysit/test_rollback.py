@@ -203,6 +203,11 @@ class RevertTest(RollbackScratch):
         self.assertIn("error", out["reverts"][0])
         self.assertEqual(len(self.rows("deploy_bad")), 1)
         self.gh.route("POST", f"/repos/{REPO}/issues", {"number": 99, "html_url": "https://github.com/i/99"})
+        # The 502 left the first create uncertain: the
+        # retry reconciles under the same identity, and
+        # GitHub's whole listing holds nothing that
+        # could be the landed create, so it sends.
+        self.gh.route("GET", f"/repos/{REPO}/issues", [])
         self.at(25 * 60)
         self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
         self.at(45 * 60)

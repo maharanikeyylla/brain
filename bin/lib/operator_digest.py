@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import sqlite3
@@ -497,7 +498,9 @@ def find_issue(gh: GitHubApi, repo: str) -> int | None:
 
 def _send(repo: str, number: int | None, text: str, gh: GitHubApi | None) -> Json:
     if number is None:
-        return gh_actions.open_issue({"repo": repo, "title": TITLE, "body": text, "labels": [LABEL]}, gh, judge=False)
+        return gh_actions.open_issue({"repo": repo, "title": TITLE, "body": text, "labels": [LABEL],
+                                      "op": hashlib.sha256(f"{repo}\n{TITLE}\n{text}".encode()).hexdigest()[:32]},
+                                     gh, judge=False)
     return gh_actions.edit_issue({"repo": repo, "number": number, "title": TITLE, "body": text}, gh, judge=False)
 
 
@@ -513,6 +516,15 @@ def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
         except hand.Refused as refused:
             out.setdefault("refused", []).append({"digest": kind, "reason": refused.reason,
                                                   "hold_id": refused.detail.get("hold_id")})
+            continue
+        if isinstance(got, Mapping) and got.get("open_uncertain"):
+            # GitHub may have accepted it: not counted
+            # delivered, and the next run finds the
+            # issue (or reconciles under the same
+            # identity) instead of this one reporting a
+            # send it cannot prove.
+            out.setdefault("not_sent", []).append(
+                {"digest": kind, "reason": "whether GitHub accepted it is unknown; the next run reconciles it"})
             continue
         if isinstance(got, Mapping) and got.get("open_not_sent"):
             # Nothing was sent (the hand could not record

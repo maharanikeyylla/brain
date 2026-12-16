@@ -503,7 +503,17 @@ def do(body: Json, entry: Json) -> Json:
     if held:
         answer["held"] = {k: held[k] for k in ("rule", "wait_seconds") if k in held}
     result = out.get("result") if isinstance(out.get("result"), dict) else out
-    if code == 0 and isinstance(result, dict) and result.get("open_not_sent"):
+    if code == 0 and isinstance(result, dict) and result.get("open_uncertain"):
+        # The hand cannot tell whether GitHub accepted
+        # the create: an "ok" would tell the caller its
+        # issue exists, and "sent nothing" would invite
+        # a duplicate. Answer retryable under the same
+        # identity, so the retry reconciles instead.
+        answer["status"] = "error"
+        answer["retry"] = True
+        answer["error"] = ("whether GitHub accepted the create is unknown: retry it under the same "
+                           "op identity so the hand reconciles it instead of filing it twice")
+    elif code == 0 and isinstance(result, dict) and result.get("open_not_sent"):
         # The hand sent nothing and /do queues nothing
         # (tick's held marking defers only inside a
         # beat's own queue): an "ok" here would tell the

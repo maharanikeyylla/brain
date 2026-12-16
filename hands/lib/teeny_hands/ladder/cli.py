@@ -20,6 +20,7 @@ Under DRY_RUN it answers with the issue it would open and records nothing.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -156,10 +157,27 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
         try:
             if _recent(conn):
                 raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
-            got = actions.open_issue({"repo": repo, **issue}, gh)
+            # One identity per proposal occasion: the
+            # recorded-proposal count names this round, so
+            # a retry before anything is recorded
+            # reconciles under the same identity, while
+            # next week's proposal of the same words is a
+            # new create.
+            occasion = conn.execute("SELECT COUNT(*) FROM fence_proposals").fetchone()[0]
+            got = actions.open_issue({"repo": repo, **issue,
+                                      "op": hashlib.sha256(
+                                          f"{repo}\n{fields['fence']}\n{occasion}\n{issue['title']}\n{issue['body']}"
+                                          .encode()).hexdigest()[:32]}, gh)
             if got.get("dry_run"):
                 return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],
                         "title": got["title"], "body": got["body"]}
+            if got.get("open_uncertain"):
+                # GitHub may have accepted it: record no
+                # proposal yet, and a retry under the
+                # same identity reconciles instead of
+                # filing a second proposal.
+                raise hand.HandError("whether GitHub accepted the fence proposal is unknown; "
+                                     "nothing was recorded, try again to reconcile it")
             if got.get("open_not_sent"):
                 # Nothing was sent (the hand could not
                 # record its intent): record no proposal,

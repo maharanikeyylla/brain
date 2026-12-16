@@ -2231,6 +2231,13 @@ def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
         # record the create's intent): held for the next
         # beat, never landed as done.
         return code, out, {"rule": "open_not_sent", "deferred": True}
+    if do == "open_issue" and code == 0 and result.get("open_uncertain"):
+        # The hand cannot tell whether GitHub accepted
+        # the create: held under the same operation
+        # identity, so the next beat reconciles it
+        # against the ledger instead of reporting it
+        # failed (or filing it again under a new name).
+        return code, out, {"rule": "open_uncertain", "deferred": True}
     if do in RETRIED and _judge_failed(code, out):
         return code, out, {"rule": JUDGE_OUTAGE, "deferred": True}
     wait = _paced_wait(do, code, out)
@@ -2295,11 +2302,14 @@ def _reconciled_create(op: str, repo: Any) -> Json | None:
     """What the gh hand's ledger already proves about the
     queued create OP, asked before a replay sends anything:
     the landed issue's answer when the create already
-    opened, None when the replay must still go to the hand
-    (no record, a refused or rejected attempt, or an
-    uncertain one the hand itself reconciles against
-    GitHub before any second POST). A lookup that cannot
-    be read also answers None: the hand's own
+    opened, {"uncertain": True} when an intent stands with
+    no completion — the POST may have landed, so the
+    replay must still go to the hand (which reconciles
+    against GitHub before any second POST) and no refusal
+    may call it unsent — and None when the replay must
+    still go to the hand with nothing proven either way
+    (no record, a refused or rejected attempt). A lookup
+    that cannot be read also answers None: the hand's own
     deduplication by the same identity is the backstop, so
     proceeding cannot publish a duplicate."""
     try:
@@ -2313,6 +2323,8 @@ def _reconciled_create(op: str, repo: Any) -> Json | None:
         # lose work the ledger may already hold.
         return None
     result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if code == 0 and result.get("outcome") == "uncertain":
+        return {"uncertain": True}
     if code != 0 or result.get("outcome") != "opened":
         return None
     return {"status": "ok", "result": {"opened_issue": repo, "number": result.get("number"),
@@ -2371,6 +2383,7 @@ def resume(deadline: float) -> list[Json]:
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
         entry: Json = {"do": do}
+        create_uncertain = False
         try:
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2406,6 +2419,16 @@ def resume(deadline: float) -> list[Json]:
                 except ValueError:
                     repo = intent.get("repo")
                 landed = _reconciled_create(op, repo)
+                if landed is not None and landed.get("uncertain"):
+                    # An intent with no completion: the
+                    # create may already be published. The
+                    # replay still goes to the hand, which
+                    # reconciles it before any second POST;
+                    # but if the hold below refuses it, the
+                    # refusal must keep the uncertainty
+                    # visible instead of calling it unsent.
+                    create_uncertain = True
+                    landed = None
                 if landed is not None:
                     entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
                                       "held_by": item.get("rule") or PACED.get(do),
@@ -2429,6 +2452,15 @@ def resume(deadline: float) -> list[Json]:
                 # names what held it, as the hand's own answer
                 # used to.
                 held_by = item.get("rule") or PACED.get(do)
+                if create_uncertain:
+                    # Expiry stops new writes; it does not
+                    # turn an unknown outcome into a
+                    # refusal that reads as unsent. The
+                    # item leaves the queue unresolved, and
+                    # the report says the issue may already
+                    # be published.
+                    raise ValueError("held an hour and whether GitHub accepted it is still unknown: "
+                                     "the issue may already have been published, so it was not sent again")
                 if held_by == JUDGE_OUTAGE:
                     raise ValueError("held an hour: the content guard's judge could not be reached "
                                      "(a model outage, not your words), so it was not sent")
@@ -2494,16 +2526,21 @@ def resume(deadline: float) -> list[Json]:
                 entry["paced"].pop("deferred", None)
                 _landed(entry, do, intent, code, out, [], [])
         except (KeyError, ValueError) as exc:
-            entry.update(status="refused", result={"refused": str(exc)})
+            entry.update(status="refused",
+                         result={"refused": str(exc), **({"uncertain": True} if create_uncertain else {})})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
             entry.update(status="error", result={"error": str(exc)[:300]})
         entry["intent"] = dict(intent)
         results.append(entry)
-        # This item's outcome is decided; only now does it
-        # leave the durable queue (kept items ride along).
-        _save_deferred([*items[index + 1:], *kept])
+        # This item's outcome is decided. Report it
+        # before it leaves the durable queue (kept items
+        # ride along): a beat that stops between the two
+        # replays the item, the ledger shows what landed,
+        # and the outcome is reported again — a duplicate
+        # report, never a lost one.
         if entry["status"] != "deferred":
             _report(str(item.get("tick")), item.get("n", 0), entry)
+        _save_deferred([*items[index + 1:], *kept])
     return results
 
 
@@ -2711,7 +2748,12 @@ def _report(tick: str, n: int, entry: Mapping[str, Any]) -> None:
     target = next((entry["intent"].get(k) for k in ("to", "post_id", "message_id", "repo", "id") if entry["intent"].get(k)), "")
     text = f"your {do}{' on ' + str(target) if target else ''}: {what}"
     paced = entry.get("paced") or {}
-    if paced.get("resumed") and paced.get("held_by") == JUDGE_OUTAGE:
+    if paced.get("reconciled") and entry["status"] == "done":
+        # The ledger already held this create: the issue
+        # was open before this beat and nothing was sent
+        # in it, whatever held the item last beat.
+        text += "; the issue had already been opened, so nothing was sent this beat"
+    elif paced.get("resumed") and paced.get("held_by") == JUDGE_OUTAGE:
         if entry["status"] == "done":
             text += ("; held last beat only because the content guard's judge could not be reached (a model outage,"
                      " not your words), it was screened again and went out by itself at the start of this one, as you wrote it")
@@ -2764,8 +2806,12 @@ def _report(tick: str, n: int, entry: Mapping[str, Any]) -> None:
         # Said plainly: live, 2026-11-19, the next beat took eight refused
         # answers as sent (rule 10). A Moltbook challenge left unsolved is
         # the one refusal after the write (hands/moltbook), so it says only
-        # what the hand said.
-        text += "; not sent" + ("; what it answered is still unanswered" if do in ANSWERS else "")
+        # what the hand said. An uncertain create is the other exception:
+        # it may have been published, so it is never called unsent.
+        if result.get("uncertain"):
+            text += "; whether it was published is unknown, so check GitHub before filing it again"
+        else:
+            text += "; not sent" + ("; what it answered is still unanswered" if do in ANSWERS else "")
     if entry.get("resolved"):
         text += "; it cleared " + ", ".join(f"follow-up #{r['id']} ({r['about'][:80]})" for r in entry["resolved"])
     payload = {"do": do, "status": entry["status"]}

@@ -6126,7 +6126,14 @@ class HandsPublisher:
     def open_issue(self, repo: str, title: str, body: str, judge: bool = False, labels: list[str] | None = None
                    ) -> Json:
         got = self._actions().open_issue({"repo": repo, "title": title, "body": body,
+                                          "op": hashlib.sha256(f"{repo}\n{title}\n{body}".encode()).hexdigest()[:32],
                                           **({"labels": list(labels)} if labels else {})}, judge=judge)
+        if got.get("open_uncertain"):
+            # GitHub may have accepted it: raise, so the
+            # caller records the failure and its retry —
+            # under the same identity above — reconciles
+            # instead of filing a second issue.
+            raise EvolveError("whether GitHub accepted the issue is unknown; a retry reconciles it")
         if got.get("open_not_sent"):
             # Nothing was sent (the hand could not record
             # its intent): raise, so the caller records

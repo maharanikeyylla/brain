@@ -343,6 +343,22 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual((out["status"], out["retry"]), ("error", True))
         self.assertIn("retry", out["error"])
 
+    def test_an_uncertain_create_answers_retry_under_the_same_identity(self):
+        # An open_uncertain result answered "ok" would
+        # claim an issue nobody proved, and "sent
+        # nothing" would invite a duplicate: it answers
+        # retryable, naming the same-identity retry that
+        # reconciles it.
+        uncertain = {"status": "ok", "result": {"open_uncertain": True, "repo": "tiny-terminal/brain",
+                                                "op": "aaaaaaaaaaaaaaaa"}}
+        self.start(MIND_ISSUES_PER_DAY="5", env={"FAKE_GH_OUT_OPEN_ISSUE": json.dumps(uncertain)})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual(code, 500, out)
+        self.assertEqual((out["status"], out["retry"]), ("error", True))
+        self.assertIn("unknown", out["error"])
+        self.assertNotIn("sent nothing", out["error"])
+
     def test_a_confirmed_create_still_answers_ok(self):
         opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",
                                              "number": 41, "html_url": "u41"}}

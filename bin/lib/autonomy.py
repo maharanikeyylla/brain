@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -471,11 +472,21 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
         return {"opened": False, "why": "off (LADDER_ISSUES in secrets/teeny.env)", "title": issue["title"]}
     repo = hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
     try:
-        got = actions.open_issue({"repo": repo, "title": issue["title"], "body": issue["body"]}, gh, judge=False)
+        got = actions.open_issue({"repo": repo, "title": issue["title"], "body": issue["body"],
+                                  "op": hashlib.sha256(
+                                      f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
+                                  ).hexdigest()[:32]}, gh, judge=False)
     except (hand.Refused, hand.HandError) as exc:
         return {"opened": False, "why": f"refused: {getattr(exc, 'reason', exc)}", "title": issue["title"]}
     if got.get("dry_run"):
         return {"opened": False, "dry_run": True, "would_open_issue": repo, "title": issue["title"]}
+    if got.get("open_uncertain"):
+        # GitHub may have accepted it: the request stays
+        # pending, and the next run's retry under the
+        # same identity reconciles it instead of filing
+        # a second issue.
+        return {"opened": False, "why": "uncertain: GitHub may have accepted it; the next run reconciles it",
+                "title": issue["title"]}
     if got.get("open_not_sent"):
         # The hand sent nothing (its ledger could not
         # record the create's intent): the request stays

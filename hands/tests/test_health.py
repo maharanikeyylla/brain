@@ -314,6 +314,49 @@ class HealthTest(unittest.TestCase):
         self.assertIn("answers again", comment.json()["body"])
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
 
+    def test_a_failed_close_at_recovery_is_retried_by_the_next_check(self):
+        # The recovery close fails: the alarm keeps its
+        # issue number instead of clearing, so the next
+        # healthy check retries the close — opening
+        # nothing again — and the recovery is told once.
+        self.outage(3)
+        self.model(ALIVE)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"message": "Server Error"}, status=500)
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", 41))
+        self.assertIn("issue_error", out)
+        self.assertEqual(self.state()["alarm"]["issue"], 41)
+        self.gh.routes.pop(0)
+        self.at(4 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        self.assertIsNone(self.state()["alarm"])
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[-1].json()["state"], "closed")
+        recovered = [row for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertEqual(len(recovered), 1)
+
+    def test_a_notice_that_still_cannot_be_filed_at_recovery_keeps_the_alarm(self):
+        # The hand still cannot record its intent at
+        # recovery: the alarm is not cleared over an
+        # unfiled notice. The next healthy check files
+        # it and closes it with the recovery.
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            self.outage(2)
+            self.model(ALIVE)
+            self.at(2 * QUARTER)
+            out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", None))
+        self.assertIn("issue_error", out)
+        self.assertIsNotNone(self.state()["alarm"])
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.at(3 * QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("cleared", 41))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+
     def test_what_is_made_public_carries_no_secret_and_no_url(self):
         leaky = {"jsonrpc": "2.0", "id": 1, "error": {
             "message": "provider at http://10.0.0.5:8080/v1 said: Incorrect API key provided: sk-proj-abcdEFGH1234ijklMNOP5678"}}
@@ -637,6 +680,36 @@ class HealthTest(unittest.TestCase):
         self.assertEqual((back["kind"], back["ref"]), ("recovered", alarm["ref"]))
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
         self.assertIsNone(self.state()["cron_alarm"])
+
+    def test_a_cron_notice_that_never_landed_is_filed_at_recovery(self):
+        # The cron alarm's create is refused while the
+        # ledger cannot record its intent, and the
+        # schedule recovers before any retry lands:
+        # recovery files the stored notice first and
+        # closes it, instead of clearing the alarm over
+        # an incident GitHub never heard about. While
+        # the ledger still refuses, the alarm stays
+        # pending and the next check retries.
+        self.storage([("j1", "teeny.mail-inbound", -4500, True)])
+        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+            out = health.check()
+            self.assertEqual(out["cron_alarm"], "raised")
+            self.assertEqual(self.gh.requests("POST", ISSUES), [])
+            self.storage([("j1", "teeny.mail-inbound", QUARTER + 60, True)])
+            self.at(QUARTER)
+            out = health.check()
+            self.assertEqual(out["cron_alarm"], "clear_pending")
+            self.assertIsNotNone(self.state()["cron_alarm"])
+            self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.storage([("j1", "teeny.mail-inbound", 3 * QUARTER + 3600, True)])
+        self.at(2 * QUARTER)
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "cleared")
+        self.assertIsNone(self.state()["cron_alarm"])
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+        recovered = [row for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertEqual(len(recovered), 1)
 
     def test_a_stuck_job_is_watched_while_the_model_is_down(self):
         self.storage([("j1", "teeny.mail-inbound", -4500, True)])

@@ -51,6 +51,7 @@ nothing else: no judgement, no issue, no hold.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import math
 import re
@@ -258,8 +259,9 @@ def _open_reverts(gh: Callable[[], PullsApi]) -> list[Json]:
 def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
     repo, number, sha = str(bad["repo"]), int(bad["number"]), bad["head_sha"]
     try:
-        opened = gh_actions.open_issue({"repo": repo, "title": title(number), "body": body(bad)}, gh().gh,
-                                       judge=False)
+        opened = gh_actions.open_issue({"repo": repo, "title": title(number), "body": body(bad),
+                                        "op": hashlib.sha256(f"{repo}\n{number}\n{sha}".encode()).hexdigest()[:32]},
+                                       gh().gh, judge=False)
     except hand.Refused as refused:
         if "hold_id" in refused.detail and not refused.detail.get("judge_failed"):
             # The guard's verdict on these fixed words: asking again only adds a hold.
@@ -268,6 +270,13 @@ def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
         return {"number": None, "refused": refused.reason}
     except hand.HandError as exc:
         return {"number": None, "error": str(exc)[:300]}
+    if opened.get("open_uncertain"):
+        # GitHub may have accepted it: record no revert
+        # yet, so the next sweep retries under the same
+        # identity and reconciles instead of filing a
+        # second revert issue.
+        return {"number": None, "error": "whether GitHub accepted the revert issue is unknown; "
+                                         "the next sweep reconciles it"}
     if opened.get("open_not_sent"):
         # Nothing was sent (the hand could not record
         # its intent): record no revert, so the next

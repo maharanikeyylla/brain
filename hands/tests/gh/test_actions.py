@@ -4,6 +4,7 @@ remotes."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from datetime import datetime
@@ -719,20 +720,63 @@ class IssueTest(Scratch):
         # is answered from the ledger alone.
         self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue"])
 
-    def test_an_uncertain_create_absent_from_the_listing_is_sent(self):
-        # The intent stands but GitHub's whole open listing
-        # holds no such issue: the POST never landed, so the
-        # replay sends it — once.
+    def test_an_uncertain_create_absent_from_the_listing_stays_uncertain(self):
+        # The intent stands but no issue in GitHub's whole
+        # listing carries the operation mark. Absence is
+        # not proof the POST never landed: the mark lived
+        # in the issue body, and a body edit can remove it
+        # after GitHub accepted the create. The replay
+        # sends no second POST and answers uncertain, so
+        # the caller keeps the identity instead of
+        # publishing the issue twice.
         body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "cccccccccccccccc"}
         actions.open_issue(body)
         conn = hand.db()
         conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
         conn.commit()
-        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "t", "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z", "html_url": "u41",
+                        "body": "b"}])  # the landed issue, its mark edited away
         out = actions.open_issue(body)
-        self.assertEqual(out["number"], 41)
+        self.assertEqual(out["open_uncertain"], True)
+        self.assertNotIn("open_not_sent", out)
         self.assertNotIn("already_opened", out)
-        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 2)
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_a_legacy_unmarked_intent_is_not_settled_by_a_same_title_issue(self):
+        # An intent from before operation marks: a
+        # same-title issue in the listing may be another
+        # create's, so it settles nothing. The replay
+        # stays uncertain and sends no second POST.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "9999999999999999"}
+        actions.open_issue(body)
+        conn = hand.db()
+        conn.execute("DELETE FROM gh_actions WHERE verb = 'open-issue'")
+        conn.execute("UPDATE gh_actions SET detail = ? WHERE verb = 'open-issue-intent'",
+                     (json.dumps({"title": "t", "op": "9999999999999999"}),))
+        conn.commit()
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "t", "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z", "html_url": "u41", "body": "b"}])
+        out = actions.open_issue(body)
+        self.assertEqual(out["open_uncertain"], True)
+        self.assertNotIn("already_opened", out)
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_an_unreadable_ledger_lookup_fails_closed_without_a_post(self):
+        # The ledger cannot even be opened for the
+        # recorded-create lookup: nothing about the
+        # identity is proven, so the create fails closed
+        # with the not-sent answer instead of the
+        # exception escaping — and no POST goes out.
+        import sqlite3
+
+        with mock.patch.object(actions, "_db", side_effect=sqlite3.OperationalError("unable to open")):
+            out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                      "op": "8888888888888888"})
+        self.assertEqual((out["open_not_sent"], out["ledger_unavailable"]), (True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
     def test_an_uncertain_create_with_an_unreadable_listing_sends_nothing(self):
         # A listing that cannot be read whole proves
@@ -745,7 +789,8 @@ class IssueTest(Scratch):
         conn.commit()
         with mock.patch.object(actions, "_all_issues_by_creator", side_effect=RuntimeError("down")):
             out = actions.open_issue(body)
-        self.assertEqual((out["open_not_sent"], out["uncertain"]), (True, True))
+        self.assertEqual(out["open_uncertain"], True)
+        self.assertNotIn("open_not_sent", out)
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
 
     def test_an_unreadable_create_reply_stays_uncertain_and_reconciles_by_mark(self):
@@ -757,8 +802,12 @@ class IssueTest(Scratch):
         # mark in its body, and sends no second POST.
         body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "eeeeeeeeeeeeeeee"}
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues", {"message": "boom"}, status=503)
-        with self.assertRaises(hand.HandError):
-            actions.open_issue(body)
+        # Answered as its own uncertain result, not
+        # raised: a HandError would read as an ordinary
+        # failure and a caller could drop the identity.
+        first = actions.open_issue(body)
+        self.assertEqual(first["open_uncertain"], True)
+        self.assertNotIn("open_not_sent", first)
         self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent"])
         self.assertEqual(actions.create_outcome(
             {"repo": "tiny-terminal/brain", "nonce": "eeeeeeeeeeeeeeee"})["outcome"], "uncertain")
@@ -1879,6 +1928,43 @@ class IssueTest(Scratch):
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-not-sent"])
+        self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600),
+                         ("none", None))
+
+    def test_a_close_whose_sending_write_outlasts_its_deadline_is_not_sent(self):
+        # The sending write can wait on other writers
+        # too: it starts inside the window and lands
+        # after it. The deadline is rechecked after the
+        # sending row stands — no PATCH goes out past
+        # the ceiling, and the cancellation row excludes
+        # the intent from recovery even though its
+        # sending row stands, so this attempt (which
+        # sent nothing) can never make a successor's
+        # closure eligible for undo. The scratch clock
+        # stands at 2026-09-14T07:00:00Z; the sending
+        # write advances it past the 07:05 ceiling.
+        import os
+
+        self.standing(41)
+        self.standing(40)
+        real = actions._record_close_sending
+
+        def slow_sending(*args):
+            wrote = real(*args)
+            os.environ["TEENY_NOW"] = str(T0 + 600)
+            return wrote
+
+        self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
+        with mock.patch.object(actions, "_record_close_sending", side_effect=slow_sending):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                       "expect_title_prefix": "the standing ask",
+                                       "expect_creator": "tiny-terminal",
+                                       "close_not_before": "2026-09-14T06:50:00Z",
+                                       "close_not_after": "2026-09-14T07:05:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual([r["verb"] for r in ledger()],
+                         ["close-issue-intent", "close-issue-sending", "close-issue-not-sent"])
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600),
                          ("none", None))
 

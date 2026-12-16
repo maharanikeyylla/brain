@@ -1946,9 +1946,11 @@ class TickTest(unittest.TestCase):
         # send follows it.
         self.held_issue(T0)
         self.at(3700)
-        with mock.patch.object(self.tick_module, "_run_hand") as run_hand:
+        with mock.patch.object(self.tick_module, "_run_hand",
+                               return_value=(0, {"outcome": "no_record"})) as run_hand:
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("so the issue was not sent", got[0]["result"]["refused"])
         self.assertEqual([c.args[1] for c in run_hand.call_args_list], [["create-outcome"]])
         self.assertEqual(self.tick_module._load_deferred(), [])
 
@@ -2061,6 +2063,99 @@ class TickTest(unittest.TestCase):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["done"])
         self.assertEqual(got[0]["result"]["result"]["number"], 7)
+
+    def test_an_uncertain_held_issue_past_its_hour_is_never_reported_not_sent(self):
+        # The ledger holds an intent with no completion:
+        # the create may already be published. Expiry
+        # still stops the replay, but the refusal keeps
+        # the uncertainty visible instead of telling the
+        # mind "not sent" about an issue that may exist.
+        self.held_issue(T0)
+        self.at(3700)
+        with mock.patch.object(self.tick_module, "_run_hand",
+                               return_value=(0, {"outcome": "uncertain"})) as run_hand:
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
+        self.assertEqual([c.args[1] for c in run_hand.call_args_list], [["create-outcome"]])
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertTrue(any("whether it was published is unknown" in t for t in told), told)
+        self.assertFalse(any(t.rstrip().endswith("; not sent") for t in told), told)
+
+    def test_an_uncertain_create_answer_keeps_the_held_issue_queued(self):
+        # The replay's POST answer cannot be read: the
+        # hand answers open_uncertain. The item stays
+        # queued under its identity for the next beat's
+        # reconciliation instead of landing as failed.
+        self.held_issue(T0)
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "uncertain"}
+            return 0, {"status": "ok", "result": {"open_uncertain": True, "repo": body["repo"]}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "open_uncertain")
+        self.assertTrue(kept[0].get("op"))
+
+    def test_a_reconciled_issue_is_reported_as_already_open_not_sent_this_beat(self):
+        # The ledger already held the create: this beat
+        # sent nothing, and the report says so instead of
+        # claiming the issue went out at its start.
+        self.held_issue(T0)
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
+                                                  "number": 7, "html_url": "u7"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertTrue(any("the issue had already been opened, so nothing was sent this beat" in t
+                            for t in told), told)
+
+    def test_a_held_issue_outcome_is_reported_before_it_leaves_the_queue(self):
+        # A beat that stops between reporting and the
+        # queue rewrite must replay the item, not lose
+        # its outcome: the report lands first, while the
+        # item is still durable.
+        self.held_issue(T0)
+        self.at(600)
+        events = []
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        real_report = self.tick_module._report
+        real_save = self.tick_module._save_deferred
+
+        def recording_report(*args):
+            events.append(("report", len(self.tick_module._load_deferred())))
+            return real_report(*args)
+
+        def recording_save(items):
+            events.append(("save", len(items)))
+            return real_save(items)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_report", side_effect=recording_report), \
+                mock.patch.object(self.tick_module, "_save_deferred", side_effect=recording_save):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertIn(("report", 1), events)
+        self.assertLess(events.index(("report", 1)), len(events) - 1)
+        self.assertEqual(events[-1], ("save", 0))
 
     def test_a_held_issue_survives_a_beat_that_dies_mid_send(self):
         # The queue is rewritten after each item, never
