@@ -1189,7 +1189,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "push": (("workdir", "repo", "branch", "message"), ("base", "parent")),
     "fork": (("repo",), ()),
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
-    "open-issue": (("repo", "title", "body"), ("labels",)),
+    "open-issue": (("repo", "title", "body"), ("labels", "not_after")),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                                          "close_not_before", "close_not_after")),
@@ -1219,7 +1219,9 @@ GH_EXAMPLES = {
     "fork": 'teeny gh fork \'{"repo": "owner/name"}\'',
     "open-pr": ('teeny gh open-pr \'{"repo": "owner/name", "head": "my-branch", "base": "main", "title": "...", '
                 '"body": "..."}\''),
-    "open-issue": 'teeny gh open-issue \'{"repo": "owner/name", "title": "...", "body": "..."}\'',
+    "open-issue": ('teeny gh open-issue \'{"repo": "owner/name", "title": "...", "body": "..."}\' '
+                   '(optional "not_after": the create\'s execution deadline — a create queued past it is '
+                   'refused unsent instead of publishing on stale evidence)'),
     "comment": 'teeny gh comment \'{"repo": "owner/name", "number": 12, "body": "..."}\'',
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
@@ -1545,6 +1547,22 @@ def gh(body: Json, entry: Json) -> Json:
     if unknown or missing:
         raise _gh_shape(verb, "; ".join([*([f"unknown: {', '.join(unknown)}"] if unknown else []),
                                           *([f"needs {', '.join(missing)}"] if missing else [])]))
+    if verb == "open-issue" and "not_after" in args:
+        # The create deadline passes through to the hand,
+        # which enforces it immediately before its POST —
+        # after any queueing behind this lock, so a create
+        # that waited past its deadline is refused unsent
+        # there with an answer the caller can account for.
+        # The broker only checks the stamp's shape.
+        value = args["not_after"]
+        stamp = None
+        if isinstance(value, str):
+            try:
+                stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                stamp = None
+        if stamp is None or stamp.tzinfo is None:
+            raise _gh_shape(verb, '"not_after" is a UTC time like 2026-12-16T12:00:00Z')
     if verb == "close-issue":
         # The recovery window fields pass through to the hand,
         # which binds its undo to them; the broker only checks

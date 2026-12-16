@@ -138,9 +138,15 @@ reason — the issue may exist, so the attempt stays
 pre-counted until a complete listing either finds the ask
 or proves it never landed (the attempt stands). The refund
 is the pending attempt's own: an adopted ask un-counts it
-only when its title carries the pending attempt's nonce
-and it was created inside the pending window, just after
-the create was asked for. A matching ask another writer
+only when its title carries the pending attempt's nonce —
+the mark only this create carried, so it refunds however
+late the reconciliation reads the ask, as long as the ask
+was not stamped before the create was asked for. The
+create itself carries the pending window's end as its
+execution deadline (`not_after`): queued behind the broker
+past it, the hand refuses it unsent rather than publishing
+on stale evidence, and that refusal restores the attempt.
+A matching ask another writer
 opened — inside the window or later — is still adopted, it
 is the lane's ask either way, but author, title and timing
 prove only that it may be adopted, never which create made
@@ -1256,9 +1262,17 @@ def pending_produced(record, created, nonce=None):
     opens stay spent. A state written before nonces existed
     carries no mark to test, so its adoption still refunds on
     the window alone — that era cannot prove the ask foreign.
-    The window still bounds both: the create call times out
-    at 60s, so the pending create's own issue is created
-    within minutes of the write-ahead mark."""
+    A matching nonce is provenance by itself: the mark is a
+    fresh 64-bit value only this create carried, so its ask
+    refunds however late the reconciliation reads it — a
+    create that queued behind the broker, landed near its
+    deadline and lost its reply is still this attempt's own
+    issue when a later run finds it. Only the lower bound
+    still applies to a nonce match: an ask stamped before
+    the write-ahead mark (beyond clock skew) cannot be the
+    create that mark preceded. The window's upper bound
+    remains for the no-nonce era, whose only evidence is
+    timing."""
     pending_nonce = record.get("pending_nonce")
     if pending_nonce is not None and nonce != pending_nonce:
         return False
@@ -1268,6 +1282,8 @@ def pending_produced(record, created, nonce=None):
     if created is None:
         return False
     delta = (created - asked_at).total_seconds()
+    if pending_nonce is not None:
+        return delta >= -PENDING_SKEW_SECONDS
     return -PENDING_SKEW_SECONDS <= delta <= PENDING_WINDOW_SECONDS
 
 
@@ -1407,7 +1423,19 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
         record["pending_nonce"] = nonce
     title = TITLES[lane].format(date=facts.get("silent_since") or record.get("silent_since") or "")
     title = f"{title} [oa:{nonce}]"
-    result, _, refused, started = gh_call("open-issue", {"repo": REPO, "title": title, "body": ask_body(lane, evidence)})
+    create_body = {"repo": REPO, "title": title, "body": ask_body(lane, evidence)}
+    asked_at = parse_time(record.get("pending_since")) or at
+    if asked_at is not None:
+        # The create carries its own execution deadline, the
+        # end of the pending window it was checkpointed in:
+        # a create queued behind the broker past that point
+        # is refused unsent by the hand instead of publishing
+        # an ask on outage evidence that may already have
+        # recovered, and the refusal is definitive — nothing
+        # landed, so the attempt is restored below rather
+        # than spent.
+        create_body["not_after"] = fmt_time(asked_at + dt.timedelta(seconds=PENDING_WINDOW_SECONDS))
+    result, _, refused, started = gh_call("open-issue", create_body)
     if not started:
         # The run's deadline left only the save margin
         # after the write-ahead checkpoint, so no create
@@ -1431,6 +1459,30 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
                 pass  # the run's final save still carries the restoration
         errors.append(f"{lane}: open-issue not started (the run deadline left only "
                       f"the save margin); no attempt charged")
+        return "not_started"
+    if result is not None and result.get("open_not_sent"):
+        # The create reached the hand after its deadline —
+        # it queued behind the broker while the outage
+        # evidence aged — and the hand refused it unsent.
+        # Nothing landed, definitively, so the pre-counted
+        # attempt is restored exactly as for a create the
+        # run deadline never started: the next run re-judges
+        # the lane on fresh evidence instead of this run
+        # publishing a stale ask or spending the budget on
+        # a create that never began.
+        if record.get("pending_open"):
+            record["attempts"] -= 1
+            record["pending_open"] = False
+            record["pending_since"] = None
+            record["pending_nonce"] = None
+        record["dup_pending"] = dup_pending_before
+        if checkpoint is not None:
+            try:
+                checkpoint()
+            except OSError:
+                pass  # the run's final save still carries the restoration
+        errors.append(f"{lane}: open-issue not sent (its deadline passed while queued); "
+                      f"no attempt charged")
         return "not_started"
     if result is not None and result.get("dry_run"):
         # The broker is rehearsing: GitHub received no create, so

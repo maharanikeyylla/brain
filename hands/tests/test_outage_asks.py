@@ -676,6 +676,30 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["phase"], record["issue"], record["attempts"]),
                          ("asked", 555, 2))
 
+    def test_a_nonce_ask_found_after_the_pending_window_still_refunds(self):
+        # The nonce is provenance by itself: this create
+        # lost its reply and its ask is stamped 40 minutes
+        # after the write-ahead mark — outside the pending
+        # window (a pre-deadline create, or writer/GitHub
+        # clock skew). The matching mark still refunds the
+        # attempt: only this create carried it, so the ask
+        # is its own whenever reconciliation reads it.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "down", "issue": None, "attempts": 3, "clean_runs": 0, "reopens": 0,
+            "pending_open": True, "pending_since": "2026-12-16T10:00:00Z",
+            "pending_nonce": "aaaaaaaaaaaaaaaa",
+            "dup_pending": True, "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 555, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14) [oa:aaaaaaaaaaaaaaaa]",
+              "user": "tiny-terminal", "created_at": "2026-12-16T10:40:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["phase"], record["issue"], record["attempts"]),
+                         ("asked", 555, 2))
+
     def test_the_refund_uses_the_survivors_creation_time_after_a_promotion(self):
         # An older ask (09:50, outside the window) stands
         # beside this create's own ask (10:01, inside it). A
@@ -1114,6 +1138,57 @@ class OutageAsksTest(unittest.TestCase):
         # restoration save carries it back.
         self.assertEqual(saves, [(3, True), (2, False)])
         self.assertTrue(any("not started" in error for error in errors))
+
+    def test_a_create_refused_unsent_past_its_deadline_charges_no_attempt(self):
+        # Caller level: the create carries `not_after` (the
+        # pending window's end) and the hand answers
+        # `open_not_sent` — it queued past its deadline.
+        # Nothing landed, definitively, so the pre-counted
+        # attempt is restored and the lane stays `down` for
+        # a fresh judgement next run instead of publishing
+        # a stale ask or spending the budget.
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        calls = []
+
+        class Done:
+            def __init__(self, result):
+                self.stdout = json.dumps({"status": "ok", "result": result})
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv[2], json.loads(argv[3])))
+            if argv[2] == "open-issue":
+                return Done({"open_not_sent": True, "deadline_passed": True})
+            return Done({"issues": []})
+
+        saves = []
+
+        def checkpoint():
+            saves.append((record["attempts"], record["pending_open"]))
+
+        record = module.fresh_lane()
+        record.update(phase="down", attempts=2, since="2026-12-16T10:00:00Z",
+                      silent_since="2026-12-14")
+        errors, opened = [], []
+        with mock.patch.object(module.subprocess, "run", fake_run):
+            module._RUN_END = module.time.monotonic() + 3600
+            outcome = module.try_ask("x", record, "x is silent", {}, "tiny-terminal",
+                                     errors, opened, checkpoint=checkpoint,
+                                     at=module.parse_time("2026-12-16T12:00:00Z"))
+        self.assertEqual(outcome, "not_started")
+        create = [body for verb, body in calls if verb == "open-issue"]
+        self.assertEqual(len(create), 1)
+        self.assertEqual(create[0]["not_after"], "2026-12-16T12:15:00Z")
+        self.assertEqual((record["attempts"], record["pending_open"], record["phase"]),
+                         (2, False, "down"))
+        self.assertEqual(record["pending_nonce"], None)
+        self.assertEqual(opened, [])
+        self.assertEqual(saves, [(3, True), (2, False)])
+        self.assertTrue(any("not sent" in error for error in errors))
 
     def test_an_ambiguous_close_checkpoints_its_pair_for_recovery(self):
         # The hand's close commits, the survivor closes too,

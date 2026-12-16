@@ -606,6 +606,23 @@ class IssueTest(Scratch):
                          {"title": "the model, is down", "body": "since noon."})
         self.assertEqual([(r["verb"], r["ref"]) for r in ledger()], [("open-issue", "41")])
 
+    def test_a_create_past_its_deadline_is_not_sent(self):
+        # `not_after` is the create's execution deadline: a
+        # create that reaches the hand after it answers
+        # `open_not_sent` and sends no POST, so a queued
+        # create cannot publish on stale evidence. The
+        # scratch clock stands at 2026-09-14T07:00:00Z.
+        out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                  "not_after": "2026-09-14T06:15:00Z"})
+        self.assertEqual((out["open_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+        out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                  "not_after": "2026-09-14T07:15:00Z"})
+        self.assertEqual(out["number"], 41)
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                "not_after": "tomorrow"})
+
     def test_an_issue_opens_even_when_the_cache_cannot_be_forgotten(self):
         # The issue is already open on GitHub when the cache is
         # invalidated; a store that cannot be written must not
@@ -1481,6 +1498,21 @@ class IssueTest(Scratch):
                                    "close_not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_close_without_a_survivor_past_its_deadline_is_not_sent(self):
+        # The deadline binds ordinary closes too, not only
+        # duplicate closes naming a survivor: past its
+        # window the hand answers `close_not_sent` and sends
+        # neither the comment nor the PATCH. The scratch
+        # clock stands at 2026-09-14T07:00:00Z.
+        self.standing(41)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "comment": "closing this",
+                                   "close_not_before": "2026-09-14T06:00:00Z",
+                                   "close_not_after": "2026-09-14T06:15:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
 
     def test_confirmed_state_changes_forget_the_ordinary_listing(self):
         # A confirmed reopen and an already-closed answer both

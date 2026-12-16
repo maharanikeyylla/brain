@@ -274,6 +274,22 @@ class GhAnswersTest(GhCase):
         self.assertIn('"close_not_after" has passed', out["reason"])
         self.assertEqual(self.hand_calls(), [])
 
+    def test_a_create_deadline_passes_through_and_a_malformed_one_is_refused(self):
+        # `not_after` is the create's execution deadline:
+        # the broker checks its shape and passes it to the
+        # hand, which enforces it before its POST (after
+        # any queueing behind the lock). A malformed stamp
+        # is refused here with the call to make instead.
+        self.start()
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                           "not_after": "2999-01-01T00:00:00Z"})
+        self.assertEqual(out["status"], "ok", out)
+        self.assertEqual(self.hand_calls()[-1]["body"]["not_after"], "2999-01-01T00:00:00Z")
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                           "not_after": "tomorrow"})
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"not_after" is a UTC time', out["reason"])
+
     def test_a_rehearsal_runs_the_hand_which_rehearses_itself(self):
         self.start(MIND_DRY_RUN=None)
         code, out = self.gh("fork", {"repo": "a/b"})

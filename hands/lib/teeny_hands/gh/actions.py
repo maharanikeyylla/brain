@@ -477,15 +477,38 @@ def _own_repo(value: Any, what: str) -> tuple[str, str, str]:
     return owner, name, repo
 
 
+def _create_deadline(body: Mapping[str, Any]) -> datetime | None:
+    """The caller's optional `not_after` execution deadline
+    for a create, parsed as a UTC stamp."""
+    if "not_after" not in body:
+        return None
+    value = _string(body, "not_after")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise hand.HandError('"not_after" is a UTC time like 2026-12-16T12:00:00Z') from None
+    if parsed.tzinfo is None:
+        raise hand.HandError('"not_after" is a UTC time like 2026-12-16T12:00:00Z')
+    return parsed
+
+
+def _deadline_passed(deadline: datetime | None) -> bool:
+    return deadline is not None and datetime.fromtimestamp(hand.now(), timezone.utc) > deadline
+
+
 def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
     """`judge=False` is for an operator script's own fixed text (the health
     alarm, bin/lib/health.py), never for anything the command line passes.
     `labels` (optional, up to 5) are added after it opens; one the repository
-    refuses never fails the call (`labelled` says what stuck)."""
-    body = _body(body, ("repo", "title", "body"), ("labels",))
+    refuses never fails the call (`labelled` says what stuck). `not_after`
+    (optional) is the create's execution deadline: a create queued past it
+    — behind the broker's lock, say — is refused `open_not_sent` instead of
+    publishing on evidence that has gone stale since the caller decided."""
+    body = _body(body, ("repo", "title", "body"), ("labels", "not_after"))
+    deadline = _create_deadline(body)
     owner, name = split_repo(body["repo"])
     if not is_own(owner):
-        return _open_external_issue(body, owner, name, gh, judge)
+        return _open_external_issue(body, owner, name, gh, judge, deadline)
     owner, name, repo = _own_repo(body["repo"], "opens issues")
     labels = body.get("labels")
     if labels is not None and not (isinstance(labels, list) and 1 <= len(labels) <= 5
@@ -496,6 +519,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         return {"dry_run": True, "would_open_issue": repo, "title": fields["title"], "body": fields["body"],
                 **({"labels": labels} if labels else {})}
     gh = gh or GitHubApi.from_settings()
+    if _deadline_passed(deadline):
+        return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     opened = gh.open_issue(owner, name, fields["title"], fields["body"])
     try:
         # The next listing of THIS repository must see this issue
@@ -516,7 +541,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     return out
 
 
-def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: GitHubApi | None, judge: bool) -> Json:
+def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: GitHubApi | None, judge: bool,
+                         deadline: datetime | None = None) -> Json:
     """An issue on somebody else's project (docs/mind.md, "Reach"): through
     the guard, carrying DISCLOSURE like a pull request there, and under the
     same kind of rules, cheapest first: the day's cap
@@ -533,6 +559,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     # The cap and the one-open-issue rule are read, then spent: one lock across
     # both, the one open_pr holds, so two calls cannot both pass.
     with hand.lock("gh-pr"):
+        if _deadline_passed(deadline):
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         _spend_external("issues", max_external_issues(), "GH_MAX_EXTERNAL_ISSUES_PER_DAY", external_issues_today())
         gh = gh or GitHubApi.from_settings()
         open_issues = gh.search_issues(f"repo:{repo} author:{user()} type:issue state:open", 5)
@@ -547,6 +575,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             raise hand.Refused(
                 f"{repo}'s contributing policy does not welcome AI contributions", rule="contributing", policy=verdict
             )
+        if _deadline_passed(deadline):
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         opened = gh.open_issue(owner, name, fields["title"], text)
         _record("open-issue", repo, True, opened.get("number"), url=opened.get("html_url"))
         return {"opened_issue": repo, "number": opened.get("number"), "html_url": opened.get("html_url"), "external": True}
@@ -667,10 +697,32 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 **({"survivor": survivor} if survivor is not None else {}),
                 **({"reopen_owed": True} if reopen_owed else {})}
     gh = gh or GitHubApi.from_settings()
+
+    def _close_deadline_passed() -> bool:
+        # The checkpoint window is also this close's
+        # execution deadline, on every original-close path:
+        # a close queued behind the broker's lock (or behind
+        # its own comment) past its window must not land
+        # late. Compared as a difference, as in recovery,
+        # so a floor at the datetime limits cannot overflow
+        # the check. Recovery (`reopen_owed`) never calls
+        # this: its window is past by design.
+        if close_floor is None:
+            return False
+        sent_seconds = (datetime.fromtimestamp(hand.now(), timezone.utc)
+                        - close_floor).total_seconds()
+        window_seconds = ((close_ceiling - close_floor).total_seconds()
+                          if close_ceiling is not None else 15 * 60)
+        return sent_seconds > window_seconds
+
     if survivor is None:
+        if _close_deadline_passed():
+            return {"close_not_sent": True, "deadline_passed": True, "number": number}
         if text is not None:
             made = gh.comment(owner, name, number, text)
             _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+        if _close_deadline_passed():
+            return {"close_not_sent": True, "deadline_passed": True, "number": number}
         closed = gh.close_issue(owner, name, number)
     else:
         def _forget_issues() -> None:
@@ -1030,24 +1082,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     "survivor_closed": standing is not True or not classified,
                     **({"classification_changed": True} if standing is True and not classified else {})}
 
-        if close_floor is not None:
-            # The checkpoint window is also this close's
-            # execution deadline: a close queued behind the
-            # broker's lock past its window must not land
-            # late and then read as a stranger's close to
-            # recovery. The deadline is enforced here, after
-            # the reads and immediately before the PATCH;
-            # recovery keeps its `closed_t` window check for
-            # closes that did land inside it. Compared as a
-            # difference, as in recovery, so a floor at the
-            # datetime limits cannot overflow the check.
-            sent_seconds = (datetime.fromtimestamp(hand.now(), timezone.utc)
-                            - close_floor).total_seconds()
-            window_seconds = ((close_ceiling - close_floor).total_seconds()
-                              if close_ceiling is not None else 15 * 60)
-            if sent_seconds > window_seconds:
-                return {"close_not_sent": True, "deadline_passed": True,
-                        "number": number, "survivor": survivor}
+        if _close_deadline_passed():
+            # Enforced after the reads and immediately
+            # before the PATCH, so a close queued past its
+            # window never lands as a close recovery would
+            # disown; recovery keeps its `closed_t` window
+            # check for closes that did land inside it.
+            return {"close_not_sent": True, "deadline_passed": True,
+                    "number": number, "survivor": survivor}
         try:
             closed = gh.close_issue(owner, name, number)
             if closed.get("state") != "closed":
