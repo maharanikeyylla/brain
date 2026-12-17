@@ -138,7 +138,10 @@ class AdapterTest(StoreCase):
         with self.assertRaises(cron_store.Unavailable):
             cron_store.jobs()
         self.assertEqual(health.cron_errors(0), {})
-        self.assertEqual(health.stale_crons(ts("2026-11-27T12:00")), [])
+        # An unavailable listing proves nothing about
+        # recovery: stale_crons says None, never a
+        # healthy empty scan.
+        self.assertIsNone(health.stale_crons(ts("2026-11-27T12:00")))
         self.assertEqual(catch_up.live_job_ids(), [])
 
     def test_an_answer_that_is_not_a_list_is_unavailable_not_an_empty_store(self):
