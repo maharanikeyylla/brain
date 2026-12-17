@@ -469,7 +469,7 @@ def _mirror_pendings(state: Mapping[str, Any]) -> bool:
 def _settled_refs(state: Mapping[str, Any]) -> dict[str, float]:
     got = state.get("settled_refs")
     return {str(k): float(v) for k, v in got.items()
-            if isinstance(v, (int, float))} if isinstance(got, dict) else {}
+            if _usable_stamp(v)} if isinstance(got, dict) else {}
 
 
 def _mark_settled(state: Json, records: list[Json], now: float) -> None:
@@ -497,8 +497,16 @@ def _usable_stamp(value: Any) -> bool:
     NaN, an infinity, or a negative epoch passes a
     bare isinstance check and then breaks recovery
     mid-settle, so it is malformed here."""
-    if not (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value > 0):
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        return False
+    try:
+        # A huge int (a sidecar stamp with hundreds
+        # of digits) overflows the float conversion
+        # inside isfinite: unusable, never a crash
+        # that aborts the restore of its valid peers.
+        if not (math.isfinite(value) and value > 0):
+            return False
+    except OverflowError:
         return False
     try:
         # Finite is not renderable: 1e20 is finite and
@@ -1330,6 +1338,17 @@ def _publish_owed_cron_alarm(alarm: Json) -> None:
     alarm["alarm_noted"] = True
 
 
+def _oa_ops(body: str) -> set[str]:
+    """The create-marker identities a body carries:
+    only whole `<!-- oa-op:... -->` markers count.
+    The bare text "oa-op:" appears in prose — a
+    last-error line quoting a failed command, say —
+    and a substring match would read that prose as
+    another incident's marker; identities are
+    compared whole, never as substrings."""
+    return set(re.findall(r"<!-- oa-op:([^\s<>]+) -->", body))
+
+
 def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) -> bool:
     """Whether an issue read back from GitHub is bound
     to THIS incident: its title is the stored
@@ -1351,7 +1370,7 @@ def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) 
         first = _model_first(dict(alarm), {})
         if _usable_stamp(first):
             ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
-    if isinstance(body, str) and any(f"oa-op:{op}" in body for op in ops):
+    if isinstance(body, str) and _oa_ops(body) & set(ops):
         return True
     if not isinstance(title, str):
         return False
@@ -1406,7 +1425,37 @@ def _cron_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> s
     return "unknown" if jobs else "other"
 
 
-def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> str:
+def _sibling_compatible(filed: float, first: float, siblings: Any) -> bool:
+    """Whether a filing moment also fits a sibling
+    model incident — another record recovery knows
+    (the live slot, a pending record): its first
+    failure shares this incident's first-failure
+    minute (so both incidents carry the same
+    rounded failing-since stamp), the filing is
+    not before that failure beyond the skew, and
+    the sibling was still live or within its
+    recovery limit when the filing landed. A
+    filing that fits both incidents binds to
+    neither on timestamp evidence alone."""
+    for sibling in siblings or ():
+        if not isinstance(sibling, Mapping) or not _usable_stamp(sibling.get("opened_at")):
+            continue
+        sib_first = _model_first(dict(sibling), {})
+        if not _usable_stamp(sib_first):
+            continue
+        if int(float(sib_first) // 60) != int(float(first) // 60):
+            continue
+        if filed < float(sib_first) - 300:
+            continue
+        sib_recovered = sibling.get("recovered_at")
+        if _usable_stamp(sib_recovered) and filed > float(sib_recovered) + 3600:
+            continue
+        return True
+    return False
+
+
+def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any],
+                          siblings: Any = ()) -> str:
     """Whether an exact-title model filing binds to
     this incident ("bound"), proves another
     ("other"), or proves neither way ("unknown"):
@@ -1429,14 +1478,17 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
         ops.append(str(notice["op"]))
     if _usable_stamp(first):
         ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
-    if any(f"oa-op:{op}" in body for op in ops):
+    carried = _oa_ops(body)
+    if carried & set(ops):
         return "bound"
-    if "oa-op:" in body:
-        # A create marker stands in the body, but it
-        # is not this incident's: the filing proves
-        # another model incident, and the rounded
-        # failing-since minute below must not bind
-        # it to this one over that proof.
+    if carried:
+        # A whole create marker stands in the body,
+        # but it is not this incident's: the filing
+        # proves another model incident, and the
+        # rounded failing-since minute below must
+        # not bind it to this one over that proof.
+        # Bare "oa-op:" prose carries no marker and
+        # proves nothing either way.
         return "other"
     match = re.search(r"failing since: ([^\n]+)", body)
     if match and _usable_stamp(first):
@@ -1475,6 +1527,17 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
             recovered = alarm.get("recovered_at")
             if _usable_stamp(recovered) and filed > float(recovered) + 3600:
                 return "other"
+            if _sibling_compatible(filed, float(first), siblings):
+                # The same minute and window also fit
+                # a sibling incident recovery knows:
+                # a successor filing inside this
+                # incident's recovery limit reads
+                # exactly like this incident's own, so
+                # timestamp evidence binds it to
+                # neither. Only this incident's own
+                # marker, checked above, binds past
+                # that doubt.
+                return "unknown"
             return "bound"
     created = _iso_stamp(raw.get("created_at"))
     if created is None or not _usable_stamp(first):
@@ -1484,10 +1547,31 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
     recovered = alarm.get("recovered_at")
     if _usable_stamp(recovered) and created > float(recovered) + 3600:
         return "other"
+    if _sibling_compatible(created, float(first), siblings):
+        # As on the minute branch: a filing window
+        # a sibling incident shares proves neither
+        # incident's filing.
+        return "unknown"
     return "bound"
 
 
-def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
+def _model_siblings(state: Json, alarm: Mapping[str, Any]) -> list[Json]:
+    """The other model incidents recovery knows
+    beside ALARM: the live slot's record and the
+    pending model records, so a filing that fits
+    one of them as well as ALARM binds to neither
+    on timestamp evidence alone."""
+    siblings = []
+    slot = state.get("alarm")
+    if isinstance(slot, dict) and slot.get("ref") != alarm.get("ref"):
+        siblings.append(slot)
+    for record in _pending_list(state, "pending_recovery"):
+        if record.get("ref") != alarm.get("ref"):
+            siblings.append(record)
+    return siblings
+
+
+def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ()) -> str:
     """Reconciles a checkpointed-but-unsent create
     against the repository before settlement sends
     it: an older checker may have filed this same
@@ -1556,7 +1640,7 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             # proving another incident is skipped,
             # and one proving neither way leaves the
             # record pending.
-            verdict = _model_title_evidence(alarm, notice, raw)
+            verdict = _model_title_evidence(alarm, notice, raw, siblings)
             if verdict == "other":
                 continue
             if verdict != "bound":
@@ -2845,7 +2929,8 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
             # it) instead of retiring over it; only
             # when no such issue stands does the
             # obligation retire here.
-            adopted = _adopt_existing_notice(alarm, _model_notice(state, alarm, holds, errors))
+            adopted = _adopt_existing_notice(alarm, _model_notice(state, alarm, holds, errors),
+                                             _model_siblings(state, alarm))
             if adopted == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_model_alarm(state, alarm, now, holds, errors)
@@ -2908,7 +2993,7 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
             # would open a second notice beside it.
             # A refusal proves this record sent
             # nothing, so it reconciles the same way.
-            verdict = _adopt_existing_notice(alarm, notice)
+            verdict = _adopt_existing_notice(alarm, notice, _model_siblings(state, alarm))
             if verdict == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_model_alarm(state, alarm, now, holds, errors)

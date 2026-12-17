@@ -1365,6 +1365,44 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["opened"], [record["issue"]])
         self.assertNotEqual(record["issue"], 4243)
 
+    def test_a_restore_retirement_keeps_cleanup_owed_beside_another_ask(self):
+        # The restore proof retires this pair, but an
+        # unrelated matching ask still stands beside
+        # the survivor: retiring the pair settles
+        # only the pair, so duplicate cleanup stays
+        # owed (dup_pending) for the next run's
+        # cleanup instead of reading as settled.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 1,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        # The recorded survivor is gone, but two
+        # unrelated matching asks stand: the hand's
+        # restore proof still retires the pair, and
+        # the two standing asks keep cleanup owed.
+        self.issues_file.write_text(json.dumps([
+            {"number": 4244, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:01:00Z"},
+            {"number": 4245, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:02:00Z"}]))
+        # A clean pulse: the lane recovered, so no
+        # replacement files this run and the owed
+        # cleanup is the only thing left standing —
+        # dup_pending must still be True at the end
+        # of the run, not cleared by the retirement.
+        code, out, _ = self.run_tool(all_up_pulse(), FAKE_CLOSE="restore_refusal")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual(record["dup_undo"], None)
+        self.assertTrue(record["dup_pending"])
+        self.assertEqual((record["dup_retired"]["target"], record["dup_retired"]["reason"]),
+                         (4243, "restore_replacement"))
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
     def test_every_github_call_runs_inside_the_run_deadline(self):
         # Subsequent calls inherit the remaining deadline,
         # not an independent 60s: a call is capped to what

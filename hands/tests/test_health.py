@@ -1680,7 +1680,7 @@ class HealthTest(unittest.TestCase):
         # authoritative over the filing moment.
         marker = hashlib.sha256(f"outage:{int(T0 + 50)}".encode()).hexdigest()[:32]
         verdict = health._model_title_evidence(
-            alarm, {}, {"body": body + f"oa-op:{marker}\n",
+            alarm, {}, {"body": body + f"<!-- oa-op:{marker} -->\n",
                         "created_at": "2026-11-11T12:00:40Z"})
         self.assertEqual(verdict, "bound")
 
@@ -1707,14 +1707,89 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(verdict, "bound")
         marker = hashlib.sha256(f"outage:{int(T0 + 5)}".encode()).hexdigest()[:32]
         verdict = health._model_title_evidence(
-            alarm, {}, {"body": body + f"oa-op:{marker}\n",
+            alarm, {}, {"body": body + f"<!-- oa-op:{marker} -->\n",
                         "created_at": "2026-11-11T13:05:00Z"})
         self.assertEqual(verdict, "bound")
         foreign = hashlib.sha256(f"outage:{int(T0 + 50)}".encode()).hexdigest()[:32]
         verdict = health._model_title_evidence(
-            alarm, {}, {"body": body + f"oa-op:{foreign}\n",
+            alarm, {}, {"body": body + f"<!-- oa-op:{foreign} -->\n",
                         "created_at": "2026-11-11T12:30:00Z"})
         self.assertEqual(verdict, "other")
+
+    def test_a_filing_a_sibling_incident_also_fits_binds_to_neither(self):
+        # Incident A fails at 12:00:05 and recovers at
+        # 12:00:40 with its notice unsent; a successor
+        # B fails at 12:00:50, inside the same minute,
+        # and is still live. A filing at 12:30 fits
+        # A's recovery limit and B's window alike, so
+        # timestamp evidence binds it to neither: the
+        # verdict is unknown, not bound to A. A's own
+        # marker still binds past that doubt.
+        alarm = {"opened_at": T0 + 5, "first_failed_at": T0 + 5,
+                 "recovered_at": T0 + 40}
+        sibling = {"ref": f"outage:{int(T0 + 50)}", "opened_at": T0 + 50,
+                   "first_failed_at": T0 + 50}
+        body = f"- failing since: {health._when(T0 + 5)}\n"
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"},
+            [sibling])
+        self.assertEqual(verdict, "unknown")
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"})
+        self.assertEqual(verdict, "bound")
+        marker = hashlib.sha256(f"outage:{int(T0 + 5)}".encode()).hexdigest()[:32]
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body + f"<!-- oa-op:{marker} -->\n",
+                        "created_at": "2026-11-11T12:30:00Z"}, [sibling])
+        self.assertEqual(verdict, "bound")
+        # A sibling whose recovery limit the filing
+        # passes fits nothing: with this incident
+        # recovering later, a filing past the
+        # sibling's limit but inside this incident's
+        # binds here — while the still-live sibling
+        # keeps the same filing ambiguous.
+        later = {"opened_at": T0 + 5, "first_failed_at": T0 + 5,
+                 "recovered_at": T0 + 1800}
+        settled = {**sibling, "recovered_at": T0 + 55}
+        verdict = health._model_title_evidence(
+            later, {}, {"body": body, "created_at": "2026-11-11T13:05:00Z"},
+            [settled])
+        self.assertEqual(verdict, "bound")
+        verdict = health._model_title_evidence(
+            later, {}, {"body": body, "created_at": "2026-11-11T13:05:00Z"},
+            [sibling])
+        self.assertEqual(verdict, "unknown")
+
+    def test_oa_op_prose_in_a_body_is_not_another_incidents_marker(self):
+        # A notice body can quote a last-error line
+        # that mentions "oa-op:" as prose. Only a
+        # whole <!-- oa-op:... --> marker proves a
+        # filing is another incident's; the prose
+        # leaves the minute evidence to decide.
+        alarm = {"opened_at": T0 + 5, "first_failed_at": T0 + 5,
+                 "recovered_at": T0 + 40}
+        body = (f"- failing since: {health._when(T0 + 5)}\n"
+                "- last error: oa-op:deadbeef was refused\n")
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"})
+        self.assertEqual(verdict, "bound")
+
+    def test_an_oversized_sidecar_stamp_is_skipped_without_aborting_the_restore(self):
+        # A sidecar stamp with hundreds of digits
+        # overflows the float conversion inside the
+        # usability check: the record is malformed
+        # and skipped, never a crash that loses the
+        # valid record beside it.
+        self.assertFalse(health._usable_stamp(10 ** 400))
+        self.assertEqual(health._settled_refs({"settled_refs": {"a": 10 ** 400, "b": T0}}),
+                         {"b": float(T0)})
+        self.sidecar({"model": [
+            {"ref": f"outage:{T0}", "opened_at": 10 ** 400, "issue_error": "refused"},
+            {"ref": f"outage:{T0 + 60}", "opened_at": T0 + 60, "recovered_at": T0 + 120,
+             "issue": 42, "issue_error": "the close was not confirmed", "pending": "close"}],
+            "cron": []})
+        state = health.load()
+        self.assertEqual([r["ref"] for r in state["pending_recovery"]], [f"outage:{T0 + 60}"])
 
     def test_a_folded_job_added_and_removed_after_opening_keeps_its_notice_ambiguous(self):
         # The snapshot at opening names only

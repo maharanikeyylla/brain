@@ -1333,7 +1333,13 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 record["dup_retired"] = {"target": owed, "survivor": survivor,
                                          "reason": "restore_replacement", "at": fmt_time(now())}
                 clear_pair()
-                record["dup_pending"] = False
+                # Retiring this pair settles only this
+                # pair: another matching ask may still
+                # stand beside the replacement, so
+                # duplicate cleanup stays owed while
+                # this run's listing holds more than
+                # the one ask the replacement restores.
+                record["dup_pending"] = len(matches) > 1
                 record["reopens"] = 0
                 if checkpoint is not None:
                     try:
@@ -1365,7 +1371,12 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                     record["dup_retired"] = {"target": owed, "survivor": survivor,
                                              "reason": reason, "at": fmt_time(now())}
                     clear_pair()
-                    record["dup_pending"] = False
+                    # As on the restore path: retiring
+                    # this pair does not prove the lane
+                    # holds a single ask, so cleanup
+                    # stays owed while the listing
+                    # holds more than one match.
+                    record["dup_pending"] = len(matches) > 1
                     if checkpoint is not None:
                         try:
                             checkpoint()

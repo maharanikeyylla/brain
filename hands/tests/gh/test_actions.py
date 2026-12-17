@@ -1194,12 +1194,21 @@ class IssueTest(Scratch):
                          ("undispatched", intent_at, None, None))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "1002"}):
             self.assertTrue(actions._record_close_dispatched(repo, 41, 40, intent_at, "ambiguous"))
+        # An ambiguous dispatch proves the PATCH went
+        # out, never that a standing closure is this
+        # send's: recovery restores by replacement
+        # instead of reopening on it. Only a confirmed
+        # dispatch attributes a closure.
         self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000),
-                         ("found", intent_at, None, 1002.0))
+                         ("unattributable", intent_at, None, 1002.0))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1003"}):
+            self.assertTrue(actions._record_close_dispatched(repo, 41, 40, intent_at, "confirmed"))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000),
+                         ("found", intent_at, None, 1003.0))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "3000"}):
             actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=999.0)
         self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000),
-                         ("found", intent_at, None, 1002.0))
+                         ("found", intent_at, None, 1003.0))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "3001"}):
             actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=intent_at)
         self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None, None, None))
@@ -1844,7 +1853,7 @@ class IssueTest(Scratch):
             self.assertIsNotNone(intent_at)
             self.assertTrue(actions._record_close_sending("tiny-terminal/brain", number, survivor, intent_at))
             self.assertTrue(actions._record_close_dispatched("tiny-terminal/brain", number, survivor,
-                                                             intent_at, "ambiguous"))
+                                                             intent_at, "confirmed"))
 
     def test_reopen_owed_recovers_a_close_whose_answer_was_lost(self):
         # The caller checkpointed this pair before a close
@@ -1894,6 +1903,55 @@ class IssueTest(Scratch):
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"], out["restore_owed"]),
                          (True, "restore_replacement", True))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_recovery_with_an_ambiguous_dispatch_restores_instead_of_reopening(self):
+        # The PATCH went out but its answer was lost, so
+        # the dispatch row records "ambiguous": the
+        # standing closure may be this send's or a
+        # successor's, and the row cannot tell them
+        # apart. Recovery must not reopen a closure it
+        # cannot own — it answers restore_owed so the
+        # caller replaces its ask.
+        stamp = datetime.fromisoformat("2026-12-16T12:00:30+00:00").timestamp()
+        with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
+            intent_at = actions._record_close_intent("tiny-terminal/brain", 41, 40, "outage-asks")
+            self.assertTrue(actions._record_close_sending("tiny-terminal/brain", 41, 40, intent_at))
+            self.assertTrue(actions._record_close_dispatched("tiny-terminal/brain", 41, 40,
+                                                             intent_at, "ambiguous"))
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"], out["restore_owed"]),
+                         (True, "restore_replacement", True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_refused_close_patch_records_rejected_and_observed_open(self):
+        # GitHub answers the close PATCH with a 422:
+        # the refusal proves this send closed nothing,
+        # so the dispatch row records "rejected", and
+        # the reconcile read-back that finds the target
+        # open records "observed_open" beside it.
+        # Neither outcome lets a later closure be
+        # attributed to this send.
+        self.tracked(41)
+        self.standing(40)
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "Validation Failed"}, status=422)
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                 "survivor": 40, "comment": "duplicate of #40"})
+        outcomes = [json.loads(r["detail"])["outcome"] for r in ledger()
+                    if r["verb"] == "close-issue-dispatched"]
+        self.assertEqual(outcomes, ["rejected", "observed_open"])
+        intent_at = [json.loads(r["detail"])["intent_at"] for r in ledger()
+                     if r["verb"] == "close-issue-dispatched"][0]
+        status, at, _owner, _dispatched = actions._close_intent_at(
+            "tiny-terminal/brain", 41, 40, intent_at + 3600)
+        self.assertEqual((status, at), ("unattributable", intent_at))
 
     def test_recovery_restores_when_a_reopen_stamp_falls_inside_the_skew(self):
         # A reopen stamped before the intent but inside

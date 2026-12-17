@@ -261,8 +261,16 @@ def _record_close_dispatched(repo: str, number: int, survivor: int, intent_at: f
     the send INTENT_AT prepared reached GitHub: "confirmed"
     when the close stands read back, "ambiguous" when the
     transport or reply failed and the commit is unknown,
+    "rejected" when GitHub answered and refused the PATCH
+    itself, "observed_open" when a reconcile read-back
+    proved the target open after an ambiguous send, and
     "not_standing" when a read-back proved the target open
     after the PATCH, so no later closure is this send's.
+    Only "confirmed" attributes a closure to the send: an
+    ambiguous, rejected, or observed-open dispatch proves
+    the PATCH went out but never that the standing closure
+    is this send's, so recovery restores by replacement
+    instead of reopening on it.
     The sending row alone proves only possible dispatch —
     a hand that stops between it and the PATCH sent
     nothing — so recovery attributes a closure to a
@@ -328,7 +336,14 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     sending-required intent has no dispatch row — its PATCH
     is not proven to have reached GitHub, so no closure is
     attributed to it and recovery restores by replacement
-    instead of reopening. Recovery refuses terminally on
+    instead of reopening — and ("unattributable", at, owner,
+    dispatched_at) when its newest dispatch row records an
+    outcome that never proves the standing closure is this
+    send's ("ambiguous", "rejected", or "observed_open"):
+    the PATCH went out, but which operation closed the
+    target is unproven, so recovery restores by
+    replacement instead of reopening. Only a "confirmed"
+    dispatch attributes a closure. Recovery refuses terminally on
     "none" (nothing attributes the close) and stays retryable
     on "unreadable". A row written before owners were recorded
     answers owner None, and a row from before dispatch rows
@@ -360,6 +375,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     cancelled: set[float] = set()
     sending: set[float] = set()
     dispatched: dict[float, float] = {}
+    unattributable: dict[float, float] = {}
     not_standing: set[float] = set()
     intents: list[tuple[float, bool, str | None]] = []
     legacy_cancelled: list[float] = []
@@ -402,10 +418,20 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # outcome proves the target read open after the
             # PATCH, so that intent attributes no closure
             # at all, like a cancellation.
+            # Rows arrive newest first, so the first
+            # dispatch row naming an intent is its
+            # newest outcome and decides: a later
+            # "observed_open" reconcile supersedes the
+            # "ambiguous" row written before it.
+            intent_key = float(named["intent_at"])
+            if intent_key in dispatched or intent_key in unattributable or intent_key in not_standing:
+                continue
             if named.get("outcome") == "not_standing":
-                not_standing.add(float(named["intent_at"]))
-            elif named.get("outcome") in ("confirmed", "ambiguous"):
-                dispatched[float(named["intent_at"])] = float(at)
+                not_standing.add(intent_key)
+            elif named.get("outcome") == "confirmed":
+                dispatched[intent_key] = float(at)
+            elif named.get("outcome") in ("ambiguous", "rejected", "observed_open"):
+                unattributable[intent_key] = float(at)
     for stamp in legacy_cancelled:
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
@@ -420,6 +446,16 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             continue
         if sending_required and at in not_standing:
             continue
+        if sending_required and at in unattributable:
+            # The dispatch row proves the PATCH went
+            # out but its outcome — ambiguous,
+            # rejected, or observed open — never proves
+            # the standing closure is this send's: a
+            # successor's close fits the same window.
+            # The newest such intent decides, and
+            # recovery restores by replacement instead
+            # of reopening a closure it cannot own.
+            return "unattributable", at, owner, unattributable[at]
         if sending_required and at not in dispatched:
             # The sending row stands but no dispatch row
             # does: the hand may have stopped before the
@@ -2449,6 +2485,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # their checkpoint windows, and every
                 # close since records its owner.)
                 return _refuse("foreign_recovery")
+            if intent_status == "unattributable":
+                # The dispatch row stands, but its
+                # outcome never proves this closure is
+                # the send's: the PATCH may have been
+                # refused, its answer lost, or the
+                # target read open after it, leaving a
+                # successor's closure standing in the
+                # same window. Reopening it would undo
+                # a close this send cannot own, so the
+                # caller restores its standing ask by
+                # replacement; the target is never
+                # reopened.
+                return _restore()
             if intent_status == "undispatched":
                 # A timely sending row stands, but no
                 # dispatch row proves the PATCH reached
@@ -2670,12 +2719,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return {"survivor_closed": True, "already_closed": True,
                     "number": number, "survivor": survivor,
                     **({"classification_changed": True} if standing is True else {})}
-        def _reconcile_ambiguous_close() -> Json:
+        def _reconcile_ambiguous_close(intent_at: float) -> Json:
             try:
                 target_now = gh.issue(owner, name, number)
             except Exception:  # noqa: BLE001 - still ambiguous; say so
                 target_now = None
             if target_now is not None and target_now.get("state") == "open":
+                # The target stands open after the
+                # ambiguous send: this dispatch closed
+                # nothing recovery may attribute, so
+                # record that beside the ambiguous row
+                # — a later closure is a successor's,
+                # and recovery restores by replacement
+                # instead of reopening it. The target
+                # itself is never reopened here; it
+                # already stands open.
+                _record_close_dispatched(repo, number, survivor, intent_at, "observed_open")
                 raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing closed")
             standing, classified = survivor_read()
             return {"close_unconfirmed": True, "number": number, "survivor": survivor,
@@ -2775,17 +2834,26 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 raise
             if not isinstance(exc, GitHubError):
                 raise
-            # A GitHubError here is the ambiguous case below:
-            # the transport or the reply failed, which says
-            # nothing about whether the close committed.
-            # The dispatch row records that the PATCH was
-            # sent and its outcome is unknown — the proof
-            # recovery needs beyond the sending row.
-            _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")
-            return _reconcile_ambiguous_close()
+            # A GitHubError GitHub answered with a
+            # refusal of the PATCH itself (a client
+            # error that is neither a timeout nor a
+            # rate limit) proves the close was
+            # rejected, never committed: record
+            # "rejected", so no later closure is
+            # attributed to this send. Any other
+            # GitHubError is the ambiguous case: the
+            # transport or the reply failed, which
+            # says nothing about whether the close
+            # committed. Either way the dispatch row
+            # records that the PATCH was sent — and
+            # neither outcome lets recovery reopen a
+            # closure on this send's word alone.
+            _record_close_dispatched(repo, number, survivor, intent_at,
+                                     "rejected" if _confirmed_rejection(exc) else "ambiguous")
+            return _reconcile_ambiguous_close(intent_at)
         except Exception:  # noqa: BLE001 - an ambiguous close is reconciled, never assumed
             _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")
-            return _reconcile_ambiguous_close()
+            return _reconcile_ambiguous_close(intent_at)
         _record_close_dispatched(repo, number, survivor, intent_at, "confirmed",
                                  close_mark if isinstance(close_mark, str) else None)
         standing, classified = survivor_read()
