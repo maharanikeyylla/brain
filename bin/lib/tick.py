@@ -2664,8 +2664,15 @@ def resume(deadline: float) -> list[Json]:
                 # a rejection, or while the earlier create
                 # is still uncertain (its hand reconciles
                 # read-only first, but may then POST) —
-                # stands only on a charge dated today.
-                counted = (_admission_charged_today(op) if (create_rejected or create_uncertain)
+                # stands only on a charge dated today. A
+                # rejection an earlier beat proved (its
+                # rehearsal checkpoint persisted
+                # `charge_required` beside the settled
+                # rule) keeps that requirement when this
+                # beat's lookup cannot be read: yesterday's
+                # charge never authorizes the new send.
+                charge_required = create_rejected or bool(item.get("charge_required"))
+                counted = (_admission_charged_today(op) if (charge_required or create_uncertain)
                            else _admission_charged(op))
             # An uncertain replay passes the route's cap
             # check so read-only reconciliation can run
@@ -2724,7 +2731,7 @@ def resume(deadline: float) -> list[Json]:
                 # charge, not a flag, proves.
                 if not counted and not hand.dry_run():
                     try:
-                        _charge_admission(do, op, today_only=create_rejected or create_uncertain)
+                        _charge_admission(do, op, today_only=charge_required or create_uncertain)
                     except ValueError:
                         if not create_uncertain:
                             raise
@@ -2778,6 +2785,20 @@ def resume(deadline: float) -> list[Json]:
                     item["may_have_published"] = True
                 else:
                     item.pop("may_have_published", None)
+                if charge_required:
+                    # The ledger proved this create's
+                    # earlier POST reached GitHub and was
+                    # rejected: the settled checkpoint
+                    # above retires the publication
+                    # uncertainty, never the current-day
+                    # charge requirement. It persists
+                    # beside the rule, independently of
+                    # `may_have_published`, so a later
+                    # live beat whose lookup cannot be
+                    # read still spends today's admission
+                    # (or meets today's spent cap) instead
+                    # of dispatching on yesterday's charge.
+                    item["charge_required"] = True
                 _save_deferred([item, *items[index + 1:], *kept])
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted)

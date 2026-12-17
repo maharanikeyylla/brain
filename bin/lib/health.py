@@ -680,12 +680,16 @@ def _restore_pendings(state: Json) -> None:
 
 
 def _repo_evidence(record: Mapping[str, Any]) -> str | None:
-    """The repository a record's own evidence names: its
-    stored notice's repo, or a `repo` an adoption bound to
-    it. None when the record carries neither — a legacy
-    record whose issue work ran under whatever
-    `HEALTH_ISSUE_REPO` said at the time, which no later
-    reader can reconstruct from the record alone."""
+    """The repository a record's own evidence names: the
+    verified repository of its adopted issue
+    (`issue_repo`), its stored notice's repo, or a `repo`
+    an adoption bound to it. None when the record carries
+    none of them — a legacy record whose issue work ran
+    under whatever `HEALTH_ISSUE_REPO` said at the time,
+    which no later reader can reconstruct from the record
+    alone."""
+    if record.get("issue") and record.get("issue_repo"):
+        return str(record["issue_repo"])
     notice = record.get("notice")
     if isinstance(notice, Mapping) and notice.get("repo"):
         return str(notice["repo"])
@@ -718,6 +722,7 @@ def _adopt_issue(merged: Json, source: Mapping[str, Any]) -> bool:
     if source_repo:
         if not merged_repo:
             merged["repo"] = source_repo
+        merged["issue_repo"] = source_repo
         merged.pop("issue_repo_unverified", None)
     else:
         merged["issue_repo_unverified"] = True
@@ -739,14 +744,22 @@ def _cron_handoff(record: Mapping[str, Any], alarm: Mapping[str, Any]) -> str:
     disjoint job sets are separate incidents."""
     record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
     alarm_jobs = {n for n in alarm.get("stale_jobs") or [] if isinstance(n, str)}
+    recovered_at = record.get("recovered_at")
+    opened_at = alarm.get("opened_at")
+    # A recovery recorded at or before the slot alarm
+    # opened separates the incidents on its own: the
+    # pending incident ended before the slot's began, so
+    # the slot is its successor even when a legacy slot
+    # carries no job list to compare.
+    if _usable_stamp(recovered_at) and _usable_stamp(opened_at) \
+            and float(recovered_at) <= float(opened_at):
+        return "successor"
     if not record_jobs or not alarm_jobs:
         return "unknown"
     if not (record_jobs & alarm_jobs):
         return "successor"
-    recovered_at = record.get("recovered_at")
-    opened_at = alarm.get("opened_at")
     if _usable_stamp(recovered_at) and _usable_stamp(opened_at):
-        return "successor" if float(recovered_at) <= float(opened_at) else "same"
+        return "same"
     if recovered_at is None and _usable_stamp(opened_at) and _usable_stamp(record.get("opened_at")):
         return "same" if float(opened_at) >= float(record["opened_at"]) else "unknown"
     return "unknown"
@@ -791,6 +804,11 @@ def _merge_primary_owners(state: Json) -> None:
                 # notice on a guess.
                 handoff = _cron_handoff(record, alarm)
                 if handoff == "successor":
+                    # Proven separate incidents: an
+                    # unresolved mark an earlier load
+                    # left on the record no longer holds
+                    # its filing beside the slot.
+                    record.pop("handoff_unresolved", None)
                     continue
                 if handoff == "unknown":
                     record["handoff_unresolved"] = True
@@ -928,9 +946,18 @@ def _is_preview(got: Mapping[str, Any]) -> bool:
 
 
 def _alarm_repo(alarm: Mapping[str, Any]) -> str:
-    """The repository an alarm's issue work belongs to: the one its
-    stored notice was first attempted on, so a retry or a close
-    never drifts to a repository the setting moved to meanwhile."""
+    """The repository an alarm's issue work belongs to. An
+    adopted issue keeps the repository it was verified in
+    (`issue_repo`): the number and its repository travel
+    together, so a recovery comment or close never lands
+    on the same number in the notice's repository. Without
+    an adopted issue, the stored notice's repository — the
+    one its create was first attempted on — so a retry
+    never drifts to a repository the setting moved to
+    meanwhile. Create reconciliation reads the notice's
+    repository directly, so filing keeps its own target."""
+    if alarm.get("issue") and alarm.get("issue_repo"):
+        return str(alarm["issue_repo"])
     notice = alarm.get("notice")
     if isinstance(notice, Mapping) and notice.get("repo"):
         return str(notice["repo"])
@@ -1380,6 +1407,7 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             continue
         alarm["issue"] = number
         alarm["repo"] = repo
+        alarm["issue_repo"] = repo
         alarm["issue_error"] = None
         alarm["issue_dry_run"] = False
         alarm.pop("issue_repo_unverified", None)
@@ -1431,8 +1459,23 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         return "unreadable"
     if not isinstance(found, Mapping):
         return "unreadable"
+    # A pending incident that recorded its recovery at
+    # or before the slot opened is a separate, earlier
+    # incident: the slot's issue belongs to the later
+    # one and settles nothing here, whatever its title.
+    slot_opened_at = evidence.get("slot_opened_at")
+    recovered_at = alarm.get("recovered_at")
+    if _usable_stamp(slot_opened_at) and _usable_stamp(recovered_at) \
+            and float(recovered_at) <= float(slot_opened_at):
+        alarm.pop("rollback_issue", None)
+        return "none"
     title = found.get("title")
-    login = (found.get("user") or {}).get("login") if isinstance(found.get("user"), Mapping) else None
+    # `to_issue` normalizes the author to a login string;
+    # adoption refuses unless the author and this
+    # account's identity are both known and equal — an
+    # unreadable identity proves nothing either way, so
+    # it adopts nothing.
+    login = found.get("user") if isinstance(found.get("user"), str) else None
     try:
         me = user()
     except Exception:  # noqa: BLE001 - an unreadable identity proves nothing either way
@@ -1441,20 +1484,47 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         (notice is not None and title == notice.get("title"))
         or title == "Teeny's cron jobs stopped running"
         or title.startswith("Teeny's cron jobs stopped running (since "))
-    if not bound or (me and login and login != me):
+    if not bound or not me or not login or login != me:
         alarm.pop("rollback_issue", None)
         return "none"
     alarm["issue"] = number
     alarm["repo"] = repo
+    # The verified repository travels with the number:
+    # recovery writes and references use it, while the
+    # stored notice keeps its own repository for create
+    # reconciliation.
+    alarm["issue_repo"] = repo
     alarm["issue_error"] = None
     alarm["issue_dry_run"] = False
     alarm.pop("issue_repo_unverified", None)
     alarm.pop("rollback_issue", None)
+    # The slot's settlement rides into the adoption: a
+    # slot that already commented carries that progress,
+    # and a slot whose close completed settles here
+    # without a second comment or PATCH — an issue open
+    # again after a completed close was reopened by an
+    # operator, and the close below leaves it open. A
+    # close still owed (comment landed, close attempted
+    # but unconfirmed) keeps its attempt stamp, so the
+    # retry verifies state before closing again.
+    if evidence.get("recovery_commented"):
+        alarm["recovery_commented"] = True
+    close_stamp = evidence.get("close_attempted_at")
+    if evidence.get("closed"):
+        alarm["recovery_commented"] = True
+        alarm["rollback_close_completed"] = True
+        if _usable_stamp(close_stamp):
+            alarm["close_attempted_at"] = float(close_stamp)
+    elif _usable_stamp(close_stamp):
+        alarm["close_attempted_at"] = float(close_stamp)
     if found.get("state") == "closed":
         # The rollback checker already recorded the
         # recovery on it; the close below confirms
-        # the state without a second comment.
+        # the state without a second comment or PATCH.
         alarm["recovery_commented"] = True
+        if not _usable_stamp(alarm.get("close_attempted_at")):
+            closed_stamp = _iso_stamp(found.get("closed_at"))
+            alarm["close_attempted_at"] = closed_stamp if closed_stamp is not None else hand.now()
     return "adopted"
 
 
@@ -1509,6 +1579,7 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
     if _incident_bound(alarm, lane, title, body):
         alarm.pop("issue_repo_unverified", None)
         alarm["repo"] = repo
+        alarm["issue_repo"] = repo
         return
     lane_prefix = "Teeny's model is not answering" if lane == "model" else "Teeny's cron jobs stopped running"
     if isinstance(title, str) and title.startswith(lane_prefix):
@@ -1540,7 +1611,7 @@ def _close_issue(alarm: Json, comment: str) -> Json:
         return {}
     repo, number = _alarm_repo(alarm), alarm["issue"]
     attempted = alarm.get("close_attempted_at")
-    if _usable_stamp(attempted):
+    if _usable_stamp(attempted) or alarm.get("rollback_close_completed"):
         # A retry of a close whose answer was lost:
         # the close is bound to the recovery
         # transition it first authorized, never sent
@@ -1565,6 +1636,16 @@ def _close_issue(alarm: Json, comment: str) -> Json:
         if isinstance(found, Mapping):
             if found.get("state") == "closed":
                 return {}
+            if alarm.get("rollback_close_completed"):
+                # The rollback slot already closed this
+                # issue once and settled: open again
+                # means an operator reopened it, so the
+                # completed close is not retried over
+                # their decision.
+                alarm["close_superseded_by_reopen"] = True
+                return {"reopened": True,
+                        "issue_error": "the alarm issue was reopened after the recovery close"
+                                       " was sent, so it is left open"}
             touched = _iso_stamp(found.get("updated_at"))
             if touched is not None and touched > float(attempted) + 1:
                 alarm["close_superseded_by_reopen"] = True
@@ -2183,17 +2264,45 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
                 # already has a notice, and releasing
                 # the handoff without it would let the
                 # record file a second one beside it.
+                # The slot's settlement progress rides
+                # along — its recovery comment, its
+                # close attempt, its opening moment —
+                # so adoption can tell a close still
+                # owed from one the slot completed, and
+                # a later incident's issue from this
+                # one's. A completed close is stamped
+                # when the slot settles (see
+                # `_watch_crons`), after this drive.
+                preserved = record.get("rollback_issue")
                 record["rollback_issue"] = {
                     "number": slot["issue"],
                     "repo": slot.get("repo") if isinstance(slot.get("repo"), str) else _alarm_repo(slot),
+                    **({"slot_opened_at": float(slot["opened_at"])}
+                       if _usable_stamp(slot.get("opened_at")) else {}),
+                    **({"recovery_commented": True} if slot.get("recovery_commented") else {}),
+                    **({"close_attempted_at": float(slot["close_attempted_at"])}
+                       if _usable_stamp(slot.get("close_attempted_at")) else {}),
+                    **({"closed": True}
+                       if isinstance(preserved, Mapping) and preserved.get("closed") else {}),
                 }
+            if isinstance(slot, dict) and _cron_handoff(record, slot) == "successor":
+                # The records now prove separate
+                # incidents (a recovery recorded before
+                # the slot opened, or disjoint jobs):
+                # the slot's issue is the later
+                # incident's and settles nothing here,
+                # so the preserved evidence goes with
+                # the handoff and this record files its
+                # own notice.
+                record.pop("handoff_unresolved", None)
+                record.pop("rollback_issue", None)
             # Only evidence clears the handoff: the
             # slot alarm gone, or a recorded job list
             # disjoint from the record's. A standing
             # slot whose job list is missing proves
             # nothing about which incident it is, so
             # the record stays unresolved beside it.
-            if not isinstance(slot, dict) or (slot_jobs and not (record_jobs & slot_jobs)):
+            elif not isinstance(slot, dict) or (slot_jobs and not (record_jobs & slot_jobs)):
                 # The slot alarm that made the handoff
                 # unverifiable no longer stands: the
                 # record's obligation is its own again
@@ -2390,6 +2499,25 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         elif _settle_cron_record(alarm, now, checkpoint=lambda: save(state),
                                  still_stale=[] if listing_ok else None):
             _mark_settled(state, [alarm], now)
+            if isinstance(alarm.get("issue"), int):
+                # The slot settled after this check's
+                # pending drive preserved its issue:
+                # stamp its confirmed settlement onto
+                # that evidence, so the next check's
+                # adoption settles a completed close
+                # without a second comment or PATCH. A
+                # close an operator's reopen superseded
+                # completed nothing, and stamps no
+                # completion.
+                for record in _pending_list(state, "cron_pending_recovery"):
+                    evidence = record.get("rollback_issue")
+                    if isinstance(evidence, dict) and evidence.get("number") == alarm["issue"]:
+                        if alarm.get("recovery_commented"):
+                            evidence["recovery_commented"] = True
+                        if _usable_stamp(alarm.get("close_attempted_at")):
+                            evidence["close_attempted_at"] = float(alarm["close_attempted_at"])
+                        if not alarm.get("close_superseded_by_reopen"):
+                            evidence["closed"] = True
             if alarm.get("legacy_no_payload"):
                 out["legacy_notice_dropped"] = True
                 out["cron_issue_error"] = alarm.get("issue_error")

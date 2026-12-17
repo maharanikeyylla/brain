@@ -2153,23 +2153,34 @@ class TickTest(unittest.TestCase):
         self.assertIn("not sent", got[0]["result"]["refused"])
 
     def test_a_settled_unsent_create_survives_a_completed_preview(self):
-        # The ledger settles the queued uncertainty and
-        # a rehearsal previews the retry to completion:
-        # the kept item carries the settled rule, and
-        # the next live beat sends the known-unsent
-        # create instead of treating it as uncertain.
+        # The ledger settles the queued uncertainty as a
+        # rejection and a rehearsal previews the retry to
+        # completion: the rehearsal's own checkpoint —
+        # observed before preview cleanup rewrites the
+        # stored state — carries the settled rule and the
+        # current-day charge requirement the rejection
+        # earned, with no publication uncertainty. The
+        # next live beat sends the known-unsent create
+        # instead of treating it as uncertain, spending
+        # today's admission for the new send.
         item = self.held_issue(T0)
         op = self.tick_module._issue_op("t", 0, item["intent"])
         self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
                                           "may_have_published": True}])
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=1\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "1"
         self.at(600)
+        checkpoint = {}
 
         def settling_run_hand(name, argv, body):
             if argv == ["create-outcome"]:
-                return 0, {"outcome": "not_sent"}
+                return 0, {"outcome": "failed"}
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
 
         def preview_send(do, name, argv, body, deadline, charge=True):
+            queued = self.tick_module._load_deferred()
+            checkpoint.update(queued[0] if queued else {})
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -2178,15 +2189,105 @@ class TickTest(unittest.TestCase):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["deferred"])
         self.assertTrue(got[0]["result"]["open_not_sent"])
+        self.assertEqual(checkpoint.get("rule"), "open_not_sent")
+        self.assertTrue(checkpoint.get("charge_required"))
+        self.assertNotIn("may_have_published", checkpoint)
         kept = self.tick_module._load_deferred()
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0]["rule"], "open_not_sent")
+        self.assertTrue(kept[0].get("charge_required"))
         self.assertNotIn("may_have_published", kept[0])
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=settling_run_hand):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["done"])
         self.assertEqual(got[0]["result"]["result"]["number"], 9)
         self.assertEqual(self.tick_module._load_deferred(), [])
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def rehearsed_rejection(self):
+        # A create charged yesterday, rejected by GitHub,
+        # rehearsed today: the rehearsal settles the
+        # uncertainty and keeps the item queued with its
+        # current-day charge requirement.
+        item = self.held_issue(T0 + 86100)
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.at(0)
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=1\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "1"
+        self.at(86700)
+
+        def rejecting_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "failed"}
+            raise AssertionError(f"a rehearsal sent {argv}")
+
+        def preview_send(do, name, argv, body, deadline, charge=True):
+            return 0, {"status": "ok", "result": {"dry_run": True,
+                                                  "would_open_issue": "tiny-terminal/brain"}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=rejecting_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=preview_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "open_not_sent")
+        self.assertTrue(kept[0].get("charge_required"))
+        self.assertNotIn("may_have_published", kept[0])
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        return op
+
+    def test_a_rehearsed_rejection_still_spends_todays_admission_live(self):
+        # The rehearsal settled yesterday's rejection;
+        # the next live beat's lookup cannot be read, so
+        # nothing re-proves the rejection — the persisted
+        # requirement still spends today's admission
+        # before the send, never yesterday's charge.
+        self.rehearsed_rejection()
+        self.at(87000)
+        calls = []
+
+        def unreadable_then_send(name, argv, body):
+            calls.append(argv)
+            if argv == ["create-outcome"]:
+                raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable_then_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(got[0]["result"]["result"]["number"], 9)
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def test_a_rehearsed_rejection_meets_todays_spent_cap_live(self):
+        # Today's only issue slot is already spent when
+        # the live beat arrives with an unreadable
+        # lookup: the persisted requirement refuses the
+        # send on today's cap instead of dispatching on
+        # yesterday's charge.
+        self.rehearsed_rejection()
+        self.at(87000)
+        self.tick_module._charge_admission("open_issue", "f" * 32)
+        calls = []
+
+        def unreadable(name, argv, body):
+            calls.append(argv)
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("spent", got[0]["result"]["refused"])
+        self.assertEqual(calls, [["create-outcome"]])
 
     def test_an_interrupted_live_settled_retry_keeps_its_uncertainty(self):
         # The ledger settles the earlier attempt, but
