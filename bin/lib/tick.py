@@ -2346,19 +2346,40 @@ def _deferred_path() -> Path:
     return hand.state_dir() / "tick" / "deferred.json"
 
 
+def _fenced_create(item: Mapping[str, Any]) -> bool:
+    """A queued create whose outcome is unresolved —
+    its POST may already have published, or it is a
+    rehearsal preview no live beat may dispatch. Such
+    a record is fenced from the merge-base reader,
+    which rebuilds a plain create from the shared
+    queue without the operation identity: on disk it
+    stands under a `do` that reader refuses, so a
+    version handoff can never publish it a second
+    time; this reader translates it back and
+    reconciles it first, as it always did."""
+    return item.get("do") == "open_issue" and bool(
+        item.get("may_have_published") or item.get("preview_only")
+        or item.get("rule") == "open_uncertain")
+
+
 def _load_deferred() -> list[Json]:
     try:
         items = json.loads(_deferred_path().read_text())
     except (OSError, ValueError):
         return []
-    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+    if not isinstance(items, list):
+        return []
+    return [{**i, "do": "open_issue"} if i.get("do") == "open_issue_fenced" else i
+            for i in items if isinstance(i, dict)]
 
 
 def _save_deferred(items: list[Json]) -> None:
     path = _deferred_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False) + "\n")
+    stored = [{**i, "do": "open_issue_fenced"} if _fenced_create(i) else i
+              for i in items]
+    tmp.write_text(json.dumps(stored, ensure_ascii=False) + "\n")
     os.replace(tmp, path)
 
 
@@ -2410,7 +2431,10 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
     eligibility instead of the lookup's failure reading
     as proof the create settled unsent."""
     try:
-        code, out = _run_hand("gh", ["create-outcome"], {"repo": repo, "nonce": op})
+        admitted = _admitted_title(title) if isinstance(title, str) else None
+        code, out = _run_hand("gh", ["create-outcome"],
+                              {"repo": repo, "nonce": op,
+                               **({"title": admitted} if admitted else {})})
     except (OSError, subprocess.SubprocessError):
         # The lookup itself could not be read (a timeout,
         # a spawn failure): that proves nothing about the

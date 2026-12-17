@@ -1876,6 +1876,34 @@ class TickTest(unittest.TestCase):
         return [c for c in map(json.loads, self.hands_log.read_text().splitlines())
                 if c["hand"] == "x" and c["argv"][:1] == ["upload"]] if self.hands_log.exists() else []
 
+    def test_an_unresolved_create_is_fenced_from_the_merge_base_reader(self):
+        # A create whose POST may have published stands
+        # in the shared queue under a `do` the
+        # merge-base reader refuses, so a version
+        # handoff cannot rebuild and resend it without
+        # its operation identity; this reader loads it
+        # back as the create it is and reconciles it.
+        # A create never sent keeps its plain `do`:
+        # the old reader sending it once publishes
+        # nothing twice.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        unresolved = {"tick": "t", "n": 0, "do": "open_issue",
+                      "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                 "title": "t", "text": "b"},
+                      "deferred_at": T0, "op": "aaaaaaaaaaaaaaaa",
+                      "rule": "open_uncertain", "may_have_published": True}
+        unsent = {**unresolved, "n": 1, "rule": "daily_cap"}
+        unsent.pop("may_have_published")
+        tick._save_deferred([unresolved, unsent])
+        stored = json.loads(tick._deferred_path().read_text())
+        self.assertEqual([i["do"] for i in stored], ["open_issue_fenced", "open_issue"])
+        loaded = tick._load_deferred()
+        self.assertEqual([i["do"] for i in loaded], ["open_issue", "open_issue"])
+        self.assertEqual(loaded[0]["op"], "aaaaaaaaaaaaaaaa")
+
     def test_a_held_picture_is_not_sent_bare_by_a_short_wait_before_the_pause_ends(self):
         from teeny_hands.x import credit
 

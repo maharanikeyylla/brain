@@ -374,7 +374,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             rows = conn.execute(
                 "SELECT at, verb, detail FROM gh_actions WHERE verb IN "
                 "('close-issue-intent', 'close-issue-not-sent', 'close-issue-sending', "
-                "'close-issue-dispatched') AND repo = ? AND ref = ? "
+                "'close-issue-dispatched') AND repo = ? COLLATE NOCASE AND ref = ? "
                 "ORDER BY at DESC, rowid DESC", (repo, str(number))).fetchall()
         finally:
             conn.close()
@@ -497,10 +497,16 @@ def _close_comment_key(repo: str, number: int, text: str) -> str:
     comment — names the same key and finds the
     progress the first attempt recorded; different
     words are a different comment and post fresh."""
-    return hashlib.sha256(f"{repo}\n{number}\n{text}".encode()).hexdigest()
+    # GitHub repository names are case-insensitive, so
+    # the key names the repository in one case: a retry
+    # that spells it differently still finds the first
+    # attempt's progress. Keys recorded before this
+    # normalization stay readable in
+    # `_close_comment_progress`.
+    return hashlib.sha256(f"{repo.lower()}\n{number}\n{text}".encode()).hexdigest()
 
 
-def _close_comment_progress(repo: str, number: int, key: str) -> Json | None:
+def _close_comment_progress(repo: str, number: int, key: str, text: str | None = None) -> Json | None:
     """The comment an earlier attempt at this close
     already posted — {"id", "url"} — or None when no
     attempt has, or a completed close has superseded
@@ -515,7 +521,7 @@ def _close_comment_progress(repo: str, number: int, key: str) -> Json | None:
         conn = _db()
         try:
             rows = conn.execute(
-                "SELECT verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+                "SELECT verb, ref, detail FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
                 "('comment', 'close-issue') ORDER BY rowid DESC", (repo,)).fetchall()
         finally:
             conn.close()
@@ -530,7 +536,9 @@ def _close_comment_progress(repo: str, number: int, key: str) -> Json | None:
             named = json.loads(detail or "{}")
         except ValueError:
             continue
-        if named.get("number") == number and named.get("close_key") == key:
+        legacy = (hashlib.sha256(f"{repo}\n{number}\n{text}".encode()).hexdigest()
+                  if text is not None else None)
+        if named.get("number") == number and named.get("close_key") in (key, legacy):
             return {"id": _valid_issue_number(ref) if ref is not None else None,
                     "url": named.get("url")}
     return None
@@ -945,7 +953,7 @@ def _create_rows(conn: Any, repo: str, identity: str, title: str) -> list[Json]:
     row only when the row carries no operation of its
     own (an older row)."""
     rows = conn.execute(
-        "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+        "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
         f"({', '.join('?' for _ in _CREATE_VERBS)}) ORDER BY rowid ASC",
         (repo, *_CREATE_VERBS),
     ).fetchall()
@@ -1316,8 +1324,21 @@ def _retire_unsent_intent(repo: str, external: bool, title: str, identity: str) 
         return "uncertain", {}
 
 
-def _op_mark(identity: str) -> str:
-    return f"<!-- oa-op:{identity} -->"
+def _op_mark(identity: str, title: str | None = None) -> str:
+    """The create marker its body carries: the operation
+    identity bound to the create's title, so the remote
+    marker distinguishes creates exactly as the ledger
+    does (one identity under two titles is two creates).
+    An exact retry carries the same title, so its marker
+    still recovers the issue after GitHub's title is
+    edited — the marker lives in the body, not the
+    title. Markers written before titles were bound
+    name the identity alone and stay readable in
+    `_reconcile_uncertain_create`."""
+    if title is None:
+        return f"<!-- oa-op:{identity} -->"
+    bound = hashlib.sha256(title.encode()).hexdigest()[:16]
+    return f"<!-- oa-op:{identity}:{bound} -->"
 
 
 def _confirmed_rejection(exc: BaseException) -> bool:
@@ -1394,10 +1415,22 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
         listing = _all_issues_by_creator(gh, owner, name)
     except Exception:  # noqa: BLE001 - unreadable is retryable, never absence
         return uncertain
-    mark = _op_mark(identity)
+    mark = _op_mark(identity, title)
+    legacy_mark = _op_mark(identity)
     for issue in listing:
-        if mark not in (issue.get("body") or ""):
-            continue
+        body_text = issue.get("body") or ""
+        if mark not in body_text:
+            # A marker written before titles were bound
+            # names the identity alone: it answers this
+            # create only while the issue still carries
+            # this create's title, since the same legacy
+            # mark under another title is another
+            # create's filing. A retitled legacy issue
+            # falls to the candidate scan below and
+            # stays uncertain rather than answering the
+            # wrong create.
+            if legacy_mark not in body_text or issue.get("title") != title:
+                continue
         number = _valid_issue_number(issue.get("number"))
         if number is None:
             # The mark names this create, but the listing
@@ -1604,7 +1637,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             _record("open-issue-not-sent", repo, False, None, title=fields["title"],
                     intent_rowid=claimed.get("intent_rowid"), op=identity)
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
-    sent_body = fields["body"] + (f"\n\n{_op_mark(identity)}" if identity else "")
+    sent_body = fields["body"] + (f"\n\n{_op_mark(identity, fields['title'])}" if identity else "")
     try:
         opened = gh.open_issue(owner, name, fields["title"], sent_body)
     except Exception as exc:
@@ -1677,7 +1710,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     # here too: an external create's outcome resolves by
     # the same identity, never silently dropped.
     identity = _create_identity(body, fields["title"])
-    text = fields["body"].rstrip() + (f"\n\n{_op_mark(identity)}" if identity else "") + "\n\n" + DISCLOSURE
+    text = fields["body"].rstrip() + (f"\n\n{_op_mark(identity, fields['title'])}" if identity else "") + "\n\n" + DISCLOSURE
     if hand.dry_run():
         return {"dry_run": True, "would_open_issue": repo, "title": fields["title"], "body": text, "external": True}
     # The cap and the one-open-issue rule are read, then spent: one lock across
@@ -1848,7 +1881,7 @@ def create_outcome(body: Any) -> Json:
     was lost reconciles its attempt against this instead of
     guessing from an empty listing, which cannot tell a
     rejected create from an unsent one."""
-    body = _body(body, ("repo", "nonce"), ())
+    body = _body(body, ("repo", "nonce"), ("title",))
     repo = body["repo"]
     split_repo(repo)
     nonce = _string(body, "nonce")
@@ -1858,7 +1891,7 @@ def create_outcome(body: Any) -> Json:
     conn = _db()
     try:
         rows = conn.execute(
-            "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+            "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
             "('open-issue', 'open-issue-failed', 'open-issue-not-sent', 'open-issue-intent', "
             "'open-issue-sending') ORDER BY rowid ASC",
             (repo,),
@@ -1878,11 +1911,20 @@ def create_outcome(body: Any) -> Json:
     # after a completion does not hide it, and a
     # peer's deadline refusal does not settle a
     # sending marker it never owned.
+    # A caller that names its title asks about that
+    # create alone: one identity under two titles is
+    # two creates in the ledger, and an answer read
+    # across both could hand one create the other's
+    # issue. Without a title the identity answers as
+    # it always did.
+    wanted_title = body.get("title") if isinstance(body.get("title"), str) else None
     matched: list[Json] = []
     for rowid, at, verb, ref, detail in rows:
         try:
             named = json.loads(detail or "{}")
         except ValueError:
+            continue
+        if wanted_title is not None and named.get("title") != wanted_title:
             continue
         if named.get("op") is not None:
             hit = named.get("op") == nonce
@@ -2121,7 +2163,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         # skips the comment and retries only the PATCH
         # instead of posting the words twice.
         comment_key = _close_comment_key(repo, number, text) if text is not None else None
-        progress = _close_comment_progress(repo, number, comment_key) if comment_key else None
+        progress = _close_comment_progress(repo, number, comment_key, text) if comment_key else None
         if _close_deadline_passed():
             return {"close_not_sent": True, "deadline_passed": True, "number": number,
                     **({"comment_posted": True, "comment_id": progress["id"],

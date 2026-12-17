@@ -1090,7 +1090,21 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
         # record the create's intent): an error, so the
         # next check tries again instead of the alarm
         # standing as though its issue had opened.
-        alarm["issue_error"] = "not sent: the hand could not record its intent"
+        # But a retry that could not read the ledger
+        # proves nothing about an earlier attempt that
+        # may have landed: overwriting its `uncertain`
+        # (or checkpointed `not sent yet`) with this
+        # attempt's `not sent` would send recovery down
+        # the adoption path, which never asks the hand
+        # to reconcile the saved operation. The earlier
+        # uncertainty stands until a readable ledger
+        # settles it.
+        prior = str(prior_error or "")
+        if got.get("ledger_unavailable") and (
+                prior.startswith("uncertain") or prior.startswith("not sent yet")):
+            alarm["issue_error"] = prior_error
+        else:
+            alarm["issue_error"] = "not sent: the hand could not record its intent"
         alarm["issue_dry_run"] = False
     elif _is_preview(got):
         if prior_error or alarm.get("pending"):
@@ -1355,8 +1369,39 @@ def _oa_ops(body: str) -> set[str]:
     well-formed identity that is not this
     incident's still proves another incident's
     filing."""
-    return {op for op in re.findall(r"<!-- oa-op:([^\s<>]+) -->", body)
-            if re.fullmatch(r"[0-9a-f]{8,64}", op)}
+    return {identity for identity, _bound in _oa_marks(body)}
+
+
+def _oa_marks(body: str) -> set[tuple[str, str | None]]:
+    """The create markers a body carries, as
+    (identity, title binding) pairs: a marker bound
+    to a title (`oa-op:<identity>:<hash>`) names
+    that create alone, while a marker written
+    before titles were bound names its identity
+    with no binding. Identities outside the hand's
+    grammar carry nothing, as in `_oa_ops`."""
+    marks: set[tuple[str, str | None]] = set()
+    for raw in re.findall(r"<!-- oa-op:([^\s<>]+) -->", body):
+        identity, sep, bound = raw.partition(":")
+        if not re.fullmatch(r"[0-9a-f]{8,64}", identity):
+            continue
+        if sep and not re.fullmatch(r"[0-9a-f]{16}", bound):
+            continue
+        marks.add((identity, bound if sep else None))
+    return marks
+
+
+def _mark_binds(body: str, ops: list[str], title: Any) -> bool:
+    """Whether a body marker binds it to one of OPS
+    for the create titled TITLE: an unbound marker
+    binds by identity alone (it predates title
+    binding); a bound marker binds only the create
+    whose title it carries, so another create
+    under the same identity never binds here."""
+    bound_title = (hashlib.sha256(title.encode()).hexdigest()[:16]
+                   if isinstance(title, str) else None)
+    return any(identity in ops and (bound is None or bound == bound_title)
+               for identity, bound in _oa_marks(body))
 
 
 def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) -> bool:
@@ -1380,7 +1425,8 @@ def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) 
         first = _model_first(dict(alarm), {})
         if _usable_stamp(first):
             ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
-    if isinstance(body, str) and _oa_ops(body) & set(ops):
+    if isinstance(body, str) and _mark_binds(
+            body, ops, notice.get("title") if notice else None):
         return True
     if not isinstance(title, str):
         return False
@@ -1489,7 +1535,7 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any],
     if _usable_stamp(first):
         ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
     carried = _oa_ops(body)
-    if carried & set(ops):
+    if _mark_binds(body, ops, notice.get("title")):
         return "bound"
     if carried:
         # A whole create marker stands in the body,
@@ -1618,10 +1664,29 @@ def _model_sibling_evidence(state: Json, alarm: Mapping[str, Any]) -> list[Json]
     proof that no sibling shared its minute.
     None keeps timestamp-only matches unresolved;
     a matching operation marker still binds."""
-    if "model_history" not in state and (
-            alarm.get("recovered_by") or alarm.get("rollback_issue")
-            or alarm.get("superseded_by_rollback")):
-        return None
+    if alarm.get("recovered_by") or alarm.get("rollback_issue") \
+            or alarm.get("superseded_by_rollback"):
+        # The history key alone proves nothing about
+        # the rollback interval: the older checker
+        # preserves the history without recording the
+        # incidents it clears, so one unrelated entry
+        # would otherwise vouch for a sibling list the
+        # rollback may have emptied. The history rules
+        # siblings out only beside evidence this
+        # checker watched continuously across the
+        # incident — its watch, stamped on every check
+        # and restarted after any gap, reaching from
+        # before the incident opened. Without that
+        # coverage the match stays unresolved; a
+        # matching operation marker still binds.
+        if "model_history" not in state:
+            return None
+        watch = state.get("model_history_watch")
+        opened = alarm.get("opened_at") or alarm.get("first_failed_at")
+        if not (isinstance(watch, list) and len(watch) == 2
+                and _usable_stamp(watch[0]) and _usable_stamp(opened)
+                and float(watch[0]) <= float(opened)):
+            return None
     return _model_siblings(state, alarm)
 
 
@@ -4552,6 +4617,20 @@ def check() -> Json:
                      "alarm": None, "issue": None, "rescreen": None, "probe_attempts": attempts,
                      "moltbook_unverified": moltbook_unverified(now - MOLTBOOK_WINDOW_SECS)}
         state["probe_attempts"] = attempts
+        # This checker's continuous watch over the
+        # model lane: stamped every check, restarted
+        # after a gap no run of this checker can
+        # explain, so a rollback interval — checks
+        # the older checker ran without stamping —
+        # never reads as covered by the history this
+        # checker keeps.
+        watch = state.get("model_history_watch")
+        if (isinstance(watch, list) and len(watch) == 2
+                and _usable_stamp(watch[0]) and _usable_stamp(watch[1])
+                and now - float(watch[1]) <= 600):
+            state["model_history_watch"] = [float(watch[0]), now]
+        else:
+            state["model_history_watch"] = [now, now]
         if error is None and failed:
             out["probe_retried"] = failed[0]
             state.update(last_retried_at=now, last_retried_error=failed[0])

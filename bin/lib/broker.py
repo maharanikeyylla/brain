@@ -1444,7 +1444,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "fork": (("repo",), ()),
     "open-pr": (("repo", "head", "base", "title", "body"), ()),
     "open-issue": (("repo", "title", "body"), ("labels", "not_after", "op")),
-    "create-outcome": (("repo", "nonce"), ()),
+    "create-outcome": (("repo", "nonce"), ("title",)),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                                          "close_not_before", "close_not_after", "recovery_owner",

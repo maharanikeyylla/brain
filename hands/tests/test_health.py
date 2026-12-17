@@ -1877,6 +1877,45 @@ class HealthTest(unittest.TestCase):
         health._remember_model_incidents(state, [sibling, sibling])
         self.assertEqual(state["model_history"], [sibling])
 
+    def test_a_ledger_outage_does_not_overwrite_an_uncertain_create(self):
+        # A cron create whose reply was lost stands
+        # `uncertain`; the next check cannot read the
+        # hand's ledger and answers `open_not_sent`
+        # with `ledger_unavailable`. That retry sent
+        # nothing, but it proves nothing about the
+        # first attempt: the uncertainty stands, so
+        # recovery reconciles the saved operation
+        # instead of taking the adoption path.
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0,
+                 "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it",
+                 "notice": {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                            "op": "aaaaaaaaaaaaaaaa"}}
+        with mock.patch.object(health.gh, "open_issue",
+                               return_value={"open_not_sent": True,
+                                             "ledger_unavailable": True}):
+            health._open_issue(alarm, alarm["notice"])
+        self.assertTrue(alarm["issue_error"].startswith("uncertain"))
+
+    def test_history_without_watch_coverage_does_not_rule_out_a_rollback_sibling(self):
+        # The older checker preserves `model_history`
+        # without recording the incidents it clears:
+        # an unrelated entry is no proof the rollback
+        # interval is covered. A rollback-recovered
+        # record beside such a history keeps its
+        # timestamp-only match unresolved, while a
+        # watch reaching from before the incident
+        # opened lets the history speak.
+        alarm = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                 "first_failed_at": T0 + 5, "recovered_at": T0 + 1800,
+                 "recovered_by": True}
+        unrelated = {"ref": f"outage:{int(T0 - 7200)}", "opened_at": T0 - 7200,
+                     "first_failed_at": T0 - 7200, "recovered_at": T0 - 7100}
+        state = {"alarm": None, "pending_recovery": [],
+                 "model_history": [unrelated]}
+        self.assertIsNone(health._model_sibling_evidence(state, alarm))
+        watched = {**state, "model_history_watch": [T0 - 8000, T0 + 1900]}
+        self.assertIsNotNone(health._model_sibling_evidence(watched, alarm))
+
     def test_recovery_leaves_a_same_minute_successors_issue_unpatched(self):
         # The recovery path end to end: incident A
         # recovers with its notice checkpointed
@@ -1904,8 +1943,14 @@ class HealthTest(unittest.TestCase):
                         "body": f"- failing since: {health._when(T0 + 5)}\n",
                         "created_at": "2026-11-11T12:30:00Z"}])
         with mock.patch.object(health.gh, "open_issue",
-                               return_value={"open_not_sent": True}):
+                               return_value={"open_not_sent": True}) as reconcile:
             self.assertFalse(health._settle_model_record(state, alarm, T0 + 1800, 0, {}))
+        # Settlement asks the hand read-only, exactly
+        # once: a live create here would publish A's
+        # notice over B's filing, and the mock would
+        # have hidden it.
+        reconcile.assert_called_once()
+        self.assertIs(reconcile.call_args.args[0]["reconcile_only"], True)
         self.assertEqual(alarm["pending"], "notice")
         self.assertIsNone(alarm.get("issue"))
         self.assertEqual(self.gh.requests("PATCH"), [])

@@ -648,6 +648,62 @@ class IssueTest(Scratch):
         with self.assertRaises(hand.HandError):
             actions.create_outcome({"repo": "tiny-terminal/brain", "nonce": "not hex!"})
 
+    def test_create_history_is_found_under_any_repository_case(self):
+        # GitHub repository names are case-insensitive:
+        # a create recorded for `tiny-terminal/brain`
+        # answers a lookup spelled `tiny-terminal/Brain`,
+        # and a retry under the other spelling is
+        # answered from the ledger instead of POSTing
+        # a second issue under the same identity.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                "op": "aaaaaaaaaaaaaaaa"}
+        out = actions.open_issue(body)
+        found = actions.create_outcome(
+            {"repo": "tiny-terminal/Brain", "nonce": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual((found["outcome"], found["number"]), ("opened", out["number"]))
+        again = actions.open_issue({**body, "repo": "tiny-terminal/Brain"})
+        self.assertEqual((again["already_opened"], again["number"]), (True, out["number"]))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_one_identity_under_two_titles_reconciles_each_create_to_its_own_issue(self):
+        # The ledger reads one identity under two titles
+        # as two creates, so the GitHub marker must too:
+        # the second create's uncertain retry reconciles
+        # to its own issue, never the first create's,
+        # and a title-scoped outcome answers per create.
+        first = {"repo": "tiny-terminal/brain", "title": "first", "body": "b",
+                 "op": "bbbbbbbbbbbbbbbb"}
+        second = {**first, "title": "second"}
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues",
+                      {"number": 42, "html_url": "u42"},
+                      when=lambda seen: seen.json().get("title") == "second")
+        one = actions.open_issue(first)
+        two = actions.open_issue(second)
+        self.assertNotEqual(one["number"], two["number"])
+        scoped = actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "bbbbbbbbbbbbbbbb",
+             "title": "second"})
+        self.assertEqual((scoped["outcome"], scoped["number"]), ("opened", two["number"]))
+        # Lose the second create's completion record:
+        # its retry reconciles by its title-bound
+        # marker to its own issue, not the first's.
+        conn = hand.db()
+        rows = conn.execute(
+            "SELECT rowid, detail FROM gh_actions WHERE verb = 'open-issue'").fetchall()
+        for rowid, detail in rows:
+            if json.loads(detail).get("title") == "second":
+                conn.execute("DELETE FROM gh_actions WHERE rowid = ?", (rowid,))
+        conn.commit()
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "first", "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z", "html_url": "u41",
+                        "body": "b\n\n<!-- oa-op:bbbbbbbbbbbbbbbb:a7937b64b8caa58f -->"},
+                       {"number": 42, "title": "second", "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z", "html_url": "u42",
+                        "body": "b\n\n<!-- oa-op:bbbbbbbbbbbbbbbb:16367aacb67a4a01 -->"}])
+        again = actions.open_issue(second)
+        self.assertEqual((again["already_opened"], again["number"]), (True, two["number"]))
+
     def test_a_rejected_create_is_ledgered_as_failed(self):
         # GitHub rejects the POST: the failure is ledgered
         # under the title before the error propagates, so
@@ -822,7 +878,8 @@ class IssueTest(Scratch):
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
                       [{"number": 41, "title": "renamed since", "state": "closed",
                         "created_at": "2026-09-14T07:00:00Z", "html_url": "u41",
-                        "body": "b\n\n<!-- oa-op:eeeeeeeeeeeeeeee -->"}])
+                        "body": "b\n\n<!-- oa-op:eeeeeeeeeeeeeeee:e3b98a4da31a127d -->",
+                        "user": {"login": "tiny-terminal"}}])
         out = actions.open_issue(body)
         self.assertEqual((out["already_opened"], out["number"]), (True, 41))
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
@@ -1856,11 +1913,30 @@ class IssueTest(Scratch):
                                                              intent_at, "confirmed"))
 
     def test_reopen_owed_recovers_a_close_whose_answer_was_lost(self):
-        # The caller checkpointed this pair before a close
-        # whose answer never arrived; both issues are closed
-        # now. Recovery reopens the target — and only because
+        # The close goes through the real verb while the
+        # survivor stands, so the nonce recovery later
+        # presents is the one `close_issue` itself
+        # recorded — a fixture writing the nonce
+        # directly would still pass if the verb stopped
+        # passing it. The survivor then closes, and
+        # recovery reopens the target — only because
         # the survivor no longer stands.
-        self._close_intent()
+        box = self.tracked(41, title="the standing ask")
+        self.standing(40)
+        stamp = datetime.fromisoformat("2026-12-16T12:00:30+00:00").timestamp()
+        with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
+            closed = actions.close_issue(
+                {"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                 "expect_title_prefix": "the standing ask",
+                 "expect_creator": "tiny-terminal",
+                 "recovery_owner": "outage-asks",
+                 "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                 "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual(closed["closed_issue"], "tiny-terminal/brain")
+        self.assertEqual(box["state"], "closed")
+        # The survivor closes too; the target now reads
+        # as the hand's own closure (closed_by), which
+        # recovery attribution requires.
         self.standing(41, state="closed")
         self.standing(40, state="closed")
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
@@ -1876,7 +1952,8 @@ class IssueTest(Scratch):
                                    "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
-        self.assertEqual(patches, [{"state": "open"}])
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
 
     def test_recovery_without_a_dispatch_row_restores_instead_of_reopening(self):
         # The hand stopped after its sending row but
