@@ -2732,21 +2732,40 @@ def resume(deadline: float) -> list[Json]:
                 final = out.get("result") if isinstance(out.get("result"), dict) else out
                 preview = code == 0 and (bool(final.get("dry_run"))
                                          or any(str(k).startswith("would_") for k in final))
-                if do == "open_issue" and create_uncertain and preview:
+                if do == "open_issue" and preview:
                     # A rehearsal previewed this retry and
                     # sent nothing live: it settles no
-                    # live create. The unresolved create
-                    # stays queued under its identity for
-                    # the next live beat (whose ledger
-                    # lookup may still confirm the
-                    # original opening); the expiry check
-                    # above already refused any send past
-                    # the hold, rehearsal or not.
+                    # queued live create — not an uncertain
+                    # one (whose ledger lookup may still
+                    # confirm the original opening) and not
+                    # a known-unsent one either (a preview
+                    # is not the send its queue entry
+                    # waits for, and `_landed` would drop
+                    # it as done). Every unexpired queued
+                    # create stays queued under its
+                    # identity for the next live beat; the
+                    # expiry check above already refused
+                    # any send past the hold, rehearsal or
+                    # not. Uncertainty rides only where it
+                    # already stood: a create proven unsent
+                    # gains none from being previewed.
                     entry.update(status="deferred",
-                                 result={"open_uncertain": True, "dry_run": True,
+                                 result={**({"open_uncertain": True} if create_uncertain
+                                            else {"open_not_sent": True}),
+                                         "dry_run": True,
                                          "kept": "a rehearsal preview settles no live create"})
-                    kept.append({**item, "op": op, "may_have_published": True,
-                                 **({"counted": True} if counted else {})})
+                    kept_item = {**item, "op": op,
+                                 **({"counted": True} if counted else {})}
+                    if create_uncertain:
+                        kept_item["may_have_published"] = True
+                    else:
+                        # The pre-send checkpoint marked the
+                        # item speculatively; the preview
+                        # proves nothing published, and a
+                        # create already proven unsent gains
+                        # no uncertainty from being previewed.
+                        kept_item.pop("may_have_published", None)
+                    kept.append(kept_item)
                 else:
                     if do == "open_issue" and create_uncertain and code == 0:
                         # The final retry sent nothing (its

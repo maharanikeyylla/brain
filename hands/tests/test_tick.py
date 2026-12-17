@@ -2284,6 +2284,35 @@ class TickTest(unittest.TestCase):
         self.assertTrue(kept[0].get("may_have_published"))
         self.assertEqual(kept[0].get("op"), "0123456789abcdef")
 
+    def test_a_rehearsal_preview_keeps_a_known_unsent_live_create_queued(self):
+        # A live create deferred as open_not_sent whose
+        # lookup proves no record is known unsent, not
+        # uncertain — and a DRY_RUN preview is still not
+        # its send. The preview must not land it as
+        # done: it stays queued for the next live beat,
+        # gaining no uncertainty from being previewed.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "op": "0123456789abcdef"}])
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"outcome": "no_record"}}
+
+        def fake_send(do, name, argv, body, deadline, charge=True):
+            return 0, {"status": "ok", "result": {"dry_run": True,
+                                                  "would_open_issue": "tiny-terminal/brain"}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=fake_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        self.assertTrue(got[0]["result"]["open_not_sent"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("may_have_published", kept[0])
+        self.assertEqual(kept[0].get("op"), "0123456789abcdef")
+
     def test_a_proven_not_sent_outcome_settles_queued_uncertainty(self):
         # Only proof settles the queued uncertainty: a
         # ledger outcome of not_sent lets the expiry

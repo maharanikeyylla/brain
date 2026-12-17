@@ -219,15 +219,25 @@ class HealthTest(unittest.TestCase):
         sidecar = json.loads((self.root / "state" / "health-pending.json").read_text())
         self.assertEqual([r["ref"] for r in sidecar["model"]], [f"outage:{T0}"])
 
-    def test_pending_work_is_not_published_when_the_sidecar_cannot_be_written(self):
+    def test_a_sidecar_failure_publishes_the_primary_without_handing_off_the_slot(self):
+        # The sidecar alone cannot be replaced while the
+        # primary stays writable: refusing the whole save
+        # would also refuse this check's probe and alarm
+        # updates. The primary publishes with the owed
+        # work in its pending lists (read back by the
+        # next load, preserved-and-ignored by the older
+        # checker), never in a slot the older checker
+        # would clear unfiled.
         state = health.load()
-        state["pending_recovery"] = [{"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,
-                                      "issue": 41, "issue_error": "the close was not confirmed",
-                                      "pending": "close"}]
+        state["failures"] = 2
+        state["alarm"] = {"ref": f"outage:{int(T0)}", "opened_at": T0, "issue": None,
+                          "issue_error": "not sent yet: the notice is checkpointed and its create is owed"}
         (self.root / "state" / "health-pending.json").mkdir()
-        with self.assertRaises(OSError):
-            health.save(state)
-        self.assertFalse((self.root / "state" / "health.json").exists())
+        health.save(state)
+        published = self.state()
+        self.assertEqual(published["failures"], 2)
+        self.assertIsNone(published["alarm"])
+        self.assertEqual([r["ref"] for r in published["pending_recovery"]], [f"outage:{int(T0)}"])
 
     def test_an_empty_answer_is_a_failure(self):
         self.model(result({"response": "  "}))
@@ -1109,6 +1119,7 @@ class HealthTest(unittest.TestCase):
         # notice (titled by the alarm's opening) and
         # closes it, instead of pending forever with
         # nothing to retry.
+        self.storage([])
         (self.root / "state" / "health.json").write_text(json.dumps({
             "cron_alarm": {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
                            "issue_error": "not sent: the hand could not record its intent"}}))
@@ -1127,6 +1138,7 @@ class HealthTest(unittest.TestCase):
         # explicitly — the alarm clears, the recovery
         # stimulus records why, and no later check is
         # stuck pending.
+        self.storage([])
         (self.root / "state" / "health.json").write_text(json.dumps({
             "cron_alarm": {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
                            "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it"}}))
@@ -1415,6 +1427,64 @@ class HealthTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestoreValidationTest(unittest.TestCase):
+    """The CR27 restore/validation fixes, at unit level."""
+
+    def test_a_finite_but_unrenderable_stamp_is_not_usable(self):
+        # 1e20 passes isfinite yet `_when` cannot render
+        # it: validation must prove renderability.
+        self.assertFalse(health._usable_stamp(1e20))
+        self.assertFalse(health._usable_stamp(float("inf")))
+        self.assertTrue(health._usable_stamp(T0))
+
+    def test_a_model_ref_naming_an_unusable_moment_is_malformed(self):
+        record = {"ref": "outage:inf", "opened_at": T0, "issue": None,
+                  "issue_error": "not sent yet: the notice is checkpointed and its create is owed"}
+        self.assertFalse(health._restorable(record, "model"))
+        record = {"ref": f"outage:{int(T0)}", "opened_at": T0, "issue": None,
+                  "issue_error": "not sent yet: the notice is checkpointed and its create is owed"}
+        self.assertTrue(health._restorable(record, "model"))
+
+    def test_model_first_skips_an_unrenderable_ref_moment(self):
+        alarm = {"ref": "outage:inf", "opened_at": T0}
+        self.assertEqual(health._model_first(alarm, {}), T0)
+        alarm = {"ref": "outage:1e20", "opened_at": T0, "first_failed_at": 1e20}
+        self.assertEqual(health._model_first(alarm, {}), T0)
+
+    def test_a_restored_recovery_reports_an_upper_bound(self):
+        exact = health._down_span({}, T0, T0 + 3600)
+        bounded = health._down_span({"recovered_by": True}, T0, T0 + 3600)
+        self.assertIn("about 60 minutes", exact)
+        self.assertIn("at most 60 minutes", bounded)
+        self.assertIn("recovered by", bounded)
+
+    def test_an_unavailable_cron_listing_is_not_an_empty_scan(self):
+        with mock.patch.object(health.cron_store, "jobs",
+                               side_effect=health.cron_store.Unavailable("down")):
+            self.assertIsNone(health.stale_crons(T0))
+
+    def test_a_sidecar_failure_publishes_the_primary_without_the_slot(self):
+        # The sidecar alone cannot be replaced: the
+        # primary still publishes (probe/alarm updates
+        # survive), carrying the owed record in its
+        # pending list, never in the slot the older
+        # checker would clear unfiled.
+        with tempfile.TemporaryDirectory() as tmp:
+            primary = Path(tmp) / "health.json"
+            state = {**json.loads(json.dumps(health.FRESH)),
+                     "failures": 2, "last_ok_at": T0,
+                     "alarm": {"ref": f"outage:{int(T0)}", "opened_at": T0, "issue": None,
+                               "issue_error": "not sent yet: the notice is checkpointed and its create is owed"}}
+            with mock.patch.object(health, "_mirror_pendings", return_value=False), \
+                    mock.patch.object(health, "_path", return_value=primary):
+                health.save(state)
+            written = json.loads(primary.read_text())
+            self.assertEqual(written["failures"], 2)
+            self.assertIsNone(written["alarm"])
+            self.assertEqual([r["ref"] for r in written["pending_recovery"]],
+                             [f"outage:{int(T0)}"])
 
 
 class RoutingCore:

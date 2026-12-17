@@ -355,15 +355,17 @@ def _iso(ms: int) -> str:
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def stale_crons(now: float) -> list[Json]:
+def stale_crons(now: float) -> list[Json] | None:
     """Enabled cron jobs whose next run is more than STALE_SECS past with no
     live run holding it, by name: `{id, name, next_run, schedule}`. Read-only,
-    through bin/lib/cron_store.py as `cron_errors` reads it."""
+    through bin/lib/cron_store.py as `cron_errors` reads it. None when the
+    listing itself cannot be read: an unavailable listing proves nothing
+    about recovery, and must never read as a healthy empty scan."""
     now_ms = int(now * 1000)
     try:
         jobs = cron_store.jobs()
     except cron_store.Unavailable:
-        return []
+        return None
     late = [job for job in jobs if job["enabled"] and isinstance(job["next_run_ms"], (int, float))
             and job["next_run_ms"] < now_ms - STALE_SECS * 1000]
     out = []
@@ -495,8 +497,18 @@ def _usable_stamp(value: Any) -> bool:
     NaN, an infinity, or a negative epoch passes a
     bare isinstance check and then breaks recovery
     mid-settle, so it is malformed here."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) \
-        and math.isfinite(value) and value > 0
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0):
+        return False
+    try:
+        # Finite is not renderable: 1e20 is finite and
+        # positive, yet `_when` cannot turn it into a
+        # date. Validation must prove the exact thing
+        # recovery will do with the value.
+        dt.datetime.fromtimestamp(float(value), dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
 
 
 def _restorable(record: Any, lane: str) -> bool:
@@ -522,6 +534,17 @@ def _restorable(record: Any, lane: str) -> bool:
     for field in ("opened_at", "recovered_at", "first_failed_at"):
         value = record.get(field)
         if value is not None and not _usable_stamp(value):
+            return False
+    if lane == "model" and ref.startswith("outage:"):
+        # `_model_first` reads the moment this ref names
+        # ahead of `opened_at`, so the ref is a timestamp
+        # recovery will render: an unusable one (`inf`,
+        # 1e20) makes the record malformed here, never a
+        # crash mid-settle.
+        try:
+            if not _usable_stamp(float(ref.split(":", 1)[1])):
+                return False
+        except ValueError:
             return False
     if _usable_stamp(record.get("opened_at")):
         return True
@@ -572,7 +595,28 @@ def _restore_pendings(state: Json) -> None:
                 last_ok = state.get("last_ok_at")
                 opened = record.get("opened_at") or record.get("first_failed_at")
                 if _usable_stamp(last_ok) and _usable_stamp(opened) and float(last_ok) > float(opened):
-                    record = {**record, "recovered_at": float(last_ok)}
+                    # `last_ok_at` is overwritten on every
+                    # healthy run, so it bounds recovery
+                    # from above; it is not the moment the
+                    # model came back. `recovered_by` keeps
+                    # the wording honest (exact durations
+                    # belong to records that captured the
+                    # first healthy probe themselves).
+                    record = {**record, "recovered_at": float(last_ok), "recovered_by": True}
+            if key == "cron" and record.get("recovered_at") is None and not isinstance(state.get(slot), dict):
+                # The older checker clears the cron slot
+                # on recovery and records that recovery as
+                # a stimulus, without touching the sidecar.
+                # That stimulus is the intervening-recovery
+                # evidence the model path reads from
+                # `last_ok_at`: with it, this record is
+                # recovered work for the pending list,
+                # never the live alarm for a later set of
+                # stuck jobs. Without it the slot was lost
+                # some other way (a rolled-back primary),
+                # and the record returns as the live alarm.
+                if stimuli.has("health", "recovered", record["ref"]):
+                    record = {**record, "recovered_at": hand.now(), "recovered_by": True}
             ref = record["ref"]
             if ref in known or ref in settled:
                 continue
@@ -587,6 +631,14 @@ def _restore_pendings(state: Json) -> None:
                 # the recovered work moves to the retry
                 # list and the slot frees.
                 if record.get("recovered_at") is not None and alarm.get("recovered_at") is None:
+                    if isinstance(alarm.get("issue"), int) and not record.get("issue"):
+                        # The older checker filed this
+                        # incident's notice itself while this
+                        # version was away: its issue is the
+                        # incident's issue, adopted here so
+                        # recovery closes it instead of
+                        # filing a second notice beside it.
+                        record = {**record, "issue": alarm["issue"], "issue_error": None}
                     state[slot] = None
                     records.append(record)
                     known.add(ref)
@@ -646,7 +698,29 @@ def save(state: Mapping[str, Any]) -> None:
                        for r in written.get(key) or [] if isinstance(r, dict)) or \
         _unfinished(written.get("alarm")) or _unfinished(written.get("cron_alarm"))
     if not _mirror_pendings(written) and pending_owed:
-        raise OSError("health pending sidecar could not be written; state not published")
+        # The sidecar alone cannot be replaced while the
+        # primary stays writable. Refusing the whole
+        # save would also refuse every independently
+        # useful probe and alarm update this check made,
+        # so publish the primary with the owed work
+        # carried in its pending lists instead of its
+        # slots: the lists are this version's own fields
+        # (the older checker preserves and ignores them,
+        # and the next load reads the work back from the
+        # primary itself), while an owed record in a
+        # slot would hand the older checker an incident
+        # whose notice it would file as its own. The
+        # in-memory state keeps its slots; only the
+        # written primary demotes them, and the next
+        # save retries the sidecar from these records.
+        for slot, records_key in (("alarm", "pending_recovery"), ("cron_alarm", "cron_pending_recovery")):
+            alarm = written.get(slot)
+            if _unfinished(alarm):
+                records = [dict(r) for r in written.get(records_key) or [] if isinstance(r, dict)]
+                if all(r.get("ref") != alarm.get("ref") for r in records):
+                    records.append(dict(alarm))
+                written[records_key] = records
+                written[slot] = None
     tmp = _path().with_suffix(".tmp")
     tmp.write_text(json.dumps(written, indent=2, sort_keys=True) + "\n")
     tmp.replace(_path())
@@ -850,15 +924,26 @@ def _model_first(alarm: Json, state: Mapping[str, Any]) -> float:
     before `opened_at`: by the time a retired alarm is retried it
     may name a successor outage, and substituting it would change
     the notice's title and `op` under the hand's reconciliation."""
+    # Every candidate is validated the way recovery
+    # will use it: a stored or ref-carried moment that
+    # `_when` cannot render (an `inf` ref, a 1e20
+    # stamp) is skipped for the next candidate, never
+    # rendered into a crash mid-settle.
     first = alarm.get("first_failed_at")
-    if not first:
+    if not _usable_stamp(first):
+        first = None
         ref = str(alarm.get("ref") or "")
         if ref.startswith("outage:"):
             try:
-                first = float(ref.split(":", 1)[1])
+                candidate = float(ref.split(":", 1)[1])
             except ValueError:
-                first = None
-    first = first or state.get("first_failed_at") or alarm["opened_at"]
+                candidate = None
+            if _usable_stamp(candidate):
+                first = candidate
+    if first is None and _usable_stamp(state.get("first_failed_at")):
+        first = state.get("first_failed_at")
+    if first is None:
+        first = alarm["opened_at"]
     alarm["first_failed_at"] = first
     return float(first)
 
@@ -881,12 +966,19 @@ def _model_notice(state: Mapping[str, Any], alarm: Json, holds: int, errors: Map
     return notice
 
 
-def _raise(state: Json, now: float, holds: int, errors: Mapping[str, int]) -> Json:
-    first = state["first_failed_at"]
-    alarm: Json = {"ref": f"outage:{int(first)}", "opened_at": now, "issue": None,
-                   "first_failed_at": first, "failures": state["failures"], "last_error": state["last_error"]}
-    state["alarm"] = alarm
-    _open_issue(alarm, _model_notice(state, alarm, holds, errors), checkpoint=lambda: save(state))
+def _alarm_stimulus(state: Mapping[str, Any], alarm: Json, now: float, holds: int,
+                    errors: Mapping[str, int]) -> None:
+    """The initial alarm stimulus, tracked on the alarm
+    itself (`alarm_noted`): the GitHub notice is
+    checkpointed before it is sent, so a check that
+    stops after that checkpoint but before this
+    stimulus would otherwise leave a saved alarm whose
+    raise the mind never heard. The next check retries
+    the stimulus under the saved ref; `stimuli.add`
+    deduplicates that ref within the alarm kind, so a
+    retry after a stop between the add and the save
+    tells the mind once."""
+    first = _model_first(alarm, state)
     stimuli.add(
         "health", "alarm", alarm["ref"],
         f"health alarm: your model has not answered for {_span(now - first)} ({state['failures']} checks in a row"
@@ -896,6 +988,16 @@ def _raise(state: Json, now: float, holds: int, errors: Mapping[str, int]) -> Js
         payload={"failures": state["failures"], "first_failed_at": first, "error": state["last_error"],
                  "judge_holds": holds, "cron_errors": dict(errors), "issue": alarm["issue"]},
     )
+    alarm["alarm_noted"] = True
+
+
+def _raise(state: Json, now: float, holds: int, errors: Mapping[str, int]) -> Json:
+    first = state["first_failed_at"]
+    alarm: Json = {"ref": f"outage:{int(first)}", "opened_at": now, "issue": None,
+                   "first_failed_at": first, "failures": state["failures"], "last_error": state["last_error"]}
+    state["alarm"] = alarm
+    _open_issue(alarm, _model_notice(state, alarm, holds, errors), checkpoint=lambda: save(state))
+    _alarm_stimulus(state, alarm, now, holds, errors)
     return alarm
 
 
@@ -958,7 +1060,27 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
     # every retry.
     first = _model_first(alarm, state)
     recovered_at = alarm.setdefault("recovered_at", now)
-    down = f"about {_span(recovered_at - first)}, from {_when(first)} to {_when(recovered_at)}"
+    down = _down_span(alarm, first, recovered_at)
+    if not alarm.get("issue") and alarm.get("recovered_by") \
+            and str(alarm.get("issue_error") or "").startswith("not sent yet"):
+        # This version checkpointed the notice and
+        # stopped before sending; the older checker then
+        # ran the incident's whole lifecycle — filed its
+        # own notice, closed it on recovery, cleared the
+        # slot (that is how this record came back as
+        # recovered work). Filing the stored notice now
+        # would leave a second notice for an incident
+        # the older workflow already recorded, so the
+        # obligation ends explicitly, as a legacy
+        # no-payload one does, with this stimulus as
+        # its record.
+        alarm["pending"] = None
+        alarm["superseded_by_rollback"] = True
+        _recovered_once(alarm, first, recovered_at, holds, errors,
+                        "the alarm's GitHub notice was checkpointed but never sent by this version;"
+                        " the older checker that recovered the incident filed its own, so no second"
+                        " notice is filed and this stimulus is its record.")
+        return True
     if not alarm.get("issue") and alarm.get("issue_error"):
         # The alarm's GitHub notice never landed — the
         # hand could not record its intent while the
@@ -1052,6 +1174,18 @@ def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[s
     return settled_slot, records, settled
 
 
+def _down_span(alarm: Mapping[str, Any], first: float, recovered_at: float) -> str:
+    """How long the outage lasted, in words: exact for a
+    record that captured the first healthy probe, an
+    upper bound for one restored against a later
+    `last_ok_at` (`recovered_by`), which only proves the
+    model had recovered by then."""
+    if alarm.get("recovered_by"):
+        return (f"at most {_span(recovered_at - first)}, from {_when(first)}; "
+                f"it had recovered by {_when(recovered_at)}")
+    return f"about {_span(recovered_at - first)}, from {_when(first)} to {_when(recovered_at)}"
+
+
 def _recovered_once(alarm: Json, first: float, recovered_at: float, holds: int,
                     errors: Mapping[str, int], issue: str) -> None:
     """The recovery stimulus, recorded once however many
@@ -1061,13 +1195,14 @@ def _recovered_once(alarm: Json, first: float, recovered_at: float, holds: int,
     if alarm.get("recovered_noted"):
         return
     alarm["recovered_noted"] = True
-    down = f"about {_span(recovered_at - first)}, from {_when(first)} to {_when(recovered_at)}"
+    down = _down_span(alarm, first, recovered_at)
     stimuli.add(
         "health", "recovered", alarm["ref"],
         f"health: your model answers again. it was not answering for {down}. while it was out the guard held"
         f" what the judge could not read ({holds} in the last hour) and these cron runs failed: {_crons(errors)}."
         f" {issue}".rstrip(),
-        payload={"first_failed_at": first, "recovered_at": recovered_at, "issue": alarm.get("issue")},
+        payload={"first_failed_at": first, "recovered_at": recovered_at,
+                 "recovered_by": bool(alarm.get("recovered_by")), "issue": alarm.get("issue")},
     )
 
 
@@ -1203,6 +1338,20 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     the record, the error kept in the recovery stimulus, and the
     alarm clears instead of waiting forever."""
     recovered_at = alarm.setdefault("recovered_at", now)
+    if not alarm.get("issue") and alarm.get("recovered_by") \
+            and str(alarm.get("issue_error") or "").startswith("not sent yet"):
+        # As on the model lane: the notice was
+        # checkpointed, never sent by this version, and
+        # the older checker recovered the incident and
+        # filed its own. Filing now would duplicate it;
+        # the obligation ends explicitly instead.
+        alarm["pending"] = None
+        alarm["superseded_by_rollback"] = True
+        _cron_recovered_once(alarm, recovered_at,
+                             " the alarm's GitHub notice was checkpointed but never sent by this"
+                             " version; the older checker that recovered the incident filed its"
+                             " own, so no second notice is filed and this stimulus is its record.")
+        return True
     if not alarm.get("issue") and alarm.get("issue_error"):
         notice = _stored_notice(alarm)
         if notice is None:
@@ -1265,10 +1414,28 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True) -> 
     return records, settled
 
 
+def _cron_alarm_stimulus(alarm: Json, stale: list[Json], rearmed: list[str],
+                         rearm_errors: Mapping[str, str], caught: Mapping[str, Any], out: Json) -> None:
+    """The cron alarm's initial stimulus, tracked on
+    the alarm (`alarm_noted`) as the model lane's is:
+    a stop after the notice checkpoint retries it
+    under the saved ref, deduplicated there."""
+    stimuli.add(
+        "health", "alarm", alarm["ref"],
+        f"health alarm: these cron jobs stopped running: {_stuck(stale)}."
+        f" {_rearm_line(rearmed, rearm_errors, caught)} {_issue_line(alarm)}",
+        payload={"stale_crons": out["stale_crons"], "rearmed": rearmed, "rearm_errors": rearm_errors,
+                 "caught_up": out["caught_up"], "issue": alarm["issue"]},
+    )
+    alarm["alarm_noted"] = True
+
+
 def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
     """Finds and re-arms stuck cron jobs, and raises, keeps or clears their
     alarm. What goes on the check's line."""
-    stale = stale_crons(now)
+    listing = stale_crons(now)
+    listing_ok = listing is not None
+    stale = listing or []
     rearmed, rearm_errors = rearm(stale)
     try:
         caught = _catch_up(rearmed, provider_back)
@@ -1281,7 +1448,25 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
     for key in ("pending", "deferred", "errors"):
         if caught.get(key):
             out[f"catch_up_{key}"] = caught[key]
+    if not listing_ok:
+        out["cron_listing_unavailable"] = True
     alarm = state.get("cron_alarm")
+    if stale and alarm and not _is_pending_recovery(alarm):
+        known_jobs = alarm.get("stale_jobs")
+        if isinstance(known_jobs, list) and known_jobs \
+                and not (set(known_jobs) & {job["name"] for job in stale}):
+            # A live alarm restored beside an empty slot
+            # whose stuck jobs are gone and different
+            # jobs are stuck now: the predecessor
+            # recovered while this version was away (its
+            # slot survived a rolled-back primary), so
+            # it retires as recovered work and the jobs
+            # stuck now raise a fresh alarm below instead
+            # of retrying the predecessor's notice.
+            alarm["recovered_at"] = now
+            alarm["recovered_by"] = True
+            _pending_list(state, "cron_pending_recovery").append(alarm)
+            alarm = None
     if stale and _is_pending_recovery(alarm):
         # The slot holds a previous incident whose
         # GitHub recovery is unfinished, and the jobs
@@ -1294,7 +1479,7 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         # its unfiled notice.
         _pending_list(state, "cron_pending_recovery").append(alarm)
         alarm = None
-    pending, settled = _drive_cron_pendings(state, now, lane_healthy=not stale)
+    pending, settled = _drive_cron_pendings(state, now, lane_healthy=listing_ok and not stale)
     if stale and alarm:
         if not alarm.get("issue"):
             # The stored first notice, verbatim: the
@@ -1305,22 +1490,50 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
             # from the jobs stuck now.
             _open_issue(alarm, _stored_notice(alarm) or _cron_notice(alarm, stale, rearmed, rearm_errors, caught),
                         checkpoint=lambda: save(state))
+        if not alarm.get("alarm_noted"):
+            # As on the model lane: a stop after the
+            # notice checkpoint but before the stimulus
+            # leaves the raise untold; retry it under
+            # the saved ref (deduplicated there).
+            _cron_alarm_stimulus(alarm, stale, rearmed, rearm_errors, caught, out)
         out["cron_alarm"] = "open"
     elif stale:
-        alarm = {"ref": f"cron:{int(now)}", "opened_at": now, "issue": None}
-        alarm["notice"] = _cron_notice(alarm, stale, rearmed, rearm_errors, caught)
-        state["cron_alarm"] = alarm
-        _open_issue(alarm, alarm["notice"], checkpoint=lambda: save(state))
-        stimuli.add(
-            "health", "alarm", alarm["ref"],
-            f"health alarm: these cron jobs stopped running: {_stuck(stale)}."
-            f" {_rearm_line(rearmed, rearm_errors, caught)} {_issue_line(alarm)}",
-            payload={"stale_crons": out["stale_crons"], "rearmed": rearmed, "rearm_errors": rearm_errors,
-                     "caught_up": out["caught_up"], "issue": alarm["issue"]},
-        )
-        out["cron_alarm"] = "raised"
+        # A save that could not reach the sidecar
+        # published this incident's live record in the
+        # pending list instead of the slot: adopt it
+        # back rather than raising a second alarm (a
+        # second notice identity) for the same jobs.
+        records = _pending_list(state, "cron_pending_recovery")
+        adopted = next((r for r in records if r.get("recovered_at") is None
+                        and isinstance(r.get("stale_jobs"), list)
+                        and set(r["stale_jobs"]) & {job["name"] for job in stale}), None)
+        if adopted is not None:
+            records.remove(adopted)
+            alarm = adopted
+            state["cron_alarm"] = alarm
+            if not alarm.get("issue"):
+                _open_issue(alarm, _stored_notice(alarm) or _cron_notice(alarm, stale, rearmed, rearm_errors, caught),
+                            checkpoint=lambda: save(state))
+            if not alarm.get("alarm_noted"):
+                _cron_alarm_stimulus(alarm, stale, rearmed, rearm_errors, caught, out)
+            out["cron_alarm"] = "open"
+        else:
+            alarm = {"ref": f"cron:{int(now)}", "opened_at": now, "issue": None,
+                     "stale_jobs": [job["name"] for job in stale]}
+            alarm["notice"] = _cron_notice(alarm, stale, rearmed, rearm_errors, caught)
+            state["cron_alarm"] = alarm
+            _open_issue(alarm, alarm["notice"], checkpoint=lambda: save(state))
+            _cron_alarm_stimulus(alarm, stale, rearmed, rearm_errors, caught, out)
+            out["cron_alarm"] = "raised"
     elif alarm:
-        if _settle_cron_record(alarm, now, checkpoint=lambda: save(state)):
+        if not listing_ok and alarm.get("recovered_at") is None:
+            # The listing could not be read, so no
+            # recovery is confirmed: the alarm stands
+            # (its notice is never filed-and-closed on
+            # an unread scan). Records that already
+            # carry a recovery moment settled above.
+            out["cron_alarm"] = "open"
+        elif _settle_cron_record(alarm, now, checkpoint=lambda: save(state)):
             _mark_settled(state, [alarm], now)
             if alarm.get("legacy_no_payload"):
                 out["legacy_notice_dropped"] = True
@@ -1990,6 +2203,15 @@ def check() -> Json:
             state.update(last_retried_at=now, last_retried_error=failed[0])
         alarm = state.get("alarm")
         if error is None:
+            # The healthy probe resets the streak
+            # before any recovery checkpoint saves: a
+            # stop after that checkpoint must not leave
+            # the old count and first-failure time for
+            # the next failed probe to raise under the
+            # recovered incident's ref and create `op`.
+            # The incident's own first failure rides its
+            # alarm record, so recovery loses nothing.
+            state.update(failures=0, first_failed_at=None, last_ok_at=now, last_error=None)
             slot_settled = False
             settled_issue = None
             if alarm:
@@ -2018,7 +2240,7 @@ def check() -> Json:
                 out.update(alarm="cleared", issue=settled_issue)
             elif settled:
                 out.update(alarm="cleared", issue=settled[-1].get("issue"))
-            state.update(failures=0, first_failed_at=None, last_ok_at=now, last_error=None, alarm=alarm)
+            state["alarm"] = alarm
             out.update(_rescreen())
         else:
             state.update(failures=int(state.get("failures") or 0) + 1, last_failed_at=now, last_error=error)
@@ -2040,10 +2262,26 @@ def check() -> Json:
                     # and recovery as duplicates).
                     _pending_list(state, "pending_recovery").append(alarm)
                     alarm = None
+                if alarm is None:
+                    # A save that could not reach the
+                    # sidecar published this incident's
+                    # live record in the pending list
+                    # instead of the slot: adopt it back
+                    # under its own ref rather than
+                    # raising a fresh alarm beside it.
+                    records = _pending_list(state, "pending_recovery")
+                    ref = f"outage:{int(state['first_failed_at'])}"
+                    for record in records:
+                        if record.get("ref") == ref and record.get("recovered_at") is None:
+                            records.remove(record)
+                            alarm = record
+                            break
                 if alarm:
                     if not alarm.get("issue"):
                         _open_issue(alarm, _model_notice(state, alarm, holds, errors),
                                     checkpoint=lambda: save(state))
+                    if not alarm.get("alarm_noted"):
+                        _alarm_stimulus(state, alarm, now, holds, errors)
                     out["alarm"] = "open"
                 else:
                     alarm = _raise(state, now, holds, errors)

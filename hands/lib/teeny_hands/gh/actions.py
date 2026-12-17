@@ -1038,12 +1038,31 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                                          "intent_rowid": intent_rowid}, ensure_ascii=False)),
                         )
 
+                def _retire_reporting() -> dict:
+                    # Retiring this call's preparation is
+                    # cleanup, never the outcome: a peer's
+                    # opened issue stays opened, and an
+                    # in-flight peer's POST stays possibly
+                    # landed, even when the retirement
+                    # cannot commit. The failure is
+                    # reported beside the outcome (and no
+                    # send claim is granted on either
+                    # path), never instead of it — a
+                    # `ledger_unavailable` here would tell
+                    # the caller nothing was sent about a
+                    # create that may already stand.
+                    try:
+                        _retire_own_preparation()
+                    except Exception as exc:  # noqa: BLE001 - cleanup failure, outcome stands
+                        print(f"hands/gh: could not retire a create preparation on {repo}: "
+                              f"{type(exc).__name__}", file=sys.stderr)
+                        return {**info, "preparation_retire_failed": True}
+                    return info
+
                 if state == "opened":
-                    _retire_own_preparation()
-                    return "opened", info
+                    return "opened", _retire_reporting()
                 if state == "uncertain" and info.get("sending"):
-                    _retire_own_preparation()
-                    return "uncertain", info
+                    return "uncertain", _retire_reporting()
                 settled_ids = _settled_intent_ids(rows)
                 intents = [row for row in rows if row["verb"] == "open-issue-intent"
                            and row["rowid"] not in settled_ids]
@@ -1262,6 +1281,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         if state == "opened":
             return {"opened_issue": repo, "number": recorded.get("number"),
                     "html_url": recorded.get("html_url"), "already_opened": True}
+        proven_unsent = False
         if state == "uncertain":
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
@@ -1271,14 +1291,21 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # No candidate and no sending marker: the
             # earlier writer died before sending, so
             # this call may claim the send below.
+            proven_unsent = True
         if reconcile_only:
             # Read-only reconciliation only: the caller
             # could not charge a new send today, so the
             # ledger and listing above may confirm an
             # opening but nothing may POST. An intent
-            # still standing stays uncertain; a settled
-            # or absent one sent nothing.
-            if state == "uncertain":
+            # still standing stays uncertain — unless
+            # the reconciliation just proved it unsent
+            # (a readable listing, no candidate, no
+            # sending marker): that proof settles the
+            # intent-only filing as not sent, marked so
+            # the caller can retire its checkpoint
+            # instead of re-asking forever. A settled
+            # or absent intent sent nothing either way.
+            if state == "uncertain" and not proven_unsent:
                 return {"open_uncertain": True, "repo": repo, "op": identity}
             return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "op": identity}
     if reconcile_only:
@@ -1322,10 +1349,14 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                                             intent_rowid=intent_rowid)
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"),
-                    "html_url": claimed.get("html_url"), "already_opened": True}
+                    "html_url": claimed.get("html_url"), "already_opened": True,
+                    **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
         if claim == "uncertain":
-            return _reconcile_uncertain_create(
+            reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False)
+            if claimed.get("preparation_retire_failed"):
+                reconciled = {**reconciled, "preparation_retire_failed": True}
+            return reconciled
         if claim != "send":
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
         if _deadline_passed(deadline):
@@ -1432,6 +1463,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             if state == "opened":
                 return {"opened_issue": repo, "number": recorded.get("number"),
                         "html_url": recorded.get("html_url"), "already_opened": True, "external": True}
+            proven_unsent = False
             if state == "uncertain":
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
@@ -1441,8 +1473,13 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 # No candidate and no sending marker: the
                 # earlier writer died before sending, so
                 # this call may claim the send below.
+                proven_unsent = True
             if body.get("reconcile_only") is True:
-                if state == "uncertain":
+                # As on the own-repo path: a reconciliation
+                # that proved the intent-only filing
+                # unsent settles it as marked not-sent;
+                # anything unproven stays uncertain.
+                if state == "uncertain" and not proven_unsent:
                     return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
                 return {"open_not_sent": True, "reconcile_only": True, "repo": repo,
                         "external": True, "op": identity}
@@ -1499,10 +1536,14 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                                                 intent_rowid=intent_rowid)
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"),
-                        "html_url": claimed.get("html_url"), "already_opened": True, "external": True}
+                        "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
+                        **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
             if claim == "uncertain":
-                return _reconcile_uncertain_create(
+                reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True)
+                if claimed.get("preparation_retire_failed"):
+                    reconciled = {**reconciled, "preparation_retire_failed": True}
+                return reconciled
             if claim != "send":
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if _deadline_passed(deadline):

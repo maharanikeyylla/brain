@@ -1034,6 +1034,56 @@ class IssueTest(Scratch):
         self.assertIn(own, settled)
         self.assertNotIn(peer, settled)
 
+    def test_a_read_only_reconciliation_settles_an_intent_only_filing(self):
+        # The writer stopped after its intent, before
+        # claiming the send: a readable listing with no
+        # candidate and no sending marker proves the
+        # filing unsent, so read-only reconciliation
+        # answers the marked not-sent outcome the
+        # caller settles on — not the earlier uncertain
+        # state, which would block it forever.
+        repo = "tiny-terminal/brain"
+        self.assertTrue(actions._record_intent(repo, False, "crash", "5656565656565656"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": "5656565656565656", "reconcile_only": True})
+        self.assertEqual((out["open_not_sent"], out["reconcile_only"]), (True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
+    def test_a_failed_preparation_retirement_preserves_the_known_outcome(self):
+        # A peer already opened the issue; this call's
+        # preparation retirement cannot commit. The
+        # known opened outcome stands (with the cleanup
+        # failure reported beside it), never a
+        # ledger_unavailable that reads as unsent.
+        repo = "tiny-terminal/brain"
+        peer = actions._record_intent(repo, False, "crash", "7878787878787878")
+        claim, _ = actions._claim_create_send(repo, False, "crash", "7878787878787878",
+                                              intent_rowid=peer)
+        self.assertEqual(claim, "send")
+        actions._record("open-issue", repo, False, 41, title="crash", op="7878787878787878")
+        own = actions._record_intent(repo, False, "crash", "7878787878787878")
+        real_db = actions._db
+
+        class RetireFails:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                if sql.startswith("INSERT") and "open-issue-not-sent" in params:
+                    raise OSError("retirement cannot commit")
+                return self._conn.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        with mock.patch.object(actions, "_db", side_effect=lambda: RetireFails(real_db())):
+            claim, claimed = actions._claim_create_send(repo, False, "crash", "7878787878787878",
+                                                        intent_rowid=own)
+        self.assertEqual(claim, "opened")
+        self.assertEqual(claimed["number"], 41)
+        self.assertTrue(claimed["preparation_retire_failed"])
+
     def test_close_recovery_needs_the_sending_row_and_binds_cancellation_to_its_intent(self):
         # A preparation row alone attributes nothing: the
         # close it prepared may have been refused unsent

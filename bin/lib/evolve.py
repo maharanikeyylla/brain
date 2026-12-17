@@ -9499,13 +9499,19 @@ def problem_issues() -> list[Json]:
     box last knew it, less those a run found closed (refresh_problems): a
     key whose newest issue a person closed is not a problem any more, until
     a new issue opens for it."""
+    from teeny_hands.gh.client import current_slug
+
     def _slug(row: Mapping[str, Any]) -> str | None:
         # A problem row's repository: its own field, or the
         # one its issue URL names — legacy rows were written
         # before the field existed, and their closures must
         # still retire them. Normalized the same way on
-        # both sides, so case or a trailing slash cannot
-        # split one repository into two.
+        # both sides, so case, a trailing slash, or the
+        # account rename cannot split one repository into
+        # two: `refresh_problems` records a closure under
+        # the repository's current slug, so a legacy row
+        # naming the former login must resolve through the
+        # same mapping before the two sides compare.
         repo = row.get("repo")
         if not isinstance(repo, str) or not repo.strip():
             url = row.get("url")
@@ -9515,7 +9521,7 @@ def problem_issues() -> list[Json]:
         if not isinstance(repo, str):
             return None
         slug = repo.strip().strip("/").lower()
-        return slug or None
+        return current_slug(slug) if slug else None
 
     latest: dict[str, Json] = {}
     for r in read_jsonl(problems_log()):

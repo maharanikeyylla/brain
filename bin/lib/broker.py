@@ -717,7 +717,20 @@ def do(body: Json, entry: Json) -> Json:
         # today can only spend the same refusal again:
         # the spent cap is the answer, not an invitation.
         answer["status"] = "error"
-        if spent_cap is not None:
+        if spent_cap is not None and result.get("ledger_unavailable"):
+            # The read-only retry could not read the
+            # ledger: it sent nothing, but it proves
+            # nothing about the earlier POST either.
+            # The outcome is still unknown, so another
+            # read-only retry under the same op stays
+            # open; the cap refusal below is only for a
+            # reconciliation that completed and found
+            # no opening.
+            answer["retry"] = True
+            answer["error"] = ("whether GitHub accepted the create is still unknown: the read-only "
+                               "reconciliation could not read the ledger, so retry it with "
+                               f'"op": "{create_op}" to reconcile it instead of filing it twice')
+        elif spent_cap is not None:
             answer["retry"] = False
             answer["error"] = (f"{spent_cap}: the read-only reconciliation found no opening, "
                                "so nothing was sent and no retry today can send it")

@@ -61,6 +61,11 @@ if verb == "create-outcome":
                                                      "outcome": "no_record"}}))
     sys.exit(0)
 if verb == "open-issue" and isinstance(body, dict) and body.get("reconcile_only") \
+        and os.environ.get("FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE"):
+    print(json.dumps({"status": "ok", "result": {"open_not_sent": True, "ledger_unavailable": True,
+                                                 "repo": body.get("repo")}}))
+    sys.exit(0)
+if verb == "open-issue" and isinstance(body, dict) and body.get("reconcile_only") \
         and os.environ.get("FAKE_GH_RECONCILE_NOT_SENT"):
     print(json.dumps({"status": "ok", "result": {"open_not_sent": True, "reconcile_only": True,
                                                  "repo": body.get("repo"), "op": body.get("op")}}))
@@ -525,6 +530,33 @@ class GhDoOpenIssueTest(GhCase):
         self.assertIn("no opening", out["error"])
         sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
         self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
+
+    def test_a_spent_cap_retry_that_cannot_read_the_ledger_stays_unknown(self):
+        # The read-only retry at a spent cap cannot read
+        # the ledger: it sent nothing, but it proves
+        # nothing about the earlier POST. The answer is
+        # still unknown and another read-only retry
+        # under the same op stays open — never the
+        # cap refusal a completed reconciliation earns.
+        import datetime as dt
+        op = "efefefefefefefef"
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
+                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        caps["charged"][op] = yesterday
+        caps["charged"]["f" * 32] = day
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        self.assertIn("still unknown", out["error"])
 
     def test_a_confirmed_create_still_answers_ok(self):
         opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",

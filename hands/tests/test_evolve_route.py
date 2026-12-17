@@ -560,6 +560,23 @@ class ProblemFilingIdentity(EvolveCase):
                              "issue": 41, "repo": "other/repo", "closed": True})
         self.assertEqual(evolve.problem_issues(), [])
 
+    def test_a_legacy_row_under_the_former_login_meets_its_closure(self):
+        # A legacy row names issue 41 only by its
+        # teenydroid/brain URL; refresh records the
+        # closure under the current tiny-terminal slug.
+        # The comparison resolves both sides through
+        # the rename mapping, so the closed issue
+        # retires instead of standing (and being
+        # re-recorded) forever.
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": None,
+                             "url": "https://github.com/teenydroid/brain/issues/41", "filed": True})
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": "tiny-terminal/brain", "closed": True})
+        self.assertEqual(evolve.problem_issues(), [])
+
     def test_a_filing_after_the_issue_closed_gets_a_fresh_identity(self):
         cfg = evolve.load_config()
         pub = FilingPublisher()
