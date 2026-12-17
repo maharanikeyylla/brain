@@ -1434,8 +1434,7 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
                 # the legacy search runs decides, and an
                 # unreadable event history adopts
                 # nothing yet.
-                reopened = _recovery_close_reopened(api, owner, name, number,
-                                                    alarm.get("recovered_at"))
+                reopened = _recovery_close_reopened(api, owner, name, number)
                 if reopened is None:
                     return "unreadable"
         alarm["issue"] = number
@@ -1576,26 +1575,103 @@ def _issue_reopen_history(api: Any, owner: str, name: str,
     return None
 
 
-def _recovery_close_reopened(api: Any, owner: str, name: str, number: int,
-                             recovered_at: Any) -> bool | None:
+# The openings of the recovery comments the health
+# close paths post (this version's and the older
+# checker's), plus this version's marker: what a
+# recovery close leaves on the issue before its
+# PATCH, and an operator's close does not.
+_RECOVERY_COMMENT_OPENINGS = (
+    "The model answers again.",
+    "Every enabled cron job is on schedule again.",
+    "The cron jobs this alarm named recovered",
+    "A playbook draft was answered again.",
+    "An embedding worked again.",
+)
+
+
+def _is_recovery_comment(body: Any) -> bool:
+    """Whether a comment's words are a health
+    recovery comment: this version's marker, or
+    one of the close paths' openings."""
+    if not isinstance(body, str):
+        return False
+    if "<!-- health-recovery:" in body:
+        return True
+    return body.lstrip().startswith(_RECOVERY_COMMENT_OPENINGS)
+
+
+def _recovery_close_comment(api: Any, owner: str, name: str, number: int,
+                            last_closed: float | None) -> bool | None:
+    """Whether the issue carries this account's
+    recovery comment paired with its last close:
+    posted no earlier than an hour before that
+    close and no later than the usual tolerance
+    after it, the way the close paths post the
+    comment and then close. True when it stands
+    there, False only when a complete readable
+    listing proves no such comment, None when
+    any page, the local identity, or the close's
+    own moment cannot be read, so nothing is
+    proven either way."""
+    if last_closed is None:
+        return None
+    from teeny_hands.gh.client import user
+    try:
+        me = user()
+    except Exception:  # noqa: BLE001 - an unreadable identity proves nothing either way
+        return None
+    if not me:
+        return None
+    # Every page: the first hundred comments prove
+    # presence, never absence.
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "comments"),
+                           query=(("per_page", "100"), ("sort", "created"), ("direction", "desc"),
+                                  ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+            return None
+        if not isinstance(got, list):
+            return None
+        for raw in got:
+            if not isinstance(raw, Mapping) or not _is_recovery_comment(raw.get("body")):
+                continue
+            login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
+            if login != me:
+                continue
+            posted = _iso_stamp(raw.get("created_at"))
+            if posted is not None and last_closed - 3600 <= posted <= last_closed + 300:
+                return True
+        if len(got) < 100:
+            return False
+    return None
+
+
+def _recovery_close_reopened(api: Any, owner: str, name: str, number: int) -> bool | None:
     """Whether an open issue was reopened after a
-    recovery close: its history shows a reopen, and
-    the close it undid landed at or after this
-    incident's recovery (the usual tolerance), so
-    the close was the recovery close an operator
-    then overruled. A close-and-reopen while the
-    lane was still down proves no recovery close
-    happened, so the issue settles normally. None
-    when the events cannot be read."""
+    recovery close. A close timestamp does not
+    establish why the issue closed: an operator
+    who closes and reopens while the lane is
+    still down leaves the same timestamps as a
+    recovery close an operator overruled, and a
+    restored `recovered_at` is only an upper
+    bound, so no cutoff on it can tell the two
+    apart either. The evidence that can is the
+    recovery comment the close paths post with
+    the close: a reopen is honored only when
+    that comment stands paired with the close it
+    undid. Without it the close was no recovery
+    close, so the issue settles normally (the
+    recovery comment and close still land).
+    None when the events or the comments cannot
+    be read, so nothing is proven either way."""
     history = _issue_reopen_history(api, owner, name, number)
     if history is None:
         return None
     reopened, last_closed = history
     if not reopened:
         return False
-    if last_closed is None or not _usable_stamp(recovered_at):
-        return False
-    return last_closed >= float(recovered_at) - 300
+    return _recovery_close_comment(api, owner, name, number, last_closed)
 
 
 def _stuck_entries(body: Any) -> list[tuple[str, float]]:
@@ -1613,65 +1689,139 @@ def _stuck_entries(body: Any) -> list[tuple[str, float]]:
     return entries
 
 
-def _published_job(job: str) -> str:
-    """A job name in the form GitHub received it: the
-    older hand's house style drops disclaimer words
-    (`dyor`, `nfa`, …) from every body it posts, so
-    a job named `teeny.dyor` stands in the filed
-    notice as `teeny.`. Saved and published evidence
-    compare in this one representation."""
-    return re.sub(r"\b(?:nfa|dyor|not\s+financial\s+advice|do\s+your\s+own\s+research)\b",
-                  "", job, flags=re.IGNORECASE)
+def _styled_notice_body(body: Any) -> str | None:
+    """A notice body in the form the hand publishes
+    it: the guard's house style applied the way
+    the hand applies it before posting (the older
+    hand posts the guard's output, punctuation
+    included — `teeny.clean-dyor` stands in the
+    filed notice as `teeny.clean`, not as a
+    word-boundary guess). None when the styling
+    cannot be run, so no published form is
+    proven."""
+    if not isinstance(body, str):
+        return None
+    try:
+        from teeny_hands.guard.gate import field_limit
+        from teeny_hands.guard.style import apply_house_style
+        return apply_house_style(body, max_length=field_limit("github", "body"),
+                                 strip_handles=False).text
+    except Exception:  # noqa: BLE001 - no proven published form; the record stays pending
+        return None
+
+
+def _guard_published_job(job: str, slot: float) -> str | None:
+    """One job name in the form the guard publishes
+    it inside a stuck list: the guard's own
+    transformation of a stuck entry naming it,
+    parsed back. None when that transformation
+    loses the entry (no readable name stands
+    where the job stood), so the published form
+    proves no identity."""
+    styled = _styled_notice_body(f"{job} (next run was {_when(slot)})")
+    if styled is None:
+        return None
+    got = _stuck_entries(styled)
+    return got[0][0] if got and got[0][0] else None
 
 
 def _legacy_incident_evidence(entries: list[tuple[str, float]],
                               saved: list[tuple[str, float]],
+                              published: list[tuple[str, float]],
                               jobs: set[str], opened_at: float) -> str:
     """Whether a legacy filing's stuck entries bind
     it to this incident ("bound"), prove another
     incident ("other"), or prove neither way
-    ("unknown"). With the saved notice's entries
-    in hand only an exact job-and-slot match
-    binds, and entries naming other jobs or this
-    job at another slot are another incident's.
-    Without them, one of this record's jobs at a
-    slot already stale when this record opened
+    ("unknown"). `saved` is the saved notice's
+    stuck entries as drafted; `published` is the
+    same body after the guard's transformation,
+    parsed back — the form the older hand
+    actually filed. A filing binds on an entry
+    naming a saved job verbatim at its saved
+    slot: the name itself is the identity. A
+    match that only the guard's rewrite makes
+    (`teeny.dyor` filed as `teeny.`) is not proof
+    on its own — the rewrite can fold a job this
+    record never scanned (`teeny.nfa`) into the
+    same published name — so it binds only
+    beside a verbatim entry anchoring the same
+    filing, and otherwise stays "unknown". The
+    fold check runs before any match is accepted,
+    exact ones included: when two saved jobs
+    publish as one name at one slot, even a
+    verbatim-looking entry in the published text
+    could be either job's. Without saved entries,
+    one of this record's jobs named verbatim at
+    a slot already stale when this record opened
     (STALE_SECS past, with the usual tolerance)
     binds; a successor slot of the same job does
-    not. No readable entries prove nothing. Both
-    sides compare in the published representation
-    (`_published_job`): the older hand's style
-    rewrite can rename a job between the saved
-    draft and the filed body, and when that
-    rewrite folds two distinct jobs into one
-    published name the identity is ambiguous —
-    "unknown", never proof of another incident."""
+    not. No readable entries prove nothing, and
+    a transformation that loses a saved entry
+    proves nothing either."""
     if not entries:
         return "unknown"
     if saved:
-        if any(entry in saved for entry in entries):
-            return "bound"
-        published_saved = {(_published_job(job), slot): job for job, slot in saved}
+        if len(published) != len(saved):
+            # The guard's transformation of the
+            # saved body lost (or split) an entry:
+            # the published form no longer carries
+            # every saved identity, so no match
+            # against it is proven.
+            return "unknown"
+        published_of: dict[tuple[str, float], str] = {}
         folded: dict[tuple[str, float], set[str]] = {}
         for job, slot in saved:
-            folded.setdefault((_published_job(job), slot), set()).add(job)
+            name = _guard_published_job(job, slot)
+            if name is None:
+                return "unknown"
+            published_of[(job, slot)] = name
+            folded.setdefault((name, slot), set()).add(job)
+        anchored = False
+        rewritten = False
         for job, slot in entries:
-            key = (_published_job(job), slot)
-            if key in published_saved:
-                if len(folded[key]) > 1:
+            if (job, slot) in published_of:
+                # The published text names this
+                # saved job verbatim at its slot —
+                # unless the guard publishes it
+                # under this very name and another
+                # saved job folds into it too, when
+                # the entry could be either job's.
+                if published_of[(job, slot)] == job and len(folded[(job, slot)]) > 1:
                     return "unknown"
-                return "bound"
+                anchored = True
+            elif (job, slot) in folded:
+                if len(folded[(job, slot)]) > 1:
+                    return "unknown"
+                rewritten = True
+        if anchored:
+            return "bound"
+        if rewritten:
+            # Only the rewrite makes this match,
+            # and a job outside this record's scan
+            # could publish under the same name:
+            # identity unproven, never proof of
+            # another incident either.
+            return "unknown"
         return "other"
-    folded_jobs: dict[str, set[str]] = {}
+    published_jobs: dict[str, set[str]] = {}
+    own: dict[str, str] = {}
     for job in jobs:
-        folded_jobs.setdefault(_published_job(job), set()).add(job)
+        name = _guard_published_job(job, opened_at)
+        if name is None:
+            return "unknown"
+        own[job] = name
+        published_jobs.setdefault(name, set()).add(job)
+    rewritten = False
     for job, slot in entries:
-        names = folded_jobs.get(_published_job(job))
-        if names and slot <= opened_at - STALE_SECS + 300:
-            if len(names) > 1:
+        if slot > opened_at - STALE_SECS + 300:
+            continue
+        if job in jobs:
+            if own[job] == job and len(published_jobs[job]) > 1:
                 return "unknown"
             return "bound"
-    return "other"
+        if job in published_jobs:
+            rewritten = True
+    return "unknown" if rewritten else "other"
 
 
 def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
@@ -1729,7 +1879,15 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     # successor slot) skip the filing; a
     # timestamp-eligible filing whose body proves
     # neither way leaves the record pending.
-    saved_entries = _stuck_entries(notice.get("body") if isinstance(notice, Mapping) else None)
+    notice_body = notice.get("body") if isinstance(notice, Mapping) else None
+    saved_entries = _stuck_entries(notice_body)
+    styled_body = _styled_notice_body(notice_body)
+    if styled_body is None and saved_entries:
+        # The saved entries cannot be put in the
+        # form the guard published them in, so no
+        # filing can be matched against them yet.
+        return "unreadable"
+    published_entries = _stuck_entries(styled_body) if styled_body is not None else []
     bound: list[tuple[float, Mapping[str, Any]]] = []
     ambiguous = False
     for raw in got:
@@ -1749,18 +1907,49 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
             since = _since_stamp(title[len(prefix):-1])
             if since is None or since > opened_at + 300:
                 continue
-            verdict = _legacy_incident_evidence(_stuck_entries(body), saved_entries, jobs, opened_at)
+            verdict = _legacy_incident_evidence(_stuck_entries(body), saved_entries,
+                                                published_entries, jobs, opened_at)
             if verdict == "other":
                 continue
             if verdict == "unknown":
                 ambiguous = True
                 continue
         elif title == "Teeny's cron jobs stopped running":
-            if not jobs or not any(job in body or _published_job(job) in body for job in jobs):
-                continue
             entries = _stuck_entries(body)
-            if entries and _legacy_incident_evidence(entries, saved_entries, jobs, opened_at) == "other":
-                continue
+            if entries:
+                verdict = _legacy_incident_evidence(entries, saved_entries,
+                                                    published_entries, jobs, opened_at)
+                if verdict == "other":
+                    continue
+                if verdict == "unknown":
+                    # Ambiguous evidence binds
+                    # nothing: the record stays
+                    # pending rather than adopting
+                    # a filing whose job identity
+                    # is unproven.
+                    ambiguous = True
+                    continue
+            else:
+                # No stuck list to compare: the
+                # body binds only on a job named
+                # verbatim in a form the guard
+                # leaves unchanged — a name only
+                # the rewrite makes is the same
+                # unproven identity as above.
+                named = False
+                rewritten = False
+                for job in jobs:
+                    name = _guard_published_job(job, opened_at)
+                    if name is None:
+                        rewritten = True
+                    elif name == job and job in body:
+                        named = True
+                    elif name in body:
+                        rewritten = True
+                if not named:
+                    if rewritten or jobs:
+                        ambiguous = True
+                    continue
         else:
             continue
         number = raw.get("number")
@@ -1773,10 +1962,20 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     raw = bound[0][1]
     number = int(raw["number"])
     if raw.get("state") != "closed":
-        reopened = _recovery_close_reopened(api, owner, name, number,
-                                            alarm.get("recovered_at"))
-        if reopened is None:
-            return "unreadable"
+        if _saved_close_completed(alarm, repo, number):
+            # As on the exact-title path: the
+            # preserved evidence already records
+            # this issue's completed close, so no
+            # events read is owed before that
+            # saved confirmation settles the
+            # adoption — an events error must not
+            # hold the incident pending over a
+            # close already proven.
+            reopened = True
+        else:
+            reopened = _recovery_close_reopened(api, owner, name, number)
+            if reopened is None:
+                return "unreadable"
     else:
         reopened = False
     alarm["issue"] = number
@@ -1892,8 +2091,7 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         from teeny_hands.gh.client import split_repo as _split
         try:
             _owner, _name = _split(repo)
-            reopened = _recovery_close_reopened(_Api.from_settings(), _owner, _name, number,
-                                                alarm.get("recovered_at"))
+            reopened = _recovery_close_reopened(_Api.from_settings(), _owner, _name, number)
         except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
             return "unreadable"
         if reopened is None:
