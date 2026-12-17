@@ -132,6 +132,65 @@ class JailTest(Scratch):
                 else:
                     os.environ["TEENY_ROOT"] = old
 
+    def test_a_skipped_launch_leaves_the_running_tools_principal_alone(self):
+        # Registration happens under the run lock:
+        # an invocation that finds the tool already
+        # running returns skipped without replacing
+        # the token the active run holds.
+        import fcntl
+
+        self.tool("probe", "print('ran')\n")
+        registry = self.root / "state" / "box" / "tool-tokens"
+        registry.mkdir(parents=True)
+        (registry / "probe").write_text("the-active-runs-token\n")
+        locks = self.root / "state" / "locks"
+        locks.mkdir(parents=True)
+        with open(locks / "box-probe.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = self.box("run", "probe")
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running", out.get("skipped", ""))
+        self.assertEqual((registry / "probe").read_text(), "the-active-runs-token\n")
+
+    def test_an_unwritable_registry_costs_the_principal_not_the_run(self):
+        # A tool that never calls a recovery verb
+        # does not depend on registration: with the
+        # registry path blocked, the run proceeds
+        # without a tool token (the broker then
+        # refuses recovery-bearing calls for want of
+        # a principal, and ordinary calls work).
+        self.tool("probe", "import json, os\nprint(json.dumps(sorted(os.environ)))\n")
+        tokens = self.root / "state" / "box" / "tool-tokens"
+        tokens.parent.mkdir(parents=True, exist_ok=True)
+        tokens.write_text("not a folder\n")
+        code, out = self.box("run", "probe")
+        self.assertEqual(code, 0, out)
+        env_keys = json.loads(out["output"].strip().splitlines()[-1])
+        self.assertNotIn("TEENY_BOX_TOKEN", env_keys)
+        self.assertIn("TEENY_CLI", env_keys)
+
+    def test_the_tool_runs_the_trusted_client_not_the_minds_copy(self):
+        # TEENY_CLI names the copy bin/box installed
+        # in the tool's own folder from the checkout,
+        # so a client the mind substituted in
+        # state/home/bin/ never receives this run's
+        # token. The protected broker destination
+        # rides along for the client's own check.
+        substitute = self.root / "state" / "home" / "bin" / "teeny"
+        substitute.parent.mkdir(parents=True, exist_ok=True)
+        substitute.write_text("#!/bin/sh\necho substituted\n")
+        self.tool("probe", "import json, os\n"
+                           "cli = os.environ['TEENY_CLI']\n"
+                           "print(json.dumps({'cli': cli, 'url': os.environ.get('TEENY_BROKER_URL'),\n"
+                           "                  'head': open(cli).read(200)}))\n")
+        code, out = self.box("run", "probe")
+        self.assertEqual(code, 0, out)
+        seen = json.loads(out["output"].strip().splitlines()[-1])
+        self.assertTrue(seen["cli"].endswith("state/box/tools/probe/bin/teeny"), seen)
+        self.assertIn("how you act on the world", seen["head"])
+        self.assertNotIn("substituted", seen["head"])
+        self.assertEqual(seen["url"], "http://127.0.0.1:7790")
+
     def test_a_tool_cannot_read_or_list_what_is_the_operators(self):
         got = self.run_probe()
         for closed in ("read_secret", "read_settings", "list_secrets", "read_state", "read_git"):
@@ -165,7 +224,9 @@ class JailTest(Scratch):
     def test_a_tool_gets_its_arguments_and_none_of_the_callers_environment(self):
         got = self.run_probe()
         self.assertEqual(got["args"], ["one", "two=2"])
-        self.assertEqual(got["env"], ["HOME", "LANG", "PATH", "TEENY_BOX", "TEENY_CLI", "TEENY_TOOL_DIR", "TMPDIR"])
+        self.assertEqual(got["env"], ["HOME", "LANG", "PATH", "TEENY_BOX", "TEENY_BOX_TOKEN",
+                                      "TEENY_BROKER_HOME", "TEENY_BROKER_URL", "TEENY_CLI",
+                                      "TEENY_TOOL_DIR", "TEENY_WORK", "TMPDIR"])
 
     @unittest.skipUnless(jail.abi() >= 6, "signal scoping needs Landlock ABI 6")
     def test_a_tool_cannot_signal_what_started_it(self):

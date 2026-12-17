@@ -2371,13 +2371,28 @@ def _fenced_create(item: Mapping[str, Any]) -> bool:
         or item.get("rule") == "open_uncertain")
 
 
+class QueueUnreadable(Exception):
+    """A queue file exists but cannot be read as the
+    queue it is. Distinct from a missing file (an
+    empty queue): overwriting an unreadable file
+    with a partial snapshot would drop whatever it
+    held, so every path that meets one stops and
+    leaves both files exactly as they stand."""
+
+
 def _read_queue(path: Path) -> list[Json]:
     try:
-        items = json.loads(path.read_text())
-    except (OSError, ValueError):
+        text = path.read_text()
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise QueueUnreadable(f"{path.name}: {type(exc).__name__}") from exc
+    try:
+        items = json.loads(text)
+    except ValueError as exc:
+        raise QueueUnreadable(f"{path.name}: not JSON") from exc
     if not isinstance(items, list):
-        return []
+        raise QueueUnreadable(f"{path.name}: not a list")
     return [i for i in items if isinstance(i, dict)]
 
 
@@ -2385,23 +2400,52 @@ def _queue_key(item: Mapping[str, Any]) -> str:
     return json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _op_key(item: Mapping[str, Any]) -> str | None:
+    op = item.get("op")
+    return op if isinstance(op, str) and re.fullmatch(r"[0-9a-f]{8,64}", op) else None
+
+
 def _load_deferred() -> list[Json]:
-    fenced = [{**i, "do": "open_issue"} if i.get("do") == "open_issue_fenced" else i
-              for i in _read_queue(_fenced_path())]
-    held = {_queue_key(i) for i in fenced}
+    fenced: list[Json] = []
+    fenced_ops: set[str] = set()
+    seen: set[str] = set()
+    for raw in _read_queue(_fenced_path()):
+        item = {**raw, "do": "open_issue", "fenced": True} \
+            if raw.get("do") == "open_issue_fenced" else {**raw, "fenced": True}
+        op = _op_key(item)
+        if op is not None:
+            if op in fenced_ops:
+                continue
+            fenced_ops.add(op)
+        elif _queue_key(item) in seen:
+            continue
+        seen.add(_queue_key(item))
+        fenced.append(item)
     queued: list[Json] = []
     for item in _read_queue(_deferred_path()):
+        op = _op_key(item)
+        if op is not None and op in fenced_ops:
+            # The fenced copy of this operation is the
+            # checkpoint; the shared copy is stale — a
+            # stop between the writes below left it
+            # behind. Copies merge by operation
+            # identity, never by serialized fields, so
+            # the stale copy cannot replay the create
+            # a second time beside its fenced twin.
+            continue
         if item.get("do") == "open_issue_fenced":
             # A fenced record an older build of this
-            # reader left in the shared queue, or one
-            # a stop between the two writes below
-            # left in both files: it joins the fenced
-            # records (once) and the next save moves
-            # it out of the older reader's reach.
-            back = {**item, "do": "open_issue"}
-            if _queue_key(back) not in held:
+            # reader left in the shared queue: it joins
+            # the fenced records (once) and the next
+            # save moves it out of the older reader's
+            # reach.
+            back = {**item, "do": "open_issue", "fenced": True}
+            if op is not None:
+                fenced_ops.add(op)
                 fenced.append(back)
-                held.add(_queue_key(back))
+            elif _queue_key(back) not in seen:
+                seen.add(_queue_key(back))
+                fenced.append(back)
         else:
             queued.append(item)
     return [*fenced, *queued]
@@ -2414,15 +2458,50 @@ def _write_queue(path: Path, items: list[Json]) -> None:
     os.replace(tmp, path)
 
 
+def _resides_fenced(item: Mapping[str, Any]) -> bool:
+    """Where a record lives, apart from what its
+    outcome says: once a create has entered the
+    fenced file it stays there until it leaves the
+    queue for good. A reconciliation that proves
+    it unsent (`open_not_sent`) settles the outcome;
+    it does not move the record back to the shared
+    file, because that move is the one a stop
+    between the two replacements turns into a lost
+    request."""
+    return _fenced_create(item) or (
+        item.get("do") == "open_issue" and item.get("fenced") is True)
+
+
 def _save_deferred(items: list[Json]) -> None:
-    fenced = [{**i, "do": "open_issue_fenced"} for i in items if _fenced_create(i)]
-    queued = [i for i in items if not _fenced_create(i)]
-    # The fenced file lands first: a stop between
-    # the writes leaves a record in both files,
-    # which `_load_deferred` reads once, never a
-    # record in neither.
+    stamped = [{**i, "fenced": True} if _fenced_create(i) else i for i in items]
+    fenced = [{**i, "do": "open_issue_fenced"} for i in stamped if _resides_fenced(i)]
+    queued = [i for i in stamped if not _resides_fenced(i)]
+    # Ownership moves between two independently
+    # replaced files, so the writes are ordered to
+    # make every stop recoverable: a record is
+    # never in neither file, and this reader never
+    # meets two operations where one was queued.
+    # Entering records land in the fenced file
+    # first (a stop leaves both copies; the load
+    # merges them by operation identity and the
+    # fenced checkpoint wins, and a plain copy an
+    # older reader sends meanwhile carries the
+    # same admitted title the hand's create-outcome
+    # adopts, so it reconciles instead of
+    # publishing twice). Leaving records — settled
+    # for good — stay fenced through the shared
+    # write and leave last, so a stop never
+    # resurrects one as a plain record.
+    new_ops = {op for i in fenced if (op := _op_key(i)) is not None}
+    leaving = [i for i in _read_queue(_fenced_path())
+               if (op := _op_key(i)) is not None and op not in new_ops
+               and all(_op_key(q) != op for q in queued)]
+    if leaving:
+        _write_queue(_fenced_path(), [*fenced, *leaving])
+        _write_queue(_deferred_path(), queued)
     _write_queue(_fenced_path(), fenced)
-    _write_queue(_deferred_path(), queued)
+    if not leaving:
+        _write_queue(_deferred_path(), queued)
 
 
 def _defer(item: Json) -> None:
@@ -3186,6 +3265,13 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                             if paced["rule"] == "open_uncertain" else {}),
                                          **({"preview_only": True}
                                             if checkpoint_op and hand.dry_run() else {}),
+                                         # The dispatch checkpoint lived
+                                         # in the fenced file; its
+                                         # replacement stays there too,
+                                         # whatever outcome it carries,
+                                         # so no stop between the two
+                                         # queue writes can drop it.
+                                         **({"fenced": True} if checkpoint_op else {}),
                                          "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
                                          **({"counted": True} if counted else {}),
                                          **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
@@ -3209,6 +3295,9 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         comments["left"] -= 1
             else:
                 entry.update(status="refused", result={"refused": f"no such intent {do!r}"})
+        except QueueUnreadable as exc:
+            entry.update(status="error", result={"error": f"the deferred queue cannot be read ({exc}); "
+                                                            "this intent was not kept and the queue was left unchanged"})
         except ValueError as exc:
             entry.update(status="refused", result={"refused": str(exc)})
         except subprocess.TimeoutExpired as exc:
@@ -3237,9 +3326,16 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                 # send and the report replays the create
                 # and reports the same outcome again
                 # instead of losing it.
-                _save_deferred([i for i in _load_deferred()
-                                if not (i.get("tick") == tick and i.get("n") == n
-                                        and i.get("op") == checkpoint_op)])
+                try:
+                    _save_deferred([i for i in _load_deferred()
+                                    if not (i.get("tick") == tick and i.get("n") == n
+                                            and i.get("op") == checkpoint_op)])
+                except QueueUnreadable as exc:
+                    # The checkpoint stands: the next beat
+                    # reconciles the create and reports
+                    # the same outcome again.
+                    print(f"[tick] deferred queue unreadable ({exc}); checkpoint kept",
+                          file=sys.stderr)
     return results
 
 
@@ -3722,7 +3818,16 @@ def _beat(deadline: float) -> Json:
     gathered = {"moltbook": browsed, "hn": hn, "telegram": heard}
     # Already decided (a beat ago), so sent at any hour and before the batch
     # is taken: the mind reads how it landed in this very beat.
-    resumed = resume(deadline)
+    try:
+        resumed = resume(deadline)
+    except QueueUnreadable as exc:
+        # A queue file that cannot be read is left
+        # exactly as it stands: nothing deferred is
+        # sent this beat, and no save overwrites the
+        # unreadable file with a partial snapshot.
+        resumed = [{"do": "deferred_queue", "status": "error", "intent": {},
+                    "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                         "nothing deferred was sent and the queue was left unchanged"}}]
     rhythm.spent(_sent(resumed))
     more: Json = {"resumed": resumed} if resumed else {}
     dispatched = dispatch()

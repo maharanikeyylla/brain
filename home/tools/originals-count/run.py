@@ -438,7 +438,14 @@ def count(head_seq: int, lines: list[dict], start: dt.date, end: dt.date) -> dic
 
 
 def log_path() -> str:
-    # Boxed: TEENY_CLI is <state/home>/bin/teeny, so work/ sits beside bin/.
+    # Boxed: bin/box names the shared work folder
+    # in TEENY_WORK (TEENY_CLI now points at the
+    # trusted client copy in this tool's own
+    # folder, beside no work/ at all). The older
+    # derivation stands for a hand-run copy.
+    work = os.environ.get("TEENY_WORK")
+    if work:
+        return os.path.join(work, LOG_NAME)
     cli = os.environ.get("TEENY_CLI")
     base = os.path.join(os.path.dirname(cli), "..", "work") if cli else "work"
     return os.path.join(base, LOG_NAME)

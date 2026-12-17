@@ -337,33 +337,6 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         return 1, {"ok": False, "error": f"{exc}: nothing was run"}
     port = broker_port()
     ports = (() if port is None else (port,)) if closed else None
-    # This run's own broker principal: a token
-    # minted here, registered where only the
-    # broker reads it (state/ is outside every
-    # tool's and the mind's grants), and carried
-    # in the tool's environment alone. The shared
-    # bearer proves a caller may use the broker;
-    # this token proves which tool is calling, so
-    # the broker can bind a recovery to the job
-    # that checkpointed its close instead of
-    # trusting the name a caller asserts.
-    tool_token = secrets.token_urlsafe(32)
-    tokens = hand.state_dir() / "box" / "tool-tokens"
-    try:
-        tokens.mkdir(parents=True, exist_ok=True)
-        registered = tokens / f".{name}-{os.getpid()}.tmp"
-        fd = os.open(registered, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, (tool_token + "\n").encode())
-        finally:
-            os.close(fd)
-        os.chmod(registered, 0o600)
-        registered.replace(tokens / name)
-    except OSError as exc:
-        return 1, {"ok": False, "error": f"tool token: {type(exc).__name__}: nothing was run"}
-    env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
-           "TEENY_BOX": name, "TEENY_BOX_TOKEN": tool_token,
-           "TEENY_CLI": str(home / "bin" / "teeny"), "TEENY_TOOL_DIR": str(path.parent)}
     limit = hand.number("BOX_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS, 1, MAX_TIMEOUT_SECS)
     locks = hand.state_dir() / "locks"
     locks.mkdir(parents=True, exist_ok=True)
@@ -371,7 +344,77 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            # A skipped invocation changes nothing: the
+            # principal registry below is written only
+            # by the invocation that owns this lock, so
+            # an overlapping launch cannot replace the
+            # running tool's identity under it.
             return 0, {"ok": False, "skipped": f"{name} is already running"}
+        # This run's own broker principal: a token
+        # minted here, registered where only the
+        # broker reads it (state/ is outside every
+        # tool's and the mind's grants), and carried
+        # in the tool's environment alone. The shared
+        # bearer <redacted> a caller may use the broker;
+        # this token proves which tool is calling, so
+        # the broker can bind a recovery to the job
+        # that checkpointed its close instead of
+        # trusting the name a caller asserts. A
+        # registry that cannot be written costs the
+        # run its principal, never the run itself:
+        # the tool proceeds without a token, its
+        # ordinary bearer-authorized calls work as
+        # before, and a recovery-bearing call is
+        # refused by the broker for want of the
+        # principal it must name — fail-closed where
+        # the authority matters, independent where
+        # it does not.
+        tool_token = secrets.token_urlsafe(32)
+        tokens = hand.state_dir() / "box" / "tool-tokens"
+        try:
+            tokens.mkdir(parents=True, exist_ok=True)
+            registered = tokens / f".{name}-{os.getpid()}.tmp"
+            fd = os.open(registered, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, (tool_token + "\n").encode())
+            finally:
+                os.close(fd)
+            registered.replace(tokens / name)
+        except OSError:
+            tool_token = None
+        # The client the tool runs is installed here,
+        # fresh from the checkout, into the tool's
+        # own folder — never the copy in
+        # state/home/bin/, which the mind can write:
+        # a substituted client there would receive
+        # this run's token (and, from a recovery
+        # tool, its nonce) the moment the tool
+        # called it. The tool's folder is writable
+        # by this tool alone, and the copy is
+        # replaced under the lock before every run.
+        client = folder / "bin" / "teeny"
+        try:
+            client.parent.mkdir(parents=True, exist_ok=True)
+            staged = client.with_name(f".teeny-{os.getpid()}.tmp")
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+            try:
+                os.fchmod(fd, 0o755)
+                os.write(fd, (LIB / "broker_client.py").read_bytes())
+            finally:
+                os.close(fd)
+            staged.replace(client)
+        except OSError as exc:
+            return 1, {"ok": False, "error": f"broker client: {type(exc).__name__}: nothing was run"}
+        env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
+               "TEENY_BOX": name, "TEENY_CLI": str(client), "TEENY_TOOL_DIR": str(path.parent),
+               "TEENY_WORK": str(shared), "TEENY_BROKER_HOME": str(home),
+               **({"TEENY_BOX_TOKEN": tool_token} if tool_token else {}),
+               # The one destination a tool-authenticated
+               # request may go to, derived here from
+               # secrets/teeny.env (broker_port), never
+               # from state/home/.broker-url.
+               **({"TEENY_BROKER_URL": f"http://127.0.0.1:{port}"} if port else {})}
         # An orphan of the tool is handed to this process, so it can be found.
         ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         old = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}

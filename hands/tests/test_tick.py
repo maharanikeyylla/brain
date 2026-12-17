@@ -1895,7 +1895,11 @@ class TickTest(unittest.TestCase):
                                  "title": "t", "text": "b"},
                       "deferred_at": T0, "op": "aaaaaaaaaaaaaaaa",
                       "rule": "open_uncertain", "may_have_published": True}
-        unsent = {**unresolved, "n": 1, "rule": "daily_cap"}
+        # Its own operation identity, as _issue_op
+        # derives one per admitted slot: copies of
+        # one operation merge by that identity, so
+        # two creates sharing it would be one.
+        unsent = {**unresolved, "n": 1, "rule": "daily_cap", "op": "bbbbbbbbbbbbbbbb"}
         unsent.pop("may_have_published")
         tick._save_deferred([unresolved, unsent])
         stored = json.loads(tick._deferred_path().read_text())
@@ -1951,6 +1955,86 @@ class TickTest(unittest.TestCase):
         tick._save_deferred(loaded)
         self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
         self.assertEqual(len(json.loads(tick._fenced_path().read_text())), 1)
+
+    def _fenced_item(self, **over):
+        item = {"tick": "t", "n": 0, "do": "open_issue",
+                "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
+                           "title": "t", "text": "b"},
+                "deferred_at": T0, "op": "aaaaaaaaaaaaaaaa",
+                "rule": "open_uncertain", "may_have_published": True}
+        item.update(over)
+        return item
+
+    def test_a_stale_shared_copy_yields_to_the_fenced_checkpoint(self):
+        # A stop after the fenced write but before
+        # the shared one leaves the old plain record
+        # in deferred.json beside its fenced
+        # checkpoint, with different fields. Copies
+        # merge by operation identity: one create
+        # loads, and it is the fenced checkpoint.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tick._save_deferred([self._fenced_item()])
+        stale = self._fenced_item(rule="open_not_sent")
+        stale.pop("may_have_published")
+        tick._deferred_path().write_text(json.dumps([stale]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(loaded[0]["may_have_published"])
+        self.assertEqual(loaded[0]["rule"], "open_uncertain")
+
+    def test_a_fenced_create_proved_unsent_stays_fenced_until_it_settles(self):
+        # Reconciliation settles the outcome, not
+        # the residence: a fenced create proved
+        # unsent keeps its fenced home (with the
+        # outcome recorded beside it), so no save
+        # ever moves it between files — the move a
+        # stop between replacements turns into a
+        # lost request.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tick._save_deferred([self._fenced_item()])
+        loaded = tick._load_deferred()
+        settled = {**loaded[0], "rule": "open_not_sent"}
+        settled.pop("may_have_published", None)
+        tick._save_deferred([settled])
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+        fenced = json.loads(tick._fenced_path().read_text())
+        self.assertEqual(len(fenced), 1)
+        self.assertEqual(fenced[0]["rule"], "open_not_sent")
+        self.assertEqual(len(tick._load_deferred()), 1)
+        # Settled for good, it leaves both files.
+        tick._save_deferred([])
+        self.assertEqual(json.loads(tick._fenced_path().read_text()), [])
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+
+    def test_an_unreadable_queue_file_is_never_overwritten(self):
+        # A fenced file that cannot be read is not
+        # an empty queue: loading refuses, and a
+        # save attempt leaves both files byte-for-
+        # byte as they stand instead of replacing
+        # the unreadable one with a partial snapshot.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tick._save_deferred([self._fenced_item()])
+        tick._fenced_path().write_text("{not json\n")
+        before = (tick._fenced_path().read_text(), tick._deferred_path().read_text())
+        with self.assertRaises(tick.QueueUnreadable):
+            tick._load_deferred()
+        with self.assertRaises(tick.QueueUnreadable):
+            tick._save_deferred([])
+        self.assertEqual((tick._fenced_path().read_text(),
+                          tick._deferred_path().read_text()), before)
+        with self.assertRaises(tick.QueueUnreadable):
+            tick.resume(time.monotonic() + 300)
+        self.assertEqual((tick._fenced_path().read_text(),
+                          tick._deferred_path().read_text()), before)
 
     def test_a_held_picture_is_not_sent_bare_by_a_short_wait_before_the_pause_ends(self):
         from teeny_hands.x import credit

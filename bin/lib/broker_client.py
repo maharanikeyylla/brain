@@ -26,6 +26,7 @@ import re
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -483,9 +484,39 @@ def _request(argv: list[str]) -> tuple[str, dict]:
     raise ValueError(f"usage: see `teeny help` ({command!r} with {len(args)} argument(s))")
 
 
+def _broker_file(name: str) -> Path:
+    """Where the broker's own files live: beside
+    this client in state/home for the mind's copy,
+    or the home bin/box names in TEENY_BROKER_HOME
+    for the trusted copy it installs in a tool's
+    folder (whose parent holds no broker files)."""
+    base = os.environ.get("TEENY_BROKER_HOME")
+    return (Path(base) if base else HOME) / name
+
+
 def _call(path: str, body: dict) -> dict:
-    url = (HOME / ".broker-url").read_text().strip()
-    token = (HOME / ".broker-token").read_text().strip()
+    url = _broker_file(".broker-url").read_text().strip()
+    token = _broker_file(".broker-token").read_text().strip()
+    if os.environ.get("TEENY_BOX_TOKEN"):
+        # A tool-authenticated request goes to the
+        # protected broker destination alone: the
+        # loopback url bin/box derived from
+        # secrets/teeny.env and handed over in
+        # TEENY_BROKER_URL. state/home/.broker-url
+        # is mind-writable, so it is checked against
+        # that destination and refused — before any
+        # header is set — when it names another:
+        # the per-run tool token must never be
+        # attached to a request a substituted url
+        # could steer to a receiver the mind
+        # controls.
+        trusted = (os.environ.get("TEENY_BROKER_URL") or "").rstrip("/")
+        parts = urllib.parse.urlsplit(trusted)
+        if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port \
+                or url.rstrip("/") != trusted:
+            return {"status": "error",
+                    "error": "the broker url beside this client is not the protected "
+                             "broker destination; the tool token was not sent"}
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     tool, tool_token = os.environ.get("TEENY_BOX"), os.environ.get("TEENY_BOX_TOKEN")
     if tool and tool_token:
@@ -538,6 +569,13 @@ def main(argv: list[str]) -> int:
             return _fail(f"could not append to the notes ({exc.strerror or exc})")
         print(json.dumps(answer, indent=2, ensure_ascii=False))
         return EXIT.get(answer.get("status"), 1)
+    if "-" in argv[1:]:
+        # One argument may be "-": its JSON is read
+        # from stdin instead of argv, so a caller
+        # carrying a credential (a recovery nonce)
+        # never exposes it in the process list.
+        read = sys.stdin.read()
+        argv = [argv[0], *[read if a == "-" else a for a in argv[1:]]]
     try:
         path, body = _request(argv)
     except ValueError as exc:

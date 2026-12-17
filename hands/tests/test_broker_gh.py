@@ -857,9 +857,9 @@ class GhPushTest(GhCase):
 
 
 class GhClientTest(GhCase):
-    def client(self, *argv):
+    def client(self, *argv, **kw):
         return subprocess.run([str(self.home / "bin" / "teeny"), *argv], capture_output=True, text=True, timeout=60,
-                              env={"PATH": os.environ["PATH"]})
+                              env={"PATH": os.environ["PATH"], **kw.pop("env", {})}, **kw)
 
     def test_teeny_gh_round_trips(self):
         self.start()
@@ -871,6 +871,37 @@ class GhClientTest(GhCase):
         self.assertEqual(self.client("gh", "ingest").returncode, 2)
         self.assertEqual(self.client("gh").returncode, 1)
         self.assertEqual(self.client("gh", "fork", "not json").returncode, 1)
+
+    def test_a_tool_token_never_rides_to_a_substituted_broker_url(self):
+        # .broker-url is mind-writable: with a tool
+        # token in its environment the client sends
+        # it only to the protected destination
+        # bin/box named, and refuses a substituted
+        # url before any request leaves.
+        self.start()
+        header = self.as_tool("outage-asks")
+        name, _, token = header.partition(":")
+        env = {"TEENY_BOX": name, "TEENY_BOX_TOKEN": token,
+               "TEENY_BROKER_URL": (self.home / ".broker-url").read_text().strip()}
+        proc = self.client("gh", "whoami", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # The mind rewrites the url file; the same
+        # call now refuses and nothing reaches a hand.
+        (self.home / ".broker-url").write_text("http://127.0.0.1:9\n")
+        before = len(self.hand_calls())
+        proc = self.client("gh", "whoami", env=env)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("not the protected broker destination", proc.stdout)
+        self.assertEqual(len(self.hand_calls()), before)
+
+    def test_the_client_reads_its_json_from_stdin(self):
+        # "-": the JSON argument arrives on stdin,
+        # so a credential in it never appears in the
+        # client's argument list.
+        self.start()
+        proc = self.client("gh", "issues", "-", input=json.dumps({"repo": "a/b"}))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.hand_calls()[-1]["argv"], ["issues", "a/b"])
 
     def test_help_names_gh_and_its_verbs(self):
         self.settings()

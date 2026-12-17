@@ -474,7 +474,12 @@ def gh_call(verb, body, timeout=None):
     if budget is None:
         return None, 0, False, False, False
     try:
-        proc = subprocess.run([cli_path(), "gh", verb, json.dumps(body)],
+        # The JSON rides stdin, never argv: a
+        # recovery nonce in the argument list would
+        # be readable in the process table by any
+        # process of the same user for the call's
+        # whole life.
+        proc = subprocess.run([cli_path(), "gh", verb, "-"], input=json.dumps(body),
                               capture_output=True, text=True, encoding="utf-8", timeout=budget)
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
@@ -788,25 +793,76 @@ def _load_recovery_nonces(path):
             and re.fullmatch(r"[0-9a-f]{8,64}", nonce)}
 
 
-def _save_recovery_nonces(path, state):
-    """The nonces alone, in their own file at
-    0600: written before the state checkpoint
-    that names the pair, so a stop between the
-    writes leaves a nonce with no pair (harmless)
-    rather than a pair whose recovery can never
-    prove itself."""
-    nonces = {lane: record["dup_nonce"] for lane, record in state["lanes"].items()
-              if isinstance(record, dict) and record.get("dup_nonce")}
+def _checkpoint_key(lane, record):
+    """One checkpointed pair's identity in the
+    recovery file: its lane and the two issues it
+    names. Keyed by the pair, never the lane
+    alone, so a lane's next pair never overwrites
+    the credential of the pair still durable in
+    the committed checkpoint."""
+    return f"{lane}|{record.get('dup_undo')}|{record.get('dup_survivor')}"
+
+
+def _state_nonces(state):
+    return {_checkpoint_key(lane, record): record["dup_nonce"]
+            for lane, record in state["lanes"].items()
+            if isinstance(record, dict) and record.get("dup_nonce")
+            and record.get("dup_undo") is not None}
+
+
+def _committed_nonces(path):
+    """The credentials the checkpoint already on
+    disk still needs: its pairs, resolved against
+    the recovery file as it stands (by checkpoint
+    identity, or by lane for a file an older build
+    wrote). Retained through the next save until
+    the replacement checkpoint commits."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+        return {}
+    if not isinstance(value, dict) or not isinstance(value.get("lanes"), dict):
+        return {}
+    stored = _load_recovery_nonces(path)
+    kept = {}
+    for lane, record in value["lanes"].items():
+        if not isinstance(record, dict) or record.get("dup_undo") is None:
+            continue
+        nonce = stored.get(_checkpoint_key(lane, record)) or stored.get(lane) \
+            or record.get("dup_nonce")
+        if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{8,64}", nonce):
+            kept[_checkpoint_key(lane, record)] = nonce
+    return kept
+
+
+def _write_recovery(path, nonces):
     target = recovery_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".recovery-{os.getpid()}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
+        # fchmod on the open descriptor: the jail
+        # refuses path-based chmod even on the
+        # tool's own files, and the mode must hold
+        # before the name lands.
+        os.fchmod(fd, 0o600)
         os.write(fd, json.dumps(nonces, indent=1, sort_keys=True).encode("utf-8"))
     finally:
         os.close(fd)
-    os.chmod(temporary, 0o600)
     temporary.replace(target)
+
+
+def _save_recovery_nonces(path, state):
+    """The nonces alone, in their own file at
+    0600, keyed by checkpoint identity. The
+    first write retains every credential the
+    committed checkpoint still names beside the
+    new state's own, so a stop before the state
+    replacement commits leaves no durable pair
+    without its credential; `save_state` prunes
+    to the new state's credentials only after
+    that replacement lands."""
+    _write_recovery(path, {**_committed_nonces(path), **_state_nonces(state)})
 
 
 def load_state(path, at, dry_run=False):
@@ -833,7 +889,8 @@ def load_state(path, at, dry_run=False):
             # file; a state an older build saved with
             # it inline keeps working from that copy
             # until the next save moves it out.
-            record["dup_nonce"] = nonces.get(lane) or record.get("dup_nonce")
+            record["dup_nonce"] = nonces.get(_checkpoint_key(lane, record)) \
+                or nonces.get(lane) or record.get("dup_nonce")
         return value, False
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         if not dry_run:
@@ -856,8 +913,17 @@ def save_state(path, state):
                                    for lane, record in state["lanes"].items()}}
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".state-{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(written, indent=1, sort_keys=True), encoding="utf-8")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, json.dumps(written, indent=1, sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(fd)
     temporary.replace(path)
+    # The replacement checkpoint is durable: only
+    # now may the credentials it no longer names
+    # leave the recovery file.
+    _write_recovery(path, _state_nonces(state))
 
 
 # --- asks --------------------------------------------------------------------------

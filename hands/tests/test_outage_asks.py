@@ -29,8 +29,12 @@ if sys.argv[1] == "pulse":
         time.sleep(5); print("{}"); sys.exit(0)
     print(Path(os.environ["FAKE_PULSE"]).read_text()); sys.exit(0)
 if sys.argv[1] == "gh":
-    verb, body = sys.argv[2], json.loads(sys.argv[3])
-    entry = {"verb": verb, "body": body}
+    verb = sys.argv[2]
+    # The tool sends its JSON on stdin ("-"), never
+    # argv: record the argv so a test can prove no
+    # credential rode in the process list.
+    body = json.loads(sys.stdin.read() if sys.argv[3] == "-" else sys.argv[3])
+    entry = {"verb": verb, "body": body, "argv": sys.argv[1:]}
     if verb in ("open-issue", "close-issue"):
         # What the state file held at the moment GitHub was asked:
         # the write-ahead checkpoint must already be durable here.
@@ -1135,8 +1139,11 @@ class OutageAsksTest(unittest.TestCase):
         # never carries the credential.
         self.assertIsNone(at_close["dup_nonce"])
         self.assertEqual(closes[0]["body"]["recovery_nonce"],
-                         closes[0]["recovery_at_close"]["x"])
-        self.assertRegex(closes[0]["recovery_at_close"]["x"], r"^[0-9a-f]{32}$")
+                         closes[0]["recovery_at_close"]["x|4243|4242"])
+        self.assertRegex(closes[0]["recovery_at_close"]["x|4243|4242"], r"^[0-9a-f]{32}$")
+        # The credential never rode in argv: the
+        # close's JSON arrived on stdin.
+        self.assertEqual(closes[0]["argv"], ["gh", "close-issue", "-"])
 
     def test_a_failed_refund_checkpoint_stays_eligible_for_retry(self):
         # The refund's checkpoint fails beside a single
@@ -1268,6 +1275,89 @@ class OutageAsksTest(unittest.TestCase):
                          (self.state_dir / "state.json").read_text())
         recovery = self.state_dir / "recovery.json"
         self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o600)
+
+    def test_a_cleared_pair_keeps_its_credential_until_the_checkpoint_commits(self):
+        # The save that clears a pair must not drop
+        # its credential before the cleared state is
+        # durable: simulate the stop between the two
+        # replacements by failing the state write
+        # after the recovery write, and the pair on
+        # disk still proves itself on the next run.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / "state.json"
+        nonce = "0123456789abcdef0123456789abcdef"
+        pair = {"phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0,
+                "reopens": 0, "pending_open": False, "pending_since": None,
+                "dup_pending": True, "dup_undo": 4243, "dup_survivor": 4242,
+                "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+                "dup_nonce": nonce, "since": "2026-12-16T10:00:00Z",
+                "recovered_at": None, "silent_since": "2026-12-14"}
+        run.save_state(path, {"lanes": {"x": dict(pair)}})
+        cleared = dict(pair, dup_undo=None, dup_survivor=None, dup_nonce=None,
+                       dup_pending=False)
+        real_replace = Path.replace
+
+        def stopped(self_path, target):
+            if self_path.name.startswith(".state-"):
+                raise OSError("stopped between the replacements")
+            return real_replace(self_path, target)
+
+        Path.replace = stopped
+        try:
+            with self.assertRaises(OSError):
+                run.save_state(path, {"lanes": {"x": cleared}})
+        finally:
+            Path.replace = real_replace
+        # The committed checkpoint still names the
+        # pair, and its credential survived the
+        # interrupted save beside it.
+        import datetime as dt
+
+        state, rebuilt = run.load_state(
+            path, dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc))
+        self.assertFalse(rebuilt)
+        self.assertEqual(state["lanes"]["x"]["dup_undo"], 4243)
+        self.assertEqual(state["lanes"]["x"]["dup_nonce"], nonce)
+        # A completed save then prunes the credential
+        # the new checkpoint no longer names.
+        run.save_state(path, {"lanes": {"x": cleared}})
+        self.assertEqual(json.loads((self.state_dir / "recovery.json").read_text()), {})
+
+    def test_saving_never_uses_path_chmod(self):
+        # The jail refuses path-based chmod even on
+        # the tool's own files: a save must hold its
+        # 0600 modes through fchmod on the open
+        # descriptor alone.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        self.state_dir.mkdir(parents=True)
+        path = self.state_dir / "state.json"
+        real_chmod = os.chmod
+
+        def refused(*args, **kwargs):
+            raise PermissionError("path chmod refused by the jail")
+
+        os.chmod = refused
+        try:
+            run.save_state(path, {"lanes": {"x": {
+                "phase": "down", "issue": None, "attempts": 0, "clean_runs": 0,
+                "reopens": 0, "pending_open": False, "pending_since": None,
+                "dup_pending": True, "dup_undo": 4243, "dup_survivor": 4242,
+                "dup_nonce": "0123456789abcdef0123456789abcdef",
+                "since": None, "recovered_at": None, "silent_since": None}}})
+        finally:
+            os.chmod = real_chmod
+        import stat
+        self.assertEqual(stat.S_IMODE((self.state_dir / "recovery.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_a_reopen_beside_another_ask_keeps_cleanup_pending(self):
         # Recovery reopens the owed target while a different
@@ -1565,7 +1655,8 @@ class OutageAsksTest(unittest.TestCase):
                 self.stdout = json.dumps({"status": "ok", "result": result})
 
         def fake_run(argv, **kwargs):
-            calls.append((argv[2], json.loads(argv[3])))
+            # The JSON rides stdin now, never argv.
+            calls.append((argv[2], json.loads(kwargs["input"])))
             if argv[2] == "open-issue":
                 return Done({"open_not_sent": True, "deadline_passed": True})
             return Done({"issues": []})
