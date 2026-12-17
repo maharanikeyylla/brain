@@ -2535,6 +2535,7 @@ def resume(deadline: float) -> list[Json]:
         # below must not re-report it as unsent.
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         create_rejected = False
+        settled_unsent = False
         try:
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2607,6 +2608,7 @@ def resume(deadline: float) -> list[Json]:
                     # new send after it spends today's
                     # allowance, never yesterday's charge.
                     create_uncertain = False
+                    settled_unsent = True
                     create_rejected = bool(landed.get("failed"))
                     landed = None
                 if landed is not None:
@@ -2751,7 +2753,17 @@ def resume(deadline: float) -> list[Json]:
                 # rehearsal could not have posted.
                 item = {**item, "op": op,
                         **({"counted": True} if counted else {})}
-                if not hand.dry_run() or create_uncertain or item.get("may_have_published"):
+                if settled_unsent:
+                    # The ledger settled the earlier
+                    # attempt as unsent this beat: that
+                    # settled state is what the
+                    # checkpoint persists, so a beat
+                    # stopped here — rehearsal or not —
+                    # never resurrects the publication
+                    # uncertainty the ledger just
+                    # retired.
+                    item.pop("may_have_published", None)
+                elif not hand.dry_run() or create_uncertain or item.get("may_have_published"):
                     item["may_have_published"] = True
                 else:
                     item.pop("may_have_published", None)
@@ -2977,9 +2989,15 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         # is charged then, never exempted
                         # on a flag alone.
                         checkpoint_op = body["op"]
+                        # Only a live dispatch can have
+                        # published: a rehearsal's first
+                        # checkpoint carries the identity
+                        # without claiming a possible live
+                        # send a rehearsal cannot make.
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent),
                                 "deferred_at": hand.now(), "op": checkpoint_op,
-                                "rule": "dispatching", "may_have_published": True})
+                                "rule": "dispatching",
+                                **({} if hand.dry_run() else {"may_have_published": True})})
                         # A rehearsal creates no durable
                         # charge and claims none: the
                         # checkpoint stays uncounted, so

@@ -2066,6 +2066,54 @@ class TickTest(unittest.TestCase):
         self.assertIn("not sent", got[0]["result"]["refused"])
         self.assertNotIn("may already have been published", got[0]["result"]["refused"])
 
+    def test_a_first_rehearsal_dispatch_checkpoints_no_publication_uncertainty(self):
+        # A first open_issue dispatch under DRY_RUN
+        # stops after its checkpoint: a rehearsal sent
+        # nothing live, so the checkpoint carries the
+        # operation identity without may_have_published.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=1\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "1"
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with mock.patch.object(tick, "_send", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                tick.carry_out([{"do": "open_issue", "repo": "tiny-terminal/brain",
+                                 "title": "a thing", "text": "words"}], "t")
+        kept = tick._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "dispatching")
+        self.assertTrue(kept[0].get("op"))
+        self.assertNotIn("may_have_published", kept[0])
+
+    def test_a_settled_unsent_create_checkpoints_without_its_old_uncertainty(self):
+        # The queued create carries may_have_published,
+        # but this beat's ledger lookup proves it
+        # unsent: the pre-send checkpoint persists the
+        # settled state, so a stop after it (here, a
+        # rehearsal interrupted at the send) never
+        # resurrects the retired uncertainty.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        os.environ["DRY_RUN"] = "1"
+        self.at(600)
+
+        def dying_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "not_sent"}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=dying_run_hand):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("may_have_published", kept[0])
+
     def test_a_held_issue_replay_reconciles_a_create_that_already_landed(self):
         # The first send's POST landed and the beat stopped
         # before the queue dropped the item: the replay
