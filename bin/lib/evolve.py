@@ -9499,12 +9499,39 @@ def problem_issues() -> list[Json]:
     box last knew it, less those a run found closed (refresh_problems): a
     key whose newest issue a person closed is not a problem any more, until
     a new issue opens for it."""
+    def _slug(row: Mapping[str, Any]) -> str | None:
+        # A problem row's repository: its own field, or the
+        # one its issue URL names — legacy rows were written
+        # before the field existed, and their closures must
+        # still retire them. Normalized the same way on
+        # both sides, so case or a trailing slash cannot
+        # split one repository into two.
+        repo = row.get("repo")
+        if not isinstance(repo, str) or not repo.strip():
+            url = row.get("url")
+            match = re.search(r"github\.com/([^/\s]+/[^/\s]+?)(?:/issues/\d+)?(?:[/?#\s]|$)",
+                              url) if isinstance(url, str) else None
+            repo = match.group(1) if match else None
+        if not isinstance(repo, str):
+            return None
+        slug = repo.strip().strip("/").lower()
+        return slug or None
+
     latest: dict[str, Json] = {}
     for r in read_jsonl(problems_log()):
         if isinstance(r.get("issue"), int) and not r.get("resumed") and r.get("key"):
             if r.get("closed"):
                 standing = latest.get(str(r["key"])) or {}
-                if standing.get("issue") == r["issue"] and r.get("repo") in (None, standing.get("repo")):
+                # The repository check stands: a closure from
+                # another repository never retires an issue
+                # that merely shares its number. It compares
+                # resolved slugs, so a legacy standing row
+                # whose repository only its URL names still
+                # meets its closure; a closure naming no
+                # repository at all keeps its legacy match.
+                closed_repo, standing_repo = _slug(r), _slug(standing)
+                if standing.get("issue") == r["issue"] and \
+                        (closed_repo is None or standing_repo is None or closed_repo == standing_repo):
                     del latest[str(r["key"])]
                 continue
             latest[str(r["key"])] = {"key": r["key"], "kind": r.get("kind"), "issue": r["issue"], "url": r.get("url"),

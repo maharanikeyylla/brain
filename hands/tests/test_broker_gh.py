@@ -60,6 +60,11 @@ if verb == "create-outcome":
         print(json.dumps({"status": "ok", "result": {"repo": (body or {}).get("repo"),
                                                      "outcome": "no_record"}}))
     sys.exit(0)
+if verb == "open-issue" and isinstance(body, dict) and body.get("reconcile_only") \
+        and os.environ.get("FAKE_GH_RECONCILE_NOT_SENT"):
+    print(json.dumps({"status": "ok", "result": {"open_not_sent": True, "reconcile_only": True,
+                                                 "repo": body.get("repo"), "op": body.get("op")}}))
+    sys.exit(0)
 if verb == "open-issue" and os.environ.get("FAKE_GH_ECHO_OP"):
     # The returned identity is derived from the
     # request, never fixed: a /do that dropped the op
@@ -125,7 +130,7 @@ class GhVerbsTest(GhCase):
         # could never name the close it is entitled to undo.
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
                          "reopen_owed": True, "expect_title_prefix": "Needs a person:",
-                         "expect_creator": "tiny-terminal",
+                         "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                          "close_not_before": "2026-12-16T12:00:00Z",
                          "close_not_after": "2026-12-16T12:15:00Z"}),
         # The original close carries its checkpoint window
@@ -133,7 +138,7 @@ class GhVerbsTest(GhCase):
         # open passes through untouched.
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 4, "survivor": 2,
                          "expect_title_prefix": "Needs a person:",
-                         "expect_creator": "tiny-terminal",
+                         "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                          "close_not_before": "2999-01-01T00:00:00Z",
                          "close_not_after": "2999-01-01T00:15:00Z"}),
     ]
@@ -312,6 +317,7 @@ class GhAnswersTest(GhCase):
                                             "survivor": 2,
                                             "expect_title_prefix": "Needs a person:",
                                             "expect_creator": "tiny-terminal",
+                                            "recovery_owner": "outage-asks",
                                             "close_not_before": "2020-01-01T00:00:00Z",
                                             "close_not_after": "2020-01-01T00:15:00Z"})
         self.assertEqual(out["status"], "refused")
@@ -492,6 +498,33 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
         caps = json.loads(caps_path.read_text())
         self.assertEqual(caps["charged"][op], yesterday)  # no charge was spent on the read-only retry
+
+    def test_a_spent_cap_reconciliation_finding_no_opening_answers_the_refusal(self):
+        # The uncertain retry at a spent cap reconciles
+        # read-only and the hand confirms no opening:
+        # the answer is the spent allowance itself, not
+        # a retry invitation today cannot pay for.
+        import datetime as dt
+        op = "cdcdcdcdcdcdcdcd"
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
+                        "FAKE_GH_RECONCILE_NOT_SENT": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        caps["charged"][op] = yesterday
+        caps["charged"]["f" * 32] = day
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", False), out)
+        self.assertIn("no opening", out["error"])
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
 
     def test_a_confirmed_create_still_answers_ok(self):
         opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",

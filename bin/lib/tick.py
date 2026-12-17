@@ -2729,19 +2729,52 @@ def resume(deadline: float) -> list[Json]:
                                 if create_uncertain or paced["rule"] == "open_uncertain" else {})})
             else:
                 entry["paced"].pop("deferred", None)
-                if do == "open_issue" and create_uncertain and code == 0:
-                    # The final retry sent nothing (its
-                    # ledger was unavailable) after the
-                    # hold expired: expiry stops another
-                    # send, but the earlier POST may still
-                    # have landed, so the terminal result
-                    # carries that uncertainty unless the
-                    # ledger settled it above.
-                    final = out.get("result") if isinstance(out.get("result"), dict) else out
-                    if final.get("open_not_sent") and not final.get("open_uncertain"):
-                        merged = {**final, "open_uncertain": True}
-                        out = {**out, "result": merged} if isinstance(out.get("result"), dict) else merged
-                _landed(entry, do, intent, code, out, [], [])
+                final = out.get("result") if isinstance(out.get("result"), dict) else out
+                preview = code == 0 and (bool(final.get("dry_run"))
+                                         or any(str(k).startswith("would_") for k in final))
+                if do == "open_issue" and create_uncertain and preview:
+                    # A rehearsal previewed this retry and
+                    # sent nothing live: it settles no
+                    # live create. The unresolved create
+                    # stays queued under its identity for
+                    # the next live beat (whose ledger
+                    # lookup may still confirm the
+                    # original opening); the expiry check
+                    # above already refused any send past
+                    # the hold, rehearsal or not.
+                    entry.update(status="deferred",
+                                 result={"open_uncertain": True, "dry_run": True,
+                                         "kept": "a rehearsal preview settles no live create"})
+                    kept.append({**item, "op": op, "may_have_published": True,
+                                 **({"counted": True} if counted else {})})
+                else:
+                    if do == "open_issue" and create_uncertain and code == 0:
+                        # The final retry sent nothing (its
+                        # ledger was unavailable) after the
+                        # hold expired: expiry stops another
+                        # send, but the earlier POST may still
+                        # have landed, so the terminal result
+                        # carries that uncertainty unless the
+                        # ledger settled it above.
+                        if final.get("open_not_sent") and not final.get("open_uncertain"):
+                            merged = {**final, "open_uncertain": True}
+                            out = {**out, "result": merged} if isinstance(out.get("result"), dict) else merged
+                    elif do == "open_issue" and create_uncertain and code != 0:
+                        # The guard refused this retry (the
+                        # hand's exit 2), or the hand failed
+                        # outright: the retry was not sent,
+                        # but the earlier POST may still have
+                        # landed, and a refusal of the retry
+                        # settles nothing about it. The
+                        # refusal's reason stands and the
+                        # uncertainty rides beside it; only
+                        # the create ledger settling the
+                        # original operation (above) clears
+                        # it.
+                        if not final.get("open_uncertain") and not isinstance(final.get("number"), int):
+                            merged = {**final, "open_uncertain": True, "uncertain": True}
+                            out = {**out, "result": merged} if isinstance(out.get("result"), dict) else merged
+                    _landed(entry, do, intent, code, out, [], [])
         except (KeyError, ValueError) as exc:
             entry.update(status="refused",
                          result={"refused": str(exc), **({"uncertain": True} if create_uncertain else {})})

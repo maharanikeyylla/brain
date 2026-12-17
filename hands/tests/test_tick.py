@@ -2228,6 +2228,62 @@ class TickTest(unittest.TestCase):
         told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
         self.assertFalse(any(t.rstrip().endswith("; not sent") for t in told), told)
 
+    def test_a_guard_refusal_of_the_retry_keeps_the_publication_uncertainty(self):
+        # The retry reaches the hand and the guard
+        # refuses it (exit 2): the retry was not sent,
+        # but the earlier POST may still have landed.
+        # The terminal result keeps the refusal's
+        # reason and the uncertainty beside it; only
+        # the ledger settling the original operation
+        # clears it.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef",
+                                          "may_have_published": True}])
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
+
+        def fake_send(do, name, argv, body, deadline, charge=True):
+            return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=fake_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"]["result"].get("uncertain"), True)
+        self.assertEqual(got[0]["result"]["result"].get("open_uncertain"), True)
+        self.assertIn("guard refused", got[0]["result"]["result"]["refused"])
+
+    def test_a_rehearsal_preview_keeps_an_unresolved_live_create_queued(self):
+        # A DRY_RUN preview answers would_open_issue
+        # and sends nothing live: it must not mark the
+        # unresolved live create done or drop its
+        # queued identity. The item stays deferred
+        # for the next live beat.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef",
+                                          "may_have_published": True}])
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
+
+        def fake_send(do, name, argv, body, deadline, charge=True):
+            return 0, {"status": "ok", "result": {"dry_run": True,
+                                                  "would_open_issue": "tiny-terminal/brain"}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=fake_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("may_have_published"))
+        self.assertEqual(kept[0].get("op"), "0123456789abcdef")
+
     def test_a_proven_not_sent_outcome_settles_queued_uncertainty(self):
         # Only proof settles the queued uncertainty: a
         # ledger outcome of not_sent lets the expiry

@@ -553,8 +553,10 @@ def _save_pending(pending: Json | None) -> bool:
     return True
 
 
-def _create(repo: str, title: str, text: str, op: str, gh: GitHubApi | None) -> Json:
-    return gh_actions.open_issue({"repo": repo, "title": title, "body": text, "labels": [LABEL], "op": op},
+def _create(repo: str, title: str, text: str, op: str, gh: GitHubApi | None,
+            reconcile_only: bool = False) -> Json:
+    return gh_actions.open_issue({"repo": repo, "title": title, "body": text, "labels": [LABEL], "op": op,
+                                  **({"reconcile_only": True} if reconcile_only else {})},
                                  gh, judge=False)
 
 
@@ -588,7 +590,8 @@ def _uncertain(out: Json, kind: str) -> Json:
     return out
 
 
-def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool, bool, bool]:
+def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json,
+               reconcile_only: bool = False) -> tuple[int | None, bool, bool, bool]:
     """Settles a past run's unresolved create before any new one is
     tried: the same identity goes to the hand again, so it answers with
     the issue the lost reply opened (labelled here, as its recovery
@@ -597,11 +600,21 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
     delivery stopped, the identity still saved for the next run.
     The checkpoint is not cleared here: labelling alone does not
     settle the filing until the recovered issue's state is
-    confirmed, so the caller clears it once both hold."""
+    confirmed, so the caller clears it once both hold.
+
+    RECONCILE_ONLY is the repository-mismatch case: the
+    checkpoint names a repository this run no longer
+    delivers to, so the hand may confirm what the lost
+    create did there but may not post a new issue
+    there. A confirmed opening is finished on that
+    repository (labelled, as ever); a confirmed
+    nothing-sent settles the checkpoint so the caller
+    delivers only to the current repository; anything
+    unresolved stays pending."""
     repo, title, op = pending["repo"], pending["title"], pending["op"]
     for kind, text in (("full", full), ("short", short)):
         try:
-            got = _create(repo, title, text, op, gh)
+            got = _create(repo, title, text, op, gh, reconcile_only=reconcile_only)
         except hand.Refused as refused:
             # The guard refused this text before the hand
             # could ask its ledger: nothing about the old
@@ -613,6 +626,17 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
             _uncertain(out, kind)
             return None, False, False, False
         if isinstance(got, Mapping) and got.get("open_not_sent"):
+            if reconcile_only and got.get("reconcile_only"):
+                # The hand's read-only reconciliation
+                # confirms the lost create opened
+                # nothing on the old repository: the
+                # checkpoint settles as not sent, and
+                # the caller delivers only to the
+                # current repository. (A ledger that
+                # could not be read answers without the
+                # reconcile_only mark and proves
+                # nothing, below.)
+                return None, True, False, True
             # This retry sent nothing (the ledger could
             # not be read), which proves nothing about
             # the create whose reply was lost: stop,
@@ -752,7 +776,8 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
     number = None
     pending = _load_pending() if live else None
     if pending is not None:
-        number, settled, keep_marker, labelled = _reconcile(pending, full, short, gh, out)
+        number, settled, keep_marker, labelled = _reconcile(
+            pending, full, short, gh, out, reconcile_only=pending["repo"] != repo)
         if not settled:
             return out
         if pending["repo"] != repo:

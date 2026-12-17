@@ -985,6 +985,55 @@ class IssueTest(Scratch):
         self.assertEqual((replay["already_opened"], replay["number"]), (True, 7))
         self.assertEqual(len(self.gh.requests("POST", "/repos/a/b/issues")), 1)
 
+    def test_a_read_only_external_create_without_an_identity_sends_nothing(self):
+        # The final read-only check stands on the
+        # external path with and without an identity,
+        # as on the own-repo path: a reconcile_only
+        # create naming no operation sent nothing and
+        # spends none of the day's external allowance.
+        self.external_issue()
+        out = actions.open_issue({"repo": "a/b", "title": "crash", "body": "steps.",
+                                  "reconcile_only": True})
+        self.assertEqual((out["open_not_sent"], out["reconcile_only"], out["external"]),
+                         (True, True, True))
+        self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
+        self.assertEqual(actions.external_issues_today(), 0)
+
+    def test_a_malformed_reconcile_only_is_refused_never_a_write(self):
+        # A read-only flag that is not a boolean must
+        # not read as permission to write, on either
+        # path.
+        self.external_issue()
+        for repo in ("a/b", "tiny-terminal/brain"):
+            with self.assertRaises(hand.HandError):
+                actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                    "reconcile_only": "yes"})
+        self.assertEqual(self.gh.requests("POST"), [])
+
+    def test_a_claim_loser_retires_only_its_own_preparation(self):
+        # Two overlapping calls prepare under one
+        # identity; the peer's sending marker stands.
+        # The loser returns without sending and retires
+        # its own preparation by name — the peer's
+        # preparation stays live for its claim.
+        repo = "tiny-terminal/brain"
+        peer = actions._record_intent(repo, False, "crash", "3434343434343434")
+        claim, claimed = actions._claim_create_send(repo, False, "crash", "3434343434343434",
+                                                    intent_rowid=peer)
+        self.assertEqual(claim, "send")
+        own = actions._record_intent(repo, False, "crash", "3434343434343434")
+        claim, _ = actions._claim_create_send(repo, False, "crash", "3434343434343434",
+                                              intent_rowid=own)
+        self.assertEqual(claim, "uncertain")
+        conn = actions._db()
+        try:
+            rows = actions._create_rows(conn, repo, "3434343434343434", "crash")
+        finally:
+            conn.close()
+        settled = actions._settled_intent_ids(rows)
+        self.assertIn(own, settled)
+        self.assertNotIn(peer, settled)
+
     def test_close_recovery_needs_the_sending_row_and_binds_cancellation_to_its_intent(self):
         # A preparation row alone attributes nothing: the
         # close it prepared may have been refused unsent
@@ -995,16 +1044,16 @@ class IssueTest(Scratch):
         repo = "tiny-terminal/brain"
         with mock.patch.dict(os.environ, {"TEENY_NOW": "1000"}):
             intent_at = actions._record_close_intent(repo, 41, 40)
-        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None, None))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "1001"}):
             self.assertTrue(actions._record_close_sending(repo, 41, 40, intent_at))
-        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at, None))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "3000"}):
             actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=999.0)
-        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("found", intent_at, None))
         with mock.patch.dict(os.environ, {"TEENY_NOW": "3001"}):
             actions._record("close-issue-not-sent", repo, False, "41", survivor=40, intent_at=intent_at)
-        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None))
+        self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000), ("none", None, None))
 
     def test_a_rehearsal_refuses_the_op_the_live_call_refuses(self):
         self.configure(DRY_RUN="1")
@@ -1641,7 +1690,7 @@ class IssueTest(Scratch):
         # to that close only beside such a row.
         stamp = datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
         with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
-            intent_at = actions._record_close_intent("tiny-terminal/brain", number, survivor)
+            intent_at = actions._record_close_intent("tiny-terminal/brain", number, survivor, "outage-asks")
             self.assertIsNotNone(intent_at)
             self.assertTrue(actions._record_close_sending("tiny-terminal/brain", number, survivor, intent_at))
 
@@ -1657,13 +1706,31 @@ class IssueTest(Scratch):
                       {"number": 41, "state": "open", "html_url": "u41"},
                       when=lambda seen: seen.json().get("state") == "open")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "open"}])
+
+    def test_recovery_by_another_job_than_the_recorded_owner_is_refused(self):
+        # The close-intent row recorded outage-asks as
+        # the job entitled to undo this close. Another
+        # job presenting the same window, survivor and
+        # classification is not entitled: recovery
+        # refuses terminally and reopens nothing.
+        self._close_intent()
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True, "recovery_owner": "another-job",
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "foreign_recovery"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
 
     def test_reopen_owed_leaves_a_standing_close_alone(self):
         # The survivor still stands as the same ask: the
@@ -1671,7 +1738,7 @@ class IssueTest(Scratch):
         self.standing(41, state="closed")
         self.standing(40)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal"})
         self.assertEqual((out["closed_issue"], out["already_closed"]), ("tiny-terminal/brain", True))
@@ -1701,10 +1768,10 @@ class IssueTest(Scratch):
         self.standing(41, state="closed", closed_by="a-person")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]), (True, "foreign_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1725,10 +1792,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T13:00:00Z")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z",
                                    "close_not_after": "2026-12-16T12:15:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "close_outside_checkpoint_window"))
@@ -1746,10 +1813,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T12:10:00Z")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z",
                                    "close_not_after": "2026-12-16T12:15:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "successor_close"))
@@ -1764,10 +1831,10 @@ class IssueTest(Scratch):
         self.standing(41, state="closed")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "unidentified_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1793,10 +1860,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T11:30:00Z")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "close_predates_checkpoint"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1809,7 +1876,7 @@ class IssueTest(Scratch):
         self.standing(41, state="closed")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
@@ -1824,10 +1891,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T12:01:00Z", closed_by=None)
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
         self.assertNotIn("recovery_terminal", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1839,10 +1906,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T12:01:00Z", title="something else entirely")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "target_retitled"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1850,13 +1917,13 @@ class IssueTest(Scratch):
     def test_close_window_shape_is_validated(self):
         # A malformed or inverted checkpoint window is
         # refused before any GitHub write.
-        for window in ({"close_not_before": "not-a-time"},
+        for window in ({"recovery_owner": "outage-asks", "close_not_before": "not-a-time"},
                        {"close_not_after": "2026-12-16T12:15:00Z"},
-                       {"close_not_before": "2026-12-16T12:15:00Z",
+                       {"recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:15:00Z",
                         "close_not_after": "2026-12-16T12:00:00Z"}):
             with self.subTest(window=window), self.assertRaises(hand.HandError):
                 actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                     "reopen_owed": True,
+                                     "reopen_owed": True, "recovery_owner": "outage-asks",
                                      "expect_title_prefix": "the standing ask",
                                      "expect_creator": "tiny-terminal", **window})
         self.assertEqual(self.gh.seen, [])
@@ -1897,7 +1964,7 @@ class IssueTest(Scratch):
         self.standing(41)
         self.standing(40)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal"})
         self.assertEqual((out["survivor_stands"], out["target_open"]), (True, True))
@@ -1916,10 +1983,10 @@ class IssueTest(Scratch):
                       {"full_name": "tiny-terminal/brain", "private": False})
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "target_missing"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1934,10 +2001,10 @@ class IssueTest(Scratch):
                       {"message": "Not Found"}, status=404)
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
         self.assertNotIn("recovery_terminal", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1952,7 +2019,7 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T12:01:00Z", closed_by=None)
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
@@ -1966,10 +2033,10 @@ class IssueTest(Scratch):
         self._closed_target("2026-12-16T12:01:00Z")
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "0001-01-01T00:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "0001-01-01T00:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "close_outside_checkpoint_window"))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1985,10 +2052,10 @@ class IssueTest(Scratch):
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u41", "body": "b"})
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "target_retitled"))
         self.assertNotIn("reopened", out)
@@ -2002,10 +2069,10 @@ class IssueTest(Scratch):
         self.standing(41)
         self.standing(40, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
-                                   "reopen_owed": True,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-12-16T12:00:00Z"})
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual((out["already_open"], out["target_open"]), (True, True))
         self.assertNotIn("reopened", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -2022,7 +2089,7 @@ class IssueTest(Scratch):
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-09-14T06:00:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:00:00Z",
                                    "close_not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -2054,14 +2121,14 @@ class IssueTest(Scratch):
             out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                                        "expect_title_prefix": "the standing ask",
                                        "expect_creator": "tiny-terminal",
-                                       "close_not_before": "2026-09-14T06:50:00Z",
+                                       "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:50:00Z",
                                        "close_not_after": "2026-09-14T07:05:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-not-sent"])
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600),
-                         ("none", None))
+                         ("none", None, None))
 
     def test_a_close_whose_sending_write_outlasts_its_window_sends_no_patch(self):
         # The deadline decision stands at the sending
@@ -2093,13 +2160,13 @@ class IssueTest(Scratch):
             out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                                        "expect_title_prefix": "the standing ask",
                                        "expect_creator": "tiny-terminal",
-                                       "close_not_before": "2026-09-14T06:50:00Z",
+                                       "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:50:00Z",
                                        "close_not_after": "2026-09-14T07:05:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41"), [])
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-sending", "close-issue-not-sent"])
-        status, intent_at = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
+        status, intent_at, _owner = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
         self.assertEqual(status, "none")
 
     def test_a_close_inside_its_window_sends_once_and_is_recovery_eligible(self):
@@ -2112,13 +2179,13 @@ class IssueTest(Scratch):
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
-                                   "close_not_before": "2026-09-14T06:50:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:50:00Z",
                                    "close_not_after": "2026-09-14T07:05:00Z"})
         self.assertEqual((out["closed_issue"], out["number"]), ("tiny-terminal/brain", 41))
         self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")), 1)
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-sending", "close-issue"])
-        status, intent_at = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
+        status, intent_at, _owner = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
         self.assertEqual(status, "found")
 
     def test_an_expired_close_is_never_recovery_eligible_even_when_its_cancellation_fails(self):
@@ -2153,7 +2220,7 @@ class IssueTest(Scratch):
         body = {"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                 "expect_title_prefix": "the standing ask",
                 "expect_creator": "tiny-terminal",
-                "close_not_before": "2026-12-16T12:00:00Z",
+                "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z",
                 "close_not_after": "2026-12-16T12:01:00Z"}
         # Cancellation write fails: it reports False
         # and lands no row.
@@ -2164,7 +2231,7 @@ class IssueTest(Scratch):
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent"])
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, start + 600),
-                         ("none", None))
+                         ("none", None, None))
         # Process stops before cancellation: the
         # cancellation raises, as a death mid-write
         # would leave it unattempted.
@@ -2178,7 +2245,7 @@ class IssueTest(Scratch):
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-intent"])
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, start + 600),
-                         ("none", None))
+                         ("none", None, None))
         # A successor closure by this account, stamped
         # inside the window beside the expired
         # attempts, is therefore never recovery's to
@@ -2223,7 +2290,7 @@ class IssueTest(Scratch):
         body = {"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
                 "expect_title_prefix": "the standing ask",
                 "expect_creator": "tiny-terminal",
-                "close_not_before": "2026-12-16T12:00:00Z",
+                "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z",
                 "close_not_after": "2026-12-16T12:01:00Z"}
         with mock.patch.object(actions, "_db", side_effect=lambda: SlowConn(real_db())), \
                 mock.patch.object(actions, "_record_close_not_sent", return_value=False):
@@ -2232,7 +2299,7 @@ class IssueTest(Scratch):
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending"])
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, start + 600),
-                         ("none", None))
+                         ("none", None, None))
         self.standing(41, state="closed")
         self.standing(40, state="closed")
         out = actions.close_issue({**body, "reopen_owed": True})
@@ -2295,7 +2362,7 @@ class IssueTest(Scratch):
                       {"id": 7, "html_url": "c7"}, status=201, when=advance)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "comment": "closing this",
-                                   "close_not_before": "2026-09-14T06:50:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:50:00Z",
                                    "close_not_after": "2026-09-14T07:05:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual((out["comment_posted"], out["comment_id"], out["comment_url"]),
@@ -2347,7 +2414,7 @@ class IssueTest(Scratch):
 
         self._fail_first_patch()
         body = {"repo": "tiny-terminal/brain", "number": 41, "comment": "closing this",
-                "close_not_before": "2026-09-14T06:50:00Z",
+                "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:50:00Z",
                 "close_not_after": "2026-09-14T07:05:00Z"}
         with self.assertRaises(hand.HandError):
             actions.close_issue(body)
@@ -2385,7 +2452,7 @@ class IssueTest(Scratch):
         self.standing(41)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "comment": "closing this",
-                                   "close_not_before": "2026-09-14T06:00:00Z",
+                                   "recovery_owner": "outage-asks", "close_not_before": "2026-09-14T06:00:00Z",
                                    "close_not_after": "2026-09-14T06:15:00Z"})
         self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])

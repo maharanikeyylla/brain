@@ -174,7 +174,7 @@ def _record_intent(repo: str, external: bool, title: str, op: str | None = None)
     return rowid
 
 
-def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
+def _record_close_intent(repo: str, number: int, survivor: int, owner: str | None = None) -> float | None:
     """Writes the close-intent row a survivor close's PATCH is
     about to need, before the PATCH is sent, and answers the
     ledger time it was written at. Recovery (`reopen_owed`)
@@ -184,10 +184,14 @@ def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
     the checkpoint window alone cannot tell this hand's close
     from a later same-identity writer's close of the same
     issue, but a closure stamped minutes after the intent row
-    was written is not the close the row preceded. Like the
-    create intent this is not best-effort: when it cannot be
-    written the caller must not send the PATCH, or recovery
-    would later be asked to undo a close nothing attributes."""
+    was written is not the close the row preceded. The row
+    also records the recovery OWNER — the job entitled to
+    undo this close — so recovery is bound to that caller,
+    not to whichever broker caller presents a qualifying
+    window. Like the create intent this is not best-effort:
+    when it cannot be written the caller must not send the
+    PATCH, or recovery would later be asked to undo a close
+    nothing attributes."""
     at = hand.now()
     try:
         conn = _db()
@@ -195,7 +199,8 @@ def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
             conn.execute(
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (at, "close-issue-intent", repo, 0, str(number),
-                 json.dumps({"survivor": survivor, "sending_required": True}, ensure_ascii=False)),
+                 json.dumps({"survivor": survivor, "sending_required": True,
+                             **({"recovery_owner": owner} if owner else {})}, ensure_ascii=False)),
             )
         finally:
             conn.close()
@@ -276,13 +281,15 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
     return True
 
 
-def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) -> tuple[str, float | None]:
+def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) -> tuple[str, float | None, str | None]:
     """The newest close-intent time for this target and survivor
-    at or before NOT_AFTER: ("found", at), ("none", None) when
-    the ledger holds no such row, ("unreadable", None) when the
-    ledger cannot be read — recovery refuses terminally on
-    "none" (nothing attributes the close) and stays retryable
-    on "unreadable"."""
+    at or before NOT_AFTER, with the recovery owner that row
+    recorded: ("found", at, owner), ("none", None, None) when
+    the ledger holds no such row, ("unreadable", None, None)
+    when the ledger cannot be read — recovery refuses
+    terminally on "none" (nothing attributes the close) and
+    stays retryable on "unreadable". A row written before
+    owners were recorded answers owner None."""
     try:
         conn = _db()
         try:
@@ -293,7 +300,7 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - reported as unreadable, never as absence
-        return "unreadable", None
+        return "unreadable", None, None
     # A cancellation excludes the exact intent it names, and
     # it is applied before the timestamp cutoff: a not-sent
     # row stamped after NOT_AFTER still cancels its intent,
@@ -307,7 +314,7 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
     # fails or never happens.
     cancelled: set[float] = set()
     sending: set[float] = set()
-    intents: list[tuple[float, bool]] = []
+    intents: list[tuple[float, bool, str | None]] = []
     legacy_cancelled: list[float] = []
     for at, verb, detail in rows:
         try:
@@ -317,7 +324,9 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
         if named.get("survivor") != survivor:
             continue
         if verb == "close-issue-intent":
-            intents.append((float(at), bool(named.get("sending_required"))))
+            owner = named.get("recovery_owner")
+            intents.append((float(at), bool(named.get("sending_required")),
+                            owner if isinstance(owner, str) and owner else None))
         elif verb == "close-issue-not-sent" and isinstance(named.get("intent_at"), (int, float)):
             cancelled.add(float(named["intent_at"]))
         elif verb == "close-issue-not-sent":
@@ -341,16 +350,16 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
         # so it cancels that one.
-        earlier = [t for t, _ in intents if t <= stamp]
+        earlier = [t for t, _, _ in intents if t <= stamp]
         if earlier:
             cancelled.add(max(earlier))
-    for at, sending_required in intents:
+    for at, sending_required, owner in intents:
         if at in cancelled or at > not_after:
             continue
         if sending_required and at not in sending:
             continue
-        return "found", at
-    return "none", None
+        return "found", at, owner
+    return "none", None, None
 
 
 def _close_comment_key(repo: str, number: int, text: str) -> str:
@@ -998,9 +1007,42 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
             with hand.transaction(conn):
                 rows = _create_rows(conn, repo, identity, title)
                 state, info = _create_state(rows)
+
+                def _retire_own_preparation() -> None:
+                    # This call returns without sending:
+                    # its own preparation (the intent it
+                    # recorded before claiming) retires by
+                    # name, so it cannot stand as an
+                    # unresolved intent beside the
+                    # winner's outcome. Only its own: a
+                    # peer's preparation is never settled
+                    # here while that peer can still claim
+                    # its send, and rows written before
+                    # intents were named keep the legacy
+                    # unnamed-row reading in _create_state.
+                    if intent_rowid is None:
+                        return
+                    settled = _settled_intent_ids(rows)
+                    own_standing = any(row["verb"] == "open-issue-intent"
+                                       and row["rowid"] == intent_rowid
+                                       and row["rowid"] not in settled for row in rows)
+                    own_sending = any(row["verb"] == "open-issue-sending"
+                                      and row["detail"].get("intent_rowid") == intent_rowid
+                                      for row in rows)
+                    if own_standing and not own_sending:
+                        conn.execute(
+                            "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (hand.now(), "open-issue-not-sent", repo, int(external), None,
+                             json.dumps({"title": title, "op": identity,
+                                         "intent_rowid": intent_rowid}, ensure_ascii=False)),
+                        )
+
                 if state == "opened":
+                    _retire_own_preparation()
                     return "opened", info
                 if state == "uncertain" and info.get("sending"):
+                    _retire_own_preparation()
                     return "uncertain", info
                 settled_ids = _settled_intent_ids(rows)
                 intents = [row for row in rows if row["verb"] == "open-issue-intent"
@@ -1174,6 +1216,12 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     — behind the broker's lock, say — is refused `open_not_sent` instead of
     publishing on evidence that has gone stale since the caller decided."""
     body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op", "reconcile_only"))
+    if "reconcile_only" in body and not isinstance(body["reconcile_only"], bool):
+        # A malformed read-only flag must never read as
+        # permission to write: refuse it outright, on
+        # both the own-repo and external paths (this
+        # validation runs before the split).
+        raise hand.HandError('"reconcile_only" must be true or false')
     reconcile_only = body.get("reconcile_only") is True
     deadline = _create_deadline(body)
     owner, name = split_repo(body["repo"])
@@ -1398,6 +1446,14 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                     return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
                 return {"open_not_sent": True, "reconcile_only": True, "repo": repo,
                         "external": True, "op": identity}
+        if body.get("reconcile_only") is True:
+            # As on the own-repo path, the read-only
+            # check stands without an identity too:
+            # with nothing to reconcile against, a
+            # read-only external create sent nothing —
+            # it must not fall through to spend the
+            # day's external allowance and POST.
+            return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "external": True}
         if _deadline_passed(deadline):
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
@@ -1647,7 +1703,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
                  ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
-                  "close_not_before", "close_not_after"))
+                  "close_not_before", "close_not_after", "recovery_owner"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
     survivor = _number(body, "survivor") if "survivor" in body else None
@@ -1685,6 +1741,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         # asserting a recovery the hand cannot tie to an
         # outage-asks close.
         raise hand.HandError('"reopen_owed" needs "expect_title_prefix" and "expect_creator"')
+    recovery_owner = _string(body, "recovery_owner") if "recovery_owner" in body else None
+    if recovery_owner is not None and not recovery_owner.strip():
+        raise hand.HandError('"recovery_owner" names the job entitled to undo this close')
+    if reopen_owed and recovery_owner is None:
+        # Recovery is bound to the job the close-intent
+        # row recorded as its owner: a recovery that
+        # names no owner cannot be checked against that
+        # record, so it is refused before anything is
+        # read or reopened.
+        raise hand.HandError('"reopen_owed" needs "recovery_owner", the job that checkpointed the close')
+    if survivor is not None and close_floor is not None and not reopen_owed and recovery_owner is None:
+        # A checkpointed survivor close is a recoverable
+        # close: its intent row must record who may undo
+        # it, or recovery would later be asked to trust
+        # a window any caller can present.
+        raise hand.HandError('a checkpointed survivor close needs "recovery_owner", '
+                             'the job entitled to undo it')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]
@@ -2076,12 +2149,24 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # nothing. A ledger that cannot be read stays
             # retryable; a readable ledger with no matching
             # row is terminal, like a missing window.
-            intent_status, intent_at = _close_intent_at(repo, number, survivor,
-                                                        closed_t.timestamp() + skew_seconds)
+            intent_status, intent_at, intent_owner = _close_intent_at(
+                repo, number, survivor, closed_t.timestamp() + skew_seconds)
             if intent_status == "unreadable":
                 return _refuse(None)
             if intent_status == "none" or intent_at is None:
                 return _refuse("unidentified_close")
+            if intent_owner is not None and intent_owner != recovery_owner:
+                # The ledger attributes this close to
+                # another job's recovery: this caller is
+                # not entitled to undo it, however well
+                # its window and classification match.
+                # Terminal, so the caller retires an
+                # obligation that was never its own.
+                # (Rows written before owners were
+                # recorded carry none; they age out with
+                # their checkpoint windows, and every
+                # close since records its owner.)
+                return _refuse("foreign_recovery")
             intent_lag = closed_t.timestamp() - intent_at
             if intent_lag < -skew_seconds or intent_lag > skew_seconds:
                 return _refuse("successor_close")
@@ -2141,7 +2226,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # check for closes that did land inside it.
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
-        intent_at = _record_close_intent(repo, number, survivor)
+        intent_at = _record_close_intent(repo, number, survivor, recovery_owner)
         if intent_at is None:
             # No intent row, no PATCH: a close sent without
             # one could never be attributed by recovery, and

@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -157,9 +158,20 @@ def _fingerprint(fields: Mapping[str, str]) -> str:
 
 
 def _ensure_fingerprint(conn) -> None:
+    # The check and the migration run inside the
+    # proposal lock (propose calls this there), so two
+    # concurrent proposals cannot both read a missing
+    # column and both ALTER; the duplicate-column
+    # tolerance covers a writer outside that lock (a
+    # hand run by hand beside the pinned job) landing
+    # the same migration between the check and ours.
     cols = {row[1] for row in conn.execute("PRAGMA table_info(fence_proposal_pending)")}
     if cols and "fingerprint" not in cols:
-        conn.execute("ALTER TABLE fence_proposal_pending ADD COLUMN fingerprint TEXT")
+        try:
+            conn.execute("ALTER TABLE fence_proposal_pending ADD COLUMN fingerprint TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def _recent(conn) -> int:
@@ -175,7 +187,6 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     repo = hand.setting("LADDER_ISSUE_REPO", DEFAULT_REPO) or DEFAULT_REPO
     conn = hand.open_db(_SCHEMA)
     try:
-        _ensure_fingerprint(conn)
         if _recent(conn):
             raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days; the last is still recent", rule="weekly")
     finally:
@@ -183,6 +194,12 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     with hand.lock("fence-proposal", timeout=30):
         conn = hand.open_db(_SCHEMA)
         try:
+            # Inside the lock, before any pending row is
+            # read: the fingerprint migration is part of
+            # proposal processing, and serializing it
+            # here means one proposal migrates and the
+            # next reads the column standing.
+            _ensure_fingerprint(conn)
             # The weekly slot is reserved before a
             # proposal create is sent, not after it
             # answers: a create GitHub accepted whose

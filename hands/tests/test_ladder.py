@@ -164,6 +164,29 @@ class LadderTest(unittest.TestCase):
         self.assertTrue(gh.opened[0][3].startswith(issue["body"]))  # A's stored body, not B's
         self.assertIn("browser-deny", gh.opened[0][3])
 
+    def test_the_fingerprint_migration_tolerates_a_duplicate_column_race(self):
+        # The column check and the ALTER are serialized
+        # inside the proposal lock, and a writer
+        # outside it landing the same migration between
+        # the check and ours is tolerated, never a
+        # crashed proposal.
+        import sqlite3
+
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            cli._ensure_fingerprint(conn)
+            cli._ensure_fingerprint(conn)  # standing column: no second ALTER, no error
+        finally:
+            conn.close()
+
+        class Racing:
+            def execute(self, sql, *args):
+                if sql.startswith("PRAGMA"):
+                    return [(0, "id", "INTEGER", 0, None, 1)]
+                raise sqlite3.OperationalError("duplicate column name: fingerprint")
+
+        cli._ensure_fingerprint(Racing())  # tolerated
+
     def test_a_retry_eight_days_after_reserving_stamps_the_creation_time(self):
         # The process stopped after saving the
         # reservation but before sending; the retry

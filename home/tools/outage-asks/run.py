@@ -983,7 +983,13 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             errors.append(f"{lane}: duplicate cleanup could not be checkpointed; no duplicate closed")
             remaining = max(1, len(matches) - 1)
             break
-        body = {"repo": REPO, "number": number, "survivor": survivor}
+        # This job is the recovery owner of every close it
+        # checkpoints: the hand records it on the close
+        # intent and refuses a later recovery from any
+        # other caller, so the name rides with the close
+        # and with its recovery alike.
+        body = {"repo": REPO, "number": number, "survivor": survivor,
+                "recovery_owner": "outage-asks"}
         if record is None or record.get("dup_commented") != number:
             # A close whose deadline tripped after its comment
             # posted leaves that comment public on this
@@ -1271,7 +1277,8 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
         elif survivor is None:
             record["dup_undo"] = None
         else:
-            body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True}
+            body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True,
+                    "recovery_owner": "outage-asks"}
             if record.get("dup_since"):
                 body["close_not_before"] = record["dup_since"]
                 # A pair checkpointed before windows were

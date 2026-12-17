@@ -155,6 +155,59 @@ class HealthTest(unittest.TestCase):
         self.assertEqual([r["ref"] for r in state["pending_recovery"]], [f"outage:{T0}"])
         self.assertEqual(state["cron_pending_recovery"], [])
 
+    def test_sidecar_timestamps_recovery_cannot_use_are_skipped(self):
+        # A NaN, a bool, a string recovered_at, and an
+        # outage ref naming no usable moment each pass a
+        # bare isinstance check and break recovery
+        # later; each such record is skipped while the
+        # valid record beside them restores.
+        self.sidecar({"model": [
+            {"ref": f"outage:{T0}", "opened_at": float("nan"), "issue_error": "refused"},
+            {"ref": "outage:5", "opened_at": True, "issue_error": "refused"},
+            {"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": "soon",
+             "issue": 41, "issue_error": "the close was not confirmed", "pending": "close"},
+            {"ref": "outage:nan", "issue_error": "refused"},
+            {"ref": f"outage:{T0 + 60}", "opened_at": T0 + 60, "recovered_at": T0 + 120,
+             "issue": 42, "issue_error": "the close was not confirmed", "pending": "close"}],
+            "cron": [{"ref": "cron:9", "opened_at": float("inf"), "issue_error": "refused"}]})
+        state = health.load()
+        self.assertEqual([r["ref"] for r in state["pending_recovery"]], [f"outage:{T0 + 60}"])
+        self.assertEqual(state["cron_pending_recovery"], [])
+
+    def test_a_rollback_recovery_in_the_primary_keeps_the_predecessor_out_of_the_slot(self):
+        # The rollback checker cleared the alarm on a
+        # healthy probe recorded in the primary, but
+        # could not acknowledge the sidecar mirror.
+        # Returning to head must not restore the
+        # predecessor as the current alarm: it returns
+        # as recovered work dated at that healthy
+        # probe, and the slot stays free.
+        self.sidecar({"model": [{"ref": f"outage:{T0}", "opened_at": T0, "first_failed_at": T0,
+                                 "issue": None, "issue_error": "refused: the hand could not record it"}],
+                      "cron": []})
+        (self.root / "state" / "health.json").write_text(json.dumps(
+            {**health.FRESH, "last_ok_at": T0 + 900, "alarm": None}))
+        state = health.load()
+        self.assertIsNone(state["alarm"])
+        self.assertEqual([r["ref"] for r in state["pending_recovery"]], [f"outage:{T0}"])
+        self.assertEqual(state["pending_recovery"][0]["recovered_at"], T0 + 900)
+
+    def test_a_notice_that_cannot_be_checkpointed_is_not_sent(self):
+        # The cron notice's create is owed only once
+        # its checkpoint lands: a checkpoint failure
+        # sends nothing, so the next check reconciles
+        # the original operation instead of a create
+        # nobody recorded.
+        alarm = {"ref": "cron:1", "opened_at": T0, "issue": None}
+        notice = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "ab" * 16}
+        sent = []
+        with mock.patch.object(health.gh, "open_issue",
+                               side_effect=lambda *a, **k: sent.append(a) or {"number": 41}):
+            health._open_issue(alarm, notice, checkpoint=lambda: (_ for _ in ()).throw(OSError("full")))
+        self.assertEqual(sent, [])
+        self.assertIn("could not be checkpointed", alarm["issue_error"])
+        self.assertEqual(alarm["notice"], notice)
+
     def test_a_recovered_record_never_occupies_the_published_active_slot(self):
         state = health.load()
         state["alarm"] = {"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,

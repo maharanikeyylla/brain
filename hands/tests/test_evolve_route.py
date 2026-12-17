@@ -540,6 +540,26 @@ class ProblemFilingIdentity(EvolveCase):
         self.assertEqual(asked, [("other/repo", 41)])
         self.assertEqual(evolve.problem_issues()[0]["repo"], "other/repo")
 
+    def test_a_legacy_problem_row_meets_its_closure_through_its_url(self):
+        # A standing row written before the repo field
+        # existed names its repository only in its
+        # issue URL: its closure (repo recorded, case
+        # differing) still retires it, while a closure
+        # from another repository never retires an
+        # issue that merely shares the number.
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": None,
+                             "url": "https://github.com/Other/Repo/issues/41", "filed": True})
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": "elsewhere/repo", "closed": True})
+        self.assertEqual([r["issue"] for r in evolve.problem_issues()], [41])
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": "other/repo", "closed": True})
+        self.assertEqual(evolve.problem_issues(), [])
+
     def test_a_filing_after_the_issue_closed_gets_a_fresh_identity(self):
         cfg = evolve.load_config()
         pub = FilingPublisher()

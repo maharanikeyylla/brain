@@ -653,6 +653,7 @@ def do(body: Json, entry: Json) -> Json:
         if create_op is not None:
             answer["op"] = create_op
         return _say_filed(answer, entry, name, hand_body)
+    spent_cap: str | None = None
     if verb == "open_issue" and create_op is not None and not counted_retry:
         # The admission and its cap charge commit
         # together, in that order: the binding names
@@ -673,7 +674,12 @@ def do(body: Json, entry: Json) -> Json:
             # An uncertain create at a spent cap: the
             # hand may confirm an opening read-only,
             # but may not start a POST on yesterday's
-            # charge.
+            # charge. The spent allowance rides along:
+            # when the read-only reconciliation then
+            # finds no opening, the answer is this
+            # refusal, never an invitation to retry a
+            # send today cannot pay for.
+            spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}
         counted_retry = True
     try:
@@ -705,11 +711,21 @@ def do(body: Json, entry: Json) -> Json:
         # caller its issue exists. Answer retryable
         # instead, so the caller sends it again; a
         # confirmed create keeps its success answer.
+        # But when this call ran read-only because the
+        # day's allowance was already spent and the
+        # reconciliation found no opening, a retry
+        # today can only spend the same refusal again:
+        # the spent cap is the answer, not an invitation.
         answer["status"] = "error"
-        answer["retry"] = True
-        answer["error"] = ("the hand sent nothing (it could not record the create, "
-                           "or the create's deadline passed): retry the create with "
-                           f'"op": "{create_op}"')
+        if spent_cap is not None:
+            answer["retry"] = False
+            answer["error"] = (f"{spent_cap}: the read-only reconciliation found no opening, "
+                               "so nothing was sent and no retry today can send it")
+        else:
+            answer["retry"] = True
+            answer["error"] = ("the hand sent nothing (it could not record the create, "
+                               "or the create's deadline passed): retry the create with "
+                               f'"op": "{create_op}"')
     return _say_filed(answer, entry, name, hand_body)
 
 
@@ -1401,7 +1417,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "create-outcome": (("repo", "nonce"), ()),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
-                                         "close_not_before", "close_not_after")),
+                                         "close_not_before", "close_not_after", "recovery_owner")),
 }
 #: Verbs of hands/gh the mind does not get, and why, naming what it calls instead.
 GH_WITHHELD = {
@@ -1442,6 +1458,8 @@ GH_EXAMPLES = {
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
                     '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
+                    '"recovery_owner": the job entitled to undo a checkpointed close, recorded in the hand\'s '
+                    'ledger at the close and required again at its recovery; '
                     '"reopen_owed": recover a checkpointed close whose answer was lost, with '
                     '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in; '
                     'the same window on an original close is its execution deadline — past it, the close is '
@@ -1821,6 +1839,21 @@ def gh(body: Json, entry: Json) -> Json:
             raise _gh_shape(verb, '"close_not_after" is not before "close_not_before"')
         if "close_not_after" in args and "close_not_before" not in args:
             raise _gh_shape(verb, '"close_not_after" needs "close_not_before"')
+        # Recovery is bound to the job the close's
+        # ledger row recorded as its owner: a recovery
+        # (and a checkpointed close recovery may later
+        # undo) must name that owner here, so the hand
+        # can check the caller against the record
+        # instead of trusting a caller-selected window.
+        if "recovery_owner" in args and not (isinstance(args["recovery_owner"], str)
+                                             and args["recovery_owner"].strip()):
+            raise _gh_shape(verb, '"recovery_owner" names the job entitled to undo the close')
+        if args.get("reopen_owed") is True and "recovery_owner" not in args:
+            raise _gh_shape(verb, '"reopen_owed" needs "recovery_owner", the job that checkpointed the close')
+        if ("survivor" in args and "close_not_before" in args
+                and args.get("reopen_owed") is not True and "recovery_owner" not in args):
+            raise _gh_shape(verb, 'a checkpointed survivor close needs "recovery_owner", '
+                                  'the job entitled to undo it')
         if args.get("reopen_owed") is not True and "close_not_after" in window \
                 and dt.datetime.now(dt.timezone.utc) > window["close_not_after"]:
             # This call runs under the shared request lock, so

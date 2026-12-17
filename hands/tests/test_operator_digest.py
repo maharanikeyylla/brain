@@ -405,6 +405,30 @@ class DeliverTest(Fixture):
         self.assertEqual((number, settled, keep_marker, labelled), (None, False, False, False))
         self.assertEqual(out["sent"], None)
 
+    def test_a_mismatched_repository_reconciles_read_only_and_settles_on_nothing_sent(self):
+        # The checkpoint names repository A while this
+        # run delivers to B: reconciliation runs
+        # read-only, so no new issue can be created on
+        # A. A confirmed nothing-sent settles the
+        # checkpoint; the caller then delivers to B
+        # only. An unresolved answer stays pending.
+        from unittest import mock
+
+        pending = {"repo": "old/repo", "title": digest.TITLE, "op": "0123456789abcdef" * 2}
+        out = {"repo": "tiny-terminal/brain", "issue": None}
+        with mock.patch.object(digest, "_create",
+                               return_value={"open_not_sent": True, "reconcile_only": True}) as create:
+            number, settled, keep_marker, labelled = digest._reconcile(
+                pending, "full", "short", object(), out, reconcile_only=True)
+        self.assertEqual((number, settled, keep_marker, labelled), (None, True, False, True))
+        self.assertTrue(create.call_args.kwargs["reconcile_only"])
+        with mock.patch.object(digest, "_create",
+                               return_value={"open_uncertain": True}) as create:
+            number, settled, keep_marker, labelled = digest._reconcile(
+                pending, "full", "short", object(), out, reconcile_only=True)
+        self.assertEqual((number, settled), (None, False))
+        self.assertTrue(create.call_args.kwargs["reconcile_only"])
+
     def test_edits_the_open_issue_in_place(self):
         self.github(digest_issue=31)
         code, out = self.run_main()
