@@ -502,9 +502,10 @@ def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = Tru
     today: a dispatch that can send a new POST after
     yesterday's rejection spends today's allowance,
     while a confirmed opening needs no charge at all
-    and an uncertain create, whose POST the hand may
-    still reconcile, keeps the charge its first
-    dispatch made."""
+    and an uncertain create — whose retry may still
+    start the first POST once reconciliation finds
+    nothing — needs today's charge like any other
+    dispatch that can send."""
     if _admission_binding(op, repo, title) is None:
         return False
     return tick._admission_charged_today(op) if today_only else tick._admission_charged(op)
@@ -559,6 +560,8 @@ def do(body: Json, entry: Json) -> Json:
         raise Refused(f"no such verb {_clipped(verb)!r}; the broker verbs are {', '.join(mind_verbs())}")
     create_op = None
     counted_retry = False
+    landed = None
+    reconcile_only = False
     if verb == "open_issue":
         # Every admitted create carries a stable retry
         # identity: the caller's op when it names one
@@ -589,30 +592,41 @@ def do(body: Json, entry: Json) -> Json:
                 if landed is not None and landed.get("mismatch"):
                     raise Refused("that op already opened an issue with a different title; "
                                   "a revised create needs a new op")
+                recorded = _admissions().get(create_op)
+                if isinstance(recorded, dict) and _admission_binding(create_op, repo, body.get("title")) is None:
+                    # The binding is checked before a
+                    # confirmed opening is returned: two
+                    # requests can publish the same title
+                    # (the guard rewrites both), and a
+                    # revised request must not be answered
+                    # with the original's issue.
+                    raise Refused("that op already names a different create; "
+                                  "a revised create needs a new op")
                 if landed is not None and landed.get("status") == "ok":
                     answer = _hand_answer(0, landed, entry)
                     answer["op"] = create_op
                     return _say_filed(answer, entry, "gh", {"repo": repo, "op": create_op})
-                recorded = _admissions().get(create_op)
-                if isinstance(recorded, dict) and _admission_binding(create_op, repo, body.get("title")) is None:
-                    raise Refused("that op already names a different create; "
-                                  "a revised create needs a new op")
-                # A hand outcome is not proof of today's
-                # charge: `failed` (GitHub rejected the
-                # POST) and `not_sent` leave a dispatch
-                # that can send a new POST, charged
-                # today; only an uncertain create, which
-                # the hand reconciles before any second
-                # POST, keeps its first dispatch's charge
-                # across the day line. Read-only
-                # reconciliation above already answered a
-                # confirmed opening at any cap.
+                # No hand outcome is proof of today's
+                # charge: `failed` and `not_sent` leave a
+                # dispatch that can send a new POST, and
+                # an uncertain create's retry can start
+                # the first POST once reconciliation
+                # finds nothing — each spends today's
+                # allowance. Read-only reconciliation
+                # above already answered a confirmed
+                # opening at any cap, and an uncertain
+                # retry at a spent cap still reconciles
+                # read-only below.
                 counted_retry = _admission_charged(
-                    create_op, repo, body.get("title"),
-                    today_only=not (landed is not None and landed.get("uncertain")))
+                    create_op, repo, body.get("title"), today_only=True)
+                reconcile_only = bool(landed is not None and landed.get("uncertain"))
         elif "op" not in body:
             create_op = secrets.token_hex(16)
-    token = tick._counted_replay.set(True) if counted_retry else None
+    # An uncertain retry passes the route's cap check
+    # so its read-only reconciliation can run at a
+    # spent cap; the charge below still decides
+    # whether it may POST.
+    token = tick._counted_replay.set(True) if (counted_retry or reconcile_only) else None
     try:
         name, argv, hand_body = tick.ROUTES[verb](body)
     except ValueError as exc:
@@ -653,8 +667,14 @@ def do(body: Json, entry: Json) -> Json:
         try:
             tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count
-            _drop_admission(create_op)
-            raise Refused(str(exc)) from None
+            if not reconcile_only:
+                _drop_admission(create_op)
+                raise Refused(str(exc)) from None
+            # An uncertain create at a spent cap: the
+            # hand may confirm an opening read-only,
+            # but may not start a POST on yesterday's
+            # charge.
+            hand_body = {**hand_body, "reconcile_only": True}
         counted_retry = True
     try:
         code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)

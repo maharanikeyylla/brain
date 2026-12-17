@@ -134,6 +134,36 @@ class LadderTest(unittest.TestCase):
             os.environ.pop("TEENY_NOW")
         self.assertEqual(len(gh.opened), 2)
 
+    def test_a_different_fence_under_the_same_title_is_not_the_pending_proposals_success(self):
+        # Proposal A was reserved, then the process
+        # stopped. Proposal B shares A's title but
+        # names a different fence: B reconciles A as
+        # stored and is refused for the week — A's
+        # issue is never reported as B's submission.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        gh = FakeGitHub()
+        fields = cli._clean(dict(PROPOSAL))
+        issue = cli.build(fields)
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            cli._ensure_fingerprint(conn)
+            with hand.transaction(conn):
+                conn.execute(
+                    "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op, fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hand.now(), fields["fence"], "tiny-terminal/brain", issue["title"], issue["body"],
+                     "0123456789abcdef" * 2, cli._fingerprint(fields)))
+        finally:
+            conn.close()
+        other = dict(PROPOSAL)
+        other["fence"] = "ladder:merge" if fields["fence"] != "ladder:merge" else "ladder:push"
+        with self.assertRaises(hand.Refused) as refused:
+            cli.propose(None, other, gh)
+        self.assertEqual(refused.exception.detail.get("rule"), "weekly")
+        self.assertEqual(len(gh.opened), 1)
+        self.assertTrue(gh.opened[0][3].startswith(issue["body"]))  # A's stored body, not B's
+        self.assertIn("browser-deny", gh.opened[0][3])
+
     def test_a_retry_eight_days_after_reserving_stamps_the_creation_time(self):
         # The process stopped after saving the
         # reservation but before sending; the retry

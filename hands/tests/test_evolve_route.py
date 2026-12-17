@@ -501,6 +501,45 @@ class ProblemFilingIdentity(EvolveCase):
         self.assertEqual(pub.ops, [op])
         self.assertEqual(len(pub.issues), 1)
 
+    def test_a_restarted_filing_reuses_its_saved_operation_title_and_repository(self):
+        # The outcome was never logged (the process
+        # stopped after saving the filing): the retry
+        # sends the saved operation, title and
+        # repository, not today's configured ones.
+        cfg = evolve.load_config()
+        op = "fedcba9876543210" * 2
+        evolve.append_jsonl(evolve.filings_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "filing": True, "filing_op": op,
+                             "filing_title": "the saved title", "filing_repo": "other/repo"})
+        sent = []
+
+        class Recording(FilingPublisher):
+            def open_issue(self, repo, title, body, judge=False, labels=None, op=None):
+                sent.append((repo, title, op))
+                return super().open_issue(repo, title, body, judge, labels, op)
+
+        got = evolve.raise_problem(cfg, self.problem(24), Recording())
+        self.assertEqual(sent, [("other/repo", "the saved title", op)])
+        self.assertEqual(got["repo"], "other/repo")
+        self.assertIsInstance(got["issue"], int)
+
+    def test_refresh_asks_the_stored_repository_when_no_url_survived(self):
+        cfg = evolve.load_config()
+        evolve.append_jsonl(evolve.problems_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "issue": 41, "repo": "other/repo", "url": None, "filed": True})
+        asked = []
+
+        class Asker(FilingPublisher):
+            def issue_state(self, repo, number):
+                asked.append((repo, number))
+                return "open"
+
+        self.assertEqual(evolve.refresh_problems(cfg, Asker()), [])
+        self.assertEqual(asked, [("other/repo", 41)])
+        self.assertEqual(evolve.problem_issues()[0]["repo"], "other/repo")
+
     def test_a_filing_after_the_issue_closed_gets_a_fresh_identity(self):
         cfg = evolve.load_config()
         pub = FilingPublisher()

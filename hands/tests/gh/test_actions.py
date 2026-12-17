@@ -2257,6 +2257,27 @@ class IssueTest(Scratch):
         state, info = actions._recorded_create(repo, op, title)
         self.assertEqual((state, info.get("sending")), ("uncertain", True))
 
+    def test_a_rejection_settles_only_its_senders_intent(self):
+        # A claims and GitHub rejects its POST: the
+        # failure row names A's intent, so B's prepared
+        # intent stays live. B then claims on its own
+        # live intent, and its marker is one the
+        # outcome reader sees — C reconciles instead
+        # of POSTing beside B.
+        repo, title, op = "tiny-terminal/brain", "a thing", "fedcba9876543210" * 2
+        a = actions._record_intent(repo, False, title, op)
+        b = actions._record_intent(repo, False, title, op)
+        claim, claimed = actions._claim_create_send(repo, False, title, op, intent_rowid=a)
+        self.assertEqual((claim, claimed["intent_rowid"]), ("send", a))
+        actions._record("open-issue-failed", repo, False, None, title=title, intent_rowid=a, op=op)
+        claim, claimed = actions._claim_create_send(repo, False, title, op, intent_rowid=b)
+        self.assertEqual((claim, claimed["intent_rowid"]), ("send", b))
+        state, info = actions._recorded_create(repo, op, title)
+        self.assertEqual((state, info.get("sending")), ("uncertain", True))
+        c = actions._record_intent(repo, False, title, op)
+        claim, _ = actions._claim_create_send(repo, False, title, op, intent_rowid=c)
+        self.assertEqual(claim, "uncertain")
+
     def test_a_close_expiring_after_its_comment_reports_the_comment(self):
         # The comment lands, then the window ends while it is
         # in flight: the answer is still `close_not_sent` (no

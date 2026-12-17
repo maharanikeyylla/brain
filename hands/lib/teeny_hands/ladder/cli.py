@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS fence_proposal_pending (
     repo    TEXT NOT NULL,
     title   TEXT NOT NULL,
     body    TEXT NOT NULL,
-    op      TEXT NOT NULL
+    op      TEXT NOT NULL,
+    fingerprint TEXT
 );
 """
 
@@ -145,6 +146,22 @@ def build(fields: Mapping[str, str]) -> dict[str, str]:
     return {"title": f"fence-proposal: {fields['title']}", "body": "\n".join(lines)}
 
 
+def _fingerprint(fields: Mapping[str, str]) -> str:
+    """The proposer's cleaned words, fingerprinted: a
+    pending retry matches only when every immutable
+    field matches, while the ladder's own numbers in
+    the built body (report-only, read fresh on every
+    build) stay outside the comparison."""
+    named = json.dumps({name: fields[name] for name in FIELDS}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(named.encode()).hexdigest()
+
+
+def _ensure_fingerprint(conn) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(fence_proposal_pending)")}
+    if cols and "fingerprint" not in cols:
+        conn.execute("ALTER TABLE fence_proposal_pending ADD COLUMN fingerprint TEXT")
+
+
 def _recent(conn) -> int:
     since = hand.now() - PROPOSAL_DAYS * 86400
     return conn.execute("SELECT COUNT(*) FROM fence_proposals WHERE at >= ?", (since,)).fetchone()[0]
@@ -158,6 +175,7 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     repo = hand.setting("LADDER_ISSUE_REPO", DEFAULT_REPO) or DEFAULT_REPO
     conn = hand.open_db(_SCHEMA)
     try:
+        _ensure_fingerprint(conn)
         if _recent(conn):
             raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days; the last is still recent", rule="weekly")
     finally:
@@ -175,17 +193,25 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
             # one-in-seven-days rule holds while the
             # first create is unresolved.
             pending = conn.execute(
-                "SELECT id, at, fence, repo, title, body, op FROM fence_proposal_pending "
+                "SELECT id, at, fence, repo, title, body, op, fingerprint FROM fence_proposal_pending "
                 "ORDER BY id ASC LIMIT 1").fetchone()
             if pending is not None:
-                pid, pat, pfence, prepo, ptitle, pbody, pop = pending
-                # The same proposal retrying sends its
+                pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
+                # The same proposal retrying — every
+                # immutable cleaned field matching the
+                # reservation's fingerprint — sends its
                 # freshly built body under the pending
-                # identity (the hand names the create by
-                # repository, title and op, and appends
-                # the marker itself); a different proposal
-                # reconciles the pending one as stored.
-                send_body = issue["body"] if ptitle == issue["title"] and prepo == repo else pbody
+                # identity (the ladder's numbers in it
+                # refresh freely); a different proposal,
+                # even under the same title, reconciles
+                # the pending one exactly as stored and
+                # is never answered with its success. A
+                # reservation from before fingerprints
+                # matches on the fence and title it kept.
+                same = prepo == repo and (
+                    pfingerprint == _fingerprint(fields) if pfingerprint
+                    else pfence == fields["fence"] and ptitle == issue["title"])
+                send_body = issue["body"] if same else pbody
                 got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": prepo, "label": LABEL, "fence": pfence,
@@ -205,7 +231,7 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
                                  (hand.now(), pfence, prepo, got.get("number")))
                     conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                if ptitle != issue["title"] or prepo != repo:
+                if not same:
                     raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
                 fields = {**fields, "fence": pfence}
                 repo = prepo
@@ -231,9 +257,10 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 if not hand.dry_run():
                     with hand.transaction(conn):
                         conn.execute(
-                            "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            (hand.now(), fields["fence"], repo, issue["title"], issue["body"], op))
+                            "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op, fingerprint) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (hand.now(), fields["fence"], repo, issue["title"], issue["body"], op,
+                             _fingerprint(fields)))
                 try:
                     got = actions.open_issue({"repo": repo, **issue, "op": op}, gh)
                 except hand.Refused:

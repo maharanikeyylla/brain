@@ -432,7 +432,7 @@ def _unfinished(alarm: Mapping[str, Any] | None) -> bool:
     return not alarm.get("issue") and bool(alarm.get("issue_error"))
 
 
-def _mirror_pendings(state: Mapping[str, Any]) -> None:
+def _mirror_pendings(state: Mapping[str, Any]) -> bool:
     """The unfinished GitHub work, mirrored to a
     sidecar the merge-base health check never reads:
     an older check consuming health.json clears the
@@ -456,8 +456,9 @@ def _mirror_pendings(state: Mapping[str, Any]) -> None:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         tmp.replace(path)
+        return True
     except OSError:
-        pass  # the state file still holds the records; the mirror is the rollback net
+        return False
 
 
 def _settled_refs(state: Mapping[str, Any]) -> dict[str, float]:
@@ -483,6 +484,37 @@ def _mark_settled(state: Json, records: list[Json], now: float) -> None:
     state["settled_refs"] = dict(sorted(settled.items(), key=lambda kv: kv[1])[-50:])
 
 
+def _restorable(record: Any, lane: str) -> bool:
+    """Whether a sidecar record carries the fields its
+    lane's recovery reads: a model record reaches
+    `_model_first`, which needs `opened_at` when no
+    stored first failure or parseable ref stands; a
+    cron record reaches `_legacy_cron_notice` and the
+    recovery payload, which read `opened_at` outright.
+    A malformed record is skipped, never allowed to
+    abort the check or discard its valid peers."""
+    if not isinstance(record, dict):
+        return False
+    ref = record.get("ref")
+    if not isinstance(ref, str) or not ref:
+        return False
+    recovered = record.get("recovered_at")
+    if recovered is not None and not isinstance(recovered, (int, float)):
+        return False
+    if isinstance(record.get("opened_at"), (int, float)):
+        return True
+    if lane == "model":
+        if isinstance(record.get("first_failed_at"), (int, float)):
+            return True
+        if ref.startswith("outage:"):
+            try:
+                float(ref.split(":", 1)[1])
+                return True
+            except ValueError:
+                return False
+    return False
+
+
 def _restore_pendings(state: Json) -> None:
     try:
         payload = json.loads(_pending_sidecar_path().read_text())
@@ -491,21 +523,45 @@ def _restore_pendings(state: Json) -> None:
     if not isinstance(payload, dict):
         return
     settled = _settled_refs(state)
-    for key, records_key in (("model", "pending_recovery"), ("cron", "cron_pending_recovery")):
+    for key, records_key, slot in (("model", "pending_recovery", "alarm"),
+                                   ("cron", "cron_pending_recovery", "cron_alarm")):
         section = payload.get(key)
         if not isinstance(section, list):
             continue  # a malformed section restores nothing; the primary check still runs
         records = _pending_list(state, records_key)
         known = {r.get("ref") for r in records if isinstance(r.get("ref"), str)}
-        for slot in ("alarm", "cron_alarm"):
-            alarm = state.get(slot)
-            if isinstance(alarm, dict) and isinstance(alarm.get("ref"), str):
-                known.add(alarm.get("ref"))
         for record in section:
-            ref = record.get("ref") if isinstance(record, dict) else None
-            if isinstance(ref, str) and ref not in known and ref not in settled and _unfinished(record):
+            if not _restorable(record, key) or not _unfinished(record):
+                continue
+            ref = record["ref"]
+            if ref in known or ref in settled:
+                continue
+            alarm = state.get(slot)
+            slot_ref = alarm.get("ref") if isinstance(alarm, dict) else None
+            if slot_ref == ref:
+                # The primary still holds this incident.
+                # A sidecar record that already recovered
+                # outranks a primary slot that still
+                # reads active (the slot an older checker
+                # would mistake for the current outage):
+                # the recovered work moves to the retry
+                # list and the slot frees.
+                if record.get("recovered_at") is not None and alarm.get("recovered_at") is None:
+                    state[slot] = None
+                    records.append(record)
+                    known.add(ref)
+                continue
+            if record.get("recovered_at") is None and not isinstance(alarm, dict):
+                # An active alarm whose notice never
+                # filed returns to its slot, never to the
+                # recovery list: recovery runs only once
+                # its lane reports healthy, and a still-
+                # failing lane files the notice as the
+                # live alarm it is.
+                state[slot] = record
+            else:
                 records.append(record)
-                known.add(ref)
+            known.add(ref)
 
 
 def load() -> Json:
@@ -521,10 +577,35 @@ def load() -> Json:
 
 
 def save(state: Mapping[str, Any]) -> None:
+    # The sidecar lands first, and a pending record is
+    # never published in the primary alone: the older
+    # checker clears the primary's active slot on a
+    # healthy probe without filing a pending notice,
+    # so work the mirror could not take must not be
+    # handed to it — the save refuses and the next
+    # check retries from the last published state.
+    # A recovered-but-unfinished record likewise never
+    # occupies the primary's active slot (the older
+    # checker reads an occupied slot as the current
+    # outage): in the written primary it rides the
+    # pending list, and the sidecar carries it too.
+    written = dict(state)
+    for slot, records_key in (("alarm", "pending_recovery"), ("cron_alarm", "cron_pending_recovery")):
+        alarm = written.get(slot)
+        if isinstance(alarm, dict) and alarm.get("recovered_at") is not None and _unfinished(alarm):
+            records = [dict(r) for r in written.get(records_key) or [] if isinstance(r, dict)]
+            if all(r.get("ref") != alarm.get("ref") for r in records):
+                records.append(dict(alarm))
+            written[records_key] = records
+            written[slot] = None
+    pending_owed = any(_unfinished(r) for key in ("pending_recovery", "cron_pending_recovery")
+                       for r in written.get(key) or [] if isinstance(r, dict)) or \
+        _unfinished(written.get("alarm")) or _unfinished(written.get("cron_alarm"))
+    if not _mirror_pendings(written) and pending_owed:
+        raise OSError("health pending sidecar could not be written; state not published")
     tmp = _path().with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp.write_text(json.dumps(written, indent=2, sort_keys=True) + "\n")
     tmp.replace(_path())
-    _mirror_pendings(state)
 
 
 # --- words ----------------------------------------------------------------------------------------
@@ -880,7 +961,7 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
 
 
 def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[str, int],
-                          include_slot: bool) -> tuple[Json | None, list[Json], list[Json]]:
+                          include_slot: bool, lane_healthy: bool = True) -> tuple[Json | None, list[Json], list[Json]]:
     """Retries the GitHub work of model incidents already
     recovered: the retired records in `pending_recovery`, and —
     when INCLUDE_SLOT — the alarm slot itself while it holds a
@@ -897,7 +978,12 @@ def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[s
             settled_slot = slot
             state["alarm"] = None
     records = _pending_list(state, "pending_recovery")
-    settled = [r for r in records if _settle_model_record(state, r, now, holds, errors)]
+    # A record with no recovery moment is an active
+    # alarm restored beside a successor: it settles
+    # only once the model answers again.
+    settled = [r for r in records
+               if (r.get("recovered_at") is not None or lane_healthy)
+               and _settle_model_record(state, r, now, holds, errors)]
     done = {id(r) for r in settled}
     records[:] = [r for r in records if id(r) not in done]
     _mark_settled(state, ([settled_slot] if settled_slot else []) + settled, now)
@@ -1099,12 +1185,17 @@ def _settle_cron_record(alarm: Json, now: float) -> bool:
     return True
 
 
-def _drive_cron_pendings(state: Json, now: float) -> tuple[list[Json], list[Json]]:
+def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True) -> tuple[list[Json], list[Json]]:
     """Retries the retired cron records in
     `cron_pending_recovery`, each on its own. The records still
     pending, and the ones this check settled."""
     records = _pending_list(state, "cron_pending_recovery")
-    settled = [r for r in records if _settle_cron_record(r, now)]
+    # A record with no recovery moment is an active
+    # alarm restored beside a successor: it settles
+    # only once its lane reports healthy, never while
+    # the jobs are still stuck.
+    settled = [r for r in records
+               if (r.get("recovered_at") is not None or lane_healthy) and _settle_cron_record(r, now)]
     done = {id(r) for r in settled}
     records[:] = [r for r in records if id(r) not in done]
     _mark_settled(state, settled, now)
@@ -1140,7 +1231,7 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         # its unfiled notice.
         _pending_list(state, "cron_pending_recovery").append(alarm)
         alarm = None
-    pending, settled = _drive_cron_pendings(state, now)
+    pending, settled = _drive_cron_pendings(state, now, lane_healthy=not stale)
     if stale and alarm:
         if not alarm.get("issue"):
             # The stored first notice, verbatim: the
@@ -1898,7 +1989,8 @@ def check() -> Json:
             # on failing checks too: a successor outage
             # (or a blip below its threshold) never
             # pauses the old incident's notice or close.
-            _, pending, _ = _drive_model_pendings(state, now, holds, errors, include_slot=True)
+            _, pending, _ = _drive_model_pendings(state, now, holds, errors, include_slot=True,
+                                                  lane_healthy=False)
             alarm = state.get("alarm")
             if pending:
                 out["pending_recovery"] = len(pending)

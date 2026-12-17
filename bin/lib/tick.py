@@ -2424,8 +2424,13 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         return {"unsent": True, "failed": result.get("outcome") == "failed"}
     if code != 0 or result.get("outcome") != "opened":
         return None
+    # The recorded title is the admitted one the hand
+    # published, already house-styled once: the request
+    # is styled once and compared against it as
+    # recorded, never styled a second time (a second
+    # pass rewrites some admitted titles again).
     if isinstance(title, str) and result.get("title") is not None and \
-            _admitted_title(result.get("title")) != _admitted_title(title):
+            str(result.get("title")).strip() != (_admitted_title(title) or "").strip():
         # The identity landed, but for different words:
         # reporting it as this request's issue would
         # tell the caller its revised create exists
@@ -2511,6 +2516,7 @@ def resume(deadline: float) -> list[Json]:
         # nothing, so the expiry and off-switch refusals
         # below must not re-report it as unsent.
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
+        create_rejected = False
         try:
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2571,7 +2577,11 @@ def resume(deadline: float) -> list[Json]:
                     # published nothing: the queued
                     # uncertainty is settled, and the hold
                     # checks below may refuse it as unsent.
+                    # A rejection (`failed`) rides along: a
+                    # new send after it spends today's
+                    # allowance, never yesterday's charge.
                     create_uncertain = False
+                    create_rejected = bool(landed.get("failed"))
                     landed = None
                 if landed is not None:
                     entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
@@ -2622,8 +2632,18 @@ def resume(deadline: float) -> list[Json]:
                 # checkpoint and the count) proves
                 # nothing, so the charge is made below,
                 # before the send, instead of skipped.
-                counted = _admission_charged(op)
-            token = _counted_replay.set(counted)
+                # A retry that can send a new POST — after
+                # a rejection, or while the earlier create
+                # is still uncertain (its hand reconciles
+                # read-only first, but may then POST) —
+                # stands only on a charge dated today.
+                counted = (_admission_charged_today(op) if (create_rejected or create_uncertain)
+                           else _admission_charged(op))
+            # An uncertain replay passes the route's cap
+            # check so read-only reconciliation can run
+            # at a spent cap; the charge below decides
+            # whether it may POST.
+            token = _counted_replay.set(counted or create_uncertain)
             try:
                 name, argv, body = ROUTES[do](intent)
             finally:
@@ -2675,7 +2695,16 @@ def resume(deadline: float) -> list[Json]:
                 # whose replay exemption a recorded
                 # charge, not a flag, proves.
                 if not counted:
-                    _charge_admission(do, op)
+                    try:
+                        _charge_admission(do, op, today_only=create_rejected or create_uncertain)
+                    except ValueError:
+                        if not create_uncertain:
+                            raise
+                        # Today's allowance is spent: the
+                        # retry may still reconcile
+                        # read-only (confirm an opening the
+                        # ledger missed) but may not POST.
+                        body = {**body, "reconcile_only": True}
                     counted = True
                 item = {**item, "op": op, "counted": True, "may_have_published": True}
                 _save_deferred([item, *items[index + 1:], *kept])
@@ -2700,6 +2729,18 @@ def resume(deadline: float) -> list[Json]:
                                 if create_uncertain or paced["rule"] == "open_uncertain" else {})})
             else:
                 entry["paced"].pop("deferred", None)
+                if do == "open_issue" and create_uncertain and code == 0:
+                    # The final retry sent nothing (its
+                    # ledger was unavailable) after the
+                    # hold expired: expiry stops another
+                    # send, but the earlier POST may still
+                    # have landed, so the terminal result
+                    # carries that uncertainty unless the
+                    # ledger settled it above.
+                    final = out.get("result") if isinstance(out.get("result"), dict) else out
+                    if final.get("open_not_sent") and not final.get("open_uncertain"):
+                        merged = {**final, "open_uncertain": True}
+                        out = {**out, "result": merged} if isinstance(out.get("result"), dict) else merged
                 _landed(entry, do, intent, code, out, [], [])
         except (KeyError, ValueError) as exc:
             entry.update(status="refused",

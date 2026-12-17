@@ -54,7 +54,8 @@ if verb == "create-outcome":
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain"}}))
     elif nonce in sent_ops and nonce == os.environ.get("FAKE_GH_OPENED_OP"):
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "opened",
-                                                     "number": 41, "html_url": "u41", "title": "t"}}))
+                                                     "number": 41, "html_url": "u41",
+                                                     "title": os.environ.get("FAKE_GH_OPENED_TITLE") or "t"}}))
     else:
         print(json.dumps({"status": "ok", "result": {"repo": (body or {}).get("repo"),
                                                      "outcome": "no_record"}}))
@@ -440,6 +441,57 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual(out["op"], "dddddddddddddddd")
         after = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
         self.assertEqual(after, before)
+
+    def test_a_revised_request_is_not_answered_with_the_originals_issue(self):
+        # "a — b" and "a, b" publish the same title,
+        # so the landed issue matches the retry's
+        # words — but the admission binds the op to
+        # the original request, and the revised retry
+        # is refused instead of answered with it.
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": "eeeeeeeeeeeeeeee",
+                        "FAKE_GH_OPENED_TITLE": "a, b"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "a — b", "text": "b", "op": "eeeeeeeeeeeeeeee"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        before = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "a, b", "text": "b", "op": "eeeeeeeeeeeeeeee"})
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("different create", out["reason"])
+        after = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
+        self.assertEqual(after, before)
+
+    def test_an_uncertain_retry_on_yesterdays_charge_reconciles_read_only_at_the_cap(self):
+        # The first dispatch charged yesterday; today
+        # the cap is spent. The uncertain retry may
+        # reconcile read-only but may not start a POST
+        # on yesterday's charge: the hand is asked
+        # with reconcile_only, and no new charge lands.
+        import datetime as dt
+        op = "abababababababab"
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        # Age the charge to yesterday and spend today.
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        today = dt.datetime.fromtimestamp(float(os.environ.get("TEENY_NOW") or 0), dt.timezone.utc) \
+            if os.environ.get("TEENY_NOW") else dt.datetime.now(dt.timezone.utc)
+        day = caps["day"]
+        yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        caps["charged"][op] = yesterday
+        caps["charged"]["f" * 32] = day
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps["charged"][op], yesterday)  # no charge was spent on the read-only retry
 
     def test_a_confirmed_create_still_answers_ok(self):
         opened = {"status": "ok", "result": {"opened_issue": "tiny-terminal/brain",

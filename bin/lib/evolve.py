@@ -5610,7 +5610,10 @@ def refresh_problems(cfg: Config, publisher: "Publisher | None") -> list[int]:
         # The repository the issue was filed on (its link), should
         # EVOLVE_ISSUE_REPO have moved since; mine by the name it has now.
         filed_on = re.match(r"https://github\.com/([^/]+/[^/]+)/issues/\d+", str(item.get("url") or ""))
-        repo = current_slug(filed_on.group(1)) if filed_on else cfg["EVOLVE_ISSUE_REPO"]
+        # The stored repository names where the issue
+        # was filed even when no URL survived; the
+        # configured repository is only the last resort.
+        repo = current_slug(filed_on.group(1)) if filed_on else (item.get("repo") or cfg["EVOLVE_ISSUE_REPO"])
         try:
             state = ask(repo, int(item["issue"]))
         except Exception as exc:  # noqa: BLE001 - an unanswered question keeps the issue listed
@@ -5622,7 +5625,7 @@ def refresh_problems(cfg: Config, publisher: "Publisher | None") -> list[int]:
         if str(state or "open").lower() != "closed":
             continue
         append_jsonl(problems_log(), {"key": item["key"], "kind": item.get("kind"), "issue": item["issue"],
-                                      "url": item.get("url"), "closed": True, "at": iso(now())})
+                                      "repo": repo, "url": item.get("url"), "closed": True, "at": iso(now())})
         closed.append(int(item["issue"]))
     if closed:
         say("problem issue(s) closed on GitHub, no longer listed: " + ", ".join(f"#{n}" for n in closed))
@@ -5714,9 +5717,20 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
         try:
             if numbers and _issue_open(publisher, issue_repo, numbers[-1]):
                 number = numbers[-1]
+                # The URL comes from the same filing as
+                # the repository and number: a number
+                # reused on another repository must not
+                # borrow the first filing's link.
+                def _same_filing(r: Json) -> bool:
+                    if r.get("issue") != number or not r.get("url"):
+                        return False
+                    if r.get("repo") == issue_repo:
+                        return True
+                    named = re.match(r"https://github\.com/([^/]+/[^/]+)/issues/\d+", str(r.get("url")))
+                    return r.get("repo") is None and named is not None and named.group(1) == issue_repo
+
                 entry.update(issue=number, repo=issue_repo,
-                             url=next((r.get("url") for r in reversed(seen) if r.get("issue") == number
-                                       and r.get("url")), None))
+                             url=next((r.get("url") for r in reversed(seen) if _same_filing(r)), None))
                 # Told today: the issue opened, or a comment went through. One
                 # GitHub refused (issue_error) is tried again at the next run.
                 if any(r.get("issue") == number and r.get("repo") in (None, issue_repo)
@@ -9489,11 +9503,12 @@ def problem_issues() -> list[Json]:
     for r in read_jsonl(problems_log()):
         if isinstance(r.get("issue"), int) and not r.get("resumed") and r.get("key"):
             if r.get("closed"):
-                if (latest.get(str(r["key"])) or {}).get("issue") == r["issue"]:
+                standing = latest.get(str(r["key"])) or {}
+                if standing.get("issue") == r["issue"] and r.get("repo") in (None, standing.get("repo")):
                     del latest[str(r["key"])]
                 continue
             latest[str(r["key"])] = {"key": r["key"], "kind": r.get("kind"), "issue": r["issue"], "url": r.get("url"),
-                                     "last": r.get("at")}
+                                     "repo": r.get("repo"), "last": r.get("at")}
     return sorted(latest.values(), key=lambda r: str(r.get("last") or ""))
 
 

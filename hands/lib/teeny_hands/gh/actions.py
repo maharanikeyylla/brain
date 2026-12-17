@@ -831,6 +831,32 @@ def _create_rows(conn: Any, repo: str, identity: str, title: str) -> list[Json]:
     return matched
 
 
+def _settled_intent_ids(rows: list[Json]) -> set[int]:
+    """The intent rowids a failure or not-sent row has
+    settled, read exactly as `_create_state` reads
+    them: a named row settles only the intent it
+    names, an unnamed one the intents before it."""
+    outcomes = [row for row in rows if row["verb"] in _CREATE_VERBS]
+    intent_rows = [row for row in outcomes if row["verb"] == "open-issue-intent"]
+    settled: set[int] = set()
+    for row in outcomes:
+        if row["verb"] == "open-issue-failed":
+            named = row["detail"].get("intent_rowid")
+            if isinstance(named, int) and any(r["rowid"] == named for r in intent_rows):
+                settled.add(named)
+            else:
+                settled.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
+        elif row["verb"] == "open-issue-not-sent":
+            named = row["detail"].get("intent_rowid")
+            if isinstance(named, int):
+                if any(r["rowid"] == named for r in intent_rows):
+                    settled.add(named)
+            elif not any(r["verb"] == "open-issue-sending" and r["rowid"] < row["rowid"]
+                         for r in rows):
+                settled.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
+    return settled
+
+
 def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
     """What matching ledger ROWS (oldest first) prove
     about one create: ("opened", {number, html_url})
@@ -897,7 +923,18 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
     intent_rows = [row for row in outcomes if row["verb"] == "open-issue-intent"]
     for row in outcomes:
         if row["verb"] == "open-issue-failed":
-            settled_intents.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
+            # A rejection settles only its sender's
+            # intent when the row names it: a peer's
+            # prepared-but-unsent intent stays live, so
+            # the peer's later claim is one the outcome
+            # reader can see. An unnamed failure row
+            # (written before rows named their intent)
+            # settles the intents that stood before it.
+            named = row["detail"].get("intent_rowid")
+            if isinstance(named, int) and any(r["rowid"] == named for r in intent_rows):
+                settled_intents.add(named)
+            else:
+                settled_intents.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
             settled_state = "failed"
         elif row["verb"] == "open-issue-not-sent":
             named = row["detail"].get("intent_rowid")
@@ -965,7 +1002,9 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                     return "opened", info
                 if state == "uncertain" and info.get("sending"):
                     return "uncertain", info
-                intents = [row for row in rows if row["verb"] == "open-issue-intent"]
+                settled_ids = _settled_intent_ids(rows)
+                intents = [row for row in rows if row["verb"] == "open-issue-intent"
+                           and row["rowid"] not in settled_ids]
                 # The marker binds the caller's own
                 # intent, never the newest intent
                 # standing: a peer that wrote its intent
@@ -1134,7 +1173,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     (optional) is the create's execution deadline: a create queued past it
     — behind the broker's lock, say — is refused `open_not_sent` instead of
     publishing on evidence that has gone stale since the caller decided."""
-    body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op"))
+    body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op", "reconcile_only"))
+    reconcile_only = body.get("reconcile_only") is True
     deadline = _create_deadline(body)
     owner, name = split_repo(body["repo"])
     if not is_own(owner):
@@ -1183,6 +1223,18 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # No candidate and no sending marker: the
             # earlier writer died before sending, so
             # this call may claim the send below.
+        if reconcile_only:
+            # Read-only reconciliation only: the caller
+            # could not charge a new send today, so the
+            # ledger and listing above may confirm an
+            # opening but nothing may POST. An intent
+            # still standing stays uncertain; a settled
+            # or absent one sent nothing.
+            if state == "uncertain":
+                return {"open_uncertain": True, "repo": repo, "op": identity}
+            return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "op": identity}
+    if reconcile_only:
+        return {"open_not_sent": True, "reconcile_only": True, "repo": repo}
     if _deadline_passed(deadline):
         # Recorded like a landed write: a caller whose
         # answer was lost can still find proof this create
@@ -1260,6 +1312,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # lost can still tell a sent-and-rejected create
         # (attempt stands) from one refused unsent.
         _record("open-issue-failed", repo, False, None, title=fields["title"],
+                intent_rowid=(claimed.get("intent_rowid") if identity is not None else intent_rowid),
                 **({"op": identity} if identity else {}))
         raise
     try:
@@ -1340,6 +1393,11 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 # No candidate and no sending marker: the
                 # earlier writer died before sending, so
                 # this call may claim the send below.
+            if body.get("reconcile_only") is True:
+                if state == "uncertain":
+                    return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
+                return {"open_not_sent": True, "reconcile_only": True, "repo": repo,
+                        "external": True, "op": identity}
         if _deadline_passed(deadline):
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
@@ -1409,6 +1467,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 return {"open_uncertain": True, "repo": repo, "external": True,
                         **({"op": identity} if identity else {})}
             _record("open-issue-failed", repo, True, None, title=fields["title"],
+                    intent_rowid=(claimed.get("intent_rowid") if identity is not None else intent_rowid),
                     **({"op": identity} if identity else {}))
             raise
         number = _valid_issue_number(opened.get("number"))

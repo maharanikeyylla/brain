@@ -2241,6 +2241,85 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["refused"])
         self.assertNotIn("uncertain", got[0]["result"])
 
+    def test_the_recorded_title_is_compared_as_admitted_not_styled_twice(self):
+        # The ledger's title is the admitted one the
+        # hand published ("fix—" admitted as "fix,"):
+        # the request is styled once and compared
+        # against it as recorded. A genuinely different
+        # admitted title still mismatches.
+        tick = _tick_module()
+        opened = (0, {"status": "ok", "result": {"outcome": "opened", "number": 7,
+                                                 "html_url": "u7", "title": "fix,"}})
+        with mock.patch.object(tick, "_run_hand", return_value=opened):
+            got = tick._reconciled_create("0123456789abcdef", "tiny-terminal/brain", "fix—")
+        self.assertEqual(got["status"], "ok")
+        other = (0, {"status": "ok", "result": {"outcome": "opened", "number": 7,
+                                                "html_url": "u7", "title": "other,"}})
+        with mock.patch.object(tick, "_run_hand", return_value=other):
+            got = tick._reconciled_create("0123456789abcdef", "tiny-terminal/brain", "fix—")
+        self.assertTrue(got.get("mismatch"))
+
+    def test_a_rejected_create_retried_next_day_spends_todays_charge(self):
+        # Rejected at 23:30, retried at 00:10 inside
+        # the hold: yesterday's charge does not
+        # authorize the new send. With today's slot
+        # spent the retry sends nothing; with it free
+        # the retry is charged today and sends.
+        item = self.held_issue(T0)
+        tick = self.tick_module
+        op = "0123456789abcdef" * 2
+        for spent in (True, False):
+            tick._caps_path().unlink(missing_ok=True)
+            tick._save_deferred([{**item, "op": op, "counted": True,
+                                  "deferred_at": T0 + 16.5 * 3600}])
+            self.at(16.5 * 3600)  # 23:30, the rejection's day
+            tick._charge_admission("open_issue", op)
+            if spent:
+                self.at(17 * 3600)  # midnight: spend today's slot on another create
+                tick._charge_admission("open_issue", "f" * 32)
+            self.at(17 * 3600 + 600)
+            sent = []
+
+            def fake_send(do, name, argv, body, deadline, charge=True):
+                sent.append(body)
+                return 0, {"result": {"opened_issue": "tiny-terminal/brain", "number": 7,
+                                      "html_url": "u7"}}, None
+
+            with mock.patch.object(tick, "_run_hand", return_value=(0, {"outcome": "failed"})), \
+                    mock.patch.object(tick, "_send", side_effect=fake_send):
+                got = tick.resume(time.monotonic() + 300)
+            if spent:
+                self.assertEqual(sent, [])
+                self.assertEqual([r["status"] for r in got], ["refused"])
+            else:
+                self.assertEqual(len(sent), 1)
+                self.assertTrue(tick._admission_charged_today(op))
+
+    def test_uncertainty_survives_a_final_retry_that_sent_nothing(self):
+        # The retry starts inside the hold; the hand
+        # answers open_not_sent after the hold expired
+        # (its ledger unavailable). Expiry stops
+        # another send, but the terminal result keeps
+        # the earlier uncertainty.
+        item = self.held_issue(T0)
+        tick = self.tick_module
+        tick._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef",
+                              "may_have_published": True}])
+        self.at(3500)
+
+        def fake_send(do, name, argv, body, deadline, charge=True):
+            self.at(3700)  # the hold expires while the send is in flight
+            return 0, {"result": {"open_not_sent": True, "ledger_unavailable": True}}, \
+                {"rule": "open_not_sent", "deferred": True}
+
+        with mock.patch.object(tick, "_run_hand", return_value=(0, {"outcome": "uncertain"})), \
+                mock.patch.object(tick, "_send", side_effect=fake_send):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
+        self.assertEqual(tick._load_deferred(), [])
+
     def test_a_reconciled_issue_is_reported_as_already_open_not_sent_this_beat(self):
         # The ledger already held the create: this beat
         # sent nothing, and the report says so instead of

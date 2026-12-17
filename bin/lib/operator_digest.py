@@ -768,7 +768,13 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
                                                  "repository is still unlabelled"})
                 out["sent"] = None
                 return out
-            _save_pending(None)
+            if not _save_pending(None):
+                # The checkpoint still stands: this run
+                # must not save a fresh identity over it.
+                out.setdefault("not_sent", []).append(
+                    {"digest": "full", "reason": "the recovered filing's checkpoint could not be cleared"})
+                out["sent"] = None
+                return out
             number = None  # settled on the repository it was filed on; this run's digest goes to REPO
         elif number is not None:
             # A recovered number names the issue the
@@ -780,16 +786,27 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
             # rather than open on a guess.
             state = _issue_state(gh, repo, number)
             if state == "closed":
-                _save_pending(None)
+                if not _save_pending(None):
+                    out.setdefault("not_sent", []).append(
+                        {"digest": "full", "reason": "the recovered filing's checkpoint could not be cleared"})
+                    out["sent"] = None
+                    return out
                 number = None
             elif state == "open" and labelled:
                 # Labelled and confirmed open: the
                 # filing is settled, and the checkpoint
                 # clears before the edit carries the
-                # digest. Unlabelled, it stands for
-                # the next run's label retry.
-                _save_pending(None)
-                keep_marker = False
+                # digest. The marker leaves the body
+                # only once that clear lands: while the
+                # checkpoint stands it may still depend
+                # on the marker, so a failed clear keeps
+                # the marker on the edit. Unlabelled, it
+                # stands for the next run's label retry.
+                if _save_pending(None):
+                    keep_marker = False
+                else:
+                    marker = f"\n\n<!-- oa-op:{pending['op']} -->"
+                    full, short = full + marker, short + marker
             elif state is None:
                 out.setdefault("not_sent", []).append(
                     {"digest": "full", "reason": "the recovered digest issue's state could not be read"})
@@ -858,6 +875,14 @@ def main(argv: list[str] | None = None) -> int:
         out = deliver(full, short, repo, gh)
     except GitHubError as error:
         print(json.dumps({"sent": None, "error": _github_error(error)}))
+        return 1
+    except hand.HandError as error:
+        # The delivery lock timed out (a scheduled run
+        # still holds it): nothing was read or written,
+        # so the checkpoint stands as it was and the
+        # answer is the delivery-error JSON, never a
+        # traceback.
+        print(json.dumps({"sent": None, "error": str(error)}))
         return 1
     out["counts"] = {q.key: (None if q.error else q.count) for q in queues}
     print(json.dumps(out, sort_keys=True))

@@ -116,6 +116,66 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.inbox(), [])
         self.assertEqual(self.gh.seen, [])
 
+    def sidecar(self, payload) -> None:
+        (self.root / "state" / "health-pending.json").write_text(json.dumps(payload))
+
+    def test_a_restored_active_alarm_returns_to_its_slot_not_recovery(self):
+        # The sidecar holds an active alarm whose
+        # notice never filed, and health.json is gone.
+        # While the model is still down the restored
+        # alarm files its notice as the live alarm it
+        # is — no recovery comment, no close — and
+        # only the healthy check settles it.
+        self.sidecar({"model": [{"ref": f"outage:{T0}", "opened_at": T0, "first_failed_at": T0,
+                                 "issue": None, "issue_error": "refused: the hand could not record it"}],
+                      "cron": []})
+        state = health.load()
+        self.assertEqual(state["alarm"]["ref"], f"outage:{T0}")
+        self.assertEqual(state["pending_recovery"], [])
+        self.model(DEAD)
+        self.at(QUARTER)
+        health.check()
+        self.at(2 * QUARTER)
+        health.check()
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)  # the notice, filed live
+        self.assertEqual(self.gh.requests("PATCH"), [])  # nothing closed during the outage
+        self.model(ALIVE)
+        self.at(3 * QUARTER)
+        health.check()
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertIsNone(self.state()["alarm"])
+
+    def test_a_malformed_sidecar_record_is_skipped_without_losing_valid_ones(self):
+        self.sidecar({"model": [{"ref": "x", "issue_error": "refused"},
+                                {"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,
+                                 "issue": 41, "issue_error": "the close was not confirmed",
+                                 "pending": "close"}],
+                      "cron": [{"ref": "cron:1", "issue_error": "refused"}]})
+        state = health.load()
+        self.assertEqual([r["ref"] for r in state["pending_recovery"]], [f"outage:{T0}"])
+        self.assertEqual(state["cron_pending_recovery"], [])
+
+    def test_a_recovered_record_never_occupies_the_published_active_slot(self):
+        state = health.load()
+        state["alarm"] = {"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,
+                          "issue": 41, "issue_error": "the close was not confirmed", "pending": "close"}
+        health.save(state)
+        published = self.state()
+        self.assertIsNone(published["alarm"])
+        self.assertEqual([r["ref"] for r in published["pending_recovery"]], [f"outage:{T0}"])
+        sidecar = json.loads((self.root / "state" / "health-pending.json").read_text())
+        self.assertEqual([r["ref"] for r in sidecar["model"]], [f"outage:{T0}"])
+
+    def test_pending_work_is_not_published_when_the_sidecar_cannot_be_written(self):
+        state = health.load()
+        state["pending_recovery"] = [{"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,
+                                      "issue": 41, "issue_error": "the close was not confirmed",
+                                      "pending": "close"}]
+        (self.root / "state" / "health-pending.json").mkdir()
+        with self.assertRaises(OSError):
+            health.save(state)
+        self.assertFalse((self.root / "state" / "health.json").exists())
+
     def test_an_empty_answer_is_a_failure(self):
         self.model(result({"response": "  "}))
         out = health.check()
@@ -342,7 +402,9 @@ class HealthTest(unittest.TestCase):
         out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", 41))
         self.assertIn("issue_error", out)
-        self.assertEqual(self.state()["alarm"]["issue"], 41)
+        # The recovered record rides the pending list
+        # in the published state, never the active slot.
+        self.assertEqual(self.state()["pending_recovery"][0]["issue"], 41)
         self.gh.routes.pop(0)
         self.at(4 * QUARTER)
         out = health.check()
@@ -365,7 +427,7 @@ class HealthTest(unittest.TestCase):
             out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", None))
         self.assertIn("issue_error", out)
-        self.assertIsNotNone(self.state()["alarm"])
+        self.assertEqual(len(self.state()["pending_recovery"]), 1)
         self.assertEqual(self.gh.requests("POST", ISSUES), [])
         self.at(3 * QUARTER)
         out = health.check()
@@ -452,7 +514,7 @@ class HealthTest(unittest.TestCase):
         self.at(2 * QUARTER)
         out = health.check()
         self.assertEqual(out["alarm"], "clear_pending")
-        notice = self.state()["alarm"]["notice"]
+        notice = self.state()["pending_recovery"][0]["notice"]
         self.assertEqual(notice["title"], "Teeny's model is not answering (since 2026-11-11 12:00 UTC)")
         self.assertEqual(notice["op"], hashlib.sha256(f"outage:{int(T0)}".encode()).hexdigest()[:32])
         landed = self.gh.requests("POST", ISSUES)[0].json()
@@ -491,15 +553,15 @@ class HealthTest(unittest.TestCase):
         self.at(3 * QUARTER)
         out = health.check()
         self.assertEqual(out["alarm"], "clear_pending")
-        live_error = self.state()["alarm"]["issue_error"]
+        live_error = self.state()["pending_recovery"][0]["issue_error"]
         self.assertTrue(live_error)
         self.configure(DRY_RUN="1")
         self.at(4 * QUARTER)
         out = health.check()
         self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", 41))
-        self.assertEqual(self.state()["alarm"]["issue"], 41)
-        self.assertEqual(self.state()["alarm"]["issue_error"], live_error)
-        self.assertEqual(self.state()["alarm"]["pending"], "close")
+        self.assertEqual(self.state()["pending_recovery"][0]["issue"], 41)
+        self.assertEqual(self.state()["pending_recovery"][0]["issue_error"], live_error)
+        self.assertEqual(self.state()["pending_recovery"][0]["pending"], "close")
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
         self.configure(DRY_RUN="0")
         self.gh.routes.pop(0)
@@ -526,7 +588,7 @@ class HealthTest(unittest.TestCase):
         self.at(3 * QUARTER)
         out = health.check()
         self.assertEqual(out["alarm"], "clear_pending")
-        self.assertIsNotNone(self.state()["alarm"])
+        self.assertEqual(len(self.state()["pending_recovery"]), 1)
         self.configure(DRY_RUN="0")
         self.at(4 * QUARTER)
         out = health.check()
@@ -910,7 +972,7 @@ class HealthTest(unittest.TestCase):
             self.at(QUARTER)
             out = health.check()
             self.assertEqual(out["cron_alarm"], "clear_pending")
-            self.assertIsNotNone(self.state()["cron_alarm"])
+            self.assertEqual(len(self.state()["cron_pending_recovery"]), 1)
             self.assertEqual(self.gh.requests("POST", ISSUES), [])
         self.storage([("j1", "teeny.mail-inbound", 3 * QUARTER + 3600, True)])
         self.at(2 * QUARTER)

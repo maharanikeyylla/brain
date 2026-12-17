@@ -327,6 +327,58 @@ class DeliverTest(Fixture):
         self.assertEqual(got["sent"], None)
         save.assert_not_called()
 
+    def test_the_real_reconcile_keeps_the_checkpoint_when_the_state_read_fails(self):
+        # The real _reconcile (not a mock): the label
+        # lands, the state read fails, and the saved
+        # checkpoint — written to its real file — is
+        # still standing afterwards.
+        from unittest import mock
+
+        pending = {"repo": "tiny-terminal/brain", "title": digest.TITLE, "op": "0123456789abcdef" * 2}
+        self.assertTrue(digest._save_pending(pending))
+        out = {"repo": "tiny-terminal/brain", "issue": None}
+        with mock.patch.object(digest, "_create", return_value={"number": 41}), \
+                mock.patch.object(digest, "_ensure_label", return_value=True), \
+                mock.patch.object(digest, "_issue_state", return_value=None):
+            got = digest._deliver_locked("full", "short", "tiny-terminal/brain", object(), out, True)
+        self.assertEqual(got["sent"], None)
+        self.assertEqual(digest._load_pending(), pending)
+
+    def test_the_marker_stays_when_clearing_the_checkpoint_fails(self):
+        # Labelled and open, but the checkpoint clear
+        # fails: the edit still carries the operation
+        # marker the standing checkpoint depends on.
+        from unittest import mock
+
+        pending = {"repo": "tiny-terminal/brain", "title": digest.TITLE, "op": "0123456789abcdef" * 2}
+        out = {"repo": "tiny-terminal/brain", "issue": None}
+        edited = {}
+
+        def fake_edit(repo, number, full, short, gh, out):
+            edited["full"] = full
+            return out
+
+        with mock.patch.object(digest, "_load_pending", return_value=pending), \
+                mock.patch.object(digest, "_reconcile", return_value=(41, True, True, True)), \
+                mock.patch.object(digest, "_issue_state", return_value="open"), \
+                mock.patch.object(digest, "_save_pending", return_value=False), \
+                mock.patch.object(digest, "_edit", side_effect=fake_edit):
+            digest._deliver_locked("full", "short", "tiny-terminal/brain", object(), out, True)
+        self.assertIn(f"<!-- oa-op:{pending['op']} -->", edited["full"])
+
+    def test_a_lock_timeout_answers_delivery_json_not_a_traceback(self):
+        from unittest import mock
+
+        with mock.patch.object(digest, "gather", return_value=[]), \
+                mock.patch.object(digest, "render", return_value="full"), \
+                mock.patch.object(digest, "render_short", return_value="short"), \
+                mock.patch.object(digest, "_gh", return_value=object()), \
+                mock.patch.object(digest, "deliver", side_effect=hand.HandError("the operator-digest lock timed out")):
+            code, out = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["sent"], None)
+        self.assertIn("lock", json.loads(out)["error"])
+
     def test_a_malformed_checkpoint_stops_delivery(self):
         # Invalid JSON is not an absent checkpoint:
         # delivery stops with the structured error
