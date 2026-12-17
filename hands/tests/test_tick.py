@@ -2752,6 +2752,42 @@ class TickTest(unittest.TestCase):
         self.assertTrue(any("the issue had already been opened, so nothing was sent this beat" in t
                             for t in told), told)
 
+    def test_an_issue_found_by_a_reconcile_only_retry_is_reported_as_already_open(self):
+        # The create's outcome is uncertain and
+        # today's cap is spent, so the replay goes
+        # to the hand reconcile-only; the hand finds
+        # the issue the earlier POST opened and
+        # sends nothing. The report says the issue
+        # had already been opened — not that pacing
+        # held it and it went out this beat.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef",
+                                          "may_have_published": True}])
+        self.at(600)
+        bodies = []
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"outcome": "uncertain"}
+
+        def fake_send(do, name, argv, body, deadline, charge=True):
+            bodies.append(body)
+            return 0, {"status": "ok", "result": {"repo": body["repo"], "number": 7,
+                                                  "html_url": "u7", "already_opened": True}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_charge_admission",
+                                  side_effect=ValueError("the daily issue cap is spent")), \
+                mock.patch.object(self.tick_module, "_send", side_effect=fake_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertTrue(bodies[0].get("reconcile_only"))
+        self.assertTrue(got[0]["paced"].get("reconciled"))
+        told = [p["text"] for p in stimuli.pending() if p["surface"] == "hand"]
+        self.assertTrue(any("the issue had already been opened, so nothing was sent this beat" in t
+                            for t in told), told)
+        self.assertFalse(any("went out by itself" in t for t in told), told)
+
     def test_a_held_issue_outcome_is_reported_before_it_leaves_the_queue(self):
         # A beat that stops between reporting and the
         # queue rewrite must replay the item, not lose

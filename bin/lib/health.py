@@ -807,15 +807,23 @@ def _merge_primary_owners(state: Json) -> None:
                     # Proven separate incidents: an
                     # unresolved mark an earlier load
                     # left on the record no longer holds
-                    # its filing beside the slot.
+                    # its filing beside the slot, and
+                    # the slot's preserved issue goes
+                    # with it — a record saved before
+                    # the evidence carried the slot's
+                    # opening moment would otherwise
+                    # adopt the later incident's issue
+                    # on the lane's title shape alone.
                     record.pop("handoff_unresolved", None)
+                    record.pop("rollback_issue", None)
                     continue
                 if handoff == "unknown":
                     record["handoff_unresolved"] = True
                     continue
             merged = dict(record)
             for key in ("recovered_at", "recovered_by", "alarm_noted",
-                        "recovered_noted", "recovery_commented", "pending"):
+                        "recovered_noted", "recovery_commented", "pending",
+                        "recovery_comment_attempted_at", "recovery_comment_body"):
                 if merged.get(key) is None and alarm.get(key) is not None:
                     merged[key] = alarm[key]
             if isinstance(alarm.get("issue"), int) and not isinstance(record.get("issue"), int):
@@ -1420,6 +1428,196 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
     return "none"
 
 
+def _since_stamp(text: str) -> float | None:
+    """A cron notice title's missed-slot moment, in
+    either shape the title builders write: the live
+    builder's ISO stamp, or the legacy builder's
+    `YYYY-MM-DD HH:MM UTC`. None when neither reads."""
+    stamp = _iso_stamp(text)
+    if stamp is not None:
+        return stamp
+    try:
+        parsed = dt.datetime.strptime(text, "%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def _apply_rollback_progress(alarm: Json, evidence: Mapping[str, Any]) -> None:
+    """Restores the rollback slot's settlement progress
+    from its preserved evidence onto an adopted alarm:
+    a slot that already commented carries that progress
+    (and the exact words it sent, so a lost reply can
+    be read back instead of posted twice), and a slot
+    whose close completed settles here without a
+    second comment or PATCH — an issue open again
+    after a completed close was reopened by an
+    operator, and the close below leaves it open. A
+    close still owed (comment landed, close attempted
+    but unconfirmed) keeps its attempt stamp, so the
+    retry verifies state before closing again."""
+    if evidence.get("recovery_commented"):
+        alarm["recovery_commented"] = True
+    if isinstance(evidence.get("recovery_comment_body"), str):
+        alarm["recovery_comment_body"] = evidence["recovery_comment_body"]
+    close_stamp = evidence.get("close_attempted_at")
+    if evidence.get("closed"):
+        alarm["recovery_commented"] = True
+        alarm["rollback_close_completed"] = True
+        if _usable_stamp(close_stamp):
+            alarm["close_attempted_at"] = float(close_stamp)
+    elif _usable_stamp(close_stamp):
+        alarm["close_attempted_at"] = float(close_stamp)
+
+
+def _apply_matching_rollback_progress(alarm: Json) -> None:
+    """Applies the preserved rollback progress when an
+    adoption — by exact title or by the legacy
+    search — landed on the very issue the evidence
+    names (same repository, same number): the saved
+    close progress stands regardless of how the
+    issue was found, so a completed close an
+    operator reopened is never commented on or
+    closed again. Evidence naming another issue
+    stays for `_reconcile_rollback_issue`."""
+    evidence = alarm.get("rollback_issue")
+    if not isinstance(evidence, Mapping):
+        return
+    if evidence.get("number") != alarm.get("issue"):
+        return
+    if str(evidence.get("repo") or _alarm_repo(alarm)) != str(alarm.get("issue_repo") or _alarm_repo(alarm)):
+        return
+    _apply_rollback_progress(alarm, evidence)
+    alarm.pop("rollback_issue", None)
+
+
+def _issue_reopened(api: Any, owner: str, name: str, number: int) -> bool | None:
+    """Whether an open issue was closed once and then
+    reopened, from its events: a `reopened` event
+    after the last `closed` one. None when the events
+    cannot be read, so nothing is proven either way."""
+    try:
+        got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
+                       query=(("per_page", "100"),))
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+        return None
+    if not isinstance(got, list):
+        return None
+    reopened = False
+    for event in got:
+        if not isinstance(event, Mapping):
+            continue
+        if event.get("event") == "closed":
+            reopened = False
+        elif event.get("event") == "reopened":
+            reopened = True
+    return reopened
+
+
+def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
+    """Reconciles a checkpointed-but-unsent cron create
+    against a legacy filing no slot ever stood beside:
+    the older checker can file and clear its slot
+    entirely between this version's checks, under the
+    oldest slot still stale at its own check — a
+    different title from this record's saved one, so
+    the exact-title search misses it and no preserved
+    issue number exists. A cron-lane notice from this
+    account binds to this incident when it was filed
+    no earlier than this record opened and its title's
+    missed slot predates that opening (a successor
+    incident's missed slot follows this record's
+    recovery, hence its opening); a plain legacy title
+    binds on its body naming one of this record's
+    stuck jobs. The earliest bound filing is adopted:
+    "adopted", "none" (no bound filing in the newest
+    hundred), or "unreadable" (the listing, the local
+    identity, or a reopen check could not be read, so
+    nothing is proven and the record stays pending).
+    A rehearsal adopts nothing."""
+    if notice is None or hand.dry_run() or not _usable_stamp(alarm.get("opened_at")):
+        return "none"
+    opened_at = float(alarm["opened_at"])
+    repo = str(notice.get("repo") or _alarm_repo(alarm))
+    from teeny_hands.gh.client import GitHubApi, split_repo, user
+    try:
+        owner, name = split_repo(repo)
+        api = GitHubApi.from_settings()
+        me = user()
+        if not me:
+            return "unreadable"
+        query = [("state", "all"), ("per_page", "100"), ("sort", "created"), ("direction", "desc"),
+                 ("creator", me)]
+        got = api.call("GET", api._path("repos", owner, name, "issues"), query=tuple(query))
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+        return "unreadable"
+    if not isinstance(got, list):
+        return "unreadable"
+    jobs = {n for n in alarm.get("stale_jobs") or [] if isinstance(n, str)}
+    prefix = "Teeny's cron jobs stopped running (since "
+    bound: list[tuple[float, Mapping[str, Any]]] = []
+    for raw in got:
+        if not isinstance(raw, Mapping) or raw.get("pull_request"):
+            continue
+        title = raw.get("title")
+        if not isinstance(title, str):
+            continue
+        login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
+        if login != me:
+            continue
+        created = _iso_stamp(raw.get("created_at"))
+        if created is None or created < opened_at - 300:
+            continue
+        if title.startswith(prefix) and title.endswith(")"):
+            since = _since_stamp(title[len(prefix):-1])
+            if since is None or since > opened_at + 300:
+                continue
+        elif title == "Teeny's cron jobs stopped running":
+            body = raw.get("body") if isinstance(raw.get("body"), str) else ""
+            if not jobs or not any(job in body for job in jobs):
+                continue
+        else:
+            continue
+        number = raw.get("number")
+        if not isinstance(number, int) or number <= 0:
+            continue
+        bound.append((created, raw))
+    if not bound:
+        return "none"
+    bound.sort(key=lambda item: item[0])
+    raw = bound[0][1]
+    number = int(raw["number"])
+    if raw.get("state") != "closed":
+        reopened = _issue_reopened(api, owner, name, number)
+        if reopened is None:
+            return "unreadable"
+    else:
+        reopened = False
+    alarm["issue"] = number
+    alarm["repo"] = repo
+    alarm["issue_repo"] = repo
+    alarm["issue_error"] = None
+    alarm["issue_dry_run"] = False
+    alarm.pop("issue_repo_unverified", None)
+    if raw.get("state") == "closed":
+        # The older checker already recorded the
+        # recovery on it; the close below confirms
+        # the state without a second comment.
+        alarm["recovery_commented"] = True
+        if not _usable_stamp(alarm.get("close_attempted_at")):
+            closed_stamp = _iso_stamp(raw.get("closed_at"))
+            alarm["close_attempted_at"] = closed_stamp if closed_stamp is not None else hand.now()
+    elif reopened:
+        # Closed once, then reopened: an operator's
+        # decision stands, so the completed close is
+        # not retried over it.
+        alarm["recovery_commented"] = True
+        alarm["rollback_close_completed"] = True
+        if not _usable_stamp(alarm.get("close_attempted_at")):
+            alarm["close_attempted_at"] = hand.now()
+    return "adopted"
+
+
 def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
     """Reconciles the rollback checker's preserved
     issue (`rollback_issue`, stamped while its slot
@@ -1480,11 +1678,20 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         me = user()
     except Exception:  # noqa: BLE001 - an unreadable identity proves nothing either way
         me = None
+    if not me:
+        # The preserved issue read back, but this
+        # account's own identity could not: whether
+        # the issue is ours is unproven, so the
+        # evidence stays and the record stays pending
+        # instead of filing beside a notice that may
+        # be the correct one. A confirmed foreign
+        # author below still drops the evidence.
+        return "unreadable"
     bound = isinstance(title, str) and (
         (notice is not None and title == notice.get("title"))
         or title == "Teeny's cron jobs stopped running"
         or title.startswith("Teeny's cron jobs stopped running (since "))
-    if not bound or not me or not login or login != me:
+    if not bound or not login or login != me:
         alarm.pop("rollback_issue", None)
         return "none"
     alarm["issue"] = number
@@ -1498,25 +1705,8 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
     alarm["issue_dry_run"] = False
     alarm.pop("issue_repo_unverified", None)
     alarm.pop("rollback_issue", None)
-    # The slot's settlement rides into the adoption: a
-    # slot that already commented carries that progress,
-    # and a slot whose close completed settles here
-    # without a second comment or PATCH — an issue open
-    # again after a completed close was reopened by an
-    # operator, and the close below leaves it open. A
-    # close still owed (comment landed, close attempted
-    # but unconfirmed) keeps its attempt stamp, so the
-    # retry verifies state before closing again.
-    if evidence.get("recovery_commented"):
-        alarm["recovery_commented"] = True
-    close_stamp = evidence.get("close_attempted_at")
-    if evidence.get("closed"):
-        alarm["recovery_commented"] = True
-        alarm["rollback_close_completed"] = True
-        if _usable_stamp(close_stamp):
-            alarm["close_attempted_at"] = float(close_stamp)
-    elif _usable_stamp(close_stamp):
-        alarm["close_attempted_at"] = float(close_stamp)
+    # The slot's settlement rides into the adoption.
+    _apply_rollback_progress(alarm, evidence)
     if found.get("state") == "closed":
         # The rollback checker already recorded the
         # recovery on it; the close below confirms
@@ -1593,7 +1783,42 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
                             " filing this notice instead")
 
 
-def _close_issue(alarm: Json, comment: str) -> Json:
+def _recovery_comment_landed(repo: str, number: int, body: str, attempted_at: float) -> bool | None:
+    """Whether the recovery comment an earlier attempt
+    may have posted is on the issue: a comment from
+    this account carrying the exact attempted words,
+    no earlier than that attempt. True when it
+    stands there, False when a readable listing
+    proves it absent, None when the listing or the
+    local identity cannot be read, so nothing is
+    proven either way."""
+    from teeny_hands.gh.client import GitHubApi, split_repo, user
+    try:
+        owner, name = split_repo(repo)
+        me = user()
+        if not me:
+            return None
+        api = GitHubApi.from_settings()
+        got = api.call(
+            "GET", api._path("repos", owner, name, "issues", str(number), "comments"),
+            query=(("per_page", "100"), ("sort", "created"), ("direction", "desc")))
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the retry waits
+        return None
+    if not isinstance(got, list):
+        return None
+    for raw in got:
+        if not isinstance(raw, Mapping) or raw.get("body") != body:
+            continue
+        login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
+        if login != me:
+            continue
+        created = _iso_stamp(raw.get("created_at"))
+        if created is not None and created >= attempted_at - 300:
+            return True
+    return False
+
+
+def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | None = None) -> Json:
     """Closes the alarm's issue, if it opened one; `{issue_error}`
     when that failed, `{preview, issue_error}` when a DRY_RUN
     rehearsal sent nothing live.
@@ -1601,8 +1826,14 @@ def _close_issue(alarm: Json, comment: str) -> Json:
     The recovery comment and the close are separate hand calls,
     comment first: a confirmed comment sets `recovery_commented`
     on the alarm, so a retry after a failed close PATCH retries
-    the close alone and never posts the comment twice. One call
-    doing both could not tell health which half had landed. The
+    the close alone and never posts the comment twice. The
+    comment attempt itself is write-ahead — its moment and
+    exact words are stamped (and checkpointed) before the
+    POST — because GitHub can accept the comment while its
+    reply is lost: a retry then reads the issue's comments
+    back for those words instead of posting them again, and
+    waits when that readback cannot be read. One call doing
+    both halves could not tell health which had landed. The
     close counts only when the hand confirms it (`closed_issue`):
     a rehearsal's `would_close_issue`, an unsent or unconfirmed
     close, and an answer naming no confirmation all keep the
@@ -1653,15 +1884,41 @@ def _close_issue(alarm: Json, comment: str) -> Json:
                         "issue_error": "the alarm issue was reopened after the recovery close"
                                        " was sent, so it is left open"}
     if comment and not alarm.get("recovery_commented"):
-        try:
-            made = gh.comment({"repo": repo, "number": number, "body": comment}, judge=False)
-        except (hand.Refused, hand.HandError) as error:
-            return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
-        if _is_preview(made):
-            return {"preview": True, "issue_error": "dry-run preview: the recovery comment was rehearsed, not sent"}
-        if not made.get("commented"):
-            return {"issue_error": "the recovery comment was not confirmed; the next check tries again"}
-        alarm["recovery_commented"] = True
+        if not hand.dry_run():
+            attempted_at = alarm.get("recovery_comment_attempted_at")
+            if _usable_stamp(attempted_at):
+                # An earlier attempt's reply was lost:
+                # read its words back before posting
+                # anything, so a comment GitHub
+                # accepted is never sent twice.
+                stored = alarm.get("recovery_comment_body")
+                landed = _recovery_comment_landed(
+                    repo, int(number), stored if isinstance(stored, str) else comment,
+                    float(attempted_at))
+                if landed is None:
+                    return {"issue_error": "the alarm issue's comments could not be verified before"
+                                           " retrying its recovery comment; the next check tries again"}
+                if landed:
+                    alarm["recovery_commented"] = True
+            if not alarm.get("recovery_commented"):
+                # Write-ahead: the attempt stands on
+                # the record before the POST, so a
+                # lost reply leaves evidence the
+                # readback above can settle.
+                alarm["recovery_comment_attempted_at"] = hand.now()
+                alarm["recovery_comment_body"] = comment
+                if checkpoint is not None:
+                    checkpoint()
+        if not alarm.get("recovery_commented"):
+            try:
+                made = gh.comment({"repo": repo, "number": number, "body": comment}, judge=False)
+            except (hand.Refused, hand.HandError) as error:
+                return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
+            if _is_preview(made):
+                return {"preview": True, "issue_error": "dry-run preview: the recovery comment was rehearsed, not sent"}
+            if not made.get("commented"):
+                return {"issue_error": "the recovery comment was not confirmed; the next check tries again"}
+            alarm["recovery_commented"] = True
     try:
         got = gh.close_issue({"repo": repo, "number": number}, judge=False)
     except (hand.Refused, hand.HandError) as error:
@@ -1820,7 +2077,8 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
                             " the next check tries again.")
             return False
     _publish_owed_model_alarm(state, alarm, now, holds, errors)
-    closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.")
+    closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.",
+                          checkpoint=lambda: save(state))
     if closed.get("reopened"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -2095,6 +2353,16 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
             return False
         if verdict == "not_sent":
             adopted = _adopt_existing_notice(alarm, _stored_notice(alarm) or _legacy_cron_notice(alarm))
+            if adopted == "none":
+                # The older checker may have filed and
+                # cleared its slot between checks,
+                # under a title this record's saved
+                # one does not match: reconcile that
+                # filing before calling this notice
+                # superseded.
+                adopted = _adopt_legacy_cron_notice(alarm, _stored_notice(alarm) or _legacy_cron_notice(alarm))
+            if adopted == "adopted":
+                _apply_matching_rollback_progress(alarm)
             if adopted == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_cron_alarm(alarm)
@@ -2141,8 +2409,26 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
             # issue preserved across the handoff,
             # before sending a second one.
             verdict = _adopt_existing_notice(alarm, notice)
+            if verdict == "adopted":
+                # An exact-title adoption of the very
+                # issue the rollback evidence names
+                # carries its saved close progress
+                # too: a close the slot completed
+                # (and an operator reopened) is not
+                # commented on or closed again.
+                _apply_matching_rollback_progress(alarm)
             if verdict == "none":
                 verdict = _reconcile_rollback_issue(alarm, notice)
+            if verdict == "none":
+                # No slot ever stood beside this
+                # record, so no issue number was
+                # preserved: reconcile a legacy
+                # filing made and cleared between
+                # checks before sending a second
+                # notice for the same incident.
+                verdict = _adopt_legacy_cron_notice(alarm, notice)
+                if verdict == "adopted":
+                    _apply_matching_rollback_progress(alarm)
             if verdict == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_cron_alarm(alarm)
@@ -2170,7 +2456,7 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
                          " confirm every enabled job is on schedule. Closing.")
     else:
         close_comment = "Every enabled cron job is on schedule again. Closing."
-    closed = _close_issue(alarm, close_comment)
+    closed = _close_issue(alarm, close_comment, checkpoint=checkpoint)
     if closed.get("reopened"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -2253,7 +2539,7 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
     slot_jobs = {n for n in slot.get("stale_jobs") or [] if isinstance(n, str)} \
         if isinstance(slot, dict) else set()
     for record in records:
-        if record.get("handoff_unresolved"):
+        if record.get("handoff_unresolved") or isinstance(record.get("rollback_issue"), Mapping):
             record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
             if isinstance(slot, dict) and isinstance(slot.get("issue"), int):
                 # Preserve the rollback checker's filed
@@ -2280,6 +2566,8 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
                     **({"slot_opened_at": float(slot["opened_at"])}
                        if _usable_stamp(slot.get("opened_at")) else {}),
                     **({"recovery_commented": True} if slot.get("recovery_commented") else {}),
+                    **({"recovery_comment_body": slot["recovery_comment_body"]}
+                       if isinstance(slot.get("recovery_comment_body"), str) else {}),
                     **({"close_attempted_at": float(slot["close_attempted_at"])}
                        if _usable_stamp(slot.get("close_attempted_at")) else {}),
                     **({"closed": True}
@@ -2514,6 +2802,8 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
                     if isinstance(evidence, dict) and evidence.get("number") == alarm["issue"]:
                         if alarm.get("recovery_commented"):
                             evidence["recovery_commented"] = True
+                        if isinstance(alarm.get("recovery_comment_body"), str):
+                            evidence["recovery_comment_body"] = alarm["recovery_comment_body"]
                         if _usable_stamp(alarm.get("close_attempted_at")):
                             evidence["close_attempted_at"] = float(alarm["close_attempted_at"])
                         if not alarm.get("close_superseded_by_reopen"):
@@ -2524,6 +2814,26 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
             out["cron_alarm"] = "clear_pending" if pending else "cleared"
             alarm = None
         else:
+            # The slot's close did not settle — its
+            # recovery comment may have landed while
+            # the PATCH failed. Stamp that partial
+            # progress onto the preserved evidence
+            # before the save demotes the slot, so
+            # the record that retries the close
+            # retries the PATCH alone and never
+            # posts the comment a second time. No
+            # completion is stamped: the close is
+            # still owed.
+            if isinstance(alarm.get("issue"), int):
+                for record in _pending_list(state, "cron_pending_recovery"):
+                    evidence = record.get("rollback_issue")
+                    if isinstance(evidence, dict) and evidence.get("number") == alarm["issue"]:
+                        if alarm.get("recovery_commented"):
+                            evidence["recovery_commented"] = True
+                        if isinstance(alarm.get("recovery_comment_body"), str):
+                            evidence["recovery_comment_body"] = alarm["recovery_comment_body"]
+                        if _usable_stamp(alarm.get("close_attempted_at")):
+                            evidence["close_attempted_at"] = float(alarm["close_attempted_at"])
             out["issue_error"] = alarm.get("issue_error")
             out["cron_alarm"] = "clear_pending"
     elif pending or settled:

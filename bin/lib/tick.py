@@ -2885,6 +2885,22 @@ def resume(deadline: float) -> list[Json]:
                         if not final.get("open_uncertain") and not isinstance(final.get("number"), int):
                             merged = {**final, "open_uncertain": True, "uncertain": True}
                             out = {**out, "result": merged} if isinstance(out.get("result"), dict) else merged
+                    if do == "open_issue" and code == 0:
+                        # The hand reconciled this replay
+                        # read-only (today's cap spent, or
+                        # its ledger held the create) and
+                        # found the issue the earlier POST
+                        # opened: nothing was sent this
+                        # beat, exactly as when the
+                        # initial lookup found it, and the
+                        # report says so instead of
+                        # claiming the issue went out at
+                        # this beat's start. A newly
+                        # opened issue carries no such
+                        # mark and stays distinct.
+                        landed_result = out.get("result") if isinstance(out.get("result"), dict) else out
+                        if landed_result.get("already_opened"):
+                            entry["paced"] = {**entry["paced"], "reconciled": True}
                     _landed(entry, do, intent, code, out, [], [])
         except (KeyError, ValueError) as exc:
             entry.update(status="refused",
