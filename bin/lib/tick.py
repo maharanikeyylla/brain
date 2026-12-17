@@ -2757,12 +2757,23 @@ def resume(deadline: float) -> list[Json]:
                     # The ledger settled the earlier
                     # attempt as unsent this beat: that
                     # settled state is what the
-                    # checkpoint persists, so a beat
-                    # stopped here — rehearsal or not —
-                    # never resurrects the publication
-                    # uncertainty the ledger just
-                    # retired.
-                    item.pop("may_have_published", None)
+                    # checkpoint persists — the rule
+                    # beside the flag, since resume()
+                    # reads either as uncertainty — so
+                    # a beat stopped here, or a preview
+                    # completed here, never resurrects
+                    # the uncertainty the ledger just
+                    # retired. A live dispatch is the
+                    # one exception to the flag: this
+                    # attempt may publish, so an
+                    # interruption inside it must not
+                    # leave the settled rule standing
+                    # as proof nothing was sent.
+                    item["rule"] = "open_not_sent"
+                    if hand.dry_run():
+                        item.pop("may_have_published", None)
+                    else:
+                        item["may_have_published"] = True
                 elif not hand.dry_run() or create_uncertain or item.get("may_have_published"):
                     item["may_have_published"] = True
                 else:

@@ -2114,6 +2114,117 @@ class TickTest(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertNotIn("may_have_published", kept[0])
 
+    def test_a_settled_unsent_create_keeps_its_settled_rule_across_a_restart(self):
+        # The ledger settles the queued uncertainty and
+        # the rehearsal stops after the checkpoint: the
+        # checkpoint carries the settled rule beside
+        # the cleared flag, so the next beat's expiry
+        # refusal still reports the create unsent
+        # instead of resurrecting the retired
+        # uncertainty from the old rule.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        os.environ["DRY_RUN"] = "1"
+        self.at(600)
+
+        def dying_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "not_sent"}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=dying_run_hand):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "open_not_sent")
+        self.assertNotIn("may_have_published", kept[0])
+        self.at(3700)
+
+        def unreadable(name, argv, body):
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertNotIn("uncertain", got[0]["result"])
+        self.assertIn("not sent", got[0]["result"]["refused"])
+
+    def test_a_settled_unsent_create_survives_a_completed_preview(self):
+        # The ledger settles the queued uncertainty and
+        # a rehearsal previews the retry to completion:
+        # the kept item carries the settled rule, and
+        # the next live beat sends the known-unsent
+        # create instead of treating it as uncertain.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+
+        def settling_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "not_sent"}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        def preview_send(do, name, argv, body, deadline, charge=True):
+            return 0, {"status": "ok", "result": {"dry_run": True,
+                                                  "would_open_issue": "tiny-terminal/brain"}}, None
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=settling_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=preview_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        self.assertTrue(got[0]["result"]["open_not_sent"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "open_not_sent")
+        self.assertNotIn("may_have_published", kept[0])
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=settling_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(got[0]["result"]["result"]["number"], 9)
+        self.assertEqual(self.tick_module._load_deferred(), [])
+
+    def test_an_interrupted_live_settled_retry_keeps_its_uncertainty(self):
+        # The ledger settles the earlier attempt, but
+        # the live retry may publish: its checkpoint
+        # carries may_have_published before dispatch,
+        # so a beat stopped inside the send leaves an
+        # item whose expiry — ledger unreadable —
+        # still reports the create as possibly
+        # published, never as unsent.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+
+        def dying_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "not_sent"}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=dying_run_hand):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["rule"], "open_not_sent")
+        self.assertTrue(kept[0].get("may_have_published"))
+        self.at(3700)
+
+        def unreadable(name, argv, body):
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
+
     def test_a_held_issue_replay_reconciles_a_create_that_already_landed(self):
         # The first send's POST landed and the beat stopped
         # before the queue dropped the item: the replay

@@ -1328,7 +1328,11 @@ def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) 
             expected.append(f"Teeny's model is not answering (since {_when(first)})")
     elif _usable_stamp(alarm.get("opened_at")):
         expected.append(f"Teeny's cron jobs stopped running (since {_when(alarm['opened_at'])})")
-    return any(title == e or title.startswith(e) for e in expected)
+    # Exact title only: a stored lane-wide title is a
+    # prefix of every later incident's "(since ...)"
+    # title, so a prefix match would bind another
+    # incident's issue to this record.
+    return any(title == e for e in expected)
 
 
 def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
@@ -1386,6 +1390,72 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             alarm["recovery_commented"] = True
         return "adopted"
     return "none"
+
+
+def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
+    """Reconciles the rollback checker's preserved
+    issue (`rollback_issue`, stamped while its slot
+    alarm stood beside this record's unresolved
+    handoff) before settlement files this record's
+    own notice: the slot alarm may already have
+    filed this outage's notice, and the slot is gone
+    by the time the handoff releases. The preserved
+    number's provenance is that standing slot alarm,
+    so binding asks less than `_incident_bound`:
+    the issue must read as a cron-lane notice from
+    this account (this record's exact title, or the
+    lane's title shape). "adopted" (its number is
+    the incident's issue now), "none" (no preserved
+    issue, or the preserved one is plainly another
+    matter and the evidence drops), or "unreadable"
+    (the issue could not be read, so nothing is
+    proven and the record stays pending rather than
+    filing beside a notice it cannot see). A
+    rehearsal adopts nothing and keeps the evidence
+    for the next live check."""
+    evidence = alarm.get("rollback_issue")
+    if not isinstance(evidence, Mapping):
+        return "none"
+    number = evidence.get("number")
+    if not isinstance(number, int) or number <= 0:
+        alarm.pop("rollback_issue", None)
+        return "none"
+    if hand.dry_run():
+        return "none"
+    repo = str(evidence.get("repo") or _alarm_repo(alarm))
+    from teeny_hands.gh.client import GitHubApi, split_repo, user
+    try:
+        owner, name = split_repo(repo)
+        found = GitHubApi.from_settings().issue(owner, name, number)
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+        return "unreadable"
+    if not isinstance(found, Mapping):
+        return "unreadable"
+    title = found.get("title")
+    login = (found.get("user") or {}).get("login") if isinstance(found.get("user"), Mapping) else None
+    try:
+        me = user()
+    except Exception:  # noqa: BLE001 - an unreadable identity proves nothing either way
+        me = None
+    bound = isinstance(title, str) and (
+        (notice is not None and title == notice.get("title"))
+        or title == "Teeny's cron jobs stopped running"
+        or title.startswith("Teeny's cron jobs stopped running (since "))
+    if not bound or (me and login and login != me):
+        alarm.pop("rollback_issue", None)
+        return "none"
+    alarm["issue"] = number
+    alarm["repo"] = repo
+    alarm["issue_error"] = None
+    alarm["issue_dry_run"] = False
+    alarm.pop("issue_repo_unverified", None)
+    alarm.pop("rollback_issue", None)
+    if found.get("state") == "closed":
+        # The rollback checker already recorded the
+        # recovery on it; the close below confirms
+        # the state without a second comment.
+        alarm["recovery_commented"] = True
+    return "adopted"
 
 
 def _verify_adopted_issue(alarm: Json, lane: str) -> None:
@@ -1642,13 +1712,15 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
                                 " without risking a duplicate; this stimulus is its record.")
                 return True
         notice = _model_notice(state, alarm, holds, errors)
-        if str(alarm.get("issue_error") or "").startswith("not sent"):
+        if str(alarm.get("issue_error") or "").startswith(("not sent", "refused")):
             # Reconcile before sending: an older
             # checker may already have filed (and
             # closed) this incident's notice under
             # its own operation while this version
             # was away; sending the saved create
             # would open a second notice beside it.
+            # A refusal proves this record sent
+            # nothing, so it reconciles the same way.
             verdict = _adopt_existing_notice(alarm, notice)
             if verdict == "unreadable":
                 alarm["pending"] = "notice"
@@ -1980,8 +2052,16 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
                     " survived the upgrade, so it cannot be retried without risking a duplicate;"
                     " this stimulus is its record.", still_stale=others_stale)
                 return True
-        if str(alarm.get("issue_error") or "").startswith("not sent"):
+        if str(alarm.get("issue_error") or "").startswith(("not sent", "refused")):
+            # Both errors prove this record sent
+            # nothing, so an older checker may already
+            # hold this incident's notice: reconcile
+            # by exact title, and against the rollback
+            # issue preserved across the handoff,
+            # before sending a second one.
             verdict = _adopt_existing_notice(alarm, notice)
+            if verdict == "none":
+                verdict = _reconcile_rollback_issue(alarm, notice)
             if verdict == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_cron_alarm(alarm)
@@ -2094,6 +2174,19 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
     for record in records:
         if record.get("handoff_unresolved"):
             record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
+            if isinstance(slot, dict) and isinstance(slot.get("issue"), int):
+                # Preserve the rollback checker's filed
+                # issue on the record while the slot
+                # still stands: once the slot settles
+                # and disappears, its issue number is
+                # the only evidence that this outage
+                # already has a notice, and releasing
+                # the handoff without it would let the
+                # record file a second one beside it.
+                record["rollback_issue"] = {
+                    "number": slot["issue"],
+                    "repo": slot.get("repo") if isinstance(slot.get("repo"), str) else _alarm_repo(slot),
+                }
             # Only evidence clears the handoff: the
             # slot alarm gone, or a recorded job list
             # disjoint from the record's. A standing
@@ -2104,8 +2197,15 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
                 # The slot alarm that made the handoff
                 # unverifiable no longer stands: the
                 # record's obligation is its own again
-                # and settles on its own evidence.
+                # and settles on its own evidence. A
+                # standing-but-disjoint slot is another
+                # incident, so its preserved issue goes
+                # with the handoff; a vanished slot's
+                # issue stays for settlement to
+                # reconcile before it files anything.
                 record.pop("handoff_unresolved", None)
+                if isinstance(slot, dict):
+                    record.pop("rollback_issue", None)
     # A record with no recovery moment is an active
     # alarm restored beside a successor: it settles
     # only once its lane reports healthy, never while

@@ -469,6 +469,114 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(records, [record])
         self.assertTrue(record["handoff_unresolved"])
 
+    def test_a_saved_title_that_only_prefixes_the_fetched_title_binds_nothing(self):
+        # The stored notice carries the lane-wide title
+        # and the adopted issue's title extends it with
+        # another incident's moment: a prefix is not
+        # this incident's evidence, so the adoption
+        # stays unverified and nothing comments on or
+        # closes the other incident's issue.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's cron jobs stopped running (since 2026-11-12 09:00 UTC)",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
+                 "issue_repo_unverified": True, "stale_jobs": ["job-a"],
+                 "alarm_noted": True, "recovered_at": T0 + 900,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "op": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "title": "Teeny's cron jobs stopped running",
+                            "body": "stuck."}}
+        self.assertFalse(health._settle_cron_record(alarm, T0 + 1800, still_stale=[]))
+        self.assertTrue(alarm["issue_repo_unverified"])
+        self.assertEqual(alarm["pending"], "notice")
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+
+    def test_an_adopted_issue_bound_by_its_exact_title_is_closed(self):
+        # The fetched title is the stored notice's
+        # title exactly: that binds the adoption, and
+        # recovery closes the issue.
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": title,
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 6, "html_url": "c41"}, status=201)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
+                 "issue_repo_unverified": True, "stale_jobs": ["job-a"],
+                 "alarm_noted": True, "recovered_at": T0 + 900,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "op": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "title": title, "body": "stuck."}}
+        self.assertTrue(health._settle_cron_record(alarm, T0 + 1800, still_stale=[]))
+        self.assertNotIn("issue_repo_unverified", alarm)
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_refused_notice_adopts_the_older_checkers_exact_title(self):
+        # This record's create was refused (nothing
+        # sent), but the older checker already filed
+        # and closed this incident's notice: the
+        # refusal reconciles by exact title the same
+        # way a proven-unsent create does, instead of
+        # opening a second notice.
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        self.gh.route("GET", ISSUES,
+                      [{"number": 77, "state": "closed", "title": title,
+                        "user": {"login": "tiny-terminal"}, "html_url": "u77"}])
+        self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "html_url": "u77"})
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
+                 "stale_jobs": ["job-a"], "alarm_noted": True, "recovered_at": T0 + 900,
+                 "issue_error": "refused: the daily issue cap is spent",
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "op": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "title": title, "body": "stuck."}}
+        self.assertTrue(health._settle_cron_record(alarm, T0 + 1800, still_stale=[]))
+        self.assertEqual(alarm["issue"], 77)
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+
+    def test_the_rollback_issue_survives_the_handoff_and_is_adopted(self):
+        # Two checks. First the rollback checker's slot
+        # alarm stands beside the pending record with
+        # its issue filed: the handoff stays unresolved
+        # and the slot's issue is preserved on the
+        # record. Then the slot settles and vanishes:
+        # releasing the handoff reconciles the
+        # preserved issue — filed under the rollback
+        # checker's own moment, so no exact title
+        # matches — and adopts it instead of opening
+        # a second notice for the same outage.
+        record = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
+                  "stale_jobs": ["job-a"], "handoff_unresolved": True,
+                  "recovered_at": T0 + 900, "alarm_noted": True,
+                  "issue_error": "refused: the daily issue cap is spent",
+                  "notice": {"repo": "tiny-terminal/brain",
+                             "op": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                             "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
+                             "body": "stuck."}}
+        state = {"cron_alarm": {"ref": f"cron:{int(T0 + 600)}", "opened_at": T0 + 600,
+                                "issue": 41, "repo": "tiny-terminal/brain"},
+                 "cron_pending_recovery": [record]}
+        records, settled = health._drive_cron_pendings(state, T0 + 1800)
+        self.assertEqual(settled, [])
+        self.assertTrue(record["handoff_unresolved"])
+        self.assertEqual(record["rollback_issue"],
+                         {"number": 41, "repo": "tiny-terminal/brain"})
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "closed",
+                       "title": f"Teeny's cron jobs stopped running (since {health._when(T0 + 600)})",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        state["cron_alarm"] = None
+        records, settled = health._drive_cron_pendings(state, T0 + 3600)
+        self.assertEqual(settled, [record])
+        self.assertEqual(record["issue"], 41)
+        self.assertNotIn("rollback_issue", record)
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+
     def test_a_cron_successor_does_not_inherit_the_predecessors_notice(self):
         # The predecessor's job ran after it opened
         # (the older checker saw it healthy with the
