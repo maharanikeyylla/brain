@@ -2367,16 +2367,32 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # not the send's. Bind the undo to the
             # closure's own event history: the
             # selected closure must be the first
-            # closure at or after the intent (within
-            # the skew), with no reopened event
-            # between the intent and it. A later
-            # closure, or a reopen the sender cannot
-            # tell from its own close's undoing, is a
-            # successor's — terminal. An event
-            # history that cannot be read binds
-            # nothing and stays retryable.
-            closures: list[float] = []
-            reopens: list[float] = []
+            # closure this send can own — after the
+            # last reopen that already undid the
+            # target's earlier closures before the
+            # intent — and no later closure may
+            # stand over it. A later closure a
+            # reopen separates from this send's is a
+            # successor's — terminal. History the
+            # skew cannot separate from this send's
+            # own close, and an event history that
+            # cannot be read whole, bind nothing
+            # and stay retryable: the obligation is
+            # kept, never retired on a guess.
+            # The history is read as one ordered
+            # sequence, in the order GitHub returns
+            # it: timestamps alone cannot tell a
+            # first closure from a second one a
+            # second later, but the sequence can. A
+            # `closed` or `reopened` entry whose
+            # stamp cannot be used leaves the
+            # sequence with a hole exactly where an
+            # intervening reopen could hide, so it
+            # keeps the undo unconfirmed instead of
+            # being discarded; entries of unrelated
+            # types say nothing about the closure
+            # and stay ignored.
+            sequence: list[tuple[float, str]] = []
             events_read = False
             for page in range(1, 101):
                 try:
@@ -2389,33 +2405,89 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 for event in batch:
                     if not isinstance(event, dict):
                         continue
+                    kind = event.get("event")
+                    if kind not in ("closed", "reopened"):
+                        continue
                     stamp = event.get("created_at")
-                    if not isinstance(stamp, str):
-                        continue
-                    try:
-                        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                    except ValueError:
-                        continue
-                    if at.tzinfo is None:
-                        continue
-                    if event.get("event") == "closed":
-                        closures.append(at.timestamp())
-                    elif event.get("event") == "reopened":
-                        reopens.append(at.timestamp())
+                    at = None
+                    if isinstance(stamp, str):
+                        try:
+                            at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        except ValueError:
+                            at = None
+                    if at is None or at.tzinfo is None:
+                        return _refuse(None)
+                    sequence.append((at.timestamp(), kind))
                 if len(batch) < 100:
                     events_read = True
                     break
             if not events_read:
                 return _refuse(None)
             selected = closed_t.timestamp()
-            first_closure = min((t for t in closures if t >= intent_at - skew_seconds),
-                                default=None)
-            if first_closure is None:
+            closure_at = [i for i, (_, kind) in enumerate(sequence) if kind == "closed"]
+            if not closure_at:
                 return _refuse(None)
-            if abs(first_closure - selected) > 1:
-                return _refuse("successor_close")
-            if any(intent_at - skew_seconds <= t < first_closure for t in reopens):
-                return _refuse("successor_close")
+            last_closure = closure_at[-1]
+            if abs(sequence[last_closure][0] - selected) > 1:
+                # The standing closure is not the
+                # last one the history records: the
+                # history does not explain the close
+                # recovery would undo, so nothing is
+                # attributed yet.
+                return _refuse(None)
+            # The original close read the target
+            # open before dispatch, so closures a
+            # reopen already undid before the intent
+            # are history, not this send's rivals:
+            # the attributable closure is the first
+            # one after the last reopen stamped
+            # before the intent. A closure standing
+            # between that reopen and the skew
+            # window means the target was closed at
+            # dispatch after all, which the open
+            # read contradicts — skew cannot
+            # separate that from this send's own
+            # close, so the undo stays retryable
+            # rather than retiring as a successor's.
+            boundary = -1
+            for i, (at, kind) in enumerate(sequence):
+                if kind == "reopened" and at < intent_at:
+                    boundary = i
+            if any(i > boundary and sequence[i][0] < intent_at - skew_seconds
+                   for i in closure_at):
+                return _refuse(None)
+            candidates = [i for i in closure_at
+                          if i > boundary and sequence[i][0] >= intent_at - skew_seconds]
+            if not candidates:
+                return _refuse(None)
+            first_closure = candidates[0]
+            if sequence[first_closure][0] < intent_at:
+                # Stamped before the intent: this
+                # send's close under clock skew, or a
+                # closure that landed between the
+                # open read and the PATCH. The skew
+                # cannot tell them apart, so the
+                # undo stays unconfirmed instead of
+                # reopening a closure that may not
+                # be this send's — or retiring one
+                # that is.
+                return _refuse(None)
+            if first_closure != last_closure:
+                # A later closure stands. When a
+                # reopen separates them, this send's
+                # close was already undone and the
+                # standing closure is a successor's:
+                # terminal, and never reopened. With
+                # no reopen between them the order
+                # cannot attribute either closure,
+                # so the undo stays unconfirmed.
+                if any(sequence[j][1] == "reopened"
+                       for j in range(first_closure + 1, last_closure)):
+                    return _refuse("successor_close")
+                return _refuse(None)
+            if any(sequence[j][1] == "reopened"
+                   for j in range(last_closure + 1, len(sequence))):
+                return _refuse(None)
             return undo_close(unconfirmed=False, classification_changed=standing is True,
                               close_mark=closed_at)
 

@@ -2020,6 +2020,90 @@ class IssueTest(Scratch):
                          (True, "successor_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
 
+    def _recovery_out(self, closed_at, events):
+        self._close_intent()
+        self._closed_target(closed_at)
+        self.standing(40, state="closed")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", events)
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "html_url": "u41"},
+                      when=lambda seen: seen.json().get("state") == "open")
+        return actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                    "reopen_owed": True, "recovery_owner": "outage-asks",
+                                    "expect_title_prefix": "the standing ask",
+                                    "expect_creator": "tiny-terminal",
+                                    "close_not_before": "2026-12-16T12:00:00Z",
+                                    "close_not_after": "2026-12-16T12:15:00Z"})
+
+    def test_reopen_owed_recovers_a_close_after_an_earlier_undone_close(self):
+        # The target closed at 11:58 and reopened at
+        # 11:59, before the original close read it
+        # open and recorded its intent at 12:00:30;
+        # that close landed at 12:01 and its answer
+        # was lost. The 11:58 closure was already
+        # undone at dispatch, so it does not retire
+        # this undo as a successor's: recovery
+        # reopens the 12:01 closure.
+        out = self._recovery_out("2026-12-16T12:01:00Z", [
+            {"event": "closed", "created_at": "2026-12-16T11:58:00Z",
+             "actor": {"login": "tiny-terminal"}},
+            {"event": "reopened", "created_at": "2026-12-16T11:59:00Z"},
+            {"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+             "actor": {"login": "tiny-terminal"}}])
+        self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "open"}])
+
+    def test_reopen_owed_refuses_a_second_close_one_second_later(self):
+        # The send's close landed at 12:01:00, the
+        # target reopened at 12:01:01 and a
+        # successor closed it again in the same
+        # second. The one-second tolerance must not
+        # pass the first closure off as the second:
+        # the sequence separates them, the standing
+        # closure is the successor's, and recovery
+        # refuses it terminally.
+        out = self._recovery_out("2026-12-16T12:01:01Z", [
+            {"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+             "actor": {"login": "tiny-terminal"}},
+            {"event": "reopened", "created_at": "2026-12-16T12:01:01Z"},
+            {"event": "closed", "created_at": "2026-12-16T12:01:01Z",
+             "actor": {"login": "tiny-terminal"}}])
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "successor_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_waits_on_an_event_without_a_usable_stamp(self):
+        # A `reopened` entry with no usable stamp
+        # could hide the reopen that separates this
+        # send's close from a successor's: the
+        # history is incomplete where it matters,
+        # so the undo stays unconfirmed and
+        # retryable instead of reopening on a
+        # partial sequence.
+        out = self._recovery_out("2026-12-16T12:01:00Z", [
+            {"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+             "actor": {"login": "tiny-terminal"}},
+            {"event": "reopened"}])
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("recovery_terminal", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_waits_on_a_close_stamped_before_the_intent(self):
+        # The only closure stands at 12:00:00,
+        # before the 12:00:30 intent: this send's
+        # close under clock skew, or a closure that
+        # landed between the open read and the
+        # PATCH. Skew cannot separate them, so the
+        # undo stays unconfirmed — neither reopened
+        # on a guess nor retired as a successor's.
+        out = self._recovery_out("2026-12-16T12:00:00Z", [
+            {"event": "closed", "created_at": "2026-12-16T12:00:00Z",
+             "actor": {"login": "tiny-terminal"}}])
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("recovery_terminal", out)
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
     def test_reopen_owed_without_a_close_intent_is_terminal(self):
         # The closure stands inside the window by the right
         # identity, but the ledger holds no close-intent row

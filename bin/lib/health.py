@@ -1435,7 +1435,26 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
     if match and _usable_stamp(first):
         named = _since_stamp(match.group(1).strip())
         if named is not None:
-            return "bound" if int(named // 60) == int(float(first) // 60) else "other"
+            if int(named // 60) != int(float(first) // 60):
+                return "other"
+            # The stamp names only the minute, so two
+            # incidents starting inside one minute
+            # share it: a filing GitHub recorded
+            # before this incident's first failure is
+            # the earlier incident's, however well
+            # the minute matches. A filing inside the
+            # skew before that failure cannot be told
+            # from either incident's and stays
+            # unresolved; only a filing at or after
+            # the failure binds on the minute.
+            filed = _iso_stamp(raw.get("created_at"))
+            if filed is None:
+                return "unknown"
+            if filed < float(first) - 300:
+                return "other"
+            if filed < float(first):
+                return "unknown"
+            return "bound"
     created = _iso_stamp(raw.get("created_at"))
     if created is None or not _usable_stamp(first):
         return "unknown"
@@ -1975,8 +1994,26 @@ def _effective_roster(alarm: Json) -> set[str] | None:
     snapshot = {n for n in saved if isinstance(n, str)}
     current = _cron_job_roster()
     if current is None:
-        return snapshot
-    return snapshot | current
+        # An unreadable roster now leaves the
+        # filing-time gap unobserved: a folded job
+        # added after the snapshot and removed
+        # before this look is invisible to the
+        # snapshot alone, so the snapshot cannot
+        # stand as the whole evidence.
+        return None
+    # Every roster this record has observed joins
+    # the evidence, so a job added after the
+    # incident opened, seen by a later check, and
+    # removed before reconciliation still folds
+    # against the filing it may have made. The
+    # opening snapshot and today's roster alone
+    # would both omit it and turn its ambiguous
+    # notice `bound` after the removal.
+    seen = alarm.get("cron_roster_seen")
+    observed = {n for n in seen if isinstance(n, str)} if isinstance(seen, list) else set()
+    observed |= current
+    alarm["cron_roster_seen"] = sorted(observed)
+    return snapshot | observed
 
 
 def _roster_folds(roster: set[str] | None, at: float) -> dict[str, set[str]] | None:
@@ -3572,6 +3609,7 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
                 # cannot turn its ambiguous notice
                 # into another job's.
                 alarm["cron_roster"] = sorted(roster_now)
+                alarm["cron_roster_seen"] = sorted(roster_now)
             alarm["notice"] = _cron_notice(alarm, stale, rearmed, rearm_errors, caught)
             state["cron_alarm"] = alarm
             _open_issue(alarm, alarm["notice"], checkpoint=lambda: save(state))

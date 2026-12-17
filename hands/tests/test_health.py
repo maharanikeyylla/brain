@@ -456,15 +456,35 @@ class HealthTest(unittest.TestCase):
         # The attempt stamp stands on the record
         # before the PATCH is sent, so a reopen that
         # follows a landed PATCH still reads after
-        # the attempt on the next retry.
-        seen = []
+        # the attempt on the next retry. Checkpoint
+        # and PATCH are recorded in one sequence:
+        # checking the stamp only after the close
+        # returns would still pass if the PATCH
+        # went out first and the checkpoint ran
+        # afterwards.
+        order = []
+        stamps = []
+
+        def checkpoint():
+            order.append("checkpoint")
+            stamps.append(alarm.get("close_attempted_at"))
+
+        def record_close(seen):
+            order.append("close")
+            return True
+
+        self.gh.route("PATCH", f"{ISSUES}/41",
+                      {"number": 41, "state": "closed", "html_url": "u"},
+                      when=record_close)
         alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
                  "recovery_commented": True}
-        got = health._close_issue(alarm, "closing",
-                                  checkpoint=lambda: seen.append(alarm.get("close_attempted_at")))
+        got = health._close_issue(alarm, "closing", checkpoint=checkpoint)
         self.assertEqual(got, {})
-        self.assertTrue(seen and all(isinstance(s, float) for s in seen))
-        self.assertEqual(alarm["close_attempted_at"], seen[-1])
+        self.assertIn("checkpoint", order)
+        self.assertIn("close", order)
+        self.assertLess(order.index("checkpoint"), order.index("close"))
+        self.assertTrue(stamps and all(isinstance(s, float) for s in stamps))
+        self.assertEqual(alarm["close_attempted_at"], stamps[-1])
 
     def test_a_close_retry_finds_the_lost_close_already_landed(self):
         # The lost close did land: the retry reads a
@@ -1634,6 +1654,61 @@ class HealthTest(unittest.TestCase):
                         "created_at": "2026-11-11T12:05:00Z"}])
         self.assertEqual(health._adopt_existing_notice(alarm, notice), "adopted")
         self.assertEqual(alarm["issue"], 41)
+
+    def test_a_same_minute_model_filing_from_an_earlier_incident_does_not_bind(self):
+        # Two incidents start inside one minute: the
+        # first fails at 12:00:10 and its notice is
+        # filed at 12:00:40; a brief recovery ends
+        # it and the second fails at 12:00:50. Both
+        # bodies carry `12:00 UTC`, so the minute
+        # alone cannot tell the filings apart — the
+        # filing moment can: a notice GitHub
+        # recorded before this incident's first
+        # failure is not this incident's.
+        alarm = {"opened_at": T0 + 50, "first_failed_at": T0 + 50}
+        body = f"- failing since: {health._when(T0 + 50)}\n"
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:00:40Z"})
+        self.assertEqual(verdict, "unknown")
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T11:54:00Z"})
+        self.assertEqual(verdict, "other")
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:00:55Z"})
+        self.assertEqual(verdict, "bound")
+        # A verified operation marker stays
+        # authoritative over the filing moment.
+        marker = hashlib.sha256(f"outage:{int(T0 + 50)}".encode()).hexdigest()[:32]
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body + f"oa-op:{marker}\n",
+                        "created_at": "2026-11-11T12:00:40Z"})
+        self.assertEqual(verdict, "bound")
+
+    def test_a_folded_job_added_and_removed_after_opening_keeps_its_notice_ambiguous(self):
+        # The snapshot at opening names only
+        # `teeny.clean`. `teeny.clean-dyor` is added
+        # afterwards, observed by a later check, and
+        # removed before reconciliation: opening
+        # snapshot and roster-now both omit it, but
+        # the record's observed rosters do not, so
+        # its notice stays ambiguous instead of
+        # binding to `teeny.clean` after the
+        # removal. An unreadable roster-now proves
+        # nothing either.
+        slot = T0 - 1800
+        entries = [("teeny.clean", slot)]
+        alarm = {"cron_roster": ["teeny.clean"]}
+        with mock.patch.object(health, "_cron_job_roster",
+                               lambda: {"teeny.clean", "teeny.clean-dyor"}):
+            self.assertEqual(health._effective_roster(alarm),
+                             {"teeny.clean", "teeny.clean-dyor"})
+        with mock.patch.object(health, "_cron_job_roster", lambda: {"teeny.clean"}):
+            verdict = health._legacy_incident_evidence(
+                entries, entries, entries, {"teeny.clean"}, T0,
+                health._effective_roster(alarm))
+        self.assertEqual(verdict, "unknown")
+        with mock.patch.object(health, "_cron_job_roster", lambda: None):
+            self.assertIsNone(health._effective_roster(alarm))
 
     def test_a_lost_comment_reply_is_found_on_a_later_page(self):
         # The recovery comment landed but sits past
