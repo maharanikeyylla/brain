@@ -1101,7 +1101,10 @@ class TickTest(unittest.TestCase):
         self.assertIn("to keep my code", calls[0]["body"]["goal"])
 
     def test_each_new_intent_has_a_daily_cap_that_counts_what_reached_the_hand(self):
-        self.caps(MIND_ISSUES_PER_DAY=2, MIND_TASKS_PER_DAY=99)  # 99 is clamped to 20
+        # Live: a rehearsal preview creates no durable
+        # charge, so the counting this test pins is the
+        # live beat's.
+        self.caps(MIND_ISSUES_PER_DAY=2, MIND_TASKS_PER_DAY=99, DRY_RUN=0)  # 99 is clamped to 20
         os.environ["FAKE_EXIT_GH"] = "2"  # a refused issue still counts
         self.answer({"thought": "", "intents": [self.ISSUE, self.ISSUE, self.ISSUE]})
         got = self.tick()
@@ -2343,6 +2346,35 @@ class TickTest(unittest.TestCase):
         with mock.patch.object(tick, "_run_hand", return_value=other):
             got = tick._reconciled_create("0123456789abcdef", "tiny-terminal/brain", "fix—")
         self.assertTrue(got.get("mismatch"))
+
+    def test_an_unreadable_create_lookup_is_not_a_settled_result(self):
+        # A lookup that cannot run, and one the hand
+        # answers with a failure, both prove nothing
+        # about the create: they answer unreadable,
+        # never the None a settled no-record earns.
+        tick = _tick_module()
+        with mock.patch.object(tick, "_run_hand", side_effect=OSError("spawn failed")):
+            got = tick._reconciled_create("0123456789abcdef", "tiny-terminal/brain", "fix")
+        self.assertEqual(got, {"unreadable": True})
+        with mock.patch.object(tick, "_run_hand", return_value=(1, {"error": "ledger unreadable"})):
+            got = tick._reconciled_create("0123456789abcdef", "tiny-terminal/brain", "fix")
+        self.assertEqual(got, {"unreadable": True})
+
+    def test_a_rehearsal_charge_creates_no_durable_charge(self):
+        # A rehearsal admission must not spend the
+        # day's slot: no charge lands, and a charge
+        # already standing is preserved untouched.
+        tick = _tick_module()
+        op = "0123456789abcdef" * 2
+        tick._caps_path().unlink(missing_ok=True)
+        self.caps(MIND_ISSUES_PER_DAY=5, DRY_RUN=1)
+        self.assertFalse(tick._charge_admission("open_issue", op))
+        self.assertFalse(tick._admission_charged(op))
+        self.caps(MIND_ISSUES_PER_DAY=5, DRY_RUN=0)
+        self.assertTrue(tick._charge_admission("open_issue", op))
+        self.caps(MIND_ISSUES_PER_DAY=5, DRY_RUN=1)
+        self.assertFalse(tick._charge_admission("open_issue", op))
+        self.assertTrue(tick._admission_charged(op))
 
     def test_a_rejected_create_retried_next_day_spends_todays_charge(self):
         # Rejected at 23:30, retried at 00:10 inside

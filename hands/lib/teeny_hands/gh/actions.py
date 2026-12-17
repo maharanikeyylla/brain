@@ -1001,6 +1001,7 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
     sending unrecorded. ("ledger_unavailable", {})
     means nothing was published and nothing may be
     sent."""
+    outcome: tuple[str, Json] | None = None
     try:
         conn = _db()
         try:
@@ -1060,9 +1061,27 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                     return info
 
                 if state == "opened":
-                    return "opened", _retire_reporting()
+                    outcome = ("opened", _retire_reporting())
+                    return outcome
                 if state == "uncertain" and info.get("sending"):
-                    return "uncertain", _retire_reporting()
+                    outcome = ("uncertain", _retire_reporting())
+                    return outcome
+                if intent_rowid is not None and any(
+                        row["verb"] == "open-issue-not-sent"
+                        and row["detail"].get("intent_rowid") == intent_rowid
+                        for row in rows) and not any(
+                        row["verb"] == "open-issue-sending"
+                        and row["detail"].get("intent_rowid") == intent_rowid
+                        for row in rows):
+                    # A read-only reconciliation already
+                    # retired this call's intent by name
+                    # and answered its caller that nothing
+                    # was sent: this writer must not send
+                    # now and make that answer false. A
+                    # fresh attempt records a fresh intent
+                    # and claims normally.
+                    outcome = ("retired", {})
+                    return outcome
                 settled_ids = _settled_intent_ids(rows)
                 intents = [row for row in rows if row["verb"] == "open-issue-intent"
                            and row["rowid"] not in settled_ids]
@@ -1096,12 +1115,77 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                                  "intent_rowid": intent["rowid"], "intent_at": intent["at"]},
                                 ensure_ascii=False)),
                 )
-                return "send", {"intent_rowid": intent["rowid"], "intent_at": intent["at"]}
+                outcome = ("send", {"intent_rowid": intent["rowid"], "intent_at": intent["at"]})
+                return outcome
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - nothing published, nothing sent
+        if outcome is not None and outcome[0] in ("opened", "uncertain"):
+            # The transaction body finished and read a
+            # peer outcome; what failed is the COMMIT
+            # that would have published this call's
+            # preparation retirement. Cleanup failing
+            # at commit must not replace the known
+            # outcome with `ledger_unavailable` (which
+            # callers read as unsent): the outcome
+            # stands, the cleanup failure rides beside
+            # it. A failed commit for a new sending
+            # claim still falls through below, so no
+            # POST goes out on an unpublished marker.
+            print(f"hands/gh: could not commit a create preparation retirement on {repo}: "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            return outcome[0], {**outcome[1], "preparation_retire_failed": True}
         print(f"hands/gh: could not claim a create send on {repo}: {type(exc).__name__}", file=sys.stderr)
         return "ledger_unavailable", {}
+
+
+def _retire_unsent_intent(repo: str, external: bool, title: str, identity: str) -> tuple[str, Json]:
+    """Retires the create IDENTITY's standing intent as
+    not sent, atomically: under the ledger's write lock
+    it re-reads the create's rows and, only when no
+    sending marker stands for an unsettled intent,
+    appends a not-sent row naming each such intent.
+    ("retired", {}) means the retirement committed, so
+    a writer still holding one of those intents finds
+    it retired in `_claim_create_send` and sends
+    nothing — the not-sent answer this retirement
+    backs can never be made false by a send claimed
+    after it. ("opened", info) means the re-read found
+    the landed issue instead; ("uncertain", info)
+    means a sending marker stands (a writer claimed
+    the send after the caller's listing) or the
+    retirement could not commit, so nothing is proven
+    unsent. A re-read alone could not close that race:
+    a writer can claim after any read, but not after
+    this write commits."""
+    try:
+        conn = _db()
+        try:
+            with hand.transaction(conn):
+                rows = _create_rows(conn, repo, identity, title)
+                state, info = _create_state(rows)
+                if state == "opened":
+                    return "opened", info
+                if state == "uncertain":
+                    if info.get("sending"):
+                        return "uncertain", info
+                    settled = _settled_intent_ids(rows)
+                    for row in rows:
+                        if row["verb"] == "open-issue-intent" and row["rowid"] not in settled:
+                            conn.execute(
+                                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (hand.now(), "open-issue-not-sent", repo, int(external), None,
+                                 json.dumps({"title": title, "op": identity,
+                                             "intent_rowid": row["rowid"]}, ensure_ascii=False)),
+                            )
+                return "retired", {}
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - an uncommitted retirement proves nothing
+        print(f"hands/gh: could not retire an unsent create intent on {repo}: {type(exc).__name__}",
+              file=sys.stderr)
+        return "uncertain", {}
 
 
 def _op_mark(identity: str) -> str:
@@ -1300,12 +1384,27 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # still standing stays uncertain — unless
             # the reconciliation just proved it unsent
             # (a readable listing, no candidate, no
-            # sending marker): that proof settles the
-            # intent-only filing as not sent, marked so
-            # the caller can retire its checkpoint
-            # instead of re-asking forever. A settled
-            # or absent intent sent nothing either way.
-            if state == "uncertain" and not proven_unsent:
+            # sending marker). That proof rests on a
+            # snapshot: a writer holding the same
+            # intent can claim its send after the
+            # listing and POST beside this answer, so
+            # the not-sent answer stands only once a
+            # ledger write retires the intent by name
+            # (`_retire_unsent_intent`), which blocks
+            # that writer's claim. Until the retirement
+            # commits — or when its re-read finds the
+            # send claimed meanwhile — the outcome
+            # stays uncertain, never not-sent. A
+            # settled or absent intent sent nothing
+            # either way.
+            if state == "uncertain" and proven_unsent:
+                retired, rinfo = _retire_unsent_intent(repo, False, fields["title"], identity)
+                if retired == "opened":
+                    return {"opened_issue": repo, "number": rinfo.get("number"),
+                            "html_url": rinfo.get("html_url"), "already_opened": True}
+                if retired != "retired":
+                    return {"open_uncertain": True, "repo": repo, "op": identity}
+            elif state == "uncertain":
                 return {"open_uncertain": True, "repo": repo, "op": identity}
             return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "op": identity}
     if reconcile_only:
@@ -1357,6 +1456,13 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             if claimed.get("preparation_retire_failed"):
                 reconciled = {**reconciled, "preparation_retire_failed": True}
             return reconciled
+        if claim == "retired":
+            # A read-only reconciliation retired this
+            # intent and already answered its caller
+            # that nothing was sent: this attempt
+            # sends nothing either, and a retry under
+            # the same identity records a fresh intent.
+            return {"open_not_sent": True, "retired": True, "repo": repo, "op": identity}
         if claim != "send":
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
         if _deadline_passed(deadline):
@@ -1477,9 +1583,20 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             if body.get("reconcile_only") is True:
                 # As on the own-repo path: a reconciliation
                 # that proved the intent-only filing
-                # unsent settles it as marked not-sent;
-                # anything unproven stays uncertain.
-                if state == "uncertain" and not proven_unsent:
+                # unsent answers not-sent only once a
+                # ledger write retires the intent by
+                # name, blocking a writer that claims
+                # its send after the listing; anything
+                # unproven stays uncertain.
+                if state == "uncertain" and proven_unsent:
+                    retired, rinfo = _retire_unsent_intent(repo, True, fields["title"], identity)
+                    if retired == "opened":
+                        return {"opened_issue": repo, "number": rinfo.get("number"),
+                                "html_url": rinfo.get("html_url"), "already_opened": True,
+                                "external": True}
+                    if retired != "retired":
+                        return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
+                elif state == "uncertain":
                     return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
                 return {"open_not_sent": True, "reconcile_only": True, "repo": repo,
                         "external": True, "op": identity}
@@ -1544,6 +1661,12 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 if claimed.get("preparation_retire_failed"):
                     reconciled = {**reconciled, "preparation_retire_failed": True}
                 return reconciled
+            if claim == "retired":
+                # As on the own-repo path: the intent was
+                # retired by a read-only reconciliation,
+                # so this attempt sends nothing.
+                return {"open_not_sent": True, "retired": True, "repo": repo,
+                        "external": True, "op": identity}
             if claim != "send":
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if _deadline_passed(deadline):

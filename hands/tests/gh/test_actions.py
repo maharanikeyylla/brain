@@ -1084,6 +1084,83 @@ class IssueTest(Scratch):
         self.assertEqual(claimed["number"], 41)
         self.assertTrue(claimed["preparation_retire_failed"])
 
+    def test_a_commit_failure_preserves_opened_and_uncertain_peer_outcomes(self):
+        # The retirement INSERT lands but COMMIT fails:
+        # the peer outcome read inside the transaction
+        # stands with the cleanup failure beside it,
+        # for an opened peer and an in-flight one alike
+        # — never ledger_unavailable reading as unsent.
+        repo = "tiny-terminal/brain"
+        real_db = actions._db
+
+        class CommitFails:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                if sql == "COMMIT":
+                    raise OSError("commit cannot land")
+                return self._conn.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        for op, opened in (("1212121212121212", True), ("3434343434343435", False)):
+            peer = actions._record_intent(repo, False, "crash", op)
+            claim, _ = actions._claim_create_send(repo, False, "crash", op, intent_rowid=peer)
+            self.assertEqual(claim, "send")
+            if opened:
+                actions._record("open-issue", repo, False, 41, title="crash", op=op)
+            own = actions._record_intent(repo, False, "crash", op)
+            with mock.patch.object(actions, "_db", side_effect=lambda: CommitFails(real_db())):
+                claim, claimed = actions._claim_create_send(repo, False, "crash", op,
+                                                            intent_rowid=own)
+            self.assertEqual(claim, "opened" if opened else "uncertain")
+            self.assertTrue(claimed["preparation_retire_failed"])
+            if opened:
+                self.assertEqual(claimed["number"], 41)
+
+    def test_a_read_only_retirement_blocks_the_overlapping_writer(self):
+        # The writer recorded its intent but has not
+        # claimed the send. Read-only reconciliation
+        # proves the filing unsent and retires the
+        # intent by name; the writer's later claim then
+        # finds it retired and sends nothing, so the
+        # not-sent answer can never be made false. A
+        # fresh attempt under the same identity records
+        # a fresh intent and sends normally.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565657"
+        writer_intent = actions._record_intent(repo, False, "crash", op)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": op, "reconcile_only": True})
+        self.assertEqual((out["open_not_sent"], out["reconcile_only"]), (True, True))
+        claim, _ = actions._claim_create_send(repo, False, "crash", op,
+                                              intent_rowid=writer_intent)
+        self.assertEqual(claim, "retired")
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.", "op": op})
+        self.assertEqual(out.get("number"), 41)
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_a_writer_that_claimed_first_keeps_the_retry_uncertain(self):
+        # The writer claimed its send before the
+        # read-only retry reconciled: the retry's
+        # retirement re-read finds the sending marker
+        # and answers uncertain, never not-sent.
+        repo = "tiny-terminal/brain"
+        op = "7878787878787879"
+        writer_intent = actions._record_intent(repo, False, "crash", op)
+        claim, _ = actions._claim_create_send(repo, False, "crash", op,
+                                              intent_rowid=writer_intent)
+        self.assertEqual(claim, "send")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": op, "reconcile_only": True})
+        self.assertTrue(out["open_uncertain"])
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def test_close_recovery_needs_the_sending_row_and_binds_cancellation_to_its_intent(self):
         # A preparation row alone attributes nothing: the
         # close it prepared may have been refused unsent

@@ -797,6 +797,15 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
     today counts as standing, so a retry that can send a new POST
     after yesterday's rejection is charged today). Refuses
     (ValueError) when the day is spent, as _count_capped does."""
+    if hand.dry_run():
+        # A rehearsal spends nothing of the day: it
+        # must not create the durable charge a live
+        # admission would, or the previewed create
+        # would keep the slot spent for a send that
+        # never happened. An existing charge stands
+        # (this returns without touching it), and the
+        # create stays queued for the next live beat.
+        return False
     key = _cap_key(do)
     limit = mind_cap(do) if do in MIND_CAPS else None
     with _caps_lock():
@@ -2394,9 +2403,12 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
     may call it unsent — and None when the replay must
     still go to the hand with nothing proven either way
     (no record, a refused or rejected attempt). A lookup
-    that cannot be read also answers None: the hand's own
-    deduplication by the same identity is the backstop, so
-    proceeding cannot publish a duplicate."""
+    that cannot be read answers {"unreadable": True},
+    never a settled result: it proves nothing about the
+    create, so a caller holding an earlier admission for
+    this identity keeps its read-only reconciliation
+    eligibility instead of the lookup's failure reading
+    as proof the create settled unsent."""
     try:
         code, out = _run_hand("gh", ["create-outcome"], {"repo": repo, "nonce": op})
     except (OSError, subprocess.SubprocessError):
@@ -2406,7 +2418,7 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # own deduplication by this identity guards the
         # send — dropping the queued create here would
         # lose work the ledger may already hold.
-        return None
+        return {"unreadable": True}
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if code == 0 and result.get("outcome") == "uncertain":
         return {"uncertain": True}
@@ -2422,7 +2434,13 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # another one is a new send for the day's cap,
         # unlike a refusal that sent nothing.
         return {"unsent": True, "failed": result.get("outcome") == "failed"}
-    if code != 0 or result.get("outcome") != "opened":
+    if code != 0:
+        # The hand answered with a failure instead of an
+        # outcome (its ledger unreadable, say): as with a
+        # lookup that could not run at all, nothing about
+        # the create is proven either way.
+        return {"unreadable": True}
+    if result.get("outcome") != "opened":
         return None
     # The recorded title is the admitted one the hand
     # published, already house-styled once: the request
@@ -2559,6 +2577,14 @@ def resume(deadline: float) -> list[Json]:
                 except ValueError:
                     repo = intent.get("repo")
                 landed = _reconciled_create(op, repo, intent.get("title"))
+                if landed is not None and landed.get("unreadable"):
+                    # The lookup could not be read: it
+                    # settles nothing, so the replay
+                    # proceeds to the hand (whose own
+                    # deduplication guards the send) with
+                    # its queued uncertainty exactly as
+                    # it stood.
+                    landed = None
                 if landed is not None and landed.get("uncertain"):
                     # An intent with no completion: the
                     # create may already be published. The
@@ -2694,7 +2720,7 @@ def resume(deadline: float) -> list[Json]:
                 # unsent on an unreadable lookup, and
                 # whose replay exemption a recorded
                 # charge, not a flag, proves.
-                if not counted:
+                if not counted and not hand.dry_run():
                     try:
                         _charge_admission(do, op, today_only=create_rejected or create_uncertain)
                     except ValueError:
@@ -2706,7 +2732,14 @@ def resume(deadline: float) -> list[Json]:
                         # ledger missed) but may not POST.
                         body = {**body, "reconcile_only": True}
                     counted = True
-                item = {**item, "op": op, "counted": True, "may_have_published": True}
+                # A rehearsal preview must not create a
+                # durable charge (above) nor claim one:
+                # the checkpoint keeps `counted` only
+                # where a charge already stands, and the
+                # preview branch below keeps the item
+                # queued for the next live beat.
+                item = {**item, "op": op, "may_have_published": True,
+                        **({"counted": True} if counted else {})}
                 _save_deferred([item, *items[index + 1:], *kept])
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted)
@@ -2932,11 +2965,17 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent),
                                 "deferred_at": hand.now(), "op": checkpoint_op,
                                 "rule": "dispatching", "may_have_published": True})
-                        _charge_admission(do, checkpoint_op)
-                        _save_deferred([{**i, "counted": True}
-                                        if i.get("tick") == tick and i.get("n") == n
-                                        and i.get("op") == checkpoint_op else i
-                                        for i in _load_deferred()])
+                        # A rehearsal creates no durable
+                        # charge and claims none: the
+                        # checkpoint stays uncounted, so
+                        # the next live beat charges the
+                        # create when it actually sends.
+                        if not hand.dry_run():
+                            _charge_admission(do, checkpoint_op)
+                            _save_deferred([{**i, "counted": True}
+                                            if i.get("tick") == tick and i.get("n") == n
+                                            and i.get("op") == checkpoint_op else i
+                                            for i in _load_deferred()])
                     code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                          charge=do != "open_issue")
                     counted = held_now is None and do in MIND_CAPS

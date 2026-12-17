@@ -119,6 +119,159 @@ class HealthTest(unittest.TestCase):
     def sidecar(self, payload) -> None:
         (self.root / "state" / "health-pending.json").write_text(json.dumps(payload))
 
+    def _rollback_record(self, op="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"):
+        # A notice this version checkpointed before
+        # stopping around its send, restored after the
+        # older checker saw the lane healthy: recovery
+        # evidence (`last_ok_at` past the opening) but
+        # no proof anyone filed the notice.
+        notice = {"repo": "tiny-terminal/brain", "op": op,
+                  "title": "Teeny's model stopped answering",
+                  "body": "the model did not answer."}
+        self.sidecar({"model": [{"ref": f"outage:{T0}", "opened_at": T0,
+                                 "first_failed_at": T0, "failures": 2,
+                                 "last_error": "HTTP 401", "issue": None,
+                                 "issue_error": "not sent yet: the notice is checkpointed"
+                                                " and its create is owed",
+                                 "notice": notice}],
+                      "cron": []})
+        (self.root / "state" / "health.json").write_text(json.dumps(
+            {"failures": 0, "first_failed_at": None, "last_ok_at": T0 + 900,
+             "last_error": None, "alarm": None, "pending_recovery": [],
+             "cron_pending_recovery": []}))
+        return notice
+
+    def test_a_rollback_notice_whose_create_landed_is_adopted_and_closed(self):
+        # The checkpointed POST landed before the stop:
+        # recovery reconciles the saved operation,
+        # adopts its issue and closes it — retiring the
+        # notice on recovery evidence alone would leave
+        # the landed issue open for a recovered lane.
+        from teeny_hands.gh import actions
+        notice = self._rollback_record()
+        actions._record_intent(notice["repo"], False, notice["title"], notice["op"])
+        actions._record("open-issue", notice["repo"], False, 41,
+                        title=notice["title"], op=notice["op"])
+        self.at(1800)
+        out = health.check()
+        self.assertEqual(out["alarm"], "cleared")
+        self.assertEqual(self.state()["pending_recovery"], [])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        kinds = [(row["kind"], row["ref"]) for row in self.inbox()]
+        self.assertIn(("alarm", f"outage:{T0}"), kinds)
+        self.assertLess(kinds.index(("alarm", f"outage:{T0}")),
+                        kinds.index(("recovered", f"outage:{T0}")))
+
+    def test_a_rollback_notice_proven_unsent_retires_with_its_alarm_told(self):
+        # No ledger record of the operation: the
+        # read-only reconciliation proves the create
+        # never landed, so the notice retires — and the
+        # initial alarm stimulus, checkpointed but never
+        # told, is published before the recovery one.
+        self._rollback_record()
+        self.at(1800)
+        out = health.check()
+        self.assertEqual(out["alarm"], "cleared")
+        self.assertEqual(self.state()["pending_recovery"], [])
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        kinds = [(row["kind"], row["ref"]) for row in self.inbox()]
+        self.assertIn(("alarm", f"outage:{T0}"), kinds)
+        self.assertLess(kinds.index(("alarm", f"outage:{T0}")),
+                        kinds.index(("recovered", f"outage:{T0}")))
+
+    def test_a_rollback_notice_still_uncertain_stays_pending(self):
+        # A sending marker stands and the listing finds
+        # no issue: the POST may have landed, so the
+        # record stays pending instead of retiring on
+        # recovery evidence.
+        from teeny_hands.gh import actions
+        notice = self._rollback_record()
+        intent = actions._record_intent(notice["repo"], False, notice["title"], notice["op"])
+        claim, _ = actions._claim_create_send(notice["repo"], False, notice["title"],
+                                              notice["op"], intent_rowid=intent)
+        self.assertEqual(claim, "send")
+        self.gh.route("GET", ISSUES, [])
+        self.at(1800)
+        out = health.check()
+        self.assertEqual(out["alarm"], "clear_pending")
+        self.assertEqual(len(self.state()["pending_recovery"]), 1)
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+
+    def test_a_primary_pending_copy_and_slot_issue_merge_into_one_owner(self):
+        # Sidecar failure published the live record in
+        # the primary pending list; the older checker
+        # filed its issue in the slot for the same
+        # incident. The merge adopts that issue into
+        # the pending copy: one owner, no second filing.
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "failures": 0, "first_failed_at": None, "last_ok_at": T0 + 900,
+            "last_error": None,
+            "alarm": {"ref": f"outage:{T0}", "opened_at": T0, "issue": 41},
+            "pending_recovery": [{"ref": f"outage:{T0}", "opened_at": T0,
+                                  "first_failed_at": T0, "issue": None,
+                                  "recovered_at": T0 + 900,
+                                  "issue_error": "not sent yet: owed",
+                                  "notice": {"repo": "tiny-terminal/brain",
+                                             "op": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                             "title": "Teeny's model stopped answering",
+                                             "body": "down."}}],
+            "cron_pending_recovery": []}))
+        state = health.load()
+        self.assertIsNone(state["alarm"])
+        self.assertEqual(state["pending_recovery"][0]["issue"], 41)
+        self.at(1800)
+        out = health.check()
+        self.assertEqual(out["alarm"], "cleared")
+        self.assertEqual(self.gh.requests("POST", ISSUES), [])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_cron_recovery_wording_never_claims_full_recovery_over_stale_jobs(self):
+        # A disjoint stale set: this alarm's jobs
+        # recovered while another job is still stale.
+        # The close comment and recovery stimulus name
+        # the still-stale job instead of claiming every
+        # job is on schedule.
+        alarm = {"ref": "cron:1", "opened_at": T0, "issue": 41,
+                 "stale_jobs": ["job-a"], "alarm_noted": True}
+        with mock.patch.object(health, "_close_issue", return_value={}) as close:
+            self.assertTrue(health._settle_cron_record(alarm, T0 + 900,
+                                                       still_stale=["job-b"]))
+        comment = close.call_args[0][1]
+        self.assertIn("job-b", comment)
+        self.assertNotIn("Every enabled cron job is on schedule again", comment)
+        recovered = [row for row in self.inbox() if row["kind"] == "recovered"]
+        self.assertIn("job-b", recovered[0]["text"])
+
+    def test_an_adopted_model_alarm_is_in_its_slot_at_the_checkpoint(self):
+        # Adoption from the pending list assigns the
+        # slot before `_open_issue` checkpoints, so a
+        # checkpoint save sees the incident in the slot
+        # (and a sidecar-failure save demotes it back
+        # to the pending list, never into neither).
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "failures": 1, "first_failed_at": T0, "last_ok_at": None,
+            "last_error": "HTTP 401", "alarm": None,
+            "pending_recovery": [{"ref": f"outage:{int(T0)}", "opened_at": T0,
+                                  "first_failed_at": T0, "issue": None,
+                                  "issue_error": "refused: could not record"}],
+            "cron_pending_recovery": []}))
+        seen = []
+        real_save = health.save
+
+        def capturing_save(state):
+            import copy as _copy
+            seen.append(_copy.deepcopy(state))
+            return real_save(state)
+
+        self.model(DEAD)
+        self.at(900)
+        with mock.patch.object(health, "save", capturing_save):
+            health.check()
+        self.assertTrue(seen)
+        first = seen[0]
+        self.assertEqual((first.get("alarm") or {}).get("ref"), f"outage:{int(T0)}")
+
     def test_a_restored_active_alarm_returns_to_its_slot_not_recovery(self):
         # The sidecar holds an active alarm whose
         # notice never filed, and health.json is gone.

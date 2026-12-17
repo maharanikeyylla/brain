@@ -620,6 +620,23 @@ def do(body: Json, entry: Json) -> Json:
                 counted_retry = _admission_charged(
                     create_op, repo, body.get("title"), today_only=True)
                 reconcile_only = bool(landed is not None and landed.get("uncertain"))
+                if landed is not None and landed.get("unreadable") and isinstance(recorded, dict) \
+                        and _admission_binding(create_op, repo, body.get("title")) is not None:
+                    # The ledger lookup could not be read,
+                    # but this op's admission stands
+                    # recorded for these exact words: an
+                    # unreadable lookup is not a settled
+                    # result, so the retry keeps the
+                    # read-only eligibility an uncertain
+                    # outcome would have given it. At a
+                    # spent cap the charge below refuses
+                    # and the hand reconciles read-only —
+                    # it cannot POST on yesterday's charge
+                    # or spend it again; with allowance
+                    # left, today's charge pays for a
+                    # dispatch the hand still deduplicates
+                    # by this identity.
+                    reconcile_only = True
         elif "op" not in body:
             create_op = secrets.token_hex(16)
     # An uncertain retry passes the route's cap check

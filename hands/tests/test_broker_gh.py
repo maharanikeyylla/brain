@@ -50,6 +50,9 @@ if verb == "create-outcome":
                 sent_ops.append(prior["body"].get("op"))
     except (OSError, ValueError):
         pass
+    if nonce in sent_ops and os.environ.get("FAKE_GH_OUTCOME_FAIL"):
+        print(json.dumps({"status": "error", "error": "ledger unreadable"}))
+        sys.exit(1)
     if nonce in sent_ops and nonce == os.environ.get("FAKE_GH_UNCERTAIN_OP"):
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain"}}))
     elif nonce in sent_ops and nonce == os.environ.get("FAKE_GH_OPENED_OP"):
@@ -530,6 +533,44 @@ class GhDoOpenIssueTest(GhCase):
         self.assertIn("no opening", out["error"])
         sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
         self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
+
+    def test_an_unreadable_lookup_keeps_the_read_only_retry_at_the_cap(self):
+        # Yesterday's create is uncertain and today's
+        # cap is spent; on the retry the ledger lookup
+        # itself cannot be read. The recorded admission
+        # keeps the read-only eligibility an uncertain
+        # outcome would give: the hand is asked with
+        # reconcile_only, no POST starts on yesterday's
+        # charge, and the answer stays unknown.
+        import datetime as dt
+        op = "1212121212121212"
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
+                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        caps["charged"][op] = yesterday
+        caps["charged"]["f" * 32] = day
+        caps_path.write_text(json.dumps(caps))
+        # The lookup fails from here on: restart the
+        # broker with the failing outcome hand.
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
+                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1",
+                        "FAKE_GH_OUTCOME_FAIL": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        self.assertIn("still unknown", out["error"])
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps["charged"][op], yesterday)
 
     def test_a_spent_cap_retry_that_cannot_read_the_ledger_stays_unknown(self):
         # The read-only retry at a spent cap cannot read
