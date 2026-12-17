@@ -1774,6 +1774,143 @@ class HealthTest(unittest.TestCase):
             alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"})
         self.assertEqual(verdict, "bound")
 
+    def test_a_malformed_marker_like_text_is_not_an_operation_identity(self):
+        # Only identities in the hand's grammar —
+        # 8 to 64 lowercase hex — are operation
+        # markers. Marker-like text outside it (a
+        # quoted command, an uppercase or oversized
+        # string) carries no identity: it must not
+        # prove another incident's filing, and the
+        # legacy minute evidence decides instead.
+        # A well-formed foreign identity still
+        # proves "other".
+        alarm = {"opened_at": T0 + 5, "first_failed_at": T0 + 5,
+                 "recovered_at": T0 + 40}
+        minute = f"- failing since: {health._when(T0 + 5)}\n"
+        for malformed in ("XYZ-not-hex!", "ABCDEF0123456789", "abc123",
+                          "a" * 65, "ghijklmnop"):
+            body = minute + f"<!-- oa-op:{malformed} -->\n"
+            self.assertEqual(health._oa_ops(body), set())
+            verdict = health._model_title_evidence(
+                alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"})
+            self.assertEqual(verdict, "bound", malformed)
+        foreign = hashlib.sha256(f"outage:{int(T0 + 50)}".encode()).hexdigest()[:32]
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": minute + f"<!-- oa-op:{foreign} -->\n",
+                        "created_at": "2026-11-11T12:30:00Z"})
+        self.assertEqual(verdict, "other")
+
+    def test_the_adoption_scan_checks_past_an_ambiguous_filing_for_the_marker(self):
+        # The listing's first exact-title filing
+        # fits a same-minute sibling as well as
+        # this incident, so it proves neither; a
+        # later filing carries this incident's
+        # exact operation marker, which binds
+        # authoritatively. The scan must keep the
+        # ambiguous candidate and look on instead
+        # of leaving the record pending on the
+        # first entry — and without the marked
+        # filing, the ambiguous one alone leaves
+        # the notice pending, never adopted.
+        alarm = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                 "first_failed_at": T0 + 5, "recovered_at": T0 + 40}
+        sibling = {"ref": f"outage:{int(T0 + 50)}", "opened_at": T0 + 50,
+                   "first_failed_at": T0 + 50}
+        notice = health._issue({"first_failed_at": T0 + 5, "failures": 2,
+                                "last_error": "HTTP 401"}, 0, {})
+        marker = hashlib.sha256(f"outage:{int(T0 + 5)}".encode()).hexdigest()[:32]
+        ambiguous = {"number": 42, "state": "open", "title": notice["title"],
+                     "user": {"login": "tiny-terminal"}, "html_url": "u42",
+                     "body": f"- failing since: {health._when(T0 + 5)}\n",
+                     "created_at": "2026-11-11T12:30:00Z"}
+        marked = {"number": 43, "state": "closed", "title": notice["title"],
+                  "user": {"login": "tiny-terminal"}, "html_url": "u43",
+                  "body": f"- failing since: {health._when(T0 + 5)}\n"
+                          f"<!-- oa-op:{marker} -->\n",
+                  "created_at": "2026-11-11T12:10:00Z"}
+        self.gh.route("GET", ISSUES, [ambiguous, marked])
+        self.assertEqual(
+            health._adopt_existing_notice(alarm, notice, [sibling]), "adopted")
+        self.assertEqual(alarm["issue"], 43)
+        alarm.pop("issue")
+        self.gh.route("GET", ISSUES, [ambiguous])
+        self.assertEqual(
+            health._adopt_existing_notice(alarm, notice, [sibling]), "unreadable")
+        self.assertNotIn("issue", alarm)
+
+    def test_sibling_evidence_survives_the_siblings_alarm_clearing(self):
+        # A sibling incident that already settled
+        # leaves the slot and the pending list,
+        # but its filing evidence did not change:
+        # the settled history keeps it known, so
+        # a same-minute filing inside its window
+        # still binds to neither incident instead
+        # of binding here on the empty slot. And
+        # where a rollback recovered this record
+        # in a state with no history at all, the
+        # empty slot is no proof either:
+        # timestamp-only evidence stays unknown,
+        # while this incident's marker still binds.
+        alarm = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                 "first_failed_at": T0 + 5, "recovered_at": T0 + 1800}
+        sibling = {"ref": f"outage:{int(T0 + 50)}", "opened_at": T0 + 50,
+                   "first_failed_at": T0 + 50, "recovered_at": T0 + 55}
+        body = f"- failing since: {health._when(T0 + 5)}\n"
+        raw = {"body": body, "created_at": "2026-11-11T12:30:00Z"}
+        state = {"alarm": None, "pending_recovery": [],
+                 "model_history": [sibling]}
+        siblings = health._model_sibling_evidence(state, alarm)
+        self.assertEqual(health._model_title_evidence(alarm, {}, raw, siblings),
+                         "unknown")
+        rolled = {**alarm, "recovered_by": True}
+        self.assertIsNone(health._model_sibling_evidence(
+            {"alarm": None, "pending_recovery": []}, rolled))
+        self.assertEqual(health._model_title_evidence(rolled, {}, raw, None),
+                         "unknown")
+        marker = hashlib.sha256(f"outage:{int(T0 + 5)}".encode()).hexdigest()[:32]
+        marked = {"body": body + f"<!-- oa-op:{marker} -->\n",
+                  "created_at": "2026-11-11T12:30:00Z"}
+        self.assertEqual(health._model_title_evidence(rolled, {}, marked, None),
+                         "bound")
+        # Settling remembers the incident once,
+        # bounded, with the moments evidence needs.
+        health._remember_model_incidents(state, [sibling, sibling])
+        self.assertEqual(state["model_history"], [sibling])
+
+    def test_recovery_leaves_a_same_minute_successors_issue_unpatched(self):
+        # The recovery path end to end: incident A
+        # recovers with its notice checkpointed
+        # unsent; successor B, live in the slot,
+        # fails inside A's minute and its filing
+        # at 12:30 fits both incidents. Settlement
+        # must not adopt B's issue as A's, must
+        # not close or comment on it, and must
+        # keep A's notice pending — the filing
+        # binds to neither on timestamp evidence.
+        notice = health._issue({"first_failed_at": T0 + 5, "failures": 2,
+                                "last_error": "HTTP 401"}, 0, {})
+        alarm = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                 "first_failed_at": T0 + 5, "failures": 2, "last_error": "HTTP 401",
+                 "issue": None, "recovered_at": T0 + 40, "recovered_by": True,
+                 "issue_error": "not sent yet: the notice is checkpointed and its create is owed",
+                 "notice": {**notice, "op": "cccccccccccccccccccccccccccccccc"}}
+        state = {"failures": 0, "first_failed_at": None, "last_error": None,
+                 "model_history": [],
+                 "alarm": {"ref": f"outage:{int(T0 + 50)}", "opened_at": T0 + 50,
+                           "first_failed_at": T0 + 50}}
+        self.gh.route("GET", ISSUES,
+                      [{"number": 42, "state": "open", "title": notice["title"],
+                        "user": {"login": "tiny-terminal"}, "html_url": "u42",
+                        "body": f"- failing since: {health._when(T0 + 5)}\n",
+                        "created_at": "2026-11-11T12:30:00Z"}])
+        with mock.patch.object(health.gh, "open_issue",
+                               return_value={"open_not_sent": True}):
+            self.assertFalse(health._settle_model_record(state, alarm, T0 + 1800, 0, {}))
+        self.assertEqual(alarm["pending"], "notice")
+        self.assertIsNone(alarm.get("issue"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(self.gh.requests("POST"), [])
+
     def test_an_oversized_sidecar_stamp_is_skipped_without_aborting_the_restore(self):
         # A sidecar stamp with hundreds of digits
         # overflows the float conversion inside the

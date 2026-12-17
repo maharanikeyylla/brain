@@ -1340,13 +1340,23 @@ def _publish_owed_cron_alarm(alarm: Json) -> None:
 
 def _oa_ops(body: str) -> set[str]:
     """The create-marker identities a body carries:
-    only whole `<!-- oa-op:... -->` markers count.
+    only whole `<!-- oa-op:... -->` markers count,
+    and only identities in the hand's own grammar —
+    8 to 64 lowercase hex characters, the shape
+    every operation identity the hand emits takes.
     The bare text "oa-op:" appears in prose — a
     last-error line quoting a failed command, say —
     and a substring match would read that prose as
     another incident's marker; identities are
-    compared whole, never as substrings."""
-    return set(re.findall(r"<!-- oa-op:([^\s<>]+) -->", body))
+    compared whole, never as substrings. Marker-like
+    text outside the grammar is prose of the same
+    kind: it carries no identity, so it proves
+    nothing and the legacy checks decide. A
+    well-formed identity that is not this
+    incident's still proves another incident's
+    filing."""
+    return {op for op in re.findall(r"<!-- oa-op:([^\s<>]+) -->", body)
+            if re.fullmatch(r"[0-9a-f]{8,64}", op)}
 
 
 def _incident_bound(alarm: Mapping[str, Any], lane: str, title: Any, body: Any) -> bool:
@@ -1527,6 +1537,15 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any],
             recovered = alarm.get("recovered_at")
             if _usable_stamp(recovered) and filed > float(recovered) + 3600:
                 return "other"
+            if siblings is None:
+                # No reliable sibling history stands
+                # beside this record (a rollback left
+                # none): an empty slot proves nothing
+                # about which incidents shared this
+                # minute, so the minute alone binds
+                # nothing. Only this incident's own
+                # marker, checked above, binds.
+                return "unknown"
             if _sibling_compatible(filed, float(first), siblings):
                 # The same minute and window also fit
                 # a sibling incident recovery knows:
@@ -1547,6 +1566,11 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any],
     recovered = alarm.get("recovered_at")
     if _usable_stamp(recovered) and created > float(recovered) + 3600:
         return "other"
+    if siblings is None:
+        # As on the minute branch: without a
+        # reliable sibling history the filing
+        # window alone proves neither incident.
+        return "unknown"
     if _sibling_compatible(created, float(first), siblings):
         # As on the minute branch: a filing window
         # a sibling incident shares proves neither
@@ -1557,10 +1581,16 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any],
 
 def _model_siblings(state: Json, alarm: Mapping[str, Any]) -> list[Json]:
     """The other model incidents recovery knows
-    beside ALARM: the live slot's record and the
-    pending model records, so a filing that fits
-    one of them as well as ALARM binds to neither
-    on timestamp evidence alone."""
+    beside ALARM: the live slot's record, the
+    pending model records, and the settled
+    incidents the history kept, so a filing that
+    fits one of them as well as ALARM binds to
+    neither on timestamp evidence alone. A
+    sibling whose alarm already cleared stays
+    known through the history: its filing
+    evidence did not change when its slot
+    emptied, so the empty slot must not let that
+    evidence bind to ALARM instead."""
     siblings = []
     slot = state.get("alarm")
     if isinstance(slot, dict) and slot.get("ref") != alarm.get("ref"):
@@ -1568,7 +1598,57 @@ def _model_siblings(state: Json, alarm: Mapping[str, Any]) -> list[Json]:
     for record in _pending_list(state, "pending_recovery"):
         if record.get("ref") != alarm.get("ref"):
             siblings.append(record)
+    history = state.get("model_history")
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, dict) and entry.get("ref") != alarm.get("ref"):
+                siblings.append(entry)
     return siblings
+
+
+def _model_sibling_evidence(state: Json, alarm: Mapping[str, Any]) -> list[Json] | None:
+    """The sibling evidence settlement may weigh
+    for ALARM, or None when no reliable sibling
+    history stands beside it: a record a rollback
+    recovered (`recovered_by`, or rollback
+    evidence preserved on it) in a state that
+    never kept a model history may have had
+    siblings the rollback cleared without a
+    trace, so an empty slot beside it is not
+    proof that no sibling shared its minute.
+    None keeps timestamp-only matches unresolved;
+    a matching operation marker still binds."""
+    if "model_history" not in state and (
+            alarm.get("recovered_by") or alarm.get("rollback_issue")
+            or alarm.get("superseded_by_rollback")):
+        return None
+    return _model_siblings(state, alarm)
+
+
+def _remember_model_incidents(state: Json, records: list[Json]) -> None:
+    """Keeps settled model incidents in the
+    state's bounded history — ref, first
+    failure, opening and recovery moments — so
+    a later incident's timestamp evidence is
+    still weighed against them after their
+    slots and pending records are gone."""
+    if not records:
+        return
+    history = state.get("model_history")
+    kept = [entry for entry in history if isinstance(entry, dict)] \
+        if isinstance(history, list) else []
+    known = {entry.get("ref") for entry in kept}
+    for record in records:
+        ref = record.get("ref")
+        if not isinstance(ref, str) or not ref or ref in known:
+            continue
+        entry: Json = {"ref": ref}
+        for key in ("first_failed_at", "opened_at", "recovered_at"):
+            if _usable_stamp(record.get(key)):
+                entry[key] = record[key]
+        kept.append(entry)
+        known.add(ref)
+    state["model_history"] = kept[-50:]
 
 
 def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ()) -> str:
@@ -1584,8 +1664,12 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
     issue instead of a second one being opened:
     "adopted", "none" (no such issue in the newest
     hundred), or "unreadable" (the listing could
-    not be read, so nothing is proven and the
-    record stays pending). A rehearsal adopts
+    not be read, or every exact-title filing in
+    it proved neither incident, so nothing is
+    proven and the record stays pending; an
+    ambiguous filing never ends the scan early,
+    because a later entry may carry this
+    incident's exact marker). A rehearsal adopts
     nothing: its preview settles no live create."""
     if notice is None or not notice.get("title") or hand.dry_run():
         return "none"
@@ -1603,6 +1687,7 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
         return "unreadable"
     if not isinstance(got, list):
         return "unreadable"
+    ambiguous = False
     for raw in got:
         if not isinstance(raw, Mapping) or raw.get("pull_request"):
             continue
@@ -1630,7 +1715,14 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
             if verdict == "other":
                 continue
             if verdict != "bound":
-                return "unreadable"
+                # Ambiguous, not disproven: a later
+                # listing entry may still carry this
+                # incident's own proof, so the scan
+                # keeps the candidate and looks on;
+                # only a scan with no bound filing
+                # leaves the record pending below.
+                ambiguous = True
+                continue
         if str(notice["title"]).startswith("Teeny's model is not answering"):
             # As on the cron lane, the model title is
             # a search filter, never proof: the
@@ -1644,7 +1736,16 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
             if verdict == "other":
                 continue
             if verdict != "bound":
-                return "unreadable"
+                # As on the cron lane: an ambiguous
+                # filing proves neither incident, but
+                # a later entry may carry this
+                # incident's exact operation marker,
+                # which binds authoritatively. The
+                # candidate is kept and the scan
+                # continues; without a bound filing
+                # the notice stays pending below.
+                ambiguous = True
+                continue
         reopened = False
         comment_stands = False
         if raw.get("state") != "closed":
@@ -1699,6 +1800,14 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
             # retries the close without reposting.
             alarm["recovery_commented"] = True
         return "adopted"
+    if ambiguous:
+        # The scan read the whole listing and
+        # found filings that prove neither
+        # incident but none that binds: nothing
+        # is proven either way, so the record
+        # stays pending exactly as an unreadable
+        # listing leaves it.
+        return "unreadable"
     return "none"
 
 
@@ -2930,7 +3039,7 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
             # when no such issue stands does the
             # obligation retire here.
             adopted = _adopt_existing_notice(alarm, _model_notice(state, alarm, holds, errors),
-                                             _model_siblings(state, alarm))
+                                             _model_sibling_evidence(state, alarm))
             if adopted == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_model_alarm(state, alarm, now, holds, errors)
@@ -2993,7 +3102,7 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
             # would open a second notice beside it.
             # A refusal proves this record sent
             # nothing, so it reconciles the same way.
-            verdict = _adopt_existing_notice(alarm, notice, _model_siblings(state, alarm))
+            verdict = _adopt_existing_notice(alarm, notice, _model_sibling_evidence(state, alarm))
             if verdict == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_model_alarm(state, alarm, now, holds, errors)
@@ -3071,6 +3180,7 @@ def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[s
     done = {id(r) for r in settled}
     records[:] = [r for r in records if id(r) not in done]
     _mark_settled(state, ([settled_slot] if settled_slot else []) + settled, now)
+    _remember_model_incidents(state, ([settled_slot] if settled_slot else []) + settled)
     return settled_slot, records, settled
 
 

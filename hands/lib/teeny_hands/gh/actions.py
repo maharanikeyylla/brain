@@ -174,7 +174,18 @@ def _record_intent(repo: str, external: bool, title: str, op: str | None = None)
     return rowid
 
 
-def _record_close_intent(repo: str, number: int, survivor: int, owner: str | None = None) -> float | None:
+def _recovery_nonce_hash(nonce: str | None) -> str | None:
+    """The ledger form of a checkpoint nonce: its
+    SHA-256, never the nonce itself, so reading
+    the ledger does not hand a caller the mark a
+    recovery must present."""
+    if not nonce:
+        return None
+    return hashlib.sha256(nonce.encode()).hexdigest()
+
+
+def _record_close_intent(repo: str, number: int, survivor: int, owner: str | None = None,
+                         nonce: str | None = None) -> float | None:
     """Writes the close-intent row a survivor close's PATCH is
     about to need, before the PATCH is sent, and answers the
     ledger time it was written at. Recovery (`reopen_owed`)
@@ -186,9 +197,11 @@ def _record_close_intent(repo: str, number: int, survivor: int, owner: str | Non
     issue, but a closure stamped minutes after the intent row
     was written is not the close the row preceded. The row
     also records the recovery OWNER — the job entitled to
-    undo this close — so recovery is bound to that caller,
-    not to whichever broker caller presents a qualifying
-    window. Like the create intent this is not best-effort:
+    undo this close — and the hash of that job's
+    checkpoint NONCE, so recovery is bound to the caller
+    holding the checkpoint, not to whichever broker
+    caller presents a qualifying window and the owner's
+    name. Like the create intent this is not best-effort:
     when it cannot be written the caller must not send the
     PATCH, or recovery would later be asked to undo a close
     nothing attributes."""
@@ -200,7 +213,9 @@ def _record_close_intent(repo: str, number: int, survivor: int, owner: str | Non
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (at, "close-issue-intent", repo, 0, str(number),
                  json.dumps({"survivor": survivor, "sending_required": True,
-                             **({"recovery_owner": owner} if owner else {})}, ensure_ascii=False)),
+                             **({"recovery_owner": owner} if owner else {}),
+                             **({"recovery_nonce_sha256": _recovery_nonce_hash(nonce)}
+                                if nonce else {})}, ensure_ascii=False)),
             )
         finally:
             conn.close()
@@ -325,19 +340,23 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
 
 
 def _close_intent_at(repo: str, number: int, survivor: int,
-                     not_after: float) -> tuple[str, float | None, str | None, float | None]:
+                     not_after: float) -> tuple[str, float | None, str | None, float | None, str | None]:
     """The newest close-intent time for this target and survivor
-    at or before NOT_AFTER, with the recovery owner that row
-    recorded and the time its dispatch row stood:
-    ("found", at, owner, dispatched_at), ("none", None, None,
-    None) when the ledger holds no such row, ("unreadable",
-    None, None, None) when the ledger cannot be read, and
-    ("undispatched", at, owner, None) when the newest eligible
-    sending-required intent has no dispatch row — its PATCH
-    is not proven to have reached GitHub, so no closure is
-    attributed to it and recovery restores by replacement
-    instead of reopening — and ("unattributable", at, owner,
-    dispatched_at) when its newest dispatch row records an
+    at or before NOT_AFTER, with the recovery owner and
+    checkpoint-nonce hash that row recorded and the time
+    its dispatch row stood:
+    ("found", at, owner, dispatched_at, nonce_hash),
+    ("none", None, None, None, None) when the ledger holds
+    no such row, ("unreadable", None, None, None, None)
+    when the ledger cannot be read, and
+    ("undispatched", at, owner, None, nonce_hash) when the
+    newest eligible sending-required intent has no
+    dispatch row — its PATCH is not proven to have
+    reached GitHub, so no closure is attributed to it and
+    recovery restores by replacement instead of
+    reopening — and ("unattributable", at, owner,
+    dispatched_at, nonce_hash) when its newest dispatch
+    row records an
     outcome that never proves the standing closure is this
     send's ("ambiguous", "rejected", or "observed_open"):
     the PATCH went out, but which operation closed the
@@ -360,7 +379,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - reported as unreadable, never as absence
-        return "unreadable", None, None, None
+        return "unreadable", None, None, None, None
     # A cancellation excludes the exact intent it names, and
     # it is applied before the timestamp cutoff: a not-sent
     # row stamped after NOT_AFTER still cancels its intent,
@@ -377,7 +396,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     dispatched: dict[float, float] = {}
     unattributable: dict[float, float] = {}
     not_standing: set[float] = set()
-    intents: list[tuple[float, bool, str | None]] = []
+    intents: list[tuple[float, bool, str | None, str | None]] = []
     legacy_cancelled: list[float] = []
     for at, verb, detail in rows:
         try:
@@ -388,8 +407,10 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             continue
         if verb == "close-issue-intent":
             owner = named.get("recovery_owner")
+            nonce_hash = named.get("recovery_nonce_sha256")
             intents.append((float(at), bool(named.get("sending_required")),
-                            owner if isinstance(owner, str) and owner else None))
+                            owner if isinstance(owner, str) and owner else None,
+                            nonce_hash if isinstance(nonce_hash, str) and nonce_hash else None))
         elif verb == "close-issue-not-sent" and isinstance(named.get("intent_at"), (int, float)):
             cancelled.add(float(named["intent_at"]))
         elif verb == "close-issue-not-sent":
@@ -436,10 +457,10 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
         # so it cancels that one.
-        earlier = [t for t, _, _ in intents if t <= stamp]
+        earlier = [t for t, _, _, _ in intents if t <= stamp]
         if earlier:
             cancelled.add(max(earlier))
-    for at, sending_required, owner in intents:
+    for at, sending_required, owner, nonce_hash in intents:
         if at in cancelled or at > not_after:
             continue
         if sending_required and at not in sending:
@@ -455,7 +476,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # The newest such intent decides, and
             # recovery restores by replacement instead
             # of reopening a closure it cannot own.
-            return "unattributable", at, owner, unattributable[at]
+            return "unattributable", at, owner, unattributable[at], nonce_hash
         if sending_required and at not in dispatched:
             # The sending row stands but no dispatch row
             # does: the hand may have stopped before the
@@ -464,9 +485,9 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # this send's. The newest such intent decides:
             # an older dispatched intent belongs to an
             # earlier checkpoint, not this close.
-            return "undispatched", at, owner, None
-        return "found", at, owner, dispatched.get(at)
-    return "none", None, None, None
+            return "undispatched", at, owner, None, nonce_hash
+        return "found", at, owner, dispatched.get(at), nonce_hash
+    return "none", None, None, None, None
 
 
 def _close_comment_key(repo: str, number: int, text: str) -> str:
@@ -1984,7 +2005,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
                  ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
-                  "close_not_before", "close_not_after", "recovery_owner"))
+                  "close_not_before", "close_not_after", "recovery_owner", "recovery_nonce"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
     survivor = _number(body, "survivor") if "survivor" in body else None
@@ -2039,6 +2060,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         # a window any caller can present.
         raise hand.HandError('a checkpointed survivor close needs "recovery_owner", '
                              'the job entitled to undo it')
+    recovery_nonce = _string(body, "recovery_nonce") if "recovery_nonce" in body else None
+    if recovery_nonce is not None and not re.fullmatch(r"[0-9a-f]{8,64}", recovery_nonce):
+        raise hand.HandError('"recovery_nonce" is the hex mark the checkpoint recorded')
+    if survivor is not None and close_floor is not None and not reopen_owed and recovery_nonce is None:
+        # The owner label alone is asserted by whoever
+        # presents it, so entitlement is bound to a
+        # nonce the closing job generated and
+        # checkpointed in its own state before this
+        # call: the intent row records only its hash,
+        # and recovery must present the nonce itself.
+        # A caller that merely knows the owner's name
+        # — every broker caller shares one bearer —
+        # cannot undo a close whose checkpoint it
+        # does not hold.
+        raise hand.HandError('a checkpointed survivor close needs "recovery_nonce", '
+                             'the hex mark its checkpoint recorded')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]
@@ -2467,7 +2504,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # nothing. A ledger that cannot be read stays
             # retryable; a readable ledger with no matching
             # row is terminal, like a missing window.
-            intent_status, intent_at, intent_owner, dispatched_at = _close_intent_at(
+            intent_status, intent_at, intent_owner, dispatched_at, intent_nonce_hash = _close_intent_at(
                 repo, number, survivor, closed_t.timestamp() + skew_seconds)
             if intent_status == "unreadable":
                 return _refuse(None)
@@ -2485,6 +2522,25 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # their checkpoint windows, and every
                 # close since records its owner.)
                 return _refuse("foreign_recovery")
+            if intent_nonce_hash is None or _recovery_nonce_hash(recovery_nonce) != intent_nonce_hash:
+                # The owner label is asserted by whoever
+                # presents it — every broker caller
+                # shares one bearer — so entitlement
+                # rests on the checkpoint nonce: the
+                # intent row recorded only its hash,
+                # and this caller must present the
+                # nonce its checkpoint holds. A caller
+                # without that checkpoint cannot undo
+                # the close; the standing ask is
+                # restored by replacement instead, and
+                # the target is never reopened. Rows
+                # written before nonces were recorded
+                # carry no hash and take the same safe
+                # path: their closes are never undone
+                # on a name alone.
+                out = _refuse("unproven_checkpoint")
+                out["restore_owed"] = True
+                return out
             if intent_status == "unattributable":
                 # The dispatch row stands, but its
                 # outcome never proves this closure is
@@ -2749,7 +2805,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # check for closes that did land inside it.
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
-        intent_at = _record_close_intent(repo, number, survivor, recovery_owner)
+        intent_at = _record_close_intent(repo, number, survivor, recovery_owner, recovery_nonce)
         if intent_at is None:
             # No intent row, no PATCH: a close sent without
             # one could never be attributed by recovery, and
@@ -2803,8 +2859,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return {"close_not_sent": True, "ledger_unwritable": True,
                     "number": number, "survivor": survivor}
         close_not_standing = False
+        patch_answered = False
         try:
             closed = gh.close_issue(owner, name, number)
+            patch_answered = True
             if closed.get("state") != "closed":
                 standing_target = gh.issue(owner, name, number)
                 if standing_target is None or standing_target.get("state") != "closed":
@@ -2840,16 +2898,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # rate limit) proves the close was
             # rejected, never committed: record
             # "rejected", so no later closure is
-            # attributed to this send. Any other
-            # GitHubError is the ambiguous case: the
-            # transport or the reply failed, which
+            # attributed to this send. That proof
+            # holds only when the PATCH itself
+            # raised: once GitHub answered the
+            # PATCH, a later confirmation read's
+            # failure — a 4xx of its own included —
             # says nothing about whether the close
-            # committed. Either way the dispatch row
-            # records that the PATCH was sent — and
-            # neither outcome lets recovery reopen a
-            # closure on this send's word alone.
+            # committed, so it stays ambiguous, as
+            # does every other GitHubError. Either
+            # way the dispatch row records that the
+            # PATCH was sent — and neither outcome
+            # lets recovery reopen a closure on
+            # this send's word alone.
             _record_close_dispatched(repo, number, survivor, intent_at,
-                                     "rejected" if _confirmed_rejection(exc) else "ambiguous")
+                                     "rejected" if not patch_answered
+                                     and _confirmed_rejection(exc) else "ambiguous")
             return _reconcile_ambiguous_close(intent_at)
         except Exception:  # noqa: BLE001 - an ambiguous close is reconciled, never assumed
             _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")

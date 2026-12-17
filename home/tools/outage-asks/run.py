@@ -720,7 +720,7 @@ def fresh_lane():
             "pending_nonce": None, "pending_outcome": None,
             "dup_pending": False, "dup_undo": None, "dup_survivor": None, "dup_commented": None,
             "dup_since": None,
-            "dup_until": None, "dup_refusals": 0, "dup_retired": None, "since": None,
+            "dup_until": None, "dup_nonce": None, "dup_refusals": 0, "dup_retired": None, "since": None,
             "recovered_at": None, "silent_since": None}
 
 
@@ -749,6 +749,10 @@ def _valid_lane(record):
     if type(record.get("dup_refusals", 0)) is not int or record.get("dup_refusals", 0) < 0:
         return False
     if record.get("dup_retired") is not None and not isinstance(record.get("dup_retired"), dict):
+        return False
+    dup_nonce = record.get("dup_nonce")
+    if dup_nonce is not None and not (isinstance(dup_nonce, str)
+                                      and re.fullmatch(r"[0-9a-f]{8,64}", dup_nonce)):
         return False
     nonce = record.get("pending_nonce")
     if nonce is not None and not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{16}", nonce)):
@@ -932,6 +936,15 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         sent = now()
         record["dup_since"] = fmt_time(sent)
         record["dup_until"] = fmt_time(sent + dt.timedelta(seconds=CLOSE_WINDOW_SECONDS))
+        # The nonce is this checkpoint's proof of
+        # ownership: generated here, saved with the
+        # intent before the close is sent, and
+        # presented again at recovery. The hand
+        # records only its hash, so a caller that
+        # knows this tool's owner name but does not
+        # hold this checkpoint cannot undo the
+        # close.
+        record["dup_nonce"] = secrets.token_hex(16)
         record["dup_refusals"] = 0
         if checkpoint is None:
             return True
@@ -948,6 +961,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_survivor"] = None
         record["dup_since"] = None
         record["dup_until"] = None
+        record["dup_nonce"] = None
         record["dup_refusals"] = 0
         if checkpoint is not None:
             try:
@@ -987,9 +1001,15 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         # checkpoints: the hand records it on the close
         # intent and refuses a later recovery from any
         # other caller, so the name rides with the close
-        # and with its recovery alike.
+        # and with its recovery alike. The checkpoint
+        # nonce rides with it too: the hand keeps only
+        # its hash, and recovery must present the nonce
+        # itself, so the name alone never undoes this
+        # close.
         body = {"repo": REPO, "number": number, "survivor": survivor,
                 "recovery_owner": "outage-asks"}
+        if record is not None and record.get("dup_nonce"):
+            body["recovery_nonce"] = record["dup_nonce"]
         if record is None or record.get("dup_commented") != number:
             # A close whose deadline tripped after its comment
             # posted leaves that comment public on this
@@ -1260,6 +1280,7 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             record["dup_survivor"] = None
             record["dup_since"] = None
             record["dup_until"] = None
+            record["dup_nonce"] = None
             record["dup_refusals"] = 0
 
         if found == "found" and any(match[0] == owed for match in matches):
@@ -1276,9 +1297,21 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             clear_pair()
         elif survivor is None:
             record["dup_undo"] = None
+            record["dup_nonce"] = None
         else:
             body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True,
                     "recovery_owner": "outage-asks"}
+            if record.get("dup_nonce"):
+                # The checkpoint's nonce proves this
+                # recovery holds the checkpoint the
+                # close was sent under; the hand
+                # compares it against the hash its
+                # intent row recorded. A pair
+                # checkpointed before nonces existed
+                # presents none, and the hand ends it
+                # terminally with a replacement owed
+                # instead of undoing on the name.
+                body["recovery_nonce"] = record["dup_nonce"]
             if record.get("dup_since"):
                 body["close_not_before"] = record["dup_since"]
                 # A pair checkpointed before windows were

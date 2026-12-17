@@ -1447,7 +1447,8 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "create-outcome": (("repo", "nonce"), ()),
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
-                                         "close_not_before", "close_not_after", "recovery_owner")),
+                                         "close_not_before", "close_not_after", "recovery_owner",
+                                         "recovery_nonce")),
 }
 #: Verbs of hands/gh the mind does not get, and why, naming what it calls instead.
 GH_WITHHELD = {
@@ -1490,6 +1491,9 @@ GH_EXAMPLES = {
                     '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
                     '"recovery_owner": the job entitled to undo a checkpointed close, recorded in the hand\'s '
                     'ledger at the close and required again at its recovery; '
+                    '"recovery_nonce": the hex mark that job checkpointed before the close — the hand keeps '
+                    'only its hash, and recovery must present the mark itself, so naming the owner alone '
+                    'never undoes another job\'s close; '
                     '"reopen_owed": recover a checkpointed close whose answer was lost, with '
                     '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in; '
                     'the same window on an original close is its execution deadline — past it, the close is '
@@ -1875,15 +1879,32 @@ def gh(body: Json, entry: Json) -> Json:
         # undo) must name that owner here, so the hand
         # can check the caller against the record
         # instead of trusting a caller-selected window.
+        # The name alone is asserted by whoever
+        # presents it, so a checkpointed close must
+        # also carry the nonce its job checkpointed:
+        # the hand records only its hash and recovery
+        # must present the nonce itself. The broker
+        # checks the nonce's shape and its presence
+        # on a checkpointed close; on a recovery the
+        # hand decides entitlement, so a recovery
+        # whose checkpoint predates nonces ends
+        # terminally there instead of retrying here.
         if "recovery_owner" in args and not (isinstance(args["recovery_owner"], str)
                                              and args["recovery_owner"].strip()):
             raise _gh_shape(verb, '"recovery_owner" names the job entitled to undo the close')
+        if "recovery_nonce" in args and not (isinstance(args["recovery_nonce"], str)
+                                             and _GH_NONCE.fullmatch(args["recovery_nonce"])):
+            raise _gh_shape(verb, '"recovery_nonce" is the hex mark the checkpoint recorded')
         if args.get("reopen_owed") is True and "recovery_owner" not in args:
             raise _gh_shape(verb, '"reopen_owed" needs "recovery_owner", the job that checkpointed the close')
         if ("survivor" in args and "close_not_before" in args
                 and args.get("reopen_owed") is not True and "recovery_owner" not in args):
             raise _gh_shape(verb, 'a checkpointed survivor close needs "recovery_owner", '
                                   'the job entitled to undo it')
+        if ("survivor" in args and "close_not_before" in args
+                and args.get("reopen_owed") is not True and "recovery_nonce" not in args):
+            raise _gh_shape(verb, 'a checkpointed survivor close needs "recovery_nonce", '
+                                  'the hex mark its checkpoint recorded')
         if args.get("reopen_owed") is not True and "close_not_after" in window \
                 and dt.datetime.now(dt.timezone.utc) > window["close_not_after"]:
             # This call runs under the shared request lock, so

@@ -1123,6 +1123,14 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual([c["body"]["number"] for c in closes], [4243])
         at_close = closes[0]["state_at_close"]["lanes"]["x"]
         self.assertEqual((at_close["attempts"], at_close["pending_open"]), (2, False))
+        # The close carries the checkpoint's nonce,
+        # and the checkpoint saved before the close
+        # holds that same nonce: recovery presents
+        # it, and the hand — which kept only its
+        # hash — can tell this job's recovery from
+        # any other caller naming the same owner.
+        self.assertEqual(closes[0]["body"]["recovery_nonce"], at_close["dup_nonce"])
+        self.assertRegex(at_close["dup_nonce"], r"^[0-9a-f]{32}$")
 
     def test_a_failed_refund_checkpoint_stays_eligible_for_retry(self):
         # The refund's checkpoint fails beside a single
@@ -1201,6 +1209,7 @@ class OutageAsksTest(unittest.TestCase):
             "pending_open": False, "pending_since": None, "dup_pending": True,
             "dup_undo": 4243, "dup_survivor": 4242,
             "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "dup_nonce": "0123456789abcdef0123456789abcdef",
             "since": "2026-12-16T10:00:00Z", "recovered_at": None,
             "silent_since": "2026-12-14"}}}))
         self.issues_file.write_text(json.dumps(
@@ -1211,6 +1220,13 @@ class OutageAsksTest(unittest.TestCase):
         recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
         self.assertEqual(len(recoveries), 1)
         self.assertEqual((recoveries[0]["body"]["number"], recoveries[0]["body"]["survivor"]), (4243, 4242))
+        # The recovery presents the checkpoint's
+        # nonce: the hand kept only its hash, so
+        # holding the checkpoint — not merely
+        # naming its owner — is what entitles
+        # this recovery to undo the close.
+        self.assertEqual(recoveries[0]["body"]["recovery_nonce"],
+                         "0123456789abcdef0123456789abcdef")
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["issue"], record["dup_undo"], record["dup_pending"]), (4244, None, False))
 

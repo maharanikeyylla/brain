@@ -139,6 +139,7 @@ class GhVerbsTest(GhCase):
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
                          "reopen_owed": True, "expect_title_prefix": "Needs a person:",
                          "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
+                         "recovery_nonce": "0123456789abcdef0123456789abcdef",
                          "close_not_before": "2026-12-16T12:00:00Z",
                          "close_not_after": "2026-12-16T12:15:00Z"}),
         # The original close carries its checkpoint window
@@ -147,6 +148,7 @@ class GhVerbsTest(GhCase):
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 4, "survivor": 2,
                          "expect_title_prefix": "Needs a person:",
                          "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
+                         "recovery_nonce": "0123456789abcdef0123456789abcdef",
                          "close_not_before": "2999-01-01T00:00:00Z",
                          "close_not_after": "2999-01-01T00:15:00Z"}),
     ]
@@ -326,11 +328,41 @@ class GhAnswersTest(GhCase):
                                             "expect_title_prefix": "Needs a person:",
                                             "expect_creator": "tiny-terminal",
                                             "recovery_owner": "outage-asks",
+                                            "recovery_nonce": "0123456789abcdef0123456789abcdef",
                                             "close_not_before": "2020-01-01T00:00:00Z",
                                             "close_not_after": "2020-01-01T00:15:00Z"})
         self.assertEqual(out["status"], "refused")
         self.assertIn('"close_not_after" has passed', out["reason"])
         self.assertEqual(self.hand_calls(), [])
+
+    def test_a_checkpointed_close_without_its_nonce_is_refused_before_the_hand(self):
+        # The recovery owner name is asserted by
+        # whoever presents it, so a checkpointed
+        # close must also carry the nonce its job
+        # checkpointed — the hand keeps only its
+        # hash and recovery must present the mark
+        # itself. A missing or malformed nonce is
+        # refused here; a recovery presenting one
+        # passes through for the hand to judge.
+        self.start()
+        base = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                "expect_title_prefix": "Needs a person:",
+                "expect_creator": "tiny-terminal",
+                "recovery_owner": "outage-asks",
+                "close_not_before": "2999-01-01T00:00:00Z",
+                "close_not_after": "2999-01-01T00:15:00Z"}
+        code, out = self.gh("close-issue", base)
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"recovery_nonce"', out["reason"])
+        code, out = self.gh("close-issue", {**base, "recovery_nonce": "not hex!"})
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"recovery_nonce" is the hex mark', out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+        code, out = self.gh("close-issue",
+                            {**base, "recovery_nonce": "0123456789abcdef0123456789abcdef"})
+        self.assertEqual(out["status"], "ok", out)
+        self.assertEqual(self.hand_calls()[-1]["body"]["recovery_nonce"],
+                         "0123456789abcdef0123456789abcdef")
 
     def test_a_create_deadline_passes_through_and_a_malformed_one_is_refused(self):
         # `not_after` is the create's execution deadline:
