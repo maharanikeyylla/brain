@@ -1843,6 +1843,9 @@ class IssueTest(Scratch):
         self._close_intent()
         self.standing(41, state="closed")
         self.standing(40, state="closed")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+                        "actor": {"login": "tiny-terminal"}}])
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       {"number": 41, "state": "open", "html_url": "u41"},
                       when=lambda seen: seen.json().get("state") == "open")
@@ -1983,6 +1986,35 @@ class IssueTest(Scratch):
                                    "expect_title_prefix": "the standing ask",
                                    "expect_creator": "tiny-terminal",
                                    "recovery_owner": "outage-asks", "close_not_before": "2026-12-16T12:00:00Z",
+                                   "close_not_after": "2026-12-16T12:15:00Z"})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "successor_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_reopen_owed_refuses_a_reopened_then_reclosed_target(self):
+        # The send's PATCH landed (closed 12:01), the
+        # target was reopened (12:02), and an ordinary
+        # close by this same account closed it again
+        # (12:03) — all inside the intent's skew, with
+        # no new survivor send. The standing closure
+        # is the successor's, not the send's: the
+        # event history binds the undo to the first
+        # closure, so recovery refuses terminally
+        # instead of reopening the ordinary close.
+        self._close_intent()
+        self._closed_target("2026-12-16T12:03:00Z")
+        self.standing(40, state="closed")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+                        "actor": {"login": "tiny-terminal"}},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:03:00Z",
+                        "actor": {"login": "tiny-terminal"}}])
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-12-16T12:00:00Z",
                                    "close_not_after": "2026-12-16T12:15:00Z"})
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "successor_close"))

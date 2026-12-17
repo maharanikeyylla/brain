@@ -2355,6 +2355,67 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             intent_lag = closed_t.timestamp() - intent_at
             if intent_lag < -skew_seconds or intent_lag > skew_seconds:
                 return _refuse("successor_close")
+            # The intent row and the skew tie the
+            # closure to the send's moment, not to
+            # the send: the send's PATCH can land,
+            # the target be reopened, and an ordinary
+            # close by this same account close it
+            # again — all inside the skew, with no
+            # new survivor send recorded — and the
+            # selected closure would still satisfy
+            # attribution though it is the successor's,
+            # not the send's. Bind the undo to the
+            # closure's own event history: the
+            # selected closure must be the first
+            # closure at or after the intent (within
+            # the skew), with no reopened event
+            # between the intent and it. A later
+            # closure, or a reopen the sender cannot
+            # tell from its own close's undoing, is a
+            # successor's — terminal. An event
+            # history that cannot be read binds
+            # nothing and stays retryable.
+            closures: list[float] = []
+            reopens: list[float] = []
+            events_read = False
+            for page in range(1, 101):
+                try:
+                    batch = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
+                                    query=(("per_page", "100"), ("page", str(page))))
+                except Exception:  # noqa: BLE001 - unattributed stays retryable, below
+                    return _refuse(None)
+                if not isinstance(batch, list):
+                    return _refuse(None)
+                for event in batch:
+                    if not isinstance(event, dict):
+                        continue
+                    stamp = event.get("created_at")
+                    if not isinstance(stamp, str):
+                        continue
+                    try:
+                        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    if at.tzinfo is None:
+                        continue
+                    if event.get("event") == "closed":
+                        closures.append(at.timestamp())
+                    elif event.get("event") == "reopened":
+                        reopens.append(at.timestamp())
+                if len(batch) < 100:
+                    events_read = True
+                    break
+            if not events_read:
+                return _refuse(None)
+            selected = closed_t.timestamp()
+            first_closure = min((t for t in closures if t >= intent_at - skew_seconds),
+                                default=None)
+            if first_closure is None:
+                return _refuse(None)
+            if abs(first_closure - selected) > 1:
+                return _refuse("successor_close")
+            if any(intent_at - skew_seconds <= t < first_closure for t in reopens):
+                return _refuse("successor_close")
             return undo_close(unconfirmed=False, classification_changed=standing is True,
                               close_mark=closed_at)
 

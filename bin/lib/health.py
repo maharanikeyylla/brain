@@ -1394,8 +1394,8 @@ def _cron_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> s
         if not saved_entries and not _usable_stamp(alarm.get("opened_at")):
             return "unknown"
         return _legacy_incident_evidence(entries, saved_entries, published_entries,
-                                         jobs, opened_at, _cron_job_roster())
-    folds = _roster_folds(_cron_job_roster(), opened_at)
+                                         jobs, opened_at, _effective_roster(alarm))
+    folds = _roster_folds(_effective_roster(alarm), opened_at)
     if folds is None:
         return "unknown"
     for job in jobs:
@@ -1404,6 +1404,47 @@ def _cron_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> s
                 and not (folds.get(job, set()) - {job}):
             return "bound"
     return "unknown" if jobs else "other"
+
+
+def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> str:
+    """Whether an exact-title model filing binds to
+    this incident ("bound"), proves another
+    ("other"), or proves neither way ("unknown"):
+    the title is only the search filter, never the
+    proof — a prior incident's same-account filing
+    in the listing must not satisfy this record's
+    checkpoint. The filing binds on incident
+    evidence: this incident's create marker in its
+    body, its body's failing-since naming this
+    incident's first failure, or its filing moment
+    inside this incident's window (not before its
+    first failure, not after its recovery). A body
+    naming a different first failure, or a filing
+    moment outside that window, proves another
+    incident."""
+    body = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    first = _model_first(dict(alarm), {}) if _usable_stamp(alarm.get("opened_at")) else None
+    ops = []
+    if notice.get("op"):
+        ops.append(str(notice["op"]))
+    if _usable_stamp(first):
+        ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
+    if any(f"oa-op:{op}" in body for op in ops):
+        return "bound"
+    match = re.search(r"failing since: ([^\n]+)", body)
+    if match and _usable_stamp(first):
+        named = _since_stamp(match.group(1).strip())
+        if named is not None:
+            return "bound" if int(named // 60) == int(float(first) // 60) else "other"
+    created = _iso_stamp(raw.get("created_at"))
+    if created is None or not _usable_stamp(first):
+        return "unknown"
+    if created < float(first) - 300:
+        return "other"
+    recovered = alarm.get("recovered_at")
+    if _usable_stamp(recovered) and created > float(recovered) + 3600:
+        return "other"
+    return "bound"
 
 
 def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
@@ -1462,6 +1503,20 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             # skipped, and one proving neither
             # way leaves the record pending.
             verdict = _cron_title_evidence(alarm, notice, raw)
+            if verdict == "other":
+                continue
+            if verdict != "bound":
+                return "unreadable"
+        if str(notice["title"]).startswith("Teeny's model is not answering"):
+            # As on the cron lane, the model title is
+            # a search filter, never proof: the
+            # filing binds only on this incident's
+            # evidence (its marker, its first
+            # failure, its filing window); a filing
+            # proving another incident is skipped,
+            # and one proving neither way leaves the
+            # record pending.
+            verdict = _model_title_evidence(alarm, notice, raw)
             if verdict == "other":
                 continue
             if verdict != "bound":
@@ -1737,6 +1792,46 @@ def _recovery_close_comment(api: Any, owner: str, name: str, number: int,
     return None
 
 
+def _recovery_comment_stands(api: Any, owner: str, name: str, number: int) -> bool | None:
+    """Whether this account's recovery comment stands
+    on the issue at all, read over the complete
+    listing independently of any close/reopen
+    history: a rollback checker can post the comment,
+    fail its close PATCH, and clear its alarm, leaving
+    an open issue that was never reopened with the
+    comment already landed — adoption must read that
+    progress before settlement posts the comment a
+    second time. True when such a comment stands,
+    False only when a complete readable listing
+    proves none does, None when any page or the
+    local identity cannot be read."""
+    from teeny_hands.gh.client import user
+    try:
+        me = user()
+    except Exception:  # noqa: BLE001 - an unreadable identity proves nothing either way
+        return None
+    if not me:
+        return None
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "comments"),
+                           query=(("per_page", "100"), ("sort", "created"), ("direction", "desc"),
+                                  ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+            return None
+        if not isinstance(got, list):
+            return None
+        for raw in got:
+            if not isinstance(raw, Mapping) or not _is_recovery_comment(raw.get("body")):
+                continue
+            login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
+            if login == me:
+                return True
+        if len(got) < 100:
+            return False
+    return None
+
+
 def _recovery_close_reopened(api: Any, owner: str, name: str, number: int) -> tuple[bool, bool] | None:
     """Whether an open issue was reopened after a
     recovery close, and whether this account's
@@ -1766,7 +1861,19 @@ def _recovery_close_reopened(api: Any, owner: str, name: str, number: int) -> tu
         return None
     reopened, last_closed, close_actor, reopened_at = history
     if not reopened:
-        return False, False
+        # Never reopened is not the same as no
+        # recovery progress: the comment can have
+        # landed while its close PATCH failed and
+        # the slot cleared anyway. Read the comment
+        # progress on its own — confirmed, the
+        # adoption carries it and settlement
+        # retries only the close; unreadable, the
+        # record stays pending rather than posting
+        # the comment twice.
+        stands = _recovery_comment_stands(api, owner, name, number)
+        if stands is None:
+            return None
+        return False, stands
     return _recovery_close_comment(api, owner, name, number, last_closed,
                                    close_actor, reopened_at)
 
@@ -1839,6 +1946,36 @@ def _cron_job_roster() -> set[str] | None:
         return roster
     except Exception:  # noqa: BLE001 - an unreadable roster proves no identity
         return None
+
+
+def _effective_roster(alarm: Json) -> set[str] | None:
+    """The roster a name-based identity verdict may
+    fold over: the roster snapshot this record
+    carries from when its incident opened, unioned
+    with the roster configured now. The verdict
+    must not depend on the roster read at
+    reconciliation alone: removing a job whose name
+    the guard folds into a saved job's
+    (`teeny.clean-dyor` → `teeny.clean`) would
+    otherwise turn an ambiguous filing `bound`
+    after the removal, though the removed job may
+    have filed it. A record with no snapshot yet
+    (filed by an older checker) takes one at first
+    sight under this version, so later removals
+    cannot change its verdicts either. None only
+    when neither a snapshot nor a readable current
+    roster exists."""
+    saved = alarm.get("cron_roster")
+    snapshot = {n for n in saved if isinstance(n, str)} if isinstance(saved, list) else None
+    current = _cron_job_roster()
+    if snapshot is None and current is not None:
+        alarm["cron_roster"] = sorted(current)
+        snapshot = set(current)
+    if snapshot is None:
+        return current
+    if current is None:
+        return snapshot
+    return snapshot | current
 
 
 def _roster_folds(roster: set[str] | None, at: float) -> dict[str, set[str]] | None:
@@ -2037,7 +2174,7 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
         # filing can be matched against them yet.
         return "unreadable"
     published_entries = _stuck_entries(styled_body) if styled_body is not None else []
-    roster = _cron_job_roster()
+    roster = _effective_roster(alarm)
     bound: list[tuple[float, Mapping[str, Any]]] = []
     ambiguous = False
     for raw in got:
@@ -2465,19 +2602,25 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         # transition it first authorized, never sent
         # blind by repository and number. Read the
         # issue first — already closed means the
-        # lost close landed and nothing is owed; open
-        # but touched after our attempt means an
-        # operator acted on it since (a reopen is
-        # the decision that matters), and the retry
+        # lost close landed and nothing is owed. For
+        # an issue still open, the reopen events —
+        # never `updated_at`, which an edit also
+        # moves — decide whether an operator acted
+        # since our attempt: a reopen at or after
+        # the attempt (checkpointed immediately
+        # before dispatch, so a reopen that followed
+        # a landed PATCH still reads after it) is
+        # the decision that matters, and the retry
         # stops instead of overriding them. An
-        # unreadable state proves nothing, so the
-        # retry waits; a missing issue falls through
-        # to the hand, whose answer surfaces the
-        # failure as before.
+        # unreadable state or history proves
+        # nothing, so the retry waits; a missing
+        # issue falls through to the hand, whose
+        # answer surfaces the failure as before.
         from teeny_hands.gh.client import GitHubApi, split_repo
         try:
             owner, name = split_repo(repo)
-            found = GitHubApi.from_settings().issue(owner, name, int(number))
+            api = GitHubApi.from_settings()
+            found = api.issue(owner, name, int(number))
         except Exception:  # noqa: BLE001 - unverifiable state: do not close blind
             return {"issue_error": "the alarm issue's state could not be verified before"
                                    " retrying its close; the next check tries again"}
@@ -2494,8 +2637,15 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 return {"reopened": True,
                         "issue_error": "the alarm issue was reopened after the recovery close"
                                        " was sent, so it is left open"}
-            touched = _iso_stamp(found.get("updated_at"))
-            if touched is not None and touched > float(attempted) + 1:
+            history = _issue_reopen_history(api, owner, name, int(number))
+            if history is None:
+                return {"issue_error": "the alarm issue's reopen history could not be verified"
+                                       " before retrying its close; the next check tries again"}
+            reopened, _last_closed, _close_actor, reopened_at = history
+            if reopened and reopened_at is None:
+                return {"issue_error": "the alarm issue's reopen history could not be verified"
+                                       " before retrying its close; the next check tries again"}
+            if reopened and reopened_at is not None and reopened_at >= float(attempted) - 1:
                 alarm["close_superseded_by_reopen"] = True
                 return {"reopened": True,
                         "issue_error": "the alarm issue was reopened after the recovery close"
@@ -2544,10 +2694,23 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             if not made.get("commented"):
                 return {"issue_error": "the recovery comment was not confirmed; the next check tries again"}
             alarm["recovery_commented"] = True
+    if not hand.dry_run():
+        # Checkpoint the attempt immediately before
+        # dispatch, after the recovery comment: a
+        # PATCH that lands while its reply is lost,
+        # reopened by an operator before the failure
+        # returns, must still read as reopened after
+        # the attempt — a stamp taken after the
+        # dispatch would postdate that reopen and
+        # the retry would close over it.
+        alarm["close_attempted_at"] = hand.now()
+        if checkpoint is not None:
+            checkpoint()
     try:
         got = gh.close_issue({"repo": repo, "number": number}, judge=False)
     except (hand.Refused, hand.HandError) as error:
-        alarm["close_attempted_at"] = hand.now()
+        if not _usable_stamp(alarm.get("close_attempted_at")):
+            alarm["close_attempted_at"] = hand.now()
         return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
     if got.get("comment_posted"):
         alarm["recovery_commented"] = True
@@ -2556,9 +2719,11 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
     if got.get("closed_issue"):
         return {}
     # Sent but unconfirmed (or proven unsent): the
-    # attempt is stamped so the retry verifies the
-    # issue's state before closing again.
-    alarm["close_attempted_at"] = hand.now()
+    # pre-dispatch attempt stamp stands, so the
+    # retry verifies the issue's reopen events
+    # against the moment this attempt was sent.
+    if not _usable_stamp(alarm.get("close_attempted_at")):
+        alarm["close_attempted_at"] = hand.now()
     if got.get("close_not_sent"):
         return {"issue_error": "the close was not sent; the next check tries again"}
     return {"issue_error": "the close was not confirmed; the next check tries again"}
@@ -3398,6 +3563,14 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         else:
             alarm = {"ref": f"cron:{int(now)}", "opened_at": now, "issue": None,
                      "stale_jobs": [job["name"] for job in stale]}
+            roster_now = _cron_job_roster()
+            if roster_now is not None:
+                # The filing-time roster travels with
+                # the record: identity verdicts fold
+                # over it, so removing a job later
+                # cannot turn its ambiguous notice
+                # into another job's.
+                alarm["cron_roster"] = sorted(roster_now)
             alarm["notice"] = _cron_notice(alarm, stale, rearmed, rearm_errors, caught)
             state["cron_alarm"] = alarm
             _open_issue(alarm, alarm["notice"], checkpoint=lambda: save(state))

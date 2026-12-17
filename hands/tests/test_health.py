@@ -64,6 +64,11 @@ class HealthTest(unittest.TestCase):
         self.gh.route("POST", ISSUES, {"number": 41, "html_url": "https://github.com/tiny-terminal/brain/issues/41"}, status=201)
         self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 5, "html_url": "c"}, status=201)
         self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u"})
+        # Adoption reads the issue's reopen history
+        # and its comment progress before settling:
+        # by default neither stands yet.
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        self.gh.route("GET", f"{ISSUES}/41/comments", [])
         # The judge on, as in production: a judged alarm would be held
         # exactly when it is needed.
         self.configure()
@@ -412,18 +417,54 @@ class HealthTest(unittest.TestCase):
     def test_a_close_retry_stops_when_the_issue_was_reopened(self):
         # The recovery close's answer was lost; an
         # operator reopened the issue afterwards. The
-        # retry reads the state first and stops: no
-        # second close overrides the operator.
+        # retry reads the reopen events first and
+        # stops: no second close overrides the
+        # operator.
         self.gh.route("GET", f"{ISSUES}/41",
                       {"number": 41, "state": "open", "title": "t",
                        "updated_at": "2026-11-11T12:10:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events",
+                      [{"event": "closed", "created_at": "2026-11-11T12:02:00Z",
+                        "actor": {"login": "tiny-terminal"}},
+                       {"event": "reopened", "created_at": "2026-11-11T12:10:00Z"}])
         alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
                  "recovery_commented": True, "close_attempted_at": T0}
         got = health._close_issue(alarm, "closing")
         self.assertTrue(got.get("reopened"))
         self.assertTrue(alarm["close_superseded_by_reopen"])
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+
+    def test_a_close_retry_ignores_a_later_edit_without_a_reopen(self):
+        # The recovery close's PATCH was rejected and
+        # someone later edited the still-open issue:
+        # `updated_at` moved, but no reopen event
+        # stands, so the retry still owes its PATCH
+        # instead of retiring the close as superseded.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "t",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "recovery_commented": True, "close_attempted_at": T0}
+        self.assertEqual(health._close_issue(alarm, "closing"), {})
+        self.assertNotIn("close_superseded_by_reopen", alarm)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_close_attempt_is_checkpointed_before_dispatch(self):
+        # The attempt stamp stands on the record
+        # before the PATCH is sent, so a reopen that
+        # follows a landed PATCH still reads after
+        # the attempt on the next retry.
+        seen = []
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "recovery_commented": True}
+        got = health._close_issue(alarm, "closing",
+                                  checkpoint=lambda: seen.append(alarm.get("close_attempted_at")))
+        self.assertEqual(got, {})
+        self.assertTrue(seen and all(isinstance(s, float) for s in seen))
+        self.assertEqual(alarm["close_attempted_at"], seen[-1])
 
     def test_a_close_retry_finds_the_lost_close_already_landed(self):
         # The lost close did land: the retry reads a
@@ -448,7 +489,8 @@ class HealthTest(unittest.TestCase):
         self.gh.route("GET", ISSUES,
                       [{"number": 77, "state": "closed", "title": title,
                         "user": {"login": "tiny-terminal"}, "html_url": "u77",
-                        "body": "- stuck: job-a (next run was 2026-11-11T11:30:00Z)"}])
+                        "body": f"- failing since: {health._when(T0)}\n",
+                        "created_at": "2026-11-11T12:05:00Z"}])
         self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "html_url": "u77"})
         alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0, "first_failed_at": T0,
                  "failures": 2, "last_error": "HTTP 401", "issue": None,
@@ -681,6 +723,7 @@ class HealthTest(unittest.TestCase):
                        "title": f"Teeny's cron jobs stopped running (since {health._when(T0 + 600)})",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("GET", f"{other}/41/events", [])
+        self.gh.route("GET", f"{other}/41/comments", [])
         self.gh.route("POST", f"{other}/41/comments", {"id": 6, "html_url": "c41"}, status=201)
         self.gh.route("PATCH", f"{other}/41", {"number": 41, "state": "closed", "html_url": "u41"})
         record = self.rollback_record(
@@ -1464,6 +1507,91 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(record["pending"], "notice")
         self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+
+    def test_a_landed_recovery_comment_is_adopted_without_a_reopen(self):
+        # The rollback checker posted the recovery
+        # comment, its close PATCH failed, and its
+        # slot cleared anyway: the issue stands open
+        # and was never reopened. Adoption reads the
+        # comment progress on its own, so settlement
+        # retries only the close instead of posting
+        # the comment a second time.
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open", "title": title,
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": "- stuck: job-a (next run was 2026-11-11T11:30:00Z)",
+                        "created_at": "2026-11-11T12:10:00Z"}])
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        self.gh.route("GET", f"{ISSUES}/41/comments",
+                      [{"body": "Every enabled cron job is on schedule again. Closing.",
+                        "user": {"login": "tiny-terminal"},
+                        "created_at": "2026-11-11T12:20:00Z", "html_url": "c41"}])
+        record = self.rollback_record({}, handoff_unresolved=False)
+        record.pop("rollback_issue")
+        state = {"cron_alarm": None, "cron_pending_recovery": [record]}
+        records, settled = health._drive_cron_pendings(state, T0 + 3600)
+        self.assertEqual(settled, [record])
+        self.assertEqual(record["issue"], 41)
+        self.assertTrue(record["recovery_commented"])
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_removed_folded_job_keeps_its_notice_ambiguous(self):
+        # The record's roster snapshot names both
+        # `teeny.clean` and `teeny.clean-dyor` (the
+        # guard publishes the second as the first);
+        # the folded job has since been removed, so
+        # the roster read now folds `teeny.clean`
+        # only to itself. The verdict must not
+        # change with that removal: the filing stays
+        # unknown, since the removed job may have
+        # filed it.
+        slot = T0 - 1800
+        entries = [("teeny.clean", slot)]
+        alarm = {"cron_roster": ["teeny.clean", "teeny.clean-dyor"]}
+        with mock.patch.object(health, "_cron_job_roster", lambda: {"teeny.clean"}):
+            verdict = health._legacy_incident_evidence(
+                entries, entries, entries, {"teeny.clean"}, T0,
+                health._effective_roster(alarm))
+        self.assertEqual(verdict, "unknown")
+        # Without the snapshot the same filing binds
+        # once the folded job is gone — the snapshot
+        # is what holds the verdict.
+        fresh = {}
+        with mock.patch.object(health, "_cron_job_roster", lambda: {"teeny.clean"}):
+            verdict = health._legacy_incident_evidence(
+                entries, entries, entries, {"teeny.clean"}, T0,
+                health._effective_roster(fresh))
+        self.assertEqual(verdict, "bound")
+
+    def test_a_prior_model_incidents_issue_is_not_adopted(self):
+        # The listing holds a same-account model
+        # issue carrying this notice's title, but its
+        # body names an earlier incident's first
+        # failure and it was filed before this
+        # incident began: the title alone must not
+        # satisfy this record's checkpoint.
+        notice = health._issue({"first_failed_at": T0, "failures": 2,
+                                "last_error": "HTTP 401"}, 0, {})
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open", "title": notice["title"],
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": "- failing since: 2026-11-11 10:00 UTC\n",
+                        "created_at": "2026-11-11T10:05:00Z"}])
+        alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0,
+                 "first_failed_at": T0, "recovered_at": T0 + 900}
+        self.assertEqual(health._adopt_existing_notice(alarm, notice), "none")
+        self.assertNotIn("issue", alarm)
+        # The same filing with this incident's own
+        # evidence binds and is adopted.
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open", "title": notice["title"],
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": f"- failing since: {health._when(T0)}\n",
+                        "created_at": "2026-11-11T12:05:00Z"}])
+        self.assertEqual(health._adopt_existing_notice(alarm, notice), "adopted")
+        self.assertEqual(alarm["issue"], 41)
 
     def test_a_lost_comment_reply_is_found_on_a_later_page(self):
         # The recovery comment landed but sits past
@@ -3016,10 +3144,6 @@ class HealthTest(unittest.TestCase):
         self.assertEqual({k: json.loads(lines[0])[k] for k in ("ok", "healthy")}, {"ok": True, "healthy": True})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RestoreValidationTest(unittest.TestCase):
     """The CR27 restore/validation fixes, at unit level."""
 
@@ -3247,3 +3371,7 @@ class FallbackRouteTest(unittest.TestCase):
         self.assertTrue(text.startswith("## notes\n"))
         self.assertIn("backup-model", text)
         self.assertIsNone(reflect.diary_notes(T0 + 3600, T0 + 7200))
+
+
+if __name__ == "__main__":
+    unittest.main()
