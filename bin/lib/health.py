@@ -1959,20 +1959,21 @@ def _effective_roster(alarm: Json) -> set[str] | None:
     (`teeny.clean-dyor` → `teeny.clean`) would
     otherwise turn an ambiguous filing `bound`
     after the removal, though the removed job may
-    have filed it. A record with no snapshot yet
-    (filed by an older checker) takes one at first
-    sight under this version, so later removals
-    cannot change its verdicts either. None only
-    when neither a snapshot nor a readable current
-    roster exists."""
+    have filed it. A record with no snapshot — filed
+    by an older checker, or opened while the roster
+    could not be read — has no filing-time identity
+    evidence: the roster configured now cannot stand
+    in for it, since a folded job removed before
+    this first look would already be missing from
+    it. Such a record proves no name-based identity
+    (None, so verdicts stay `unknown` and the record
+    stays pending) rather than cementing today's
+    roster as filing-time proof."""
     saved = alarm.get("cron_roster")
-    snapshot = {n for n in saved if isinstance(n, str)} if isinstance(saved, list) else None
+    if not isinstance(saved, list):
+        return None
+    snapshot = {n for n in saved if isinstance(n, str)}
     current = _cron_job_roster()
-    if snapshot is None and current is not None:
-        alarm["cron_roster"] = sorted(current)
-        snapshot = set(current)
-    if snapshot is None:
-        return current
     if current is None:
         return snapshot
     return snapshot | current

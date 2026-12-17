@@ -579,7 +579,8 @@ class HealthTest(unittest.TestCase):
                         "body": "- stuck: job-a (next run was 2026-11-11T11:30:00Z)"}])
         self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "html_url": "u77"})
         alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
-                 "stale_jobs": ["job-a"], "alarm_noted": True, "recovered_at": T0 + 900,
+                 "stale_jobs": ["job-a"], "cron_roster": ["job-a"],
+                 "alarm_noted": True, "recovered_at": T0 + 900,
                  "issue_error": "refused: the daily issue cap is spent",
                  "notice": {"repo": "tiny-terminal/brain",
                             "op": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -631,7 +632,8 @@ class HealthTest(unittest.TestCase):
 
     def rollback_record(self, evidence: dict, **overrides) -> dict:
         record = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
-                  "stale_jobs": ["job-a"], "handoff_unresolved": True,
+                  "stale_jobs": ["job-a"], "cron_roster": ["job-a"],
+                  "handoff_unresolved": True,
                   "recovered_at": T0 + 900, "alarm_noted": True,
                   "issue_error": "refused: the daily issue cap is spent",
                   "rollback_issue": evidence,
@@ -1478,7 +1480,8 @@ class HealthTest(unittest.TestCase):
                         "created_at": "2026-11-11T12:05:00Z"}])
         self.gh.route("GET", f"{ISSUES}/41/events", {"message": "Server Error"}, status=500)
         alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
-                 "stale_jobs": ["job-a"], "recovered_at": T0 + 900,
+                 "stale_jobs": ["job-a"], "cron_roster": ["job-a"],
+                 "recovered_at": T0 + 900,
                  "rollback_issue": {"number": 41, "repo": "tiny-terminal/brain",
                                     "closed": True, "recovery_commented": True,
                                     "close_attempted_at": T0 + 1200}}
@@ -1555,15 +1558,54 @@ class HealthTest(unittest.TestCase):
                 entries, entries, entries, {"teeny.clean"}, T0,
                 health._effective_roster(alarm))
         self.assertEqual(verdict, "unknown")
-        # Without the snapshot the same filing binds
-        # once the folded job is gone — the snapshot
-        # is what holds the verdict.
+        # Without the snapshot there is no filing-time
+        # identity evidence at all: the roster read
+        # now must not stand in for it, so the same
+        # filing stays unknown once the folded job is
+        # gone — binding here was the false match,
+        # since the removed job may have filed it.
         fresh = {}
         with mock.patch.object(health, "_cron_job_roster", lambda: {"teeny.clean"}):
             verdict = health._legacy_incident_evidence(
                 entries, entries, entries, {"teeny.clean"}, T0,
                 health._effective_roster(fresh))
-        self.assertEqual(verdict, "bound")
+        self.assertEqual(verdict, "unknown")
+        # And no snapshot is cemented from that read:
+        # a later look must not inherit today's roster
+        # as filing-time proof.
+        self.assertNotIn("cron_roster", fresh)
+
+    def test_removal_before_any_snapshot_keeps_the_verdict_unknown(self):
+        # A record opened while the roster could not
+        # be read (or filed by an older checker) has
+        # no snapshot. `teeny.clean-dyor` is removed
+        # before this version's first look, so the
+        # roster read now folds `teeny.clean` only to
+        # itself. Backfilling that roster as the
+        # snapshot would bind the removed job's
+        # notice to `teeny.clean`; with no filing-time
+        # evidence the verdict stays unknown however
+        # the configured roster churns afterwards.
+        slot = T0 - 1800
+        entries = [("teeny.clean", slot)]
+        alarm = {"opened_at": T0, "stale_jobs": ["teeny.clean"]}
+        for roster_now in ({"teeny.clean"}, {"teeny.clean", "teeny.clean-dyor"}, set()):
+            with mock.patch.object(health, "_cron_job_roster", lambda r=roster_now: r):
+                self.assertIsNone(health._effective_roster(alarm))
+                verdict = health._legacy_incident_evidence(
+                    entries, entries, entries, {"teeny.clean"}, T0,
+                    health._effective_roster(alarm))
+            self.assertEqual(verdict, "unknown")
+        self.assertNotIn("cron_roster", alarm)
+        # The no-stuck-list path agrees: a body naming
+        # the job verbatim binds nothing without
+        # filing-time roster evidence.
+        raw = {"body": "teeny.clean is stuck."}
+        with mock.patch.object(health, "_cron_job_roster", lambda: {"teeny.clean"}):
+            verdict = health._cron_title_evidence(
+                {"opened_at": T0, "stale_jobs": ["teeny.clean"]},
+                {"body": "stuck."}, raw)
+        self.assertEqual(verdict, "unknown")
 
     def test_a_prior_model_incidents_issue_is_not_adopted(self):
         # The listing holds a same-account model
