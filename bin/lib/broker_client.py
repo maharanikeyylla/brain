@@ -486,8 +486,17 @@ def _request(argv: list[str]) -> tuple[str, dict]:
 def _call(path: str, body: dict) -> dict:
     url = (HOME / ".broker-url").read_text().strip()
     token = (HOME / ".broker-token").read_text().strip()
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    tool, tool_token = os.environ.get("TEENY_BOX"), os.environ.get("TEENY_BOX_TOKEN")
+    if tool and tool_token:
+        # A boxed tool names itself with the token
+        # bin/box minted for this run: the broker
+        # verifies it against its registry and binds
+        # a recovery to that principal, never to a
+        # name the request merely asserts.
+        headers["X-Teeny-Tool"] = f"{tool}:{tool_token}"
     req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                                 headers=headers)
     # Never through a proxy: the token goes to the loopback broker only.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:

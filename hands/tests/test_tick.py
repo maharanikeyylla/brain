@@ -1899,10 +1899,58 @@ class TickTest(unittest.TestCase):
         unsent.pop("may_have_published")
         tick._save_deferred([unresolved, unsent])
         stored = json.loads(tick._deferred_path().read_text())
-        self.assertEqual([i["do"] for i in stored], ["open_issue_fenced", "open_issue"])
+        self.assertEqual([i["do"] for i in stored], ["open_issue"])
+        fenced = json.loads(tick._fenced_path().read_text())
+        self.assertEqual([i["do"] for i in fenced], ["open_issue_fenced"])
         loaded = tick._load_deferred()
         self.assertEqual([i["do"] for i in loaded], ["open_issue", "open_issue"])
         self.assertEqual(loaded[0]["op"], "aaaaaaaaaaaaaaaa")
+
+    def test_an_unresolved_create_survives_a_rollback_to_the_merge_base_reader(self):
+        # Current -> base -> current: the merge-base
+        # reader clears `deferred.json` before
+        # dispatch and refuses the fenced verb without
+        # requeueing it, so an unresolved create kept
+        # in that file loses its pending recovery on
+        # rollback. The fenced record stands in a file
+        # the older reader never opens: simulate its
+        # whole pass (read the shared queue, clear
+        # it, dispatch what it knows) and the record
+        # is still there for this reader to reconcile
+        # after the upgrade — still fenced, so no
+        # second POST ever leaves.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        unresolved = {"tick": "t", "n": 0, "do": "open_issue",
+                      "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                 "title": "t", "text": "b"},
+                      "deferred_at": T0, "op": "aaaaaaaaaaaaaaaa",
+                      "rule": "open_uncertain", "may_have_published": True}
+        tick._save_deferred([unresolved])
+        # The older reader's pass over the shared queue.
+        shared = json.loads(tick._deferred_path().read_text())
+        tick._deferred_path().write_text("[]\n")
+        dispatched = [i for i in shared if i.get("do") in tick.ROUTES]
+        self.assertEqual(dispatched, [])
+        # Back on current code, the record is recovered
+        # whole, as the create it is.
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["do"], "open_issue")
+        self.assertEqual(loaded[0]["op"], "aaaaaaaaaaaaaaaa")
+        self.assertTrue(loaded[0]["may_have_published"])
+        # A fenced record an earlier build left in the
+        # shared queue migrates out of it on the next
+        # save, without being read twice.
+        tick._deferred_path().write_text(json.dumps(
+            [{**unresolved, "do": "open_issue_fenced"}]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        tick._save_deferred(loaded)
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+        self.assertEqual(len(json.loads(tick._fenced_path().read_text())), 1)
 
     def test_a_held_picture_is_not_sent_bare_by_a_short_wait_before_the_pause_ends(self):
         from teeny_hands.x import credit

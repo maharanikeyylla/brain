@@ -1916,6 +1916,37 @@ class HealthTest(unittest.TestCase):
         watched = {**state, "model_history_watch": [T0 - 8000, T0 + 1900]}
         self.assertIsNotNone(health._model_sibling_evidence(watched, alarm))
 
+    def test_a_rollback_inside_600_seconds_restarts_the_watch(self):
+        # The older checker runs between two newer
+        # checks less than 600 seconds apart: it
+        # clears a sibling incident while preserving
+        # the watch and its mark. The next newer
+        # check must not extend that watch over the
+        # rollback interval — the saved mark no
+        # longer matches the state the rollback
+        # saved, so the watch restarts and the
+        # history is not treated as complete: a
+        # rollback-recovered record's timestamp-only
+        # match stays unresolved.
+        sibling = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                   "first_failed_at": T0 + 5}
+        state = {"alarm": sibling, "pending_recovery": [], "failures": 2,
+                 "first_failed_at": T0 + 5, "last_ok_at": T0 - 60,
+                 "last_error": "HTTP 401", "model_history": [],
+                 "model_history_watch": [T0 - 8000, T0 + 100]}
+        state["model_history_watch_mark"] = health._model_watch_mark(state)
+        # An uninterrupted interval keeps the watch.
+        health._stamp_model_watch(state, T0 + 400)
+        self.assertEqual(state["model_history_watch"], [T0 - 8000, T0 + 400])
+        # The rollback settles the sibling and resets
+        # the streak, preserving watch and mark.
+        state.update(alarm=None, failures=0, first_failed_at=None,
+                     last_ok_at=T0 + 500, last_error=None)
+        health._stamp_model_watch(state, T0 + 700)
+        self.assertEqual(state["model_history_watch"], [T0 + 700, T0 + 700])
+        recovered = {**sibling, "recovered_at": T0 + 600, "recovered_by": True}
+        self.assertIsNone(health._model_sibling_evidence(state, recovered))
+
     def test_recovery_leaves_a_same_minute_successors_issue_unpatched(self):
         # The recovery path end to end: incident A
         # recovers with its notice checkpointed

@@ -521,13 +521,13 @@ def _close_comment_progress(repo: str, number: int, key: str, text: str | None =
         conn = _db()
         try:
             rows = conn.execute(
-                "SELECT verb, ref, detail FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
+                "SELECT verb, ref, detail, repo FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
                 "('comment', 'close-issue') ORDER BY rowid DESC", (repo,)).fetchall()
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - progress is an optimisation, never a gate
         return None
-    for verb, ref, detail in rows:
+    for verb, ref, detail, stored_repo in rows:
         if verb == "close-issue":
             if ref == str(number):
                 return None
@@ -536,7 +536,14 @@ def _close_comment_progress(repo: str, number: int, key: str, text: str | None =
             named = json.loads(detail or "{}")
         except ValueError:
             continue
-        legacy = (hashlib.sha256(f"{repo}\n{number}\n{text}".encode()).hexdigest()
+        # A legacy key was hashed from the spelling the
+        # row itself stored, so it is recomputed from
+        # that spelling, never the retry's: a key made
+        # for `tiny-terminal/Brain` must still answer a
+        # retry that spells the repository
+        # `tiny-terminal/brain`, or the comment posts
+        # twice.
+        legacy = (hashlib.sha256(f"{stored_repo}\n{number}\n{text}".encode()).hexdigest()
                   if text is not None else None)
         if named.get("number") == number and named.get("close_key") in (key, legacy):
             return {"id": _valid_issue_number(ref) if ref is not None else None,

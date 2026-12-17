@@ -2346,41 +2346,83 @@ def _deferred_path() -> Path:
     return hand.state_dir() / "tick" / "deferred.json"
 
 
+def _fenced_path() -> Path:
+    return hand.state_dir() / "tick" / "deferred-fenced.json"
+
+
 def _fenced_create(item: Mapping[str, Any]) -> bool:
     """A queued create whose outcome is unresolved —
     its POST may already have published, or it is a
     rehearsal preview no live beat may dispatch. Such
     a record is fenced from the merge-base reader,
     which rebuilds a plain create from the shared
-    queue without the operation identity: on disk it
-    stands under a `do` that reader refuses, so a
-    version handoff can never publish it a second
-    time; this reader translates it back and
-    reconciles it first, as it always did."""
+    queue without the operation identity: it stands
+    in a file of its own, under a `do` that reader
+    refuses, so a version handoff can neither
+    publish it a second time nor discard it — the
+    older reader clears `deferred.json` before
+    dispatch and drops the verbs it does not know,
+    so an unresolved create kept there would lose
+    its pending recovery on rollback. This reader
+    translates it back and reconciles it first, as
+    it always did."""
     return item.get("do") == "open_issue" and bool(
         item.get("may_have_published") or item.get("preview_only")
         or item.get("rule") == "open_uncertain")
 
 
-def _load_deferred() -> list[Json]:
+def _read_queue(path: Path) -> list[Json]:
     try:
-        items = json.loads(_deferred_path().read_text())
+        items = json.loads(path.read_text())
     except (OSError, ValueError):
         return []
     if not isinstance(items, list):
         return []
-    return [{**i, "do": "open_issue"} if i.get("do") == "open_issue_fenced" else i
-            for i in items if isinstance(i, dict)]
+    return [i for i in items if isinstance(i, dict)]
+
+
+def _queue_key(item: Mapping[str, Any]) -> str:
+    return json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _load_deferred() -> list[Json]:
+    fenced = [{**i, "do": "open_issue"} if i.get("do") == "open_issue_fenced" else i
+              for i in _read_queue(_fenced_path())]
+    held = {_queue_key(i) for i in fenced}
+    queued: list[Json] = []
+    for item in _read_queue(_deferred_path()):
+        if item.get("do") == "open_issue_fenced":
+            # A fenced record an older build of this
+            # reader left in the shared queue, or one
+            # a stop between the two writes below
+            # left in both files: it joins the fenced
+            # records (once) and the next save moves
+            # it out of the older reader's reach.
+            back = {**item, "do": "open_issue"}
+            if _queue_key(back) not in held:
+                fenced.append(back)
+                held.add(_queue_key(back))
+        else:
+            queued.append(item)
+    return [*fenced, *queued]
+
+
+def _write_queue(path: Path, items: list[Json]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
 
 
 def _save_deferred(items: list[Json]) -> None:
-    path = _deferred_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    stored = [{**i, "do": "open_issue_fenced"} if _fenced_create(i) else i
-              for i in items]
-    tmp.write_text(json.dumps(stored, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    fenced = [{**i, "do": "open_issue_fenced"} for i in items if _fenced_create(i)]
+    queued = [i for i in items if not _fenced_create(i)]
+    # The fenced file lands first: a stop between
+    # the writes leaves a record in both files,
+    # which `_load_deferred` reads once, never a
+    # record in neither.
+    _write_queue(_fenced_path(), fenced)
+    _write_queue(_deferred_path(), queued)
 
 
 def _defer(item: Json) -> None:

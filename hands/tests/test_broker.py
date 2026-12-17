@@ -169,7 +169,7 @@ class BrokerCase(unittest.TestCase):
         self.url = url_file.read_text().strip()
         self.token = (self.home / ".broker-token").read_text().strip()
 
-    def post(self, path, body=None, token=None, raw=None, auth=None):
+    def post(self, path, body=None, token=None, raw=None, auth=None, tool=None):
         data = raw if raw is not None else json.dumps({} if body is None else body).encode()
         req = urllib.request.Request(self.url + path, data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -177,6 +177,8 @@ class BrokerCase(unittest.TestCase):
             req.add_header("Authorization", auth)
         else:
             req.add_header("Authorization", f"Bearer {self.token if token is None else token}")
+        if tool is not None:
+            req.add_header("X-Teeny-Tool", tool)
         try:
             with DIRECT.open(req, timeout=30) as resp:
                 return resp.status, json.loads(resp.read())

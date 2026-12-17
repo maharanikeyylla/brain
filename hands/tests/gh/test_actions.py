@@ -2965,6 +2965,26 @@ class IssueTest(Scratch):
         self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")), 2)
         self.assertEqual([r["verb"] for r in ledger()], ["comment", "close-issue"])
 
+    def test_a_legacy_close_comment_key_answers_a_retry_under_another_case(self):
+        # A comment recorded before the key was
+        # case-normalized carries a legacy key hashed
+        # from the spelling its row stored
+        # (`tiny-terminal/Brain`). A retry spelling
+        # the repository `tiny-terminal/brain` must
+        # still find that progress: the legacy key is
+        # recomputed from the stored row's spelling,
+        # never the retry's, or the words post twice.
+        import hashlib
+
+        legacy = hashlib.sha256(b"tiny-terminal/Brain\n41\nclosing this").hexdigest()
+        actions._record("comment", "tiny-terminal/Brain", False, 5,
+                        number=41, url="c", close_key=legacy)
+        out = actions.close_issue(
+            {"repo": "tiny-terminal/brain", "number": 41, "comment": "closing this"})
+        self.assertEqual((out["closed_issue"], out["number"]), ("tiny-terminal/brain", 41))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
+        self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")), 1)
+
     def test_a_close_retry_past_its_deadline_still_reports_the_posted_comment(self):
         # The PATCH failed and the window has since
         # ended: the retry sends neither a second

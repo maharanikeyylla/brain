@@ -1491,9 +1491,10 @@ GH_EXAMPLES = {
                     '"expect_title_prefix"/"expect_creator": the classification both issues must still match; '
                     '"recovery_owner": the job entitled to undo a checkpointed close, recorded in the hand\'s '
                     'ledger at the close and required again at its recovery; '
-                    '"recovery_nonce": the hex mark that job checkpointed before the close — the hand keeps '
-                    'only its hash, and recovery must present the mark itself, so naming the owner alone '
-                    'never undoes another job\'s close; '
+                    '"recovery_nonce": the hex mark (8–64 lowercase hex) that job checkpointed before the '
+                    'close — the hand keeps only its hash, and recovery must present the mark itself; '
+                    'recovery also binds to the principal the broker authenticated, so naming the owner '
+                    'alone never undoes another job\'s close; '
                     '"reopen_owed": recover a checkpointed close whose answer was lost, with '
                     '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in; '
                     'the same window on an original close is its execution deadline — past it, the close is '
@@ -1905,6 +1906,27 @@ def gh(body: Json, entry: Json) -> Json:
                 and args.get("reopen_owed") is not True and "recovery_nonce" not in args):
             raise _gh_shape(verb, 'a checkpointed survivor close needs "recovery_nonce", '
                                   'the hex mark its checkpoint recorded')
+        if "recovery_nonce" in args and "recovery_owner" not in args:
+            raise _gh_shape(verb, '"recovery_nonce" needs "recovery_owner", '
+                                  'the job that checkpointed the close')
+        # The owner name is asserted by whoever
+        # presents it, and the nonce proves only
+        # that its presenter read the checkpoint.
+        # A recovery (or the checkpointed close a
+        # recovery may undo) therefore also binds
+        # to the principal the broker itself
+        # authenticated: the boxed tool whose
+        # per-run token bin/box registered. A
+        # caller holding only the shared bearer —
+        # the mind, or another tool that read the
+        # checkpoint — cannot undo a close in a
+        # job's name it cannot prove is its own.
+        if args.get("reopen_owed") is True or "recovery_nonce" in args:
+            if entry.get("principal") != args.get("recovery_owner"):
+                raise Refused('"recovery_owner" must be the job this call '
+                              "authenticates as: recovery is bound to the "
+                              "checkpointing job, not to a name a caller "
+                              "asserts — run it as that job")
         if args.get("reopen_owed") is not True and "close_not_after" in window \
                 and dt.datetime.now(dt.timezone.utc) > window["close_not_after"]:
             # This call runs under the shared request lock, so
@@ -2033,6 +2055,26 @@ class Handler(BaseHTTPRequestHandler):
         scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
         return scheme == "Bearer" and hmac.compare_digest(given.strip().encode(), self.server.token.encode())
 
+    def _principal(self) -> str | None:
+        """The boxed tool this request speaks for,
+        proved by the per-run token bin/box minted
+        and registered under state/box/tool-tokens/
+        (outside every tool's and the mind's jail
+        grants), or None for a caller that holds
+        only the shared bearer — the mind. The
+        bearer authorizes the broker; this names
+        the job, so a recovery binds to the job
+        that checkpointed its close by proof, not
+        by the name the request asserts."""
+        name, _, given = (self.headers.get("X-Teeny-Tool") or "").partition(":")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or not given:
+            return None
+        try:
+            registered = (hand.state_dir() / "box" / "tool-tokens" / name).read_text().strip()
+        except OSError:
+            return None
+        return name if hmac.compare_digest(given.strip().encode(), registered.encode()) else None
+
     def _body(self) -> Json:
         if self.headers.get("Transfer-Encoding"):
             raise Refused("send the body with a Content-Length, not chunked")
@@ -2072,6 +2114,7 @@ class Handler(BaseHTTPRequestHandler):
         entry: Json = {"path": self.path[:LEDGER_CLIP], "verb": None, "exit": None}
         if not self._authorised():
             return self._send(401, {"status": "refused", "reason": "unauthorised"}, entry)
+        entry["principal"] = self._principal()
         verb = PATHS.get(self.path)
         if verb is None:
             return self._send(404, {"status": "refused", "reason": f"no such path; the paths are {', '.join(PATHS)}"},

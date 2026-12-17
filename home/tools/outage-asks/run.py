@@ -240,7 +240,9 @@ The issue bodies stay public-safe: the lane, the last-landed
 date, the refusal code (`x_paused` or 402) and an error count —
 never a key name, a balance, or a config value.
 
-Writes only `state.json` and its lock in its own folder
+Writes only `state.json`, its lock and the private
+`recovery.json` (0600, the checkpoint nonces alone — the
+state checkpoint itself never carries them) in its own folder
 (state/box/tools/outage-asks/ under bin/box) and the work copy
 `state/home/work/outage-asks.json`. `--dry-run` opens nothing
 and writes nothing, but still prints the result.
@@ -760,6 +762,53 @@ def _valid_lane(record):
     return True
 
 
+def recovery_path(path):
+    return path.with_name("recovery.json")
+
+
+def _load_recovery_nonces(path):
+    """The checkpoint nonces by lane, from the
+    private recovery file beside the state: the
+    recovery credential never rides in the state
+    checkpoint itself, so a reader of the
+    checkpoint — the report copy, a backup, any
+    other hand on the shared state — holds the
+    pair and its window but never the mark that
+    proves ownership. An unreadable or malformed
+    file answers no nonces: recovery then ends
+    unproven at the hand instead of guessing."""
+    try:
+        value = json.loads(recovery_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {lane: nonce for lane, nonce in value.items()
+            if isinstance(lane, str) and isinstance(nonce, str)
+            and re.fullmatch(r"[0-9a-f]{8,64}", nonce)}
+
+
+def _save_recovery_nonces(path, state):
+    """The nonces alone, in their own file at
+    0600: written before the state checkpoint
+    that names the pair, so a stop between the
+    writes leaves a nonce with no pair (harmless)
+    rather than a pair whose recovery can never
+    prove itself."""
+    nonces = {lane: record["dup_nonce"] for lane, record in state["lanes"].items()
+              if isinstance(record, dict) and record.get("dup_nonce")}
+    target = recovery_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".recovery-{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(nonces, indent=1, sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(temporary, 0o600)
+    temporary.replace(target)
+
+
 def load_state(path, at, dry_run=False):
     """(state, rebuilt): a corrupt state.json is renamed aside and the
     tool starts empty, but then no ask opens without a complete
@@ -773,12 +822,18 @@ def load_state(path, at, dry_run=False):
             raise ValueError("state is not an object with lanes")
         if not all(_valid_lane(record) for record in value["lanes"].values()):
             raise ValueError("state holds an invalid lane record")
-        for record in value["lanes"].values():
+        nonces = _load_recovery_nonces(path)
+        for lane, record in value["lanes"].items():
             # A checkpointed close pair is cleanup owed even
             # when an older state saved it without the pending
             # mark: both pulse paths dispatch on dup_pending.
             if record.get("dup_undo") is not None:
                 record["dup_pending"] = True
+            # The nonce lives in the private recovery
+            # file; a state an older build saved with
+            # it inline keeps working from that copy
+            # until the next save moves it out.
+            record["dup_nonce"] = nonces.get(lane) or record.get("dup_nonce")
         return value, False
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         if not dry_run:
@@ -791,9 +846,17 @@ def load_state(path, at, dry_run=False):
 
 
 def save_state(path, state):
+    # The credential lands in its private file
+    # first; the checkpoint that follows carries
+    # the pair and its window with the nonce
+    # scrubbed out, so the state file alone never
+    # proves ownership of a close.
+    _save_recovery_nonces(path, state)
+    written = {**state, "lanes": {lane: {**record, "dup_nonce": None}
+                                   for lane, record in state["lanes"].items()}}
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".state-{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+    temporary.write_text(json.dumps(written, indent=1, sort_keys=True), encoding="utf-8")
     temporary.replace(path)
 
 
@@ -937,8 +1000,9 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_since"] = fmt_time(sent)
         record["dup_until"] = fmt_time(sent + dt.timedelta(seconds=CLOSE_WINDOW_SECONDS))
         # The nonce is this checkpoint's proof of
-        # ownership: generated here, saved with the
-        # intent before the close is sent, and
+        # ownership: generated here, saved in the
+        # private recovery file (never in the state
+        # checkpoint) before the close is sent, and
         # presented again at recovery. The hand
         # records only its hash, so a caller that
         # knows this tool's owner name but does not

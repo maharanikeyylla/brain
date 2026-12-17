@@ -37,6 +37,8 @@ if sys.argv[1] == "gh":
         state_path = Path(os.environ["OUTAGE_ASKS_DIR"]) / "state.json"
         entry["state_at_open"] = json.loads(state_path.read_text()) if state_path.exists() else None
         entry["state_at_close"] = entry["state_at_open"]
+        recovery_path = Path(os.environ["OUTAGE_ASKS_DIR"]) / "recovery.json"
+        entry["recovery_at_close"] = json.loads(recovery_path.read_text()) if recovery_path.exists() else None
         work_path = Path(os.environ.get("OUTAGE_ASKS_WORK_FILE", ""))
         entry["work_at_close"] = json.loads(work_path.read_text()) if work_path.exists() else None
     with open(os.environ["FAKE_GH_LOG"], "a") as fh:
@@ -1124,13 +1126,17 @@ class OutageAsksTest(unittest.TestCase):
         at_close = closes[0]["state_at_close"]["lanes"]["x"]
         self.assertEqual((at_close["attempts"], at_close["pending_open"]), (2, False))
         # The close carries the checkpoint's nonce,
-        # and the checkpoint saved before the close
-        # holds that same nonce: recovery presents
-        # it, and the hand — which kept only its
-        # hash — can tell this job's recovery from
-        # any other caller naming the same owner.
-        self.assertEqual(closes[0]["body"]["recovery_nonce"], at_close["dup_nonce"])
-        self.assertRegex(at_close["dup_nonce"], r"^[0-9a-f]{32}$")
+        # and the private recovery file saved before
+        # the close holds that same nonce: recovery
+        # presents it, and the hand — which kept
+        # only its hash — can tell this job's
+        # recovery from any other caller naming the
+        # same owner. The state checkpoint itself
+        # never carries the credential.
+        self.assertIsNone(at_close["dup_nonce"])
+        self.assertEqual(closes[0]["body"]["recovery_nonce"],
+                         closes[0]["recovery_at_close"]["x"])
+        self.assertRegex(closes[0]["recovery_at_close"]["x"], r"^[0-9a-f]{32}$")
 
     def test_a_failed_refund_checkpoint_stays_eligible_for_retry(self):
         # The refund's checkpoint fails beside a single
@@ -1229,6 +1235,39 @@ class OutageAsksTest(unittest.TestCase):
                          "0123456789abcdef0123456789abcdef")
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["issue"], record["dup_undo"], record["dup_pending"]), (4244, None, False))
+
+    def test_the_recovery_nonce_lives_outside_the_state_checkpoint(self):
+        # A state an older build saved with the
+        # nonce inline: the run still recovers with
+        # it, and its saves move the credential to
+        # the private recovery file — the state
+        # checkpoint a reader of the shared state
+        # holds never contains it, and the recovery
+        # file stands at 0600 in the tool's own
+        # folder.
+        import stat
+
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "dup_nonce": "0123456789abcdef0123456789abcdef",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [{"number": 4244, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+              "user": "tiny-terminal", "created_at": "2026-12-16T11:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(recoveries[0]["body"]["recovery_nonce"],
+                         "0123456789abcdef0123456789abcdef")
+        self.assertNotIn("0123456789abcdef0123456789abcdef",
+                         (self.state_dir / "state.json").read_text())
+        recovery = self.state_dir / "recovery.json"
+        self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o600)
 
     def test_a_reopen_beside_another_ask_keeps_cleanup_pending(self):
         # Recovery reopens the owed target while a different
@@ -1995,6 +2034,7 @@ class OutageAsksTest(unittest.TestCase):
         written = {str(p.relative_to(self.home)) for p in self.home.rglob("*") if p.is_file()}
         allowed = {"teeny", "pulse.json", "issues.json", "gh.jsonl",
                    "box/outage-asks/state.json", "box/outage-asks/lock",
+                   "box/outage-asks/recovery.json",
                    "work/outage-asks.json"}
         self.assertLessEqual(written, allowed)
 

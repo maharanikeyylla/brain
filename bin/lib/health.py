@@ -879,6 +879,64 @@ def load() -> Json:
     return state
 
 
+def _model_watch_mark(state: Mapping[str, Any]) -> str:
+    """A fingerprint of the incident evidence this
+    checker last saved: every incident ref standing
+    in a slot or a pending list, the failure streak
+    beside them, and the history's refs. The older
+    checker preserves the watch and this mark when
+    it saves, but settling an incident moves the
+    fingerprint — a ref leaves the slots, the
+    streak resets — so a mark that no longer
+    matches the loaded state is reliable evidence
+    a rollback ran inside the watch's interval,
+    however short. The projection reads refs from
+    slots and pending lists alike, so this
+    checker's own demotion of a recovered record
+    between the two never moves it."""
+    refs = set()
+    for slot in ("alarm", "cron_alarm"):
+        alarm = state.get(slot)
+        if isinstance(alarm, dict) and isinstance(alarm.get("ref"), str):
+            refs.add(alarm["ref"])
+    for key in ("pending_recovery", "cron_pending_recovery"):
+        for record in state.get(key) or []:
+            if isinstance(record, dict) and isinstance(record.get("ref"), str):
+                refs.add(record["ref"])
+    history = state.get("model_history")
+    kept = sorted({entry["ref"] for entry in history
+                   if isinstance(entry, dict) and isinstance(entry.get("ref"), str)}
+                  ) if isinstance(history, list) else []
+    projection = {"refs": sorted(refs), "failures": state.get("failures"),
+                  "first_failed_at": state.get("first_failed_at"),
+                  "last_ok_at": state.get("last_ok_at"),
+                  "last_error": state.get("last_error"), "history": kept}
+    return hashlib.sha256(
+        json.dumps(projection, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _stamp_model_watch(state: Json, now: float) -> None:
+    """This checker's continuous watch over the
+    model lane: stamped every check, restarted
+    after a gap no run of this checker can
+    explain, and restarted whenever the saved
+    mark no longer matches the state it was taken
+    over — the older checker ran inside the
+    interval and may have cleared a sibling
+    incident the history never recorded, so the
+    interval never reads as covered, even when
+    the two newer checks stand less than 600
+    seconds apart."""
+    watch = state.get("model_history_watch")
+    if (isinstance(watch, list) and len(watch) == 2
+            and _usable_stamp(watch[0]) and _usable_stamp(watch[1])
+            and now - float(watch[1]) <= 600
+            and state.get("model_history_watch_mark") == _model_watch_mark(state)):
+        state["model_history_watch"] = [float(watch[0]), now]
+    else:
+        state["model_history_watch"] = [now, now]
+
+
 def save(state: Mapping[str, Any]) -> None:
     # The sidecar lands first, and a pending record is
     # never published in the primary alone: the older
@@ -928,6 +986,11 @@ def save(state: Mapping[str, Any]) -> None:
                     records.append(dict(alarm))
                 written[records_key] = records
                 written[slot] = None
+    # The watch's mark is taken over the written
+    # form: the next check recomputes it over what
+    # it loads, and a mismatch proves another
+    # writer — the older checker — saved in between.
+    written["model_history_watch_mark"] = _model_watch_mark(written)
     tmp = _path().with_suffix(".tmp")
     tmp.write_text(json.dumps(written, indent=2, sort_keys=True) + "\n")
     tmp.replace(_path())
@@ -1675,7 +1738,8 @@ def _model_sibling_evidence(state: Json, alarm: Mapping[str, Any]) -> list[Json]
         # siblings out only beside evidence this
         # checker watched continuously across the
         # incident — its watch, stamped on every check
-        # and restarted after any gap, reaching from
+        # and restarted after any gap or any save its
+        # mark cannot vouch for, reaching from
         # before the incident opened. Without that
         # coverage the match stays unresolved; a
         # matching operation marker still binds.
@@ -4617,20 +4681,7 @@ def check() -> Json:
                      "alarm": None, "issue": None, "rescreen": None, "probe_attempts": attempts,
                      "moltbook_unverified": moltbook_unverified(now - MOLTBOOK_WINDOW_SECS)}
         state["probe_attempts"] = attempts
-        # This checker's continuous watch over the
-        # model lane: stamped every check, restarted
-        # after a gap no run of this checker can
-        # explain, so a rollback interval — checks
-        # the older checker ran without stamping —
-        # never reads as covered by the history this
-        # checker keeps.
-        watch = state.get("model_history_watch")
-        if (isinstance(watch, list) and len(watch) == 2
-                and _usable_stamp(watch[0]) and _usable_stamp(watch[1])
-                and now - float(watch[1]) <= 600):
-            state["model_history_watch"] = [float(watch[0]), now]
-        else:
-            state["model_history_watch"] = [now, now]
+        _stamp_model_watch(state, now)
         if error is None and failed:
             out["probe_retried"] = failed[0]
             state.update(last_retried_at=now, last_retried_error=failed[0])

@@ -90,8 +90,21 @@ class GhCase(BrokerCase):
         super().setUp()
         _exe(self.hands / "gh", FAKE_GH)
 
-    def gh(self, verb, args=None):
-        return self.post("/gh", {"verb": verb, **({"args": args} if args is not None else {})})
+    def gh(self, verb, args=None, tool=None):
+        return self.post("/gh", {"verb": verb, **({"args": args} if args is not None else {})},
+                         tool=tool)
+
+    def as_tool(self, name):
+        """The X-Teeny-Tool header bin/box's client
+        sends: the tool's name with the per-run
+        token registered for it under
+        state/box/tool-tokens/, as bin/box writes
+        it before the tool runs."""
+        token = f"test-token-{name}"
+        registry = self.root / "state" / "box" / "tool-tokens"
+        registry.mkdir(parents=True, exist_ok=True)
+        (registry / name).write_text(token + "\n")
+        return f"{name}:{token}"
 
     def folder(self, rel="work/tool", files=None):
         top = self.home / rel
@@ -166,10 +179,38 @@ class GhVerbsTest(GhCase):
         self.start()
         for verb, args in self.WRITES:
             with self.subTest(verb=verb):
-                code, out = self.gh(verb, args)
+                # A recovery-bearing close speaks as
+                # the job that checkpointed it, proved
+                # by that tool's registered token.
+                tool = (self.as_tool(args["recovery_owner"])
+                        if "recovery_nonce" in args else None)
+                code, out = self.gh(verb, args, tool=tool)
                 self.assertEqual((code, out["status"]), (200, "ok"), out)
                 call = self.hand_calls()[-1]
                 self.assertEqual((call["argv"], call["body"]), ([verb], args))
+
+    def test_a_recovery_binds_to_the_authenticated_tool_not_the_asserted_owner(self):
+        # The shared bearer alone does not entitle a
+        # recovery: a caller that read a checkpoint
+        # (owner name and nonce alike) but cannot
+        # prove it is the checkpointing job is
+        # refused before the hand is asked, and so
+        # is another tool proving a different name.
+        self.start()
+        recovery = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                    "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                    "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
+                    "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                    "close_not_before": "2026-12-16T12:00:00Z",
+                    "close_not_after": "2026-12-16T12:15:00Z"}
+        code, out = self.gh("close-issue", recovery)
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("recovery_owner", out["reason"])
+        code, out = self.gh("close-issue", recovery, tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertEqual(self.hand_calls(), [])
+        code, out = self.gh("close-issue", recovery, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
 
     def test_a_verb_without_args_is_an_empty_object(self):
         self.start()
@@ -330,7 +371,8 @@ class GhAnswersTest(GhCase):
                                             "recovery_owner": "outage-asks",
                                             "recovery_nonce": "0123456789abcdef0123456789abcdef",
                                             "close_not_before": "2020-01-01T00:00:00Z",
-                                            "close_not_after": "2020-01-01T00:15:00Z"})
+                                            "close_not_after": "2020-01-01T00:15:00Z"},
+                            tool=self.as_tool("outage-asks"))
         self.assertEqual(out["status"], "refused")
         self.assertIn('"close_not_after" has passed', out["reason"])
         self.assertEqual(self.hand_calls(), [])
@@ -359,7 +401,8 @@ class GhAnswersTest(GhCase):
         self.assertIn('"recovery_nonce" is the hex mark', out["reason"])
         self.assertEqual(self.hand_calls(), [])
         code, out = self.gh("close-issue",
-                            {**base, "recovery_nonce": "0123456789abcdef0123456789abcdef"})
+                            {**base, "recovery_nonce": "0123456789abcdef0123456789abcdef"},
+                            tool=self.as_tool("outage-asks"))
         self.assertEqual(out["status"], "ok", out)
         self.assertEqual(self.hand_calls()[-1]["body"]["recovery_nonce"],
                          "0123456789abcdef0123456789abcdef")
