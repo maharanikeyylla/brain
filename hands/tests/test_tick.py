@@ -2087,6 +2087,37 @@ class TickTest(unittest.TestCase):
         self.assertEqual(kept[0]["rule"], "dispatching")
         self.assertTrue(kept[0].get("op"))
         self.assertNotIn("may_have_published", kept[0])
+        self.assertTrue(kept[0].get("preview_only"))
+        # The operator turns DRY_RUN off inside the
+        # hold: the previewed draft is no live
+        # request, so the live beat refuses it
+        # without charging or dispatching it.
+        os.environ.pop("DRY_RUN", None)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+
+        def no_record(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"outcome": "no_record"}
+
+        with mock.patch.object(tick, "_run_hand", side_effect=no_record), \
+                mock.patch.object(tick, "_charge_admission",
+                                  side_effect=AssertionError("a preview was charged")), \
+                mock.patch.object(tick, "_send",
+                                  side_effect=AssertionError("a preview was dispatched live")):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("previewed only in a rehearsal", got[0]["result"]["refused"])
+        self.assertEqual(tick._load_deferred(), [])
+
+    def test_sent_excludes_reconciled_creates(self):
+        # A reconciled create is done but sent
+        # nothing this beat; a newly published one
+        # still counts.
+        tick = _tick_module()
+        self.assertEqual(tick._sent([{"do": "open_issue", "status": "done",
+                                      "paced": {"reconciled": True}}]), 0)
+        self.assertEqual(tick._sent([{"do": "open_issue", "status": "done"}]), 1)
 
     def test_a_settled_unsent_create_checkpoints_without_its_old_uncertainty(self):
         # The queued create carries may_have_published,

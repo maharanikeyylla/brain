@@ -2621,6 +2621,23 @@ def resume(deadline: float) -> list[Json]:
                     _report(str(item.get("tick")), item.get("n", 0), entry)
                     _save_deferred([*items[index + 1:], *kept])
                     continue
+            if do == "open_issue" and not hand.dry_run() and (
+                    item.get("preview_only")
+                    or (item.get("rule") == "dispatching"
+                        and not item.get("may_have_published") and not item.get("counted"))):
+                # A first rehearsal's checkpoint (or a
+                # pre-marker one: a live dispatch
+                # checkpoint always carries its
+                # publication uncertainty) is no live
+                # request: reconciliation above already
+                # reported anything the ledger proved
+                # landed, and nothing here may charge
+                # or dispatch the previewed draft live.
+                # A create queued live before its
+                # rehearsal carries neither mark and
+                # stays retryable below.
+                raise ValueError("previewed only in a rehearsal: no live request was made, "
+                                 "so the issue was not sent")
             if _paused_since(item) is not None and hand.now() - _paused_since(item) >= X_PAUSE_MAX_AGE_SECS:
                 # Held for X's credits longer than that and the beat was not there to send it (it was stopped): the thread
                 # has moved on, so it goes back to the mind as refused instead of going out late as written.
@@ -2915,8 +2932,9 @@ def resume(deadline: float) -> list[Json]:
                 entry.update(status="deferred",
                              result={"open_uncertain": True, "error": str(exc)[:300]})
                 kept.append({**item, "op": item.get("op") or _issue_op(item.get("tick"), item.get("n", 0), intent),
-                             "rule": "open_uncertain", "may_have_published": True,
-                             **({"counted": True} if do in MIND_CAPS else {})})
+                             **({"rule": "dispatching"} if item.get("preview_only") else
+                                {"rule": "open_uncertain", "may_have_published": True}),
+                             **({"counted": True} if do in MIND_CAPS and not item.get("preview_only") else {})})
             else:
                 entry.update(status="error", result={"error": str(exc)[:300]})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
@@ -3045,7 +3063,14 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent),
                                 "deferred_at": hand.now(), "op": checkpoint_op,
                                 "rule": "dispatching",
-                                **({} if hand.dry_run() else {"may_have_published": True})})
+                                # A first rehearsal is
+                                # preview-only: its checkpoint
+                                # reconciles a stop inside the
+                                # preview, but it is no live
+                                # obligation a later live beat
+                                # may dispatch.
+                                **({"preview_only": True} if hand.dry_run()
+                                   else {"may_have_published": True})})
                         # A rehearsal creates no durable
                         # charge and claims none: the
                         # checkpoint stays uncounted, so
@@ -3093,6 +3118,8 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                          **({"op": _issue_op(tick, n, intent)} if do == "open_issue" else {}),
                                          **({"may_have_published": True}
                                             if paced["rule"] == "open_uncertain" else {}),
+                                         **({"preview_only": True}
+                                            if checkpoint_op and hand.dry_run() else {}),
                                          "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
                                          **({"counted": True} if counted else {}),
                                          **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
@@ -3596,8 +3623,13 @@ def _idle(kind: str, raised: int, gathered: Mapping[str, Any], **more: Any) -> J
 
 
 def _sent(results: list[Mapping[str, Any]]) -> int:
-    """How many of these went out into the world (what energy pays for)."""
-    return sum(1 for r in results if r["do"] in ROUTES and r["status"] == "done")
+    """How many of these went out into the world (what energy pays for).
+    A reconciled create went out in an earlier beat:
+    its `done` stands as the confirmed outcome, but
+    this beat sent nothing for it, so it spends no
+    energy here."""
+    return sum(1 for r in results if r["do"] in ROUTES and r["status"] == "done"
+               and not (r.get("paced") or {}).get("reconciled"))
 
 
 def _failed_beat(tick: str, text: str) -> None:

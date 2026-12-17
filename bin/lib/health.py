@@ -1413,6 +1413,18 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
         number = raw.get("number")
         if not isinstance(number, int) or number <= 0:
             continue
+        reopened = False
+        if raw.get("state") != "closed":
+            # An open exact-title match may be a
+            # notice the older checker filed and
+            # closed between checks, since reopened
+            # by an operator: the same reopen check
+            # the legacy search runs decides, and an
+            # unreadable event history adopts
+            # nothing yet.
+            reopened = _issue_reopened(api, owner, name, number)
+            if reopened is None:
+                return "unreadable"
         alarm["issue"] = number
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
@@ -1424,6 +1436,14 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             # recovery on it; the close below confirms
             # the state without a second comment.
             alarm["recovery_commented"] = True
+        elif reopened:
+            # Closed once, then reopened: an
+            # operator's decision stands, so the
+            # completed close is not retried over it.
+            alarm["recovery_commented"] = True
+            alarm["rollback_close_completed"] = True
+            if not _usable_stamp(alarm.get("close_attempted_at")):
+                alarm["close_attempted_at"] = hand.now()
         return "adopted"
     return "none"
 
@@ -1460,6 +1480,11 @@ def _apply_rollback_progress(alarm: Json, evidence: Mapping[str, Any]) -> None:
         alarm["recovery_commented"] = True
     if isinstance(evidence.get("recovery_comment_body"), str):
         alarm["recovery_comment_body"] = evidence["recovery_comment_body"]
+    if _usable_stamp(evidence.get("recovery_comment_attempted_at")):
+        # The attempt moment travels with its body:
+        # without it the new owner cannot read a
+        # lost-reply comment back and posts it again.
+        alarm["recovery_comment_attempted_at"] = float(evidence["recovery_comment_attempted_at"])
     close_stamp = evidence.get("close_attempted_at")
     if evidence.get("closed"):
         alarm["recovery_commented"] = True
@@ -1496,22 +1521,69 @@ def _issue_reopened(api: Any, owner: str, name: str, number: int) -> bool | None
     reopened, from its events: a `reopened` event
     after the last `closed` one. None when the events
     cannot be read, so nothing is proven either way."""
-    try:
-        got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
-                       query=(("per_page", "100"),))
-    except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
-        return None
-    if not isinstance(got, list):
-        return None
     reopened = False
-    for event in got:
-        if not isinstance(event, Mapping):
-            continue
-        if event.get("event") == "closed":
-            reopened = False
-        elif event.get("event") == "reopened":
-            reopened = True
-    return reopened
+    # Every page: a reopen on a later page is the
+    # decision that matters, and a page that cannot
+    # be read proves nothing either way.
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
+                           query=(("per_page", "100"), ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+            return None
+        if not isinstance(got, list):
+            return None
+        for event in got:
+            if not isinstance(event, Mapping):
+                continue
+            if event.get("event") == "closed":
+                reopened = False
+            elif event.get("event") == "reopened":
+                reopened = True
+        if len(got) < 100:
+            return reopened
+    return None
+
+
+def _stuck_entries(body: Any) -> list[tuple[str, float]]:
+    """The `(job, missed-slot)` pairs a cron notice
+    body names in its stuck list, in either stamp
+    shape the title builders write. Empty when the
+    body carries no readable stuck list."""
+    if not isinstance(body, str):
+        return []
+    entries = []
+    for match in re.finditer(r"([^\s,()]+) \(next run was ([^)]+)\)", body):
+        slot = _since_stamp(match.group(2).strip())
+        if slot is not None:
+            entries.append((match.group(1), slot))
+    return entries
+
+
+def _legacy_incident_evidence(entries: list[tuple[str, float]],
+                              saved: list[tuple[str, float]],
+                              jobs: set[str], opened_at: float) -> str:
+    """Whether a legacy filing's stuck entries bind
+    it to this incident ("bound"), prove another
+    incident ("other"), or prove neither way
+    ("unknown"). With the saved notice's entries
+    in hand only an exact job-and-slot match
+    binds, and entries naming other jobs or this
+    job at another slot are another incident's.
+    Without them, one of this record's jobs at a
+    slot already stale when this record opened
+    (STALE_SECS past, with the usual tolerance)
+    binds; a successor slot of the same job does
+    not. No readable entries prove nothing."""
+    if not entries:
+        return "unknown"
+    if saved:
+        if any(entry in saved for entry in entries):
+            return "bound"
+        return "other"
+    if any(job in jobs and slot <= opened_at - STALE_SECS + 300 for job, slot in entries):
+        return "bound"
+    return "other"
 
 
 def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
@@ -1555,7 +1627,23 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
         return "unreadable"
     jobs = {n for n in alarm.get("stale_jobs") or [] if isinstance(n, str)}
     prefix = "Teeny's cron jobs stopped running (since "
+    # Incident evidence, not timestamps alone: a
+    # missed-slot time does not show two notices
+    # describe the same outage (another job's old
+    # slot can fall inside this record's window).
+    # A filing binds when its body's stuck entries
+    # name this incident: an exact job-and-slot
+    # match against the saved notice's entries
+    # when it carries them, else one of this
+    # record's jobs at a slot already stale when
+    # this record opened. Entries proving another
+    # incident (other jobs, or this job at a
+    # successor slot) skip the filing; a
+    # timestamp-eligible filing whose body proves
+    # neither way leaves the record pending.
+    saved_entries = _stuck_entries(notice.get("body") if isinstance(notice, Mapping) else None)
     bound: list[tuple[float, Mapping[str, Any]]] = []
+    ambiguous = False
     for raw in got:
         if not isinstance(raw, Mapping) or raw.get("pull_request"):
             continue
@@ -1568,13 +1656,22 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
         created = _iso_stamp(raw.get("created_at"))
         if created is None or created < opened_at - 300:
             continue
+        body = raw.get("body") if isinstance(raw.get("body"), str) else ""
         if title.startswith(prefix) and title.endswith(")"):
             since = _since_stamp(title[len(prefix):-1])
             if since is None or since > opened_at + 300:
                 continue
+            verdict = _legacy_incident_evidence(_stuck_entries(body), saved_entries, jobs, opened_at)
+            if verdict == "other":
+                continue
+            if verdict == "unknown":
+                ambiguous = True
+                continue
         elif title == "Teeny's cron jobs stopped running":
-            body = raw.get("body") if isinstance(raw.get("body"), str) else ""
             if not jobs or not any(job in body for job in jobs):
+                continue
+            entries = _stuck_entries(body)
+            if entries and _legacy_incident_evidence(entries, saved_entries, jobs, opened_at) == "other":
                 continue
         else:
             continue
@@ -1583,7 +1680,7 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
             continue
         bound.append((created, raw))
     if not bound:
-        return "none"
+        return "unreadable" if ambiguous else "none"
     bound.sort(key=lambda item: item[0])
     raw = bound[0][1]
     number = int(raw["number"])
@@ -1694,6 +1791,23 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
     if not bound or not login or login != me:
         alarm.pop("rollback_issue", None)
         return "none"
+    reopened = False
+    if found.get("state") != "closed" and not evidence.get("closed"):
+        # No completed close stands in the evidence:
+        # an issue closed and reopened since the
+        # slot filed it is an operator's decision,
+        # checked the same way as every other
+        # adoption; an unreadable history adopts
+        # nothing yet.
+        from teeny_hands.gh.client import GitHubApi as _Api
+        from teeny_hands.gh.client import split_repo as _split
+        try:
+            _owner, _name = _split(repo)
+            reopened = _issue_reopened(_Api.from_settings(), _owner, _name, number)
+        except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
+            return "unreadable"
+        if reopened is None:
+            return "unreadable"
     alarm["issue"] = number
     alarm["repo"] = repo
     # The verified repository travels with the number:
@@ -1715,6 +1829,11 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         if not _usable_stamp(alarm.get("close_attempted_at")):
             closed_stamp = _iso_stamp(found.get("closed_at"))
             alarm["close_attempted_at"] = closed_stamp if closed_stamp is not None else hand.now()
+    elif reopened:
+        alarm["recovery_commented"] = True
+        alarm["rollback_close_completed"] = True
+        if not _usable_stamp(alarm.get("close_attempted_at")):
+            alarm["close_attempted_at"] = hand.now()
     return "adopted"
 
 
@@ -1783,39 +1902,79 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
                             " filing this notice instead")
 
 
+def _recovery_marker(alarm: Mapping[str, Any], repo: str, number: int, comment: str) -> str:
+    """The stable marker a recovery comment carries
+    into its POST, so a lost reply can be read back
+    by the marker the guard's house style cannot
+    rewrite (a hex digest in an HTML comment),
+    never by comparing the draft health wrote
+    against the styled words the hand sent."""
+    digest = hashlib.sha256(
+        f"health-recovery:{alarm.get('ref')}:{repo}#{number}:{comment}".encode()).hexdigest()[:32]
+    return f"<!-- health-recovery:{digest} -->"
+
+
 def _recovery_comment_landed(repo: str, number: int, body: str, attempted_at: float) -> bool | None:
     """Whether the recovery comment an earlier attempt
     may have posted is on the issue: a comment from
-    this account carrying the exact attempted words,
-    no earlier than that attempt. True when it
-    stands there, False when a readable listing
-    proves it absent, None when the listing or the
-    local identity cannot be read, so nothing is
-    proven either way."""
+    this account carrying the attempt's marker (or,
+    for an attempt checkpointed before markers, its
+    exact or guard-styled words), no earlier than
+    that attempt. True when it stands there, False
+    only when a complete readable listing proves it
+    absent, None when any page or the local
+    identity cannot be read, so nothing is proven
+    either way."""
     from teeny_hands.gh.client import GitHubApi, split_repo, user
+    marker_match = re.search(r"<!-- health-recovery:[0-9a-f]{32} -->", body)
+    marker = marker_match.group(0) if marker_match else None
+    styled = body
+    if marker is None:
+        try:
+            from teeny_hands.guard.gate import field_limit
+            from teeny_hands.guard.style import apply_house_style
+            styled = apply_house_style(
+                body, max_length=field_limit("github", "body"), strip_handles=False).text
+        except Exception:  # noqa: BLE001 - the exact words still compare below
+            styled = body
     try:
         owner, name = split_repo(repo)
         me = user()
         if not me:
             return None
         api = GitHubApi.from_settings()
-        got = api.call(
-            "GET", api._path("repos", owner, name, "issues", str(number), "comments"),
-            query=(("per_page", "100"), ("sort", "created"), ("direction", "desc")))
     except Exception:  # noqa: BLE001 - unreadable proves nothing; the retry waits
         return None
-    if not isinstance(got, list):
-        return None
-    for raw in got:
-        if not isinstance(raw, Mapping) or raw.get("body") != body:
-            continue
-        login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
-        if login != me:
-            continue
-        created = _iso_stamp(raw.get("created_at"))
-        if created is not None and created >= attempted_at - 300:
-            return True
-    return False
+    # Every page: the first hundred comments prove
+    # presence, never absence.
+    for page in range(1, 101):
+        try:
+            got = api.call(
+                "GET", api._path("repos", owner, name, "issues", str(number), "comments"),
+                query=(("per_page", "100"), ("sort", "created"), ("direction", "desc"),
+                       ("page", str(page))))
+        except Exception:  # noqa: BLE001 - an incomplete read proves nothing; the retry waits
+            return None
+        if not isinstance(got, list):
+            return None
+        for raw in got:
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("body"), str):
+                continue
+            landed_body = raw["body"]
+            if marker is not None:
+                if marker not in landed_body:
+                    continue
+            elif landed_body not in (body, styled):
+                continue
+            login = (raw.get("user") or {}).get("login") if isinstance(raw.get("user"), Mapping) else None
+            if login != me:
+                continue
+            created = _iso_stamp(raw.get("created_at"))
+            if created is not None and created >= attempted_at - 300:
+                return True
+        if len(got) < 100:
+            return False
+    return None
 
 
 def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | None = None) -> Json:
@@ -1904,14 +2063,22 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 # Write-ahead: the attempt stands on
                 # the record before the POST, so a
                 # lost reply leaves evidence the
-                # readback above can settle.
+                # readback above can settle. The
+                # checkpointed words carry the
+                # attempt's marker: the hand posts
+                # guard-styled text, and the marker is
+                # what survives that styling for the
+                # readback to find.
                 alarm["recovery_comment_attempted_at"] = hand.now()
-                alarm["recovery_comment_body"] = comment
+                alarm["recovery_comment_body"] = \
+                    f"{comment}\n\n{_recovery_marker(alarm, repo, int(number), comment)}"
                 if checkpoint is not None:
                     checkpoint()
         if not alarm.get("recovery_commented"):
+            sent = alarm.get("recovery_comment_body") if not hand.dry_run() else None
             try:
-                made = gh.comment({"repo": repo, "number": number, "body": comment}, judge=False)
+                made = gh.comment({"repo": repo, "number": number,
+                                   "body": sent if isinstance(sent, str) else comment}, judge=False)
             except (hand.Refused, hand.HandError) as error:
                 return {"issue_error": scrub(getattr(error, "reason", None) or str(error))}
             if _is_preview(made):
@@ -2568,6 +2735,8 @@ def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
                     **({"recovery_commented": True} if slot.get("recovery_commented") else {}),
                     **({"recovery_comment_body": slot["recovery_comment_body"]}
                        if isinstance(slot.get("recovery_comment_body"), str) else {}),
+                    **({"recovery_comment_attempted_at": float(slot["recovery_comment_attempted_at"])}
+                       if _usable_stamp(slot.get("recovery_comment_attempted_at")) else {}),
                     **({"close_attempted_at": float(slot["close_attempted_at"])}
                        if _usable_stamp(slot.get("close_attempted_at")) else {}),
                     **({"closed": True}
@@ -2804,6 +2973,9 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
                             evidence["recovery_commented"] = True
                         if isinstance(alarm.get("recovery_comment_body"), str):
                             evidence["recovery_comment_body"] = alarm["recovery_comment_body"]
+                        if _usable_stamp(alarm.get("recovery_comment_attempted_at")):
+                            evidence["recovery_comment_attempted_at"] = \
+                                float(alarm["recovery_comment_attempted_at"])
                         if _usable_stamp(alarm.get("close_attempted_at")):
                             evidence["close_attempted_at"] = float(alarm["close_attempted_at"])
                         if not alarm.get("close_superseded_by_reopen"):
@@ -2832,6 +3004,9 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
                             evidence["recovery_commented"] = True
                         if isinstance(alarm.get("recovery_comment_body"), str):
                             evidence["recovery_comment_body"] = alarm["recovery_comment_body"]
+                        if _usable_stamp(alarm.get("recovery_comment_attempted_at")):
+                            evidence["recovery_comment_attempted_at"] = \
+                                float(alarm["recovery_comment_attempted_at"])
                         if _usable_stamp(alarm.get("close_attempted_at")):
                             evidence["close_attempted_at"] = float(alarm["close_attempted_at"])
             out["issue_error"] = alarm.get("issue_error")
