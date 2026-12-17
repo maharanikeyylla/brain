@@ -194,8 +194,16 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
                                          "unknown; the weekly slot stays reserved until it reconciles")
                 with hand.transaction(conn):
+                    # The weekly slot is stamped when the
+                    # proposal is confirmed, never at the
+                    # reservation: a process that stopped
+                    # after reserving and reconciles eight
+                    # days later creates the issue then,
+                    # and the next proposal's week runs
+                    # from that creation, not from the
+                    # stale reservation.
                     conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
-                                 (pat, pfence, prepo, got.get("number")))
+                                 (hand.now(), pfence, prepo, got.get("number")))
                     conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                 if ptitle != issue["title"] or prepo != repo:
                     raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")

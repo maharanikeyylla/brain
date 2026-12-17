@@ -310,6 +310,49 @@ class DeliverTest(Fixture):
         self.assertIn("Browser tasks that need a person | 2 |", posted["body"])
         self.assert_no_strangers(*self.sent(), out)
 
+    def test_a_labelled_recovery_keeps_its_checkpoint_until_the_state_is_read(self):
+        # Labelling succeeds but the state read fails:
+        # the checkpoint must survive for the next
+        # run's reconciliation instead of being
+        # cleared on the label alone.
+        from unittest import mock
+
+        pending = {"repo": "tiny-terminal/brain", "title": digest.TITLE, "op": "0123456789abcdef" * 2}
+        out = {"repo": "tiny-terminal/brain", "issue": None}
+        with mock.patch.object(digest, "_load_pending", return_value=pending), \
+                mock.patch.object(digest, "_reconcile", return_value=(41, True, True, True)), \
+                mock.patch.object(digest, "_issue_state", return_value=None), \
+                mock.patch.object(digest, "_save_pending") as save:
+            got = digest._deliver_locked("full", "short", "tiny-terminal/brain", object(), out, True)
+        self.assertEqual(got["sent"], None)
+        save.assert_not_called()
+
+    def test_a_malformed_checkpoint_stops_delivery(self):
+        # Invalid JSON is not an absent checkpoint:
+        # delivery stops with the structured error
+        # and the file is left as it stands.
+        path = digest._pending_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json")
+        with self.assertRaises(digest.GitHubError):
+            digest._load_pending()
+        self.assertEqual(path.read_text(), "{not json")
+
+    def test_an_unreadable_ledger_retry_returns_the_delivery_error(self):
+        # The pending retry's open_not_sent branch
+        # returns the same three values the caller
+        # unpacks, so the structured error reaches
+        # the CLI instead of a ValueError.
+        from unittest import mock
+
+        pending = {"repo": "tiny-terminal/brain", "title": digest.TITLE, "op": "0123456789abcdef" * 2}
+        out = {"repo": "tiny-terminal/brain", "issue": None}
+        with mock.patch.object(digest, "_create", return_value={"open_not_sent": True}):
+            number, settled, keep_marker, labelled = digest._reconcile(
+                pending, "full", "short", object(), out)
+        self.assertEqual((number, settled, keep_marker, labelled), (None, False, False, False))
+        self.assertEqual(out["sent"], None)
+
     def test_edits_the_open_issue_in_place(self):
         self.github(digest_issue=31)
         code, out = self.run_main()

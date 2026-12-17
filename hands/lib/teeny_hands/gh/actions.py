@@ -205,7 +205,8 @@ def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
     return at
 
 
-def _record_close_sending(repo: str, number: int, survivor: int, intent_at: float) -> bool:
+def _record_close_sending(repo: str, number: int, survivor: int, intent_at: float,
+                          deadline: float | None = None) -> bool:
     """Durable evidence, written only after the final
     deadline decision passes and immediately before the
     PATCH, that this hand sends the close INTENT_AT
@@ -221,11 +222,25 @@ def _record_close_sending(repo: str, number: int, survivor: int, intent_at: floa
     try:
         conn = _db()
         try:
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (hand.now(), "close-issue-sending", repo, 0, str(number),
-                 json.dumps({"survivor": survivor, "intent_at": intent_at}, ensure_ascii=False)),
+                 json.dumps({"survivor": survivor, "intent_at": intent_at,
+                             **({"deadline": deadline} if deadline is not None else {})},
+                            ensure_ascii=False)),
             )
+            # The row's time is sampled after the INSERT
+            # returns, never before it: an insert that
+            # waits on SQLite past the deadline must not
+            # carry the in-window time sampled before
+            # the wait, or recovery would read the late
+            # write as a timely publication and could
+            # attribute a successor's closure to this
+            # unsent attempt even when the cancellation
+            # row is lost. The update stamps when the
+            # row actually stood.
+            conn.execute("UPDATE gh_actions SET at = ? WHERE rowid = ?",
+                         (hand.now(), int(cursor.lastrowid)))
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001
@@ -313,7 +328,14 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
             # already refused: its write waited past
             # the decision, so it attributes nothing
             # even when its cancellation row is lost.
-            if float(at) <= not_after:
+            # The row's own deadline decides when it
+            # carries one — the checkpoint's, not the
+            # closure's stamp — and its time is sampled
+            # after its write stood, so a write that
+            # outlasted the deadline is ineligible on
+            # its face, cancellation or no.
+            bound = named.get("deadline")
+            if float(at) <= (float(bound) if isinstance(bound, (int, float)) else not_after):
                 sending.add(float(named["intent_at"]))
     for stamp in legacy_cancelled:
         # A cancellation from before rows named their
@@ -848,7 +870,8 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
         if row["verb"] == "open-issue":
             number = _valid_issue_number(row["ref"])
             if number is not None:
-                return "opened", {"number": number, "html_url": row["detail"].get("url")}
+                return "opened", {"number": number, "html_url": row["detail"].get("url"),
+                                  "title": row["detail"].get("title")}
     for row in outcomes:
         if row["verb"] == "open-issue":
             intents = [r for r in outcomes
@@ -857,26 +880,36 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
             return "uncertain", {"at": at, "sending": True}
     sending_intents = {row["detail"].get("intent_rowid") for row in rows
                        if row["verb"] == "open-issue-sending"}
-    boundary = 0
+    # Settlement is per intent, never a boundary past
+    # every earlier row: a named not-sent row settles
+    # only the attempt it names, so a peer expiring
+    # while another call's POST is in flight cannot
+    # hide that call's intent (and its sending
+    # marker) behind its own refusal. A failed row,
+    # written by the sender itself after GitHub
+    # rejected its POST, settles the intents that
+    # stood before it. An unnamed not-sent row (from
+    # before rows named their intent) settles the
+    # intents before it only when no sending marker
+    # stood before it.
+    settled_intents: set[int] = set()
     settled_state: str | None = None
+    intent_rows = [row for row in outcomes if row["verb"] == "open-issue-intent"]
     for row in outcomes:
         if row["verb"] == "open-issue-failed":
-            boundary = row["rowid"]
+            settled_intents.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
             settled_state = "failed"
         elif row["verb"] == "open-issue-not-sent":
             named = row["detail"].get("intent_rowid")
-            if named is not None:
-                if named in sending_intents or any(
-                        r["verb"] == "open-issue-intent" and r["rowid"] == named
-                        for r in outcomes):
-                    boundary = max(boundary, row["rowid"])
+            if isinstance(named, int):
+                if any(r["rowid"] == named for r in intent_rows):
+                    settled_intents.add(named)
                     settled_state = "not_sent"
             elif not any(r["verb"] == "open-issue-sending" and r["rowid"] < row["rowid"]
                          for r in rows):
-                boundary = max(boundary, row["rowid"])
+                settled_intents.update(r["rowid"] for r in intent_rows if r["rowid"] < row["rowid"])
                 settled_state = "not_sent"
-    intents = [row for row in outcomes
-               if row["verb"] == "open-issue-intent" and row["rowid"] > boundary]
+    intents = [row for row in intent_rows if row["rowid"] not in settled_intents]
     if intents:
         intent_ids = {row["rowid"] for row in intents}
         sending = any(row["verb"] == "open-issue-sending"
@@ -901,7 +934,8 @@ def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, 
     return _create_state(rows)
 
 
-def _claim_create_send(repo: str, external: bool, title: str, identity: str) -> tuple[str, Json]:
+def _claim_create_send(repo: str, external: bool, title: str, identity: str,
+                       intent_rowid: int | None = None) -> tuple[str, Json]:
     """Publishes this call as the one sender of the
     create IDENTITY, atomically: under the ledger's
     write lock (`BEGIN IMMEDIATE`, so no other process
@@ -932,7 +966,17 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str) -> 
                 if state == "uncertain" and info.get("sending"):
                     return "uncertain", info
                 intents = [row for row in rows if row["verb"] == "open-issue-intent"]
-                if state == "uncertain" and intents:
+                # The marker binds the caller's own
+                # intent, never the newest intent
+                # standing: a peer that wrote its intent
+                # last and then expires must not be able
+                # to cancel the row this call's live
+                # marker names. The live-marker check
+                # above still spans the whole operation.
+                own = next((row for row in intents if row["rowid"] == intent_rowid), None)
+                if own is not None:
+                    intent = own
+                elif state == "uncertain" and intents:
                     intent = intents[-1]
                 else:
                     at = hand.now()
@@ -1174,7 +1218,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # winner. The deadline decision stands at the
         # claim — no refusal follows it, so a marker
         # standing always means its POST was attempted.
-        claim, claimed = _claim_create_send(repo, False, fields["title"], identity)
+        claim, claimed = _claim_create_send(repo, False, fields["title"], identity,
+                                            intent_rowid=intent_rowid)
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"),
                     "html_url": claimed.get("html_url"), "already_opened": True}
@@ -1336,7 +1381,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # marker is claimed atomically, so an
             # overlapping call with this identity
             # reconciles instead of POSTing twice.
-            claim, claimed = _claim_create_send(repo, True, fields["title"], identity)
+            claim, claimed = _claim_create_send(repo, True, fields["title"], identity,
+                                                intent_rowid=intent_rowid)
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"),
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True}
@@ -1444,10 +1490,13 @@ def create_outcome(body: Any) -> Json:
         # a caller replaying the identity for revised
         # words can tell its answer names a different
         # issue than the one it asked for.
-        title = next((r["detail"].get("title") for r in matched
-                      if r["verb"] == "open-issue"), None)
+        # The title rides from the same completion row
+        # that supplied the number: an older completion
+        # without a usable number may carry different
+        # words, and pairing its title with the later
+        # row's number would refuse an exact replay.
         return {"repo": repo, "outcome": "opened", "number": info.get("number"),
-                "html_url": info.get("html_url"), "title": title}
+                "html_url": info.get("html_url"), "title": info.get("title")}
     if state in ("failed", "not_sent", "uncertain"):
         return {"repo": repo, "outcome": state}
     return {"repo": repo, "outcome": "no_record"}
@@ -1602,6 +1651,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         window_seconds = ((close_ceiling - close_floor).total_seconds()
                           if close_ceiling is not None else 15 * 60)
         return sent_seconds > window_seconds
+
+    def _close_deadline_epoch() -> float | None:
+        # The same window as an epoch instant, for the
+        # sending row to carry: recovery compares the
+        # row's post-write time against the deadline
+        # the attempt actually faced.
+        if close_floor is None:
+            return None
+        window_seconds = ((close_ceiling - close_floor).total_seconds()
+                          if close_ceiling is not None else 15 * 60)
+        return close_floor.timestamp() + window_seconds
 
     if survivor is None:
         # The comment posts before the PATCH, so a PATCH
@@ -2048,7 +2108,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record_close_not_sent(repo, number, survivor, intent_at)
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
-        sending_ok = _record_close_sending(repo, number, survivor, intent_at)
+        sending_ok = _record_close_sending(repo, number, survivor, intent_at,
+                                           deadline=_close_deadline_epoch())
         if sending_ok and _close_deadline_passed():
             # The sending row's own write can wait on
             # other writers past the deadline: the row

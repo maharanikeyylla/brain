@@ -1959,8 +1959,9 @@ class TickTest(unittest.TestCase):
         # was admitted; its replay neither re-checks the cap
         # nor charges again, and the hand gets the hold's
         # end as not_after.
-        self.held_issue(T0)
-        self.tick_module._count_capped("open_issue")
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op(item["tick"], item["n"], item["intent"])
+        self.tick_module._charge_admission("open_issue", op)
         self.at(600)
         seen = {}
 
@@ -1973,6 +1974,58 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["done"])
         self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00Z")
         self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def test_a_checkpoint_counted_without_a_charge_is_charged_on_replay(self):
+        # A beat stopped between the dispatch checkpoint
+        # and the cap charge: the queue flag says
+        # counted, but no charge stands under the
+        # operation, so the replay is charged before
+        # it sends instead of exempted on the flag.
+        self.held_issue(T0)
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
+    def test_an_interrupted_retry_keeps_its_uncertainty_at_expiry(self):
+        # The queued item was open_not_sent with no prior
+        # uncertainty. Its retry publishes and the beat
+        # stops inside the send: the checkpoint written
+        # before the retry carries may_have_published,
+        # so a later unreadable lookup at expiry reports
+        # the create unresolved, never unsent.
+        self.held_issue(T0)
+        self.at(600)
+
+        def dying_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=dying_run_hand):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("may_have_published"))
+        self.assertTrue(kept[0].get("counted"))
+        self.at(3700)
+
+        def unreadable(name, argv, body):
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(got[0]["result"].get("uncertain"), True)
+        self.assertIn("may already have been published", got[0]["result"]["refused"])
 
     def test_a_held_issue_replay_reconciles_a_create_that_already_landed(self):
         # The first send's POST landed and the beat stopped

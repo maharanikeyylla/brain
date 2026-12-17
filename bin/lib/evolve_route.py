@@ -566,7 +566,7 @@ def issue_labels(route: Mapping[str, Any]) -> list[str]:
 
 def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
                labels: Iterable[str] | None = None, to: str = ISSUE,
-               is_open: Callable[[int], bool] | None = None) -> Json:
+               is_open: Callable[[str, int], bool] | None = None) -> Json:
     """ROUTE's one public issue, never two: an issue already filed for its
     family is named, not filed again. With IS_OPEN (the operator's lane),
     one *open* issue: a family whose last issue was closed gets a new one
@@ -578,13 +578,22 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
     log = read_log(log_path)
     seen = filed_issue(log, route["family"])
     after = None
+    seen_repo = repo
     if seen is not None:
-        if is_open is None or is_open(int(seen["issue"])):
-            return {"family": route["family"], "issue": seen["issue"], "url": seen.get("url"), "already": True}
+        # The completed filing's repository rides
+        # with its number: the recurrence check asks
+        # about that issue, not an unrelated one
+        # sharing the number on the repository
+        # EVOLVE_ISSUE_REPO names now.
+        seen_repo = seen.get("filing_repo") or seen.get("repo") or repo
+        if is_open is None or is_open(seen_repo, int(seen["issue"])):
+            return {"family": route["family"], "issue": seen["issue"], "url": seen.get("url"),
+                    "repo": seen_repo, "already": True}
         after = int(seen["issue"])
-    text = (f"This came back after #{after}, which is closed.\n\n" if after else "") + route["text"]
+    after_ref = f"{seen_repo}#{after}" if after and seen_repo != repo else f"#{after}"
+    text = (f"This came back after {after_ref}, which is closed.\n\n" if after else "") + route["text"]
     record: Json = {"family": route["family"], "to": to, "findings": route["findings"], "at": at,
-                    **({"recurred_after": after} if after else {})}
+                    **({"recurred_after": after, "recurred_after_repo": seen_repo} if after else {})}
     labels = issue_labels(route) if labels is None else list(labels)
     # The filing identity is persisted before the create
     # is sent and reused while it is unresolved: a retry
@@ -608,6 +617,7 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
     send_repo = pending.get("filing_repo") or repo
     send_title = pending.get("filing_title") or route["title"]
     record["filing_op"] = op
+    record["filing_repo"] = send_repo
     try:
         try:
             opened = publisher.open_issue(send_repo, send_title, text, judge=True, labels=labels, op=op)

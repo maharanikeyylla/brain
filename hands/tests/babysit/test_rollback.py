@@ -310,6 +310,26 @@ class FailClosedTest(RollbackScratch):
         self.at(rollback.ROLLBACK_BLOCK_HOURS * 3600 + 600)
         self.assertNotIn("recently_rolled_back", self.rules(self.candidate("docs/anything.md")))
 
+    def test_an_expired_cut_listing_hold_is_not_reported_as_standing(self):
+        # The notice for a cut listing says the hold
+        # is on every self-merge; once the hold has
+        # expired, the same notice must say so instead
+        # of reporting a standing hold.
+        self.deployed()
+        self.doctor(60, "cron.toml")
+        self.at(5 * 60)
+        with mock.patch.object(PullsApi, "files", return_value=([], True)):
+            rollback.check()
+        (bad,) = self.rows("deploy_bad")
+        self.assertTrue(bad["detail"]["paths_cut"])
+        bad = {**bad, "at": hand.now()}
+        self.assertIn("the hold is on every self-merge", rollback.body(bad))
+        self.at(rollback.ROLLBACK_BLOCK_HOURS * 3600 + 600)
+        text = rollback.body(bad)
+        self.assertIn("already expired", text)
+        self.assertNotIn("the hold is on every self-merge", text)
+        self.assertIn("revert merge commit", text)
+
     def test_a_judgement_that_failed_holds_every_self_merge_until_it_completes(self):
         self.deployed()
         self.doctor(60, "cron.toml")

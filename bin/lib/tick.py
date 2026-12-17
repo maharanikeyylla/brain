@@ -141,7 +141,7 @@ sys.path.insert(0, str(CODE / "hands" / "lib"))
 
 from teeny_hands import beat_asks, hand, stimuli  # noqa: E402
 from teeny_hands import requests as build_requests  # noqa: E402
-from teeny_hands.guard.style import post_length  # noqa: E402
+from teeny_hands.guard.style import apply_house_style, post_length  # noqa: E402
 from teeny_hands.wallet import chains  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -742,6 +742,76 @@ def _caps_today(day: str | None = None) -> dict[str, int]:
     return {k: int(v) for k, v in counts.items() if isinstance(v, int)} if isinstance(counts, dict) else {}
 
 
+def _caps_state(day: str) -> tuple[dict[str, int], dict[str, str]]:
+    """(today's counts, the durable per-operation charges) from the caps
+    file: a charge recorded under an operation identity survives the
+    day rollover that resets the counts (kept one extra day, past any
+    deferred replay's hold), so a replay can prove its admission was
+    charged instead of trusting a queue flag written before the
+    charge landed."""
+    try:
+        saved = json.loads(_caps_path().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        return {}, {}
+    counts = saved.get("counts") if saved.get("day") == day else {}
+    counts = {k: int(v) for k, v in counts.items() if isinstance(v, int)} if isinstance(counts, dict) else {}
+    charged = saved.get("charged")
+    charged = {str(k): str(v) for k, v in charged.items() if isinstance(v, str)} if isinstance(charged, dict) else {}
+    keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+    return counts, {op: d for op, d in charged.items() if d >= keep_from}
+
+
+def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str]) -> None:
+    path = _caps_path()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps({"day": day, "counts": counts, "charged": charged}) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _admission_charged(op: str) -> bool:
+    """Whether a durable charge stands under operation OP (today or
+    the day before, past a deferred hold crossing midnight)."""
+    day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+    return op in _caps_state(day)[1]
+
+
+def _admission_charged_today(op: str) -> bool:
+    day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+    return _caps_state(day)[1].get(op) == day
+
+
+def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
+    """Charges DO's daily allowance under operation OP, durably and
+    atomically with the count: the charge record and the incremented
+    count land in one caps-file replace under the caps lock, so no
+    interruption can leave an admission that reads as paid without
+    the slot spent. True when this call spent the slot; False when
+    OP already stands charged (with TODAY_ONLY, only a charge dated
+    today counts as standing, so a retry that can send a new POST
+    after yesterday's rejection is charged today). Refuses
+    (ValueError) when the day is spent, as _count_capped does."""
+    key = _cap_key(do)
+    limit = mind_cap(do) if do in MIND_CAPS else None
+    with _caps_lock():
+        day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        counts, charged = _caps_state(day)
+        if op in charged and (not today_only or charged[op] == day):
+            return False
+        if limit is not None and counts.get(key, 0) >= limit:
+            raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
+        counts[key] = counts.get(key, 0) + 1
+        charged[op] = day
+        _write_caps(day, counts, charged)
+    return True
+
+
 def _cap_key(do: str) -> str:
     return CAP_SHARED.get(do, do)
 
@@ -770,19 +840,11 @@ def _count_capped(do: str, limit: int | None = None) -> None:
         limit = mind_cap(do)
     with _caps_lock():
         day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
-        counts = _caps_today(day)
+        counts, charged = _caps_state(day)
         if limit is not None and counts.get(key, 0) >= limit:
             raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
         counts[key] = counts.get(key, 0) + 1
-        path = _caps_path()
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
-        try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps({"day": day, "counts": counts}) + "\n")
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        _write_caps(day, counts, charged)
 
 
 #: True while `resume` replays a deferred intent whose daily
@@ -2311,6 +2373,16 @@ def _issue_op(tick: Any, n: Any, intent: Mapping[str, Any]) -> str:
     return hashlib.sha256(named.encode()).hexdigest()[:32]
 
 
+def _admitted_title(title: Any) -> str | None:
+    """The title the gh hand's guard admits for a requested one: the
+    house style the guard applies to a GitHub title (256 units,
+    handles kept), so a replay compares the words the hand would
+    publish, not the raw request it may rewrite."""
+    if not isinstance(title, str):
+        return None
+    return apply_house_style(title, max_length=256, strip_handles=False).text
+
+
 def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
     """What the gh hand's ledger already proves about the
     queued create OP, asked before a replay sends anything:
@@ -2345,10 +2417,15 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # settled by this proof, and only by it — an
         # unreadable lookup or no record proves neither
         # way and leaves the queued state standing.
-        return {"unsent": True}
+        # `failed` rides along: a rejected POST already
+        # reached GitHub, so a dispatch that can send
+        # another one is a new send for the day's cap,
+        # unlike a refusal that sent nothing.
+        return {"unsent": True, "failed": result.get("outcome") == "failed"}
     if code != 0 or result.get("outcome") != "opened":
         return None
-    if isinstance(title, str) and result.get("title") is not None and result.get("title") != title:
+    if isinstance(title, str) and result.get("title") is not None and \
+            _admitted_title(result.get("title")) != _admitted_title(title):
         # The identity landed, but for different words:
         # reporting it as this request's issue would
         # tell the caller its revised create exists
@@ -2537,6 +2614,15 @@ def resume(deadline: float) -> list[Json]:
                 raise ValueError(f"{held_by or 'held'}: held {keep_limit // 60} minutes without going out; "
                                  "too old to send as it was written")
             counted = bool(item.get("counted"))
+            if do == "open_issue":
+                # The replay exemption stands only on a
+                # durable charge under this operation: a
+                # queue flag written before the charge
+                # landed (a beat stopped between the
+                # checkpoint and the count) proves
+                # nothing, so the charge is made below,
+                # before the send, instead of skipped.
+                counted = _admission_charged(op)
             token = _counted_replay.set(counted)
             try:
                 name, argv, body = ROUTES[do](intent)
@@ -2578,7 +2664,23 @@ def resume(deadline: float) -> list[Json]:
                 # outcome below re-queues it, since a hold
                 # sent nothing.
                 _save_deferred([*items[index + 1:], *kept])
-            code, out, paced = held_now or _send(do, name, argv, body, deadline, charge=not counted)
+            if do == "open_issue" and held_now is None:
+                # Before every create retry sends, its
+                # charge is durable under the operation
+                # and the checkpoint carries the
+                # publication uncertainty: a beat that
+                # stops inside the send leaves an item
+                # whose expiry can never call the create
+                # unsent on an unreadable lookup, and
+                # whose replay exemption a recorded
+                # charge, not a flag, proves.
+                if not counted:
+                    _charge_admission(do, op)
+                    counted = True
+                item = {**item, "op": op, "counted": True, "may_have_published": True}
+                _save_deferred([item, *items[index + 1:], *kept])
+            code, out, paced = held_now or _send(do, name, argv, body, deadline,
+                                                 charge=False if do == "open_issue" else not counted)
             entry["paced"] = {**(paced or {}), "resumed": True, "deferred_at": item.get("deferred_at"),
                               "held_by": item.get("rule") or PACED.get(do)}
             held = bool(paced and paced.get("deferred"))
@@ -2646,6 +2748,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
         do = intent.get("do")
         entry: Json = {"do": do}
         body = None
+        checkpoint_op: str | None = None
         try:
             if do == "skip":
                 entry["status"] = "skipped"
@@ -2722,13 +2825,27 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         # work that reconciles the same
                         # identity next beat, never an
                         # ordinary error with nothing to
-                        # reconcile. The entry is removed
-                        # once the send answers below.
+                        # reconcile. The checkpoint stands
+                        # until its replacement queue state
+                        # or its reported outcome is durable
+                        # (below), and it claims `counted`
+                        # only after the admission charge is
+                        # durable under the identity: a beat
+                        # stopped between the checkpoint and
+                        # the charge replays uncharged and
+                        # is charged then, never exempted
+                        # on a flag alone.
+                        checkpoint_op = body["op"]
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent),
-                                "deferred_at": hand.now(), "op": body["op"],
-                                "rule": "dispatching", "may_have_published": True,
-                                **({"counted": True} if do in MIND_CAPS else {})})
-                    code, out, paced = held_now or _send(do, name, argv, body, deadline)
+                                "deferred_at": hand.now(), "op": checkpoint_op,
+                                "rule": "dispatching", "may_have_published": True})
+                        _charge_admission(do, checkpoint_op)
+                        _save_deferred([{**i, "counted": True}
+                                        if i.get("tick") == tick and i.get("n") == n
+                                        and i.get("op") == checkpoint_op else i
+                                        for i in _load_deferred()])
+                    code, out, paced = held_now or _send(do, name, argv, body, deadline,
+                                                         charge=do != "open_issue")
                     counted = held_now is None and do in MIND_CAPS
                     over = _too_long(code, out) if do in REWRITTEN else None
                     if over:
@@ -2742,10 +2859,6 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                             if media_ids:
                                 body = {**body, "media_ids": media_ids}
                             code, out, paced = _send(do, name, argv, body, deadline, charge=False)
-                    if do == "open_issue" and held_now is None:
-                        _save_deferred([i for i in _load_deferred()
-                                        if not (i.get("tick") == tick and i.get("n") == n
-                                                and i.get("op") == body.get("op"))])
                     if paced:
                         entry["paced"] = paced
                     if paced and paced.get("deferred") and do in HELD_ONE and any(
@@ -2756,15 +2869,34 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                     elif paced and paced.get("deferred"):
                         # Still held, but decided: the next beat sends it
                         # first (resume), so nothing is reported or marked yet.
+                        # The deferred item replaces the dispatch
+                        # checkpoint in one queue write, so the
+                        # create is never ownerless between the
+                        # two; a retry that sent nothing keeps
+                        # the uncertainty the checkpoint carried.
                         entry.update(status="deferred", result=out)
-                        _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent), "deferred_at": hand.now(),
-                                **({"op": _issue_op(tick, n, intent)} if do == "open_issue" else {}),
-                                **({"may_have_published": True} if paced["rule"] == "open_uncertain" else {}),
-                                "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
-                                **({"counted": True} if counted else {}),
-                                **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
-                                **({"media_ids": media_ids} if media_ids else {}),
-                                **({"media_later": True} if media_later else {})})
+                        deferred_item = {"tick": tick, "n": n, "do": do, "intent": dict(intent),
+                                         "deferred_at": hand.now(),
+                                         **({"op": _issue_op(tick, n, intent)} if do == "open_issue" else {}),
+                                         **({"may_have_published": True}
+                                            if paced["rule"] == "open_uncertain" else {}),
+                                         "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
+                                         **({"counted": True} if counted else {}),
+                                         **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
+                                         **({"media_ids": media_ids} if media_ids else {}),
+                                         **({"media_later": True} if media_later else {})}
+                        if checkpoint_op:
+                            queue = _load_deferred()
+                            replaced = False
+                            for pos, queued in enumerate(queue):
+                                if queued.get("tick") == tick and queued.get("n") == n \
+                                        and queued.get("op") == checkpoint_op:
+                                    queue[pos] = deferred_item
+                                    replaced = True
+                                    break
+                            _save_deferred(queue if replaced else [*queue, deferred_item])
+                        else:
+                            _defer(deferred_item)
                     else:
                         _landed(entry, do, intent, code, out, parked, set_now)
                     if do == "comment_moltbook" and entry["status"] == "done" and comments.get("left"):
@@ -2792,6 +2924,16 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
         results.append(entry)
         if entry["status"] in ("done", "refused", "error") and do not in ("skip",):
             _report(tick, n, entry)
+            if checkpoint_op:
+                # The outcome is reported; only now does
+                # the dispatch checkpoint leave the
+                # queue, so a beat stopped between the
+                # send and the report replays the create
+                # and reports the same outcome again
+                # instead of losing it.
+                _save_deferred([i for i in _load_deferred()
+                                if not (i.get("tick") == tick and i.get("n") == n
+                                        and i.get("op") == checkpoint_op)])
     return results
 
 

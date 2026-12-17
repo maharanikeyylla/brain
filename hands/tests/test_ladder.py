@@ -134,6 +134,40 @@ class LadderTest(unittest.TestCase):
             os.environ.pop("TEENY_NOW")
         self.assertEqual(len(gh.opened), 2)
 
+    def test_a_retry_eight_days_after_reserving_stamps_the_creation_time(self):
+        # The process stopped after saving the
+        # reservation but before sending; the retry
+        # eight days later creates the issue then, so
+        # the weekly slot runs from the creation, and
+        # a second proposal that week is refused.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        gh = FakeGitHub()
+        now = hand.now()
+        fields = cli._clean(dict(PROPOSAL))
+        issue = cli.build(fields)
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            with hand.transaction(conn):
+                conn.execute(
+                    "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (now - 8 * 86400, fields["fence"], "tiny-terminal/brain",
+                     issue["title"], issue["body"], "0123456789abcdef" * 2))
+        finally:
+            conn.close()
+        out = cli.propose(None, dict(PROPOSAL), gh)
+        self.assertEqual(out["number"], 41)
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            at = conn.execute("SELECT at FROM fence_proposals").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertGreaterEqual(at, now)
+        with self.assertRaises(hand.Refused) as refused:
+            cli.propose(None, {**PROPOSAL, "fence": "ladder:merge"}, gh)
+        self.assertEqual(refused.exception.detail.get("rule"), "weekly")
+        self.assertEqual(len(gh.opened), 1)
+
     def test_a_create_the_hand_did_not_send_records_no_proposal(self):
         # The hand could not record its intent, so it sent
         # nothing: the proposal is not recorded, the

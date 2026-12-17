@@ -5557,7 +5557,7 @@ def file_issue(cfg: Config, key: str, kind: str, title: str, body: str, publishe
             # a create GitHub accepted whose reply was lost
             # reconciles under it even when the rebuilt
             # title or body has moved on.
-            pending = _pending_filing(seen)
+            pending = _pending_filing(key, seen)
             if pending is None:
                 repo = cfg["EVOLVE_ISSUE_REPO"]
                 seq = 1 + sum(1 for r in read_jsonl(filings_log())
@@ -5637,7 +5637,7 @@ def filings_log() -> Path:
     return evolve_dir() / "filings.jsonl"
 
 
-def _pending_filing(seen: list[Json]) -> tuple[str, str, str | None] | None:
+def _pending_filing(key: str, seen: list[Json]) -> tuple[str, str, str | None] | None:
     """(op, title, repo) of a key's unresolved problem filing: the
     newest filing record no settled outcome answers (a filed entry
     carrying its issue number). The title and repository are kept
@@ -5646,7 +5646,13 @@ def _pending_filing(seen: list[Json]) -> tuple[str, str, str | None] | None:
     reconcile where the first attempt was sent, not file a second
     notice on the new repository."""
     settled = {r.get("filing_op") for r in seen if r.get("filed") and isinstance(r.get("issue"), int)}
-    filings = [r for r in read_jsonl(filings_log()) if r.get("key") == (seen[0].get("key") if seen else None)]
+    # The key is named by the caller, never read off
+    # SEEN: a process that stopped after GitHub
+    # accepted the create but before problems_log
+    # recorded an outcome leaves SEEN empty, and a
+    # lookup keyed on it would miss the saved filing
+    # and file a duplicate under a new identity.
+    filings = [r for r in read_jsonl(filings_log()) if r.get("key") == key]
     for record in reversed(filings):
         op = record.get("filing_op")
         if record.get("filing") and isinstance(op, str) and op and op not in settled:
@@ -5687,27 +5693,38 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
     entry: Json = {"key": problem.key, "kind": problem.kind, "at": iso(now())}
     seen = [r for r in read_jsonl(problems_log()) if r.get("key") == problem.key and not r.get("resumed")]
     numbers = [r["issue"] for r in seen if isinstance(r.get("issue"), int)]
+    # The settled issue's own repository governs its
+    # later updates: EVOLVE_ISSUE_REPO chooses only
+    # where a new filing goes, never which issue a
+    # status check or a comment lands on.
+    issue_repo = repo
+    if numbers:
+        stored = next((r.get("repo") for r in reversed(seen)
+                       if r.get("issue") == numbers[-1] and isinstance(r.get("repo"), str)), None)
+        issue_repo = stored or repo
     if dry_run():
         entry["dry_run"] = True
         if numbers:
-            entry["would_comment"] = {"repo": repo, "issue": numbers[-1]}
+            entry["would_comment"] = {"repo": issue_repo, "issue": numbers[-1]}
         else:
             entry["would_open_issue"] = {"repo": repo, "title": problem.title}
     elif publisher is None:
         entry["issue_error"] = "no publisher"
     else:
         try:
-            if numbers and _issue_open(publisher, repo, numbers[-1]):
+            if numbers and _issue_open(publisher, issue_repo, numbers[-1]):
                 number = numbers[-1]
-                entry.update(issue=number, url=next((r.get("url") for r in reversed(seen) if r.get("issue") == number
-                                                     and r.get("url")), None))
+                entry.update(issue=number, repo=issue_repo,
+                             url=next((r.get("url") for r in reversed(seen) if r.get("issue") == number
+                                       and r.get("url")), None))
                 # Told today: the issue opened, or a comment went through. One
                 # GitHub refused (issue_error) is tried again at the next run.
-                if any(r.get("issue") == number and (r.get("filed") or r.get("update") == "commented")
+                if any(r.get("issue") == number and r.get("repo") in (None, issue_repo)
+                       and (r.get("filed") or r.get("update") == "commented")
                        and str(r.get("at", "")).startswith(day(now())) for r in seen):
                     entry["update"] = "already told today"
                 else:
-                    publisher.comment_issue(repo, number, f"Again, at {iso(now())}:\n\n{problem.body}",
+                    publisher.comment_issue(issue_repo, number, f"Again, at {iso(now())}:\n\n{problem.body}",
                                             judge=problem.judge)
                     entry["update"] = "commented"
             else:
@@ -5716,7 +5733,7 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
                 # issue a person has since closed, settle it
                 # and open a fresh one under a new identity.
                 for _ in range(2):
-                    pending = _pending_filing(seen)
+                    pending = _pending_filing(problem.key, seen)
                     if pending is None:
                         seq = 1 + sum(1 for r in read_jsonl(filings_log())
                                       if r.get("key") == problem.key and r.get("filing"))
@@ -8712,7 +8729,7 @@ def operator_issue(cfg: Config, route: Mapping[str, Any], publisher: "Publisher 
         repo = cfg["EVOLVE_ISSUE_REPO"]
         got = evolve_route.file_issue(dict(route), repo, publisher, routed_log(), iso(now()),
                                       labels=(evolve_route.FROZEN_LABEL,), to=evolve_route.OPERATOR,
-                                      is_open=lambda n: _issue_open(publisher, repo, n))
+                                      is_open=lambda r, n: _issue_open(publisher, r, n))
     return {**base, **got}
 
 

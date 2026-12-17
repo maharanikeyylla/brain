@@ -405,7 +405,11 @@ FRESH: Json = {"failures": 0, "first_failed_at": None, "last_failed_at": None, "
                # successor incident has taken: each record is a retired
                # alarm dict, retried on its own until its notice and
                # close settle, independently of the active alarm.
-               "pending_recovery": [], "cron_pending_recovery": []}
+               "pending_recovery": [], "cron_pending_recovery": [],
+               # Refs whose recovery already settled, committed
+               # with the primary state: a stale sidecar mirror
+               # must never restore one as still owed.
+               "settled_refs": {}}
 
 
 def _path() -> Path:
@@ -456,6 +460,29 @@ def _mirror_pendings(state: Mapping[str, Any]) -> None:
         pass  # the state file still holds the records; the mirror is the rollback net
 
 
+def _settled_refs(state: Mapping[str, Any]) -> dict[str, float]:
+    got = state.get("settled_refs")
+    return {str(k): float(v) for k, v in got.items()
+            if isinstance(v, (int, float))} if isinstance(got, dict) else {}
+
+
+def _mark_settled(state: Json, records: list[Json], now: float) -> None:
+    """The settlement marker, written into the primary
+    state as part of settling: an absent ref in the
+    primary file can mean the record was lost to a
+    rollback or that it already settled, and only
+    this marker tells the two apart when a stale
+    sidecar mirror is restored. Kept bounded."""
+    if not records:
+        return
+    settled = _settled_refs(state)
+    for record in records:
+        ref = record.get("ref")
+        if isinstance(ref, str) and ref:
+            settled[ref] = now
+    state["settled_refs"] = dict(sorted(settled.items(), key=lambda kv: kv[1])[-50:])
+
+
 def _restore_pendings(state: Json) -> None:
     try:
         payload = json.loads(_pending_sidecar_path().read_text())
@@ -463,17 +490,22 @@ def _restore_pendings(state: Json) -> None:
         return
     if not isinstance(payload, dict):
         return
+    settled = _settled_refs(state)
     for key, records_key in (("model", "pending_recovery"), ("cron", "cron_pending_recovery")):
+        section = payload.get(key)
+        if not isinstance(section, list):
+            continue  # a malformed section restores nothing; the primary check still runs
         records = _pending_list(state, records_key)
-        known = {r.get("ref") for r in records}
+        known = {r.get("ref") for r in records if isinstance(r.get("ref"), str)}
         for slot in ("alarm", "cron_alarm"):
             alarm = state.get(slot)
-            if isinstance(alarm, dict):
+            if isinstance(alarm, dict) and isinstance(alarm.get("ref"), str):
                 known.add(alarm.get("ref"))
-        for record in payload.get(key) or []:
-            if isinstance(record, dict) and record.get("ref") not in known and _unfinished(record):
+        for record in section:
+            ref = record.get("ref") if isinstance(record, dict) else None
+            if isinstance(ref, str) and ref not in known and ref not in settled and _unfinished(record):
                 records.append(record)
-                known.add(record.get("ref"))
+                known.add(ref)
 
 
 def load() -> Json:
@@ -868,6 +900,7 @@ def _drive_model_pendings(state: Json, now: float, holds: int, errors: Mapping[s
     settled = [r for r in records if _settle_model_record(state, r, now, holds, errors)]
     done = {id(r) for r in settled}
     records[:] = [r for r in records if id(r) not in done]
+    _mark_settled(state, ([settled_slot] if settled_slot else []) + settled, now)
     return settled_slot, records, settled
 
 
@@ -1074,6 +1107,7 @@ def _drive_cron_pendings(state: Json, now: float) -> tuple[list[Json], list[Json
     settled = [r for r in records if _settle_cron_record(r, now)]
     done = {id(r) for r in settled}
     records[:] = [r for r in records if id(r) not in done]
+    _mark_settled(state, settled, now)
     return records, settled
 
 
@@ -1131,6 +1165,7 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         out["cron_alarm"] = "raised"
     elif alarm:
         if _settle_cron_record(alarm, now):
+            _mark_settled(state, [alarm], now)
             if alarm.get("legacy_no_payload"):
                 out["legacy_notice_dropped"] = True
                 out["cron_issue_error"] = alarm.get("issue_error")
@@ -1803,6 +1838,7 @@ def check() -> Json:
             settled_issue = None
             if alarm:
                 if _settle_model_record(state, alarm, now, holds, errors):
+                    _mark_settled(state, [alarm], now)
                     slot_settled = True
                     settled_issue = alarm.get("issue")
                     alarm = None

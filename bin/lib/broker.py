@@ -467,21 +467,47 @@ def _admissions() -> dict:
     return got if isinstance(got, dict) else {}
 
 
-def _admission_charged(op: str, repo: Any, title: Any) -> bool:
-    """Whether this broker already charged the day's
-    allowance for the create OP on REPO titled TITLE:
-    the admission is recorded when the charge is made,
-    before the hand runs, so a retry whose hand could
-    not read its ledger (and so wrote no row for the
-    ledger lookup to find) still reaches the hand
-    without a second charge. A new create under a
-    fresh identity finds no admission and meets the
-    spent cap as before."""
+def _request_title(title: Any) -> str | None:
+    """The requested title at the stage the route sends it:
+    tick._text strips it before the hand (and its guard)
+    sees it, so admissions store and compare that form,
+    never the caller's raw words. The published title,
+    which the guard may rewrite further, is a different
+    string and is compared through tick._admitted_title."""
+    return title.strip() if isinstance(title, str) and title.strip() else None
+
+
+def _admission_binding(op: str, repo: Any, title: Any) -> dict | None:
+    """The admission this broker recorded for OP, when it
+    names this REPO and requested TITLE (normalized as
+    the route sends it); None when OP has no admission
+    or names different words."""
     got = _admissions().get(op)
     if not isinstance(got, dict):
+        return None
+    if got.get("repo") != repo or got.get("title") != _request_title(title):
+        return None
+    return got
+
+
+def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = True) -> bool:
+    """Whether a durable charge stands for the create OP
+    on REPO titled TITLE: the broker's admission binds
+    the identity to its words, and tick's caps file
+    proves the slot was spent — the binding alone,
+    written before the charge, never waives one, so a
+    broker stopped between the two writes leaves a
+    retry that is charged before it can send. With
+    TODAY_ONLY (the default) the charge must be dated
+    today: a dispatch that can send a new POST after
+    yesterday's rejection spends today's allowance,
+    while a confirmed opening needs no charge at all
+    and an uncertain create, whose POST the hand may
+    still reconcile, keeps the charge its first
+    dispatch made."""
+    if _admission_binding(op, repo, title) is None:
         return False
-    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-    return got.get("repo") == repo and got.get("title") == title and got.get("day") == today
+    return tick._admission_charged_today(op) if today_only else tick._admission_charged(op)
 
 
 def _record_admission(op: str, repo: Any, title: Any) -> None:
@@ -567,7 +593,23 @@ def do(body: Json, entry: Json) -> Json:
                     answer = _hand_answer(0, landed, entry)
                     answer["op"] = create_op
                     return _say_filed(answer, entry, "gh", {"repo": repo, "op": create_op})
-                counted_retry = landed is not None or _admission_charged(create_op, repo, body.get("title"))
+                recorded = _admissions().get(create_op)
+                if isinstance(recorded, dict) and _admission_binding(create_op, repo, body.get("title")) is None:
+                    raise Refused("that op already names a different create; "
+                                  "a revised create needs a new op")
+                # A hand outcome is not proof of today's
+                # charge: `failed` (GitHub rejected the
+                # POST) and `not_sent` leave a dispatch
+                # that can send a new POST, charged
+                # today; only an uncertain create, which
+                # the hand reconciles before any second
+                # POST, keeps its first dispatch's charge
+                # across the day line. Read-only
+                # reconciliation above already answered a
+                # confirmed opening at any cap.
+                counted_retry = _admission_charged(
+                    create_op, repo, body.get("title"),
+                    today_only=not (landed is not None and landed.get("uncertain")))
         elif "op" not in body:
             create_op = secrets.token_hex(16)
     token = tick._counted_replay.set(True) if counted_retry else None
@@ -598,12 +640,25 @@ def do(body: Json, entry: Json) -> Json:
             answer["op"] = create_op
         return _say_filed(answer, entry, name, hand_body)
     if verb == "open_issue" and create_op is not None and not counted_retry:
+        # The admission and its cap charge commit
+        # together, in that order: the binding names
+        # the words, then tick charges the slot under
+        # the identity in the caps file's one locked
+        # replace. A stop between them leaves a
+        # binding no retry can mistake for a charge
+        # (the exemption reads tick's proof), and a
+        # charge refused for a spent day drops the
+        # binding it could not pay for.
         _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"))
+        try:
+            tick._charge_admission(verb, create_op, today_only=True)
+        except ValueError as exc:  # the day's cap, spent between the check and the count
+            _drop_admission(create_op)
+            raise Refused(str(exc)) from None
+        counted_retry = True
     try:
         code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
     except ValueError as exc:  # the day's cap, spent between the check and the count
-        if verb == "open_issue" and create_op is not None and not counted_retry:
-            _drop_admission(create_op)  # refused before the charge: no admission was spent
         raise Refused(str(exc)) from None
     if not held:
         _settle_reply(verb, body, code, out)

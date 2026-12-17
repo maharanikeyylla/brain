@@ -2083,8 +2083,8 @@ class IssueTest(Scratch):
         self.standing(40)
         real = actions._record_close_sending
 
-        def slow_sending(*args):
-            wrote = real(*args)
+        def slow_sending(*args, **kwargs):
+            wrote = real(*args, **kwargs)
             os.environ["TEENY_NOW"] = str(T0 + 600)
             return wrote
 
@@ -2191,6 +2191,71 @@ class IssueTest(Scratch):
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
                          (True, "unidentified_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_sending_write_that_outlasts_the_deadline_inside_the_insert_is_ineligible(self):
+        # The delay is inside the INSERT itself: the
+        # write waits past the ceiling before it lands,
+        # and the cancellation row is lost. The sending
+        # row's time is sampled after the write stood,
+        # so recovery reads it as the late publication
+        # it is and attributes nothing to the attempt.
+        import os
+
+        self.tracked(41, title="the standing ask")
+        self.standing(40)
+        start = datetime.fromisoformat("2026-12-16T12:00:30+00:00").timestamp()
+        os.environ["TEENY_NOW"] = str(start)
+        self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
+        real_db = actions._db
+
+        class SlowConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                if "close-issue-sending" in str(params):
+                    os.environ["TEENY_NOW"] = str(start + 600)
+                return self._conn.execute(sql, params)
+
+            def close(self):
+                self._conn.close()
+
+        body = {"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                "expect_title_prefix": "the standing ask",
+                "expect_creator": "tiny-terminal",
+                "close_not_before": "2026-12-16T12:00:00Z",
+                "close_not_after": "2026-12-16T12:01:00Z"}
+        with mock.patch.object(actions, "_db", side_effect=lambda: SlowConn(real_db())), \
+                mock.patch.object(actions, "_record_close_not_sent", return_value=False):
+            out = actions.close_issue(body)
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending"])
+        self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, start + 600),
+                         ("none", None))
+        self.standing(41, state="closed")
+        self.standing(40, state="closed")
+        out = actions.close_issue({**body, "reopen_owed": True})
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]),
+                         (True, "unidentified_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_peers_expiry_cannot_hide_a_live_sending_marker(self):
+        # A claims the send on its own intent; B, whose
+        # intent stands newer, expires and settles its
+        # own attempt by name. B's refusal settles B
+        # alone: A's marker still governs, and no later
+        # caller reads the create as not sent.
+        repo, title, op = "tiny-terminal/brain", "a thing", "0123456789abcdef" * 2
+        a = actions._record_intent(repo, False, title, op)
+        b = actions._record_intent(repo, False, title, op)
+        claim, claimed = actions._claim_create_send(repo, False, title, op, intent_rowid=a)
+        self.assertEqual((claim, claimed["intent_rowid"]), ("send", a))
+        claim, _ = actions._claim_create_send(repo, False, title, op, intent_rowid=b)
+        self.assertEqual(claim, "uncertain")
+        actions._record("open-issue-not-sent", repo, False, None, title=title, intent_rowid=b, op=op)
+        state, info = actions._recorded_create(repo, op, title)
+        self.assertEqual((state, info.get("sending")), ("uncertain", True))
 
     def test_a_close_expiring_after_its_comment_reports_the_comment(self):
         # The comment lands, then the window ends while it is

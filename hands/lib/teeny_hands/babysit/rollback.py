@@ -429,20 +429,24 @@ def body(bad: Json) -> str:
     if detail.get("fallback"):
         lines.append("- bin/spine could not boot it and fell back to last-good (state/spine-fallback.json)")
     paths = detail.get("paths") or []
-    if detail.get("paths_cut"):
-        lines.append("- the list of changed files was cut short, so the hold is on every self-merge, not on paths")
-    listed = ", ".join(f"`{p}`" for p in paths[:LISTED_PATHS]) or "none read"
-    more = f" and {len(paths) - LISTED_PATHS} more" if len(paths) > LISTED_PATHS else ""
     hold_until = float(bad.get("at") or 0) + ROLLBACK_BLOCK_HOURS * 3600
     hold_stamp = dt.datetime.fromtimestamp(hold_until, dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    if hold_until and hand.now() >= hold_until:
-        hold_line = (f"- the {ROLLBACK_BLOCK_HOURS}-hour self-merge hold on those paths "
+    hold_expired = bool(hold_until and hand.now() >= hold_until)
+    if detail.get("paths_cut"):
+        lines.append("- the list of changed files was cut short, so the hold "
+                     + ("was on every self-merge, not on paths, and has already expired"
+                        if hold_expired else "is on every self-merge, not on paths"))
+    listed = ", ".join(f"`{p}`" for p in paths[:LISTED_PATHS]) or "none read"
+    more = f" and {len(paths) - LISTED_PATHS} more" if len(paths) > LISTED_PATHS else ""
+    scope = "every self-merge" if detail.get("paths_cut") else "any pull request touching those paths"
+    if hold_expired:
+        hold_line = (f"- the {ROLLBACK_BLOCK_HOURS}-hour self-merge hold on {scope} "
                      f"(`recently_rolled_back`) already expired at {hold_stamp}; the revert above is still owed")
     elif hold_until:
-        hold_line = (f"- self-merge is held until {hold_stamp} on any pull request touching those paths "
+        hold_line = (f"- self-merge is held until {hold_stamp} on {scope} "
                      "(`recently_rolled_back`: it needs the operator's approval)")
     else:
-        hold_line = (f"- self-merge is held for {ROLLBACK_BLOCK_HOURS} hours on any pull request touching those paths "
+        hold_line = (f"- self-merge is held for {ROLLBACK_BLOCK_HOURS} hours on {scope} "
                      "(`recently_rolled_back`: it needs the operator's approval)")
     lines += [f"- what the merge changed: {listed}{more}", "", "## What to do", "",
               f"- revert merge commit `{sha}` on main in a pull request, or fix it forward",

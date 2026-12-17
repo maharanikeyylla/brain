@@ -480,6 +480,27 @@ class ProblemFilingIdentity(EvolveCase):
         self.assertTrue(pub.ops[0])
         self.assertEqual(pub.ops[0], pub.ops[1])
 
+    def test_a_filing_saved_before_any_outcome_is_found_by_its_key(self):
+        # The process stopped after the filing record
+        # was saved but before problems_log recorded
+        # an outcome: the saved identity is found by
+        # the key directly, not through an empty
+        # outcome list, so the retry reconciles it
+        # instead of filing a duplicate.
+        cfg = evolve.load_config()
+        op = "0123456789abcdef" * 2
+        evolve.append_jsonl(evolve.filings_log(),
+                            {"key": "doctor", "kind": "doctor", "at": evolve.iso(evolve.now()),
+                             "filing": True, "filing_op": op,
+                             "filing_title": "bin/evolve: the doctor has been red for a day",
+                             "filing_repo": cfg["EVOLVE_ISSUE_REPO"]})
+        self.assertEqual(evolve._pending_filing("doctor", [])[0], op)
+        pub = FilingPublisher()
+        got = evolve.raise_problem(cfg, self.problem(24), pub)
+        self.assertEqual(got["issue"], 101)
+        self.assertEqual(pub.ops, [op])
+        self.assertEqual(len(pub.issues), 1)
+
     def test_a_filing_after_the_issue_closed_gets_a_fresh_identity(self):
         cfg = evolve.load_config()
         pub = FilingPublisher()

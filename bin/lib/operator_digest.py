@@ -50,6 +50,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import stat
 import sys
@@ -514,8 +515,15 @@ def _load_pending() -> Json | None:
         state = json.loads(_pending_path().read_text())
     except FileNotFoundError:
         return None
-    except ValueError:
-        return None
+    except ValueError as exc:
+        # Malformed contents are not an absent
+        # checkpoint either: the file may record a
+        # landed but unlabelled digest its label
+        # lookup cannot see, and treating it as
+        # absent could open a second issue beside
+        # it. Stop with the structured delivery
+        # error, leaving the file as it stands.
+        raise GitHubError(f"the pending digest checkpoint is malformed: {exc}") from None
     except OSError as exc:
         # An unreadable checkpoint is not an absent
         # one: treating it as absent could open a
@@ -523,11 +531,13 @@ def _load_pending() -> Json | None:
         # Stop with the structured delivery error the
         # CLI reports, before anything is written.
         raise GitHubError(f"the pending digest checkpoint could not be read: {exc}") from None
+    if isinstance(state, Mapping) and state.get("pending_create") is None and "pending_create" in state:
+        return None  # the explicit empty checkpoint a settled create leaves
     pending = state.get("pending_create") if isinstance(state, Mapping) else None
     if isinstance(pending, Mapping) and all(isinstance(pending.get(k), str) and pending[k]
                                              for k in ("repo", "title", "op")):
         return {"repo": pending["repo"], "title": pending["title"], "op": pending["op"]}
-    return None
+    raise GitHubError("the pending digest checkpoint is malformed: no usable pending_create record")
 
 
 def _save_pending(pending: Json | None) -> bool:
@@ -578,13 +588,16 @@ def _uncertain(out: Json, kind: str) -> Json:
     return out
 
 
-def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool, bool]:
+def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool, bool, bool]:
     """Settles a past run's unresolved create before any new one is
     tried: the same identity goes to the hand again, so it answers with
     the issue the lost reply opened (labelled here, as its recovery
     leaves it unlabelled) or proves none landed and posts this text.
-    (number, settled): settled False leaves delivery stopped, the
-    identity still saved for the next run."""
+    (number, settled, keep_marker, labelled): settled False leaves
+    delivery stopped, the identity still saved for the next run.
+    The checkpoint is not cleared here: labelling alone does not
+    settle the filing until the recovered issue's state is
+    confirmed, so the caller clears it once both hold."""
     repo, title, op = pending["repo"], pending["title"], pending["op"]
     for kind, text in (("full", full), ("short", short)):
         try:
@@ -598,7 +611,7 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
             continue
         if isinstance(got, Mapping) and got.get("open_uncertain"):
             _uncertain(out, kind)
-            return None, False, False
+            return None, False, False, False
         if isinstance(got, Mapping) and got.get("open_not_sent"):
             # This retry sent nothing (the ledger could
             # not be read), which proves nothing about
@@ -608,25 +621,27 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
             out.setdefault("not_sent", []).append({"digest": kind,
                                                    "reason": "the hand could not record its intent"})
             out["sent"] = None
-            return None, False
+            return None, False, False, False
         number = got.get("number") if isinstance(got, Mapping) else None
         if not isinstance(number, int):
             _uncertain(out, kind)
-            return None, False, False
-        if _ensure_label(gh, repo, number):
-            _save_pending(None)
+            return None, False, False, False
+        labelled = _ensure_label(gh, repo, number)
         # Unlabelled still: the identity stays saved, so
         # the next run reconciles again and retries the
         # label instead of opening a second issue its
-        # label-filtered lookup cannot see. Until the
-        # hand's completion is durable the saved
-        # identity may depend on the operation marker
-        # in the issue body, so the edit that follows
-        # keeps the marker instead of replacing the
-        # body without it.
-        return number, True, True
+        # label-filtered lookup cannot see. Labelled
+        # is not settled either, until the caller
+        # confirms the issue's state: a state read
+        # that fails must find the checkpoint still
+        # standing. Until the hand's completion is
+        # durable the saved identity may depend on
+        # the operation marker in the issue body, so
+        # the edit that follows keeps the marker
+        # instead of replacing the body without it.
+        return number, True, True, labelled
     out["sent"] = None
-    return None, False, False
+    return None, False, False, False
 
 
 def _open(repo: str, full: str, short: str, gh: GitHubApi | None, live: bool, out: Json) -> Json:
@@ -636,7 +651,15 @@ def _open(repo: str, full: str, short: str, gh: GitHubApi | None, live: bool, ou
     the create settles, so a lost reply reconciles next run instead of
     duplicating; an uncertain create stops delivery at once."""
     for kind, text in (("full", full), ("short", short)):
-        op = _op(repo, text)
+        # A fresh identity per new filing, saved
+        # before the POST and reused only while
+        # reconciling it: an identity derived from
+        # the rendered words would name a closed
+        # digest's create again when the same words
+        # render in the same minute, and the hand
+        # would answer with the old issue instead
+        # of opening the new one.
+        op = secrets.token_hex(16)
         if live and not _save_pending({"repo": repo, "title": TITLE, "op": op}):
             # No saved identity, no POST: a create whose
             # reply was lost would leave nothing to
@@ -729,10 +752,23 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
     number = None
     pending = _load_pending() if live else None
     if pending is not None:
-        number, settled, keep_marker = _reconcile(pending, full, short, gh, out)
+        number, settled, keep_marker, labelled = _reconcile(pending, full, short, gh, out)
         if not settled:
             return out
         if pending["repo"] != repo:
+            if not labelled:
+                # The old repository's issue still needs
+                # its label, and its checkpoint is the
+                # only record that can finish the job:
+                # advancing would save this run's
+                # identity over it. Delivery waits for
+                # the label instead.
+                out.setdefault("not_sent", []).append(
+                    {"digest": "full", "reason": "the recovered digest issue on its original "
+                                                 "repository is still unlabelled"})
+                out["sent"] = None
+                return out
+            _save_pending(None)
             number = None  # settled on the repository it was filed on; this run's digest goes to REPO
         elif number is not None:
             # A recovered number names the issue the
@@ -746,6 +782,14 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
             if state == "closed":
                 _save_pending(None)
                 number = None
+            elif state == "open" and labelled:
+                # Labelled and confirmed open: the
+                # filing is settled, and the checkpoint
+                # clears before the edit carries the
+                # digest. Unlabelled, it stands for
+                # the next run's label retry.
+                _save_pending(None)
+                keep_marker = False
             elif state is None:
                 out.setdefault("not_sent", []).append(
                     {"digest": "full", "reason": "the recovered digest issue's state could not be read"})
