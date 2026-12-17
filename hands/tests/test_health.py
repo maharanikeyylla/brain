@@ -1684,6 +1684,38 @@ class HealthTest(unittest.TestCase):
                         "created_at": "2026-11-11T12:00:40Z"})
         self.assertEqual(verdict, "bound")
 
+    def test_a_same_minute_successor_filing_past_the_recovery_limit_does_not_bind(self):
+        # Incident A fails at 12:00:05 and recovers at
+        # 12:00:40 with its notice unsent; a successor
+        # starting at 12:00:50 shares the minute-level
+        # title and failing-since line. The successor
+        # first files at 13:05, past A's recovery
+        # limit: the minute match is timestamp-only
+        # evidence, so it must not bind the
+        # successor's filing to A. A's own marker
+        # still binds past the limit, and a marker
+        # for a different incident proves "other"
+        # instead of falling back to the minute.
+        alarm = {"opened_at": T0 + 5, "first_failed_at": T0 + 5,
+                 "recovered_at": T0 + 40}
+        body = f"- failing since: {health._when(T0 + 5)}\n"
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T13:05:00Z"})
+        self.assertEqual(verdict, "other")
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body, "created_at": "2026-11-11T12:30:00Z"})
+        self.assertEqual(verdict, "bound")
+        marker = hashlib.sha256(f"outage:{int(T0 + 5)}".encode()).hexdigest()[:32]
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body + f"oa-op:{marker}\n",
+                        "created_at": "2026-11-11T13:05:00Z"})
+        self.assertEqual(verdict, "bound")
+        foreign = hashlib.sha256(f"outage:{int(T0 + 50)}".encode()).hexdigest()[:32]
+        verdict = health._model_title_evidence(
+            alarm, {}, {"body": body + f"oa-op:{foreign}\n",
+                        "created_at": "2026-11-11T12:30:00Z"})
+        self.assertEqual(verdict, "other")
+
     def test_a_folded_job_added_and_removed_after_opening_keeps_its_notice_ambiguous(self):
         # The snapshot at opening names only
         # `teeny.clean`. `teeny.clean-dyor` is added

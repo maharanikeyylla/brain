@@ -254,6 +254,41 @@ def _record_close_sending(repo: str, number: int, survivor: int, intent_at: floa
     return True
 
 
+def _record_close_dispatched(repo: str, number: int, survivor: int, intent_at: float,
+                             outcome: str, close_mark: str | None = None) -> bool:
+    """Durable evidence, written only after the close PATCH
+    has actually been dispatched and its outcome read, that
+    the send INTENT_AT prepared reached GitHub: "confirmed"
+    when the close stands read back, "ambiguous" when the
+    transport or reply failed and the commit is unknown,
+    "not_standing" when a read-back proved the target open
+    after the PATCH, so no later closure is this send's.
+    The sending row alone proves only possible dispatch —
+    a hand that stops between it and the PATCH sent
+    nothing — so recovery attributes a closure to a
+    sending-required intent only beside this row. When it
+    cannot be written the PATCH has already happened, so
+    the caller proceeds and recovery restores by
+    replacement instead of reopening on the weaker row."""
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (hand.now(), "close-issue-dispatched", repo, 0, str(number),
+                 json.dumps({"survivor": survivor, "intent_at": intent_at,
+                             "outcome": outcome,
+                             **({"close_mark": close_mark} if close_mark else {})},
+                            ensure_ascii=False)),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"hands/gh: could not record a close dispatch on {repo}: {type(exc).__name__}", file=sys.stderr)
+        return False
+    return True
+
+
 def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: float) -> bool:
     """Durable cancellation of the close INTENT_AT
     prepared, written when the deadline refuses the
@@ -281,26 +316,36 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
     return True
 
 
-def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) -> tuple[str, float | None, str | None]:
+def _close_intent_at(repo: str, number: int, survivor: int,
+                     not_after: float) -> tuple[str, float | None, str | None, float | None]:
     """The newest close-intent time for this target and survivor
     at or before NOT_AFTER, with the recovery owner that row
-    recorded: ("found", at, owner), ("none", None, None) when
-    the ledger holds no such row, ("unreadable", None, None)
-    when the ledger cannot be read — recovery refuses
-    terminally on "none" (nothing attributes the close) and
-    stays retryable on "unreadable". A row written before
-    owners were recorded answers owner None."""
+    recorded and the time its dispatch row stood:
+    ("found", at, owner, dispatched_at), ("none", None, None,
+    None) when the ledger holds no such row, ("unreadable",
+    None, None, None) when the ledger cannot be read, and
+    ("undispatched", at, owner, None) when the newest eligible
+    sending-required intent has no dispatch row — its PATCH
+    is not proven to have reached GitHub, so no closure is
+    attributed to it and recovery restores by replacement
+    instead of reopening. Recovery refuses terminally on
+    "none" (nothing attributes the close) and stays retryable
+    on "unreadable". A row written before owners were recorded
+    answers owner None, and a row from before dispatch rows
+    existed (not sending-required) attributes on its intent
+    alone, as it did when written."""
     try:
         conn = _db()
         try:
             rows = conn.execute(
                 "SELECT at, verb, detail FROM gh_actions WHERE verb IN "
-                "('close-issue-intent', 'close-issue-not-sent', 'close-issue-sending') AND repo = ? AND ref = ? "
+                "('close-issue-intent', 'close-issue-not-sent', 'close-issue-sending', "
+                "'close-issue-dispatched') AND repo = ? AND ref = ? "
                 "ORDER BY at DESC, rowid DESC", (repo, str(number))).fetchall()
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - reported as unreadable, never as absence
-        return "unreadable", None, None
+        return "unreadable", None, None, None
     # A cancellation excludes the exact intent it names, and
     # it is applied before the timestamp cutoff: a not-sent
     # row stamped after NOT_AFTER still cancels its intent,
@@ -314,6 +359,8 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
     # fails or never happens.
     cancelled: set[float] = set()
     sending: set[float] = set()
+    dispatched: dict[float, float] = {}
+    not_standing: set[float] = set()
     intents: list[tuple[float, bool, str | None]] = []
     legacy_cancelled: list[float] = []
     for at, verb, detail in rows:
@@ -346,6 +393,19 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
             bound = named.get("deadline")
             if float(at) <= (float(bound) if isinstance(bound, (int, float)) else not_after):
                 sending.add(float(named["intent_at"]))
+        elif verb == "close-issue-dispatched" and isinstance(named.get("intent_at"), (int, float)):
+            # The dispatch row is written after the PATCH,
+            # so its time stands at or after the closure it
+            # names: recovery binds the closure to it from
+            # above (a closure stamped past it beyond the
+            # skew is a successor's). A "not_standing"
+            # outcome proves the target read open after the
+            # PATCH, so that intent attributes no closure
+            # at all, like a cancellation.
+            if named.get("outcome") == "not_standing":
+                not_standing.add(float(named["intent_at"]))
+            elif named.get("outcome") in ("confirmed", "ambiguous"):
+                dispatched[float(named["intent_at"])] = float(at)
     for stamp in legacy_cancelled:
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
@@ -358,8 +418,19 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
             continue
         if sending_required and at not in sending:
             continue
-        return "found", at, owner
-    return "none", None, None
+        if sending_required and at in not_standing:
+            continue
+        if sending_required and at not in dispatched:
+            # The sending row stands but no dispatch row
+            # does: the hand may have stopped before the
+            # PATCH, so the standing closure — however
+            # well it fits the window — is not proven
+            # this send's. The newest such intent decides:
+            # an older dispatched intent belongs to an
+            # earlier checkpoint, not this close.
+            return "undispatched", at, owner, None
+        return "found", at, owner, dispatched.get(at)
+    return "none", None, None, None
 
 
 def _close_comment_key(repo: str, number: int, text: str) -> str:
@@ -1849,7 +1920,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     its `terminal_reason`, so the caller can retire the
     obligation instead of retrying a refusal forever; a
     close the read cannot attribute stays a retryable
-    `undo_unconfirmed`. The window bounds the original
+    `undo_unconfirmed`. Attribution also needs the
+    dispatch row the original close recorded after its
+    PATCH: a sending row alone proves only possible
+    dispatch, so a close with no dispatch row, and a
+    complete history whose fixed stamps can never
+    attribute the standing closure, answer
+    `recovery_terminal` with `restore_owed` — the caller
+    retires the pair and restores its standing ask by
+    replacement, never by reopening an unattributed
+    closure. The window bounds the original
     close too: a close carrying one is refused
     `close_not_sent` when its deadline has passed before
     the PATCH, so a close queued past its window never
@@ -2250,6 +2330,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     out["terminal_reason"] = reason
                 return out
 
+            def _restore() -> Json:
+                # The complete, readable history proves the
+                # standing closure can never be attributed
+                # to this send — its stamps are fixed, so
+                # retrying would refuse forever while the
+                # lane's last ask stays lost. Restore the
+                # standing notification without undoing an
+                # unattributed closure: terminal, so the
+                # caller retires the pair, and `restore_owed`
+                # tells it the missing ask is this tool's
+                # own loss to replace, not a person's
+                # acknowledgement. The target is never
+                # reopened on this path.
+                out = _refuse("restore_replacement")
+                out["restore_owed"] = True
+                return out
+
             if target_now is None:
                 # The client answers None only for GitHub's
                 # 404; every transport or permission failure
@@ -2334,7 +2431,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # nothing. A ledger that cannot be read stays
             # retryable; a readable ledger with no matching
             # row is terminal, like a missing window.
-            intent_status, intent_at, intent_owner = _close_intent_at(
+            intent_status, intent_at, intent_owner, dispatched_at = _close_intent_at(
                 repo, number, survivor, closed_t.timestamp() + skew_seconds)
             if intent_status == "unreadable":
                 return _refuse(None)
@@ -2352,8 +2449,29 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # their checkpoint windows, and every
                 # close since records its owner.)
                 return _refuse("foreign_recovery")
+            if intent_status == "undispatched":
+                # A timely sending row stands, but no
+                # dispatch row proves the PATCH reached
+                # GitHub: the hand may have stopped
+                # between the two, leaving an ordinary
+                # same-account close as the only closure
+                # in history. The sending row is evidence
+                # of possible dispatch, not proof of which
+                # operation changed GitHub state, so this
+                # closure is never reopened; the caller
+                # restores its standing ask by replacement.
+                return _restore()
             intent_lag = closed_t.timestamp() - intent_at
             if intent_lag < -skew_seconds or intent_lag > skew_seconds:
+                return _refuse("successor_close")
+            if dispatched_at is not None \
+                    and closed_t.timestamp() - dispatched_at > skew_seconds:
+                # The dispatch row was written after the
+                # PATCH's outcome was read, so this send's
+                # closure cannot be stamped past it beyond
+                # the skew: a later stamp is a successor's
+                # closure, however well the intent window
+                # fits.
                 return _refuse("successor_close")
             # The intent row and the skew tie the
             # closure to the send's moment, not to
@@ -2451,11 +2569,38 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # rather than retiring as a successor's.
             boundary = -1
             for i, (at, kind) in enumerate(sequence):
-                if kind == "reopened" and at < intent_at:
+                if kind != "reopened":
+                    continue
+                if at < intent_at - skew_seconds:
+                    # Demonstrably before dispatch, skew
+                    # and all: history this send's open
+                    # read already stood after.
                     boundary = i
+                elif at < intent_at:
+                    # Stamped before the intent but inside
+                    # the skew window: the reopen may have
+                    # followed this send's own close, with
+                    # GitHub's clock behind the ledger's.
+                    # Discarding it as pre-intent history
+                    # would leave a successor's closure as
+                    # the only candidate and reopen that.
+                    # The stamps are fixed, so the ordering
+                    # can never be resolved by re-reading:
+                    # restore by replacement instead of
+                    # undoing a closure that may be a
+                    # successor's.
+                    return _restore()
             if any(i > boundary and sequence[i][0] < intent_at - skew_seconds
                    for i in closure_at):
-                return _refuse(None)
+                # A closure demonstrably before dispatch
+                # stands after the boundary reopen: the
+                # target was closed when the open read
+                # said otherwise, and this send's PATCH
+                # on a closed issue changes nothing — the
+                # standing closure is not this send's to
+                # undo. The complete history proves it
+                # permanently, so restore by replacement.
+                return _restore()
             candidates = [i for i in closure_at
                           if i > boundary and sequence[i][0] >= intent_at - skew_seconds]
             if not candidates:
@@ -2466,12 +2611,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # send's close under clock skew, or a
                 # closure that landed between the
                 # open read and the PATCH. The skew
-                # cannot tell them apart, so the
-                # undo stays unconfirmed instead of
-                # reopening a closure that may not
-                # be this send's — or retiring one
-                # that is.
-                return _refuse(None)
+                # cannot tell them apart, and the stamps
+                # never change, so retrying would refuse
+                # forever while the lane's last ask stays
+                # lost: restore by replacement instead of
+                # reopening a closure that may not be
+                # this send's.
+                return _restore()
             if first_closure != last_closure:
                 # A later closure stands. When a
                 # reopen separates them, this send's
@@ -2597,11 +2743,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # was timely when it published.
             return {"close_not_sent": True, "ledger_unwritable": True,
                     "number": number, "survivor": survivor}
+        close_not_standing = False
         try:
             closed = gh.close_issue(owner, name, number)
             if closed.get("state") != "closed":
                 standing_target = gh.issue(owner, name, number)
                 if standing_target is None or standing_target.get("state") != "closed":
+                    close_not_standing = True
                     raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
                 closed = standing_target
             close_mark = closed.get("updated_at") or closed.get("closed_at")
@@ -2613,18 +2761,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # close makes the outcome ambiguous, below.
                 standing_target = gh.issue(owner, name, number)
                 if standing_target is None or standing_target.get("state") != "closed":
+                    close_not_standing = True
                     raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing undone")
                 closed = standing_target
                 close_mark = closed.get("updated_at") or closed.get("closed_at")
         except hand.HandError as exc:
+            if close_not_standing:
+                # The PATCH was dispatched and a read-back
+                # proved the target open after it: record
+                # that, so recovery never attributes a
+                # later closure to this send.
+                _record_close_dispatched(repo, number, survivor, intent_at, "not_standing")
+                raise
             if not isinstance(exc, GitHubError):
                 raise
             # A GitHubError here is the ambiguous case below:
             # the transport or the reply failed, which says
             # nothing about whether the close committed.
+            # The dispatch row records that the PATCH was
+            # sent and its outcome is unknown — the proof
+            # recovery needs beyond the sending row.
+            _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")
             return _reconcile_ambiguous_close()
         except Exception:  # noqa: BLE001 - an ambiguous close is reconciled, never assumed
+            _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")
             return _reconcile_ambiguous_close()
+        _record_close_dispatched(repo, number, survivor, intent_at, "confirmed",
+                                 close_mark if isinstance(close_mark, str) else None)
         standing, classified = survivor_read()
         if standing is not True or not classified:
             return undo_close(unconfirmed=standing is None, close_mark=close_mark,

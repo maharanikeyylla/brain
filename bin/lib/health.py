@@ -1431,6 +1431,13 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
         ops.append(hashlib.sha256(f"outage:{int(first)}".encode()).hexdigest()[:32])
     if any(f"oa-op:{op}" in body for op in ops):
         return "bound"
+    if "oa-op:" in body:
+        # A create marker stands in the body, but it
+        # is not this incident's: the filing proves
+        # another model incident, and the rounded
+        # failing-since minute below must not bind
+        # it to this one over that proof.
+        return "other"
     match = re.search(r"failing since: ([^\n]+)", body)
     if match and _usable_stamp(first):
         named = _since_stamp(match.group(1).strip())
@@ -1454,6 +1461,20 @@ def _model_title_evidence(alarm: Json, notice: Json, raw: Mapping[str, Any]) -> 
                 return "other"
             if filed < float(first):
                 return "unknown"
+            # The minute match is timestamp-only
+            # evidence, so the recovery limit binds
+            # it as it binds the filing-window
+            # fallback below: a successor starting
+            # in this incident's minute files under
+            # the same rounded stamp, and a filing
+            # past this incident's recovery limit
+            # is that successor's, however well the
+            # minute matches. Only this incident's
+            # own marker, checked above, binds past
+            # the limit.
+            recovered = alarm.get("recovered_at")
+            if _usable_stamp(recovered) and filed > float(recovered) + 3600:
+                return "other"
             return "bound"
     created = _iso_stamp(raw.get("created_at"))
     if created is None or not _usable_stamp(first):

@@ -135,6 +135,18 @@ if sys.argv[1] == "gh":
                                                              "terminal_reason": "foreign_close",
                                                              "number": body["number"],
                                                              "survivor": survivor}})); sys.exit(0)
+            if os.environ.get("FAKE_CLOSE") == "restore_refusal":
+                # The hand proved from the complete history
+                # that the standing closure can never be
+                # attributed to this tool's close: terminal
+                # with restore_owed, target not reopened.
+                print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
+                                                             "undo_unconfirmed": True,
+                                                             "recovery_terminal": True,
+                                                             "terminal_reason": "restore_replacement",
+                                                             "restore_owed": True,
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
             if os.environ.get("FAKE_CLOSE") == "reopen_fail":
                 print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
                                                              "number": body["number"],
@@ -1321,6 +1333,37 @@ class OutageAsksTest(unittest.TestCase):
                          (4243, "foreign_close"))
         self.assertEqual(len(self.gh_calls("open-issue")), 1)
         self.assertEqual(out["opened"], [record["issue"]])
+
+    def test_a_restore_owed_recovery_replaces_the_ask_without_reopening(self):
+        # The hand proved the standing closure can
+        # never be attributed to this tool's close
+        # (restore_owed): the pair retires at once —
+        # the proof is permanent, not a count of
+        # confirmations — and the still-down lane
+        # files a replacement ask in the same run.
+        # The unattributed target is never reopened:
+        # no recovery answer claims a reopen, and the
+        # standing ask afterwards is the fresh one.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 1,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="restore_refusal")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_pending"]), (None, False))
+        self.assertEqual((record["dup_retired"]["target"], record["dup_retired"]["reason"]),
+                         (4243, "restore_replacement"))
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(len(self.gh_calls("open-issue")), 1)
+        self.assertEqual(out["opened"], [record["issue"]])
+        self.assertNotEqual(record["issue"], 4243)
 
     def test_every_github_call_runs_inside_the_run_deadline(self):
         # Subsequent calls inherit the remaining deadline,

@@ -1315,6 +1315,34 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 return
             if result is not None and result.get("already_closed"):
                 clear_pair()
+            elif result is not None and result.get("restore_owed"):
+                # The hand proved from the complete history
+                # that the standing closure can never be
+                # attributed to this tool's close, so no
+                # retry can ever reopen it — but the ask
+                # it may have taken is this tool's own
+                # loss, not a person's acknowledgement.
+                # Retire the pair at once (the proof is
+                # permanent, not a count of confirmations)
+                # and restore the lane's replacement
+                # budget, so a still-down lane files a
+                # fresh ask this run instead of losing its
+                # last standing notification behind an
+                # unattributed closure. The target itself
+                # is never reopened.
+                record["dup_retired"] = {"target": owed, "survivor": survivor,
+                                         "reason": "restore_replacement", "at": fmt_time(now())}
+                clear_pair()
+                record["dup_pending"] = False
+                record["reopens"] = 0
+                if checkpoint is not None:
+                    try:
+                        checkpoint()
+                    except OSError:
+                        pass  # the run's final save still carries it
+                errors.append(f"{lane}: ask #{owed} could not be attributed to this tool's close; "
+                              "the pair retired so a fresh ask can stand in its place")
+                return
             elif result is not None and result.get("recovery_terminal"):
                 # The hand proved this close is not this
                 # tool's to undo — a person's closure, one
