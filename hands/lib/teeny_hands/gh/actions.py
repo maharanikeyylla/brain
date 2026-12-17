@@ -147,7 +147,7 @@ def _record(verb: str, repo: str, external: bool, ref: Any, **detail: Any) -> No
         print(f"hands/gh: did {verb} on {repo} but could not record it: {type(exc).__name__}", file=sys.stderr)
 
 
-def _record_intent(repo: str, external: bool, title: str, op: str | None = None) -> bool:
+def _record_intent(repo: str, external: bool, title: str, op: str | None = None) -> int | None:
     """Writes the create-intent row a create POST is about to
     need, before the POST is sent. Unlike `_record` this one
     is not best-effort: `create_outcome` reads an intent with
@@ -160,17 +160,18 @@ def _record_intent(repo: str, external: bool, title: str, op: str | None = None)
     try:
         conn = _db()
         try:
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (hand.now(), "open-issue-intent", repo, int(external), None,
                  json.dumps({"title": title, **({"op": op, "marked": True} if op else {})}, ensure_ascii=False)),
             )
+            rowid = int(cursor.lastrowid)
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001
         print(f"hands/gh: could not record a create intent on {repo}: {type(exc).__name__}", file=sys.stderr)
-        return False
-    return True
+        return None
+    return rowid
 
 
 def _record_close_intent(repo: str, number: int, survivor: int) -> float | None:
@@ -307,7 +308,13 @@ def _close_intent_at(repo: str, number: int, survivor: int, not_after: float) ->
         elif verb == "close-issue-not-sent":
             legacy_cancelled.append(float(at))
         elif verb == "close-issue-sending" and isinstance(named.get("intent_at"), (int, float)):
-            sending.add(float(named["intent_at"]))
+            # A sending row published after the window
+            # closed names an attempt the deadline had
+            # already refused: its write waited past
+            # the decision, so it attributes nothing
+            # even when its cancellation row is lost.
+            if float(at) <= not_after:
+                sending.add(float(named["intent_at"]))
     for stamp in legacy_cancelled:
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
@@ -753,8 +760,11 @@ def _valid_issue_number(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    if isinstance(value, str) and value.isdigit():
-        number = int(value)
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 15:
+        try:
+            number = int(value)
+        except ValueError:
+            return None
         return number if number > 0 else None
     return None
 
@@ -807,38 +817,74 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
     stands unresolved — `at` its earliest intent time,
     `sending` whether a sending marker stands for it,
     so a POST may already be in flight or landed —
-    ("failed"/"not_sent", {}) when the newest outcome
-    row proves the POST was rejected or never sent,
-    (None, {}) when nothing names it. A completion row
-    without a usable number proves a POST was sent but
-    names no issue, so it reads as uncertain with
-    `sending` set: the create reconciles against
-    GitHub instead of answering with a number it does
-    not have."""
+    ("failed"/"not_sent", {}) when an authoritative
+    outcome row proves the POST was rejected or never
+    sent, (None, {}) when nothing names it. A
+    completion row without a usable number proves a
+    POST was sent but names no issue, so it reads as
+    uncertain with `sending` set: the create reconciles
+    against GitHub instead of answering with a number
+    it does not have.
+
+    Two rows can never be hidden by later rows. A
+    confirmed completion is terminal: a delayed
+    caller's preparation row appended after it does not
+    un-open the issue, so the completion answers
+    however new the intent above it is. And a
+    not-sent row settles only the attempt it names
+    (`intent_rowid`) — or, from before rows named
+    their intent, an attempt no sending marker stands
+    for: an expired peer that appends its refusal
+    while another call's POST is unresolved refuses
+    only itself, and the marker keeps governing until
+    its own completion or settlement lands. A failed
+    row is written only by the sender after GitHub
+    rejected its POST, so it settles the sendings
+    before it."""
     outcomes = [row for row in rows if row["verb"] != "open-issue-sending"]
     if not outcomes:
         return None, {}
-    newest = outcomes[-1]
-    settled = [row for row in outcomes if row["verb"] != "open-issue-intent"]
-    boundary = settled[-1]["rowid"] if settled else 0
-    if newest["verb"] == "open-issue":
-        number = _valid_issue_number(newest["ref"])
-        if number is not None:
-            return "opened", {"number": number, "html_url": newest["detail"].get("url")}
-        intents = [row for row in outcomes
-                   if row["verb"] == "open-issue-intent" and row["rowid"] < newest["rowid"]]
-        at = min((row["at"] for row in intents), default=newest["at"])
-        return "uncertain", {"at": at, "sending": True}
-    if newest["verb"] == "open-issue-failed":
-        return "failed", {}
-    if newest["verb"] == "open-issue-not-sent":
-        return "not_sent", {}
+    for row in outcomes:
+        if row["verb"] == "open-issue":
+            number = _valid_issue_number(row["ref"])
+            if number is not None:
+                return "opened", {"number": number, "html_url": row["detail"].get("url")}
+    for row in outcomes:
+        if row["verb"] == "open-issue":
+            intents = [r for r in outcomes
+                       if r["verb"] == "open-issue-intent" and r["rowid"] < row["rowid"]]
+            at = min((r["at"] for r in intents), default=row["at"])
+            return "uncertain", {"at": at, "sending": True}
+    sending_intents = {row["detail"].get("intent_rowid") for row in rows
+                       if row["verb"] == "open-issue-sending"}
+    boundary = 0
+    settled_state: str | None = None
+    for row in outcomes:
+        if row["verb"] == "open-issue-failed":
+            boundary = row["rowid"]
+            settled_state = "failed"
+        elif row["verb"] == "open-issue-not-sent":
+            named = row["detail"].get("intent_rowid")
+            if named is not None:
+                if named in sending_intents or any(
+                        r["verb"] == "open-issue-intent" and r["rowid"] == named
+                        for r in outcomes):
+                    boundary = max(boundary, row["rowid"])
+                    settled_state = "not_sent"
+            elif not any(r["verb"] == "open-issue-sending" and r["rowid"] < row["rowid"]
+                         for r in rows):
+                boundary = max(boundary, row["rowid"])
+                settled_state = "not_sent"
     intents = [row for row in outcomes
                if row["verb"] == "open-issue-intent" and row["rowid"] > boundary]
-    intent_ids = {row["rowid"] for row in intents}
-    sending = any(row["verb"] == "open-issue-sending" and row["rowid"] > boundary
-                  and row["detail"].get("intent_rowid") in intent_ids for row in rows)
-    return "uncertain", {"at": min(row["at"] for row in intents), "sending": sending}
+    if intents:
+        intent_ids = {row["rowid"] for row in intents}
+        sending = any(row["verb"] == "open-issue-sending"
+                      and row["detail"].get("intent_rowid") in intent_ids for row in rows)
+        return "uncertain", {"at": min(row["at"] for row in intents), "sending": sending}
+    if settled_state is not None:
+        return settled_state, {}
+    return None, {}
 
 
 def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, Json]:
@@ -906,7 +952,7 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str) -> 
                                  "intent_rowid": intent["rowid"], "intent_at": intent["at"]},
                                 ensure_ascii=False)),
                 )
-                return "send", {}
+                return "send", {"intent_rowid": intent["rowid"], "intent_at": intent["at"]}
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - nothing published, nothing sent
@@ -1100,7 +1146,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         _record("open-issue-not-sent", repo, False, None, title=fields["title"],
                 **({"op": identity} if identity else {}))
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
-    if not _record_intent(repo, False, fields["title"], identity):
+    intent_rowid = _record_intent(repo, False, fields["title"], identity)
+    if not intent_rowid:
         # No intent row, no POST: without it a sent create
         # whose completion row was lost would read back as
         # `no_record` — proof it never arrived — and a
@@ -1116,6 +1163,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # lands after the intent, so create-outcome
         # still proves the create unsent.
         _record("open-issue-not-sent", repo, False, None, title=fields["title"],
+                intent_rowid=intent_rowid,
                 **({"op": identity} if identity else {}))
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     if identity is not None:
@@ -1135,6 +1183,17 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                 gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False)
         if claim != "send":
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
+        if _deadline_passed(deadline):
+            # The claim's own ledger write can wait on
+            # other writers past the deadline: the marker
+            # stands, but the POST is still this hand's
+            # to initiate, so an expired claim sends
+            # nothing and settles its own marker by name
+            # instead of leaving it governing a POST
+            # that will never go out.
+            _record("open-issue-not-sent", repo, False, None, title=fields["title"],
+                    intent_rowid=claimed.get("intent_rowid"), op=identity)
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     sent_body = fields["body"] + (f"\n\n{_op_mark(identity)}" if identity else "")
     try:
         opened = gh.open_issue(owner, name, fields["title"], sent_body)
@@ -1257,7 +1316,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                     **({"op": identity} if identity else {}))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
-        if not _record_intent(repo, True, fields["title"], identity):
+        intent_rowid = _record_intent(repo, True, fields["title"], identity)
+        if not intent_rowid:
             # As on the own-repo path: no intent row, no
             # POST, and the not-sent answer a caller can
             # account for instead of a sent create the
@@ -1268,6 +1328,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # can outlast the deadline, so the POST is
             # rechecked immediately before it is sent.
             _record("open-issue-not-sent", repo, True, None, title=fields["title"],
+                    intent_rowid=intent_rowid,
                     **({"op": identity} if identity else {}))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         if identity is not None:
@@ -1284,6 +1345,13 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                     gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True)
             if claim != "send":
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
+            if _deadline_passed(deadline):
+                # As on the own-repo path: an expired
+                # claim settles its own marker by name
+                # and sends nothing.
+                _record("open-issue-not-sent", repo, True, None, title=fields["title"],
+                        intent_rowid=claimed.get("intent_rowid"), op=identity)
+                return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         try:
             opened = gh.open_issue(owner, name, fields["title"], text)
         except Exception as exc:
@@ -1337,54 +1405,51 @@ def create_outcome(body: Any) -> Json:
     conn = _db()
     try:
         rows = conn.execute(
-            "SELECT verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
-            "('open-issue', 'open-issue-failed', 'open-issue-not-sent', 'open-issue-intent') "
-            "ORDER BY at DESC, rowid DESC",
+            "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? AND verb IN "
+            "('open-issue', 'open-issue-failed', 'open-issue-not-sent', 'open-issue-intent', "
+            "'open-issue-sending') ORDER BY rowid ASC",
             (repo,),
         ).fetchall()
     finally:
         conn.close()
-    # Newest row first: a completion row is always newer
-    # than its intent, so the first row carrying the mark
-    # decides — an intent on top means no completion was
-    # ever recorded for it, and the create it preceded may
-    # have been sent.
-    outcome = {"open-issue": "opened", "open-issue-failed": "failed",
-               "open-issue-not-sent": "not_sent", "open-issue-intent": "uncertain"}
-    for verb, ref, detail in rows:
+    # The nonce names the create either way it was
+    # carried: as the `op` a caller named beside its
+    # title (the tick's deferred creates do), or in
+    # the title's `[oa:<nonce>]` mark. A row naming
+    # its own operation answers only to that name —
+    # its title may carry another create's mark — so
+    # the title mark names only a row with no
+    # operation of its own. The matched rows are read
+    # whole through `_create_state`, never by their
+    # newest row alone: a preparation row appended
+    # after a completion does not hide it, and a
+    # peer's deadline refusal does not settle a
+    # sending marker it never owned.
+    matched: list[Json] = []
+    for rowid, at, verb, ref, detail in rows:
         try:
             named = json.loads(detail or "{}")
         except ValueError:
             continue
-        # The nonce names the create either way it was
-        # carried: as the `op` a caller named beside its
-        # title (the tick's deferred creates do), or in
-        # the title's `[oa:<nonce>]` mark. A row naming
-        # its own operation answers only to that name —
-        # its title may carry another create's mark — so
-        # the title mark names only a row with no
-        # operation of its own.
         if named.get("op") is not None:
-            matched = named.get("op") == nonce
+            hit = named.get("op") == nonce
         else:
-            matched = mark in (named.get("title") or "")
-        if matched:
-            found = {"repo": repo, "outcome": outcome[verb]}
-            if outcome[verb] == "opened":
-                # The issue itself, so a caller reconciling
-                # a replay can land the create it already
-                # made instead of sending it again. A
-                # completion row without a usable number
-                # names no issue, so it proves only that a
-                # POST was sent: the outcome stays
-                # uncertain, never an opened create with
-                # no number to land.
-                number = _valid_issue_number(ref)
-                if number is None:
-                    return {"repo": repo, "outcome": "uncertain"}
-                found["number"] = number
-                found["html_url"] = named.get("url")
-            return found
+            hit = mark in (named.get("title") or "")
+        if hit:
+            matched.append({"rowid": int(rowid), "at": float(at), "verb": verb,
+                            "ref": ref, "detail": named})
+    state, info = _create_state(matched)
+    if state == "opened":
+        # The landed create's own title rides along, so
+        # a caller replaying the identity for revised
+        # words can tell its answer names a different
+        # issue than the one it asked for.
+        title = next((r["detail"].get("title") for r in matched
+                      if r["verb"] == "open-issue"), None)
+        return {"repo": repo, "outcome": "opened", "number": info.get("number"),
+                "html_url": info.get("html_url"), "title": title}
+    if state in ("failed", "not_sent", "uncertain"):
+        return {"repo": repo, "outcome": state}
     return {"repo": repo, "outcome": "no_record"}
 
 
@@ -1983,7 +2048,20 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record_close_not_sent(repo, number, survivor, intent_at)
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
-        if not _record_close_sending(repo, number, survivor, intent_at):
+        sending_ok = _record_close_sending(repo, number, survivor, intent_at)
+        if sending_ok and _close_deadline_passed():
+            # The sending row's own write can wait on
+            # other writers past the deadline: the row
+            # stands, but the PATCH is still this
+            # hand's to initiate, so an expired attempt
+            # sends nothing and cancels its intent by
+            # name — recovery never attributes a
+            # closure to it, and its sending row is
+            # stamped after the window recovery accepts.
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"close_not_sent": True, "deadline_passed": True,
+                    "number": number, "survivor": survivor}
+        if not sending_ok:
             # No sending row, no PATCH: recovery accepts an
             # intent only once this row stands, so a close
             # sent without it could never be attributed —

@@ -387,6 +387,14 @@ class HealthTest(unittest.TestCase):
             self.at(2 * QUARTER)
             out = health.check()
         self.assertEqual(out["alarm"], "clear_pending")
+        # Each incident's create answers its own issue
+        # number, so a recovery that comments on or
+        # closes the successor's issue instead of the
+        # predecessor's cannot pass by both being #41.
+        self.gh.route("POST", ISSUES, {"number": 42, "html_url": "https://github.com/tiny-terminal/brain/issues/42"},
+                      status=201, when=lambda seen: "12:45" in seen.json()["title"])
+        self.gh.route("POST", f"{ISSUES}/42/comments", {"id": 6, "html_url": "c"}, status=201)
+        self.gh.route("PATCH", f"{ISSUES}/42", {"number": 42, "state": "closed", "html_url": "u"})
         self.model(DEAD)
         with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
             self.at(3 * QUARTER)
@@ -411,14 +419,22 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(titles, ["Teeny's model is not answering (since 2026-11-11 12:45 UTC)",
                                   "Teeny's model is not answering (since 2026-11-11 12:00 UTC)"])
         self.assertEqual(self.state()["pending_recovery"], [])
+        self.assertEqual(self.state()["alarm"]["issue"], 42)
+        # The predecessor's recovery comment and close
+        # land on its own issue (#41); the successor's
+        # issue (#42) stays open while it is settled.
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/42")), 0)
         self.model(ALIVE)
         self.at(6 * QUARTER)
         out = health.check()
         self.assertEqual(out["alarm"], "cleared")
         recovered = [row["ref"] for row in self.inbox() if row["kind"] == "recovered"]
         self.assertEqual(recovered, [f"outage:{int(T0)}", f"outage:{int(T0 + 3 * QUARTER)}"])
-        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 2)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/42/comments")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/42")), 1)
 
     def test_a_model_notice_retry_after_recovery_keeps_its_first_identity(self):
         # The notice's POST may have landed (500), and
@@ -916,6 +932,13 @@ class HealthTest(unittest.TestCase):
         # its own recovery stimulus.
         self.storage([("j1", "teeny.mail-inbound", -4500, True)])
         self.assertEqual(health.check()["cron_alarm"], "raised")
+        # The successor's create answers its own number,
+        # so its recovery cannot pass by landing on the
+        # predecessor's #41.
+        self.gh.route("POST", ISSUES, {"number": 42, "html_url": "https://github.com/tiny-terminal/brain/issues/42"},
+                      status=201, when=lambda seen: "11:30" in seen.json()["title"])
+        self.gh.route("POST", f"{ISSUES}/42/comments", {"id": 6, "html_url": "c"}, status=201)
+        self.gh.route("PATCH", f"{ISSUES}/42", {"number": 42, "state": "closed", "html_url": "u"})
         self.storage([("j1", "teeny.mail-inbound", 3600, True)])
         self.gh.route("PATCH", f"{ISSUES}/41", {"message": "Server Error"}, status=500)
         self.at(QUARTER)
@@ -930,6 +953,8 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(titles, ["Teeny's cron jobs stopped running (since 2026-11-11T10:45:00Z)",
                                   "Teeny's cron jobs stopped running (since 2026-11-11T11:30:00Z)"])
         self.assertEqual(len(self.state()["cron_pending_recovery"]), 1)
+        self.assertEqual(self.state()["cron_pending_recovery"][0]["issue"], 41)
+        self.assertEqual(self.state()["cron_alarm"]["issue"], 42)
         self.gh.routes.pop(0)
         self.storage([("j1", "teeny.mail-inbound", 7200, True)])
         self.at(3 * QUARTER)
@@ -938,7 +963,11 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.state()["cron_pending_recovery"], [])
         recovered = [row["ref"] for row in self.inbox() if row["kind"] == "recovered"]
         self.assertEqual(recovered, [f"cron:{int(T0)}", f"cron:{int(T0 + 2 * QUARTER)}"])
-        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 2)
+        # Each incident's recovery comment lands on its
+        # own issue, and each issue is closed once.
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/42/comments")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/42")), 1)
 
     def test_a_cron_notice_retry_keeps_its_title_when_the_oldest_stuck_job_recovers(self):
         # Two jobs are stuck and the notice cannot be

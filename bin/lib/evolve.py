@@ -5552,8 +5552,27 @@ def file_issue(cfg: Config, key: str, kind: str, title: str, body: str, publishe
     else:
         assert publisher is not None
         try:
-            opened = publisher.open_issue(cfg["EVOLVE_ISSUE_REPO"], title, body, judge=judge)
-            entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"))
+            # The filing identity is persisted before the
+            # create is sent and reused on every retry, so
+            # a create GitHub accepted whose reply was lost
+            # reconciles under it even when the rebuilt
+            # title or body has moved on.
+            pending = _pending_filing(seen)
+            if pending is None:
+                repo = cfg["EVOLVE_ISSUE_REPO"]
+                seq = 1 + sum(1 for r in read_jsonl(filings_log())
+                              if r.get("key") == key and r.get("filing"))
+                op = hashlib.sha256(f"{repo}\n{key}\n{seq}".encode()).hexdigest()[:32]
+                append_jsonl(filings_log(), {"key": key, "kind": kind, "at": iso(now()), "filing": True,
+                                             "filing_op": op, "filing_title": title, "filing_repo": repo})
+                pending = (op, title, repo)
+            op, send_title, send_repo = pending
+            try:
+                opened = publisher.open_issue(send_repo or cfg["EVOLVE_ISSUE_REPO"], send_title, body,
+                                              judge=judge, op=op)
+            except TypeError:
+                opened = publisher.open_issue(send_repo or cfg["EVOLVE_ISSUE_REPO"], send_title, body, judge=judge)
+            entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"), filing_op=op)
         except Exception as exc:  # noqa: BLE001 - what asked for the issue holds whether or not it opens
             entry["issue_error"] = str(getattr(exc, "reason", None) or exc)[:300]
     append_jsonl(problems_log(), entry)
@@ -5610,16 +5629,28 @@ def refresh_problems(cfg: Config, publisher: "Publisher | None") -> list[int]:
     return closed
 
 
-def _pending_filing(seen: list[Json]) -> tuple[str, str] | None:
-    """(op, title) of a key's unresolved problem filing: the newest
-    filing record no settled outcome answers (a filed entry carrying
-    its issue number). The title is kept with the identity because the
-    hand's lookup names a create by both."""
+def filings_log() -> Path:
+    """Write-ahead filing identities (op, title, repo per filing),
+    kept out of problems_log (halts.jsonl): a preparation record is
+    bookkeeping for reconciliation, not a halt, and audit counts
+    halts.jsonl rows — a filing stored there would count twice."""
+    return evolve_dir() / "filings.jsonl"
+
+
+def _pending_filing(seen: list[Json]) -> tuple[str, str, str | None] | None:
+    """(op, title, repo) of a key's unresolved problem filing: the
+    newest filing record no settled outcome answers (a filed entry
+    carrying its issue number). The title and repository are kept
+    with the identity because the hand's lookup names a create by
+    all three: a retry after EVOLVE_ISSUE_REPO moved must
+    reconcile where the first attempt was sent, not file a second
+    notice on the new repository."""
     settled = {r.get("filing_op") for r in seen if r.get("filed") and isinstance(r.get("issue"), int)}
-    for record in reversed(seen):
+    filings = [r for r in read_jsonl(filings_log()) if r.get("key") == (seen[0].get("key") if seen else None)]
+    for record in reversed(filings):
         op = record.get("filing_op")
         if record.get("filing") and isinstance(op, str) and op and op not in settled:
-            return op, str(record.get("filing_title") or "")
+            return op, str(record.get("filing_title") or ""), record.get("filing_repo")
     return None
 
 
@@ -5687,23 +5718,27 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
                 for _ in range(2):
                     pending = _pending_filing(seen)
                     if pending is None:
-                        seq = 1 + sum(1 for r in seen if r.get("filing"))
+                        seq = 1 + sum(1 for r in read_jsonl(filings_log())
+                                      if r.get("key") == problem.key and r.get("filing"))
                         op = hashlib.sha256(f"{repo}\nproblem:{problem.key}\n{seq}".encode()).hexdigest()[:32]
                         filing = {"key": problem.key, "kind": problem.kind, "at": iso(now()), "filing": True,
-                                  "filing_op": op, "filing_title": problem.title}
+                                  "filing_op": op, "filing_title": problem.title, "filing_repo": repo}
                         # The identity is recorded before
                         # anything is sent: no record, no
                         # filing, so a lost reply always
                         # leaves an identity to reconcile.
-                        append_jsonl(problems_log(), filing)
-                        seen.append(filing)
-                        pending = (op, problem.title)
-                    op, title = pending
-                    opened = _open_problem_issue(publisher, repo, title, problem.body, problem.judge, op)
+                        append_jsonl(filings_log(), filing)
+                        pending = (op, problem.title, repo)
+                    op, title, filing_repo = pending
+                    # Reconcile where the filing was first
+                    # sent: the saved repository, not
+                    # wherever EVOLVE_ISSUE_REPO points now.
+                    send_repo = filing_repo or repo
+                    opened = _open_problem_issue(publisher, send_repo, title, problem.body, problem.judge, op)
                     entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"),
-                                 filing_op=op)
+                                 filing_op=op, repo=send_repo)
                     number = opened.get("number")
-                    if not (isinstance(number, int) and not _issue_open(publisher, repo, number)):
+                    if not (isinstance(number, int) and not _issue_open(publisher, send_repo, number)):
                         break
                     append_jsonl(problems_log(), entry)
                     seen.append(dict(entry))

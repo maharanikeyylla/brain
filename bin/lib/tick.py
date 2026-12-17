@@ -2311,7 +2311,7 @@ def _issue_op(tick: Any, n: Any, intent: Mapping[str, Any]) -> str:
     return hashlib.sha256(named.encode()).hexdigest()[:32]
 
 
-def _reconciled_create(op: str, repo: Any) -> Json | None:
+def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
     """What the gh hand's ledger already proves about the
     queued create OP, asked before a replay sends anything:
     the landed issue's answer when the create already
@@ -2348,6 +2348,13 @@ def _reconciled_create(op: str, repo: Any) -> Json | None:
         return {"unsent": True}
     if code != 0 or result.get("outcome") != "opened":
         return None
+    if isinstance(title, str) and result.get("title") is not None and result.get("title") != title:
+        # The identity landed, but for different words:
+        # reporting it as this request's issue would
+        # tell the caller its revised create exists
+        # when it does not. The replay is refused as a
+        # mismatch; the landed issue stands as itself.
+        return {"mismatch": True, "landed_title": result.get("title")}
     return {"status": "ok", "result": {"opened_issue": repo, "number": result.get("number"),
                                        "html_url": result.get("html_url"), "already_opened": True}}
 
@@ -2426,7 +2433,7 @@ def resume(deadline: float) -> list[Json]:
         # outcome: a lookup that cannot be read proves
         # nothing, so the expiry and off-switch refusals
         # below must not re-report it as unsent.
-        create_uncertain = item.get("rule") == "open_uncertain"
+        create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         try:
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2454,14 +2461,21 @@ def resume(deadline: float) -> list[Json]:
                 op = item.get("op") if isinstance(item.get("op"), str) and \
                     re.fullmatch(r"[0-9a-f]{8,64}", item.get("op")) else \
                     _issue_op(item.get("tick"), item.get("n", 0), intent)
-                if item.get("op") != op:
-                    item = {**item, "op": op}
+                if item.get("op") != op or (create_uncertain and not item.get("may_have_published")):
+                    # The pre-send checkpoint carries the
+                    # publication uncertainty beside the
+                    # identity: an interruption during the
+                    # replay must not leave an earlier
+                    # open_not_sent rule standing as proof
+                    # the original POST never landed.
+                    item = {**item, "op": op,
+                            **({"may_have_published": True} if create_uncertain else {})}
                     _save_deferred([item, *items[index + 1:], *kept])
                 try:
                     repo = _id(intent, "repo")
                 except ValueError:
                     repo = intent.get("repo")
-                landed = _reconciled_create(op, repo)
+                landed = _reconciled_create(op, repo, intent.get("title"))
                 if landed is not None and landed.get("uncertain"):
                     # An intent with no completion: the
                     # create may already be published. The
@@ -2472,6 +2486,9 @@ def resume(deadline: float) -> list[Json]:
                     # visible instead of calling it unsent.
                     create_uncertain = True
                     landed = None
+                if landed is not None and landed.get("mismatch"):
+                    raise ValueError("the issue this create's identity already opened carries a "
+                                     "different title, so this replay was not sent as written")
                 if landed is not None and landed.get("unsent"):
                     # The ledger proves the earlier attempt
                     # published nothing: the queued
@@ -2571,13 +2588,34 @@ def resume(deadline: float) -> list[Json]:
                 since = _paused_since(item) if paced["rule"] != X_PAUSED else (_paused_since(item) or hand.now())
                 kept.append({**item, "rule": paced["rule"],
                              **({"counted": True} if held_now is None and do in MIND_CAPS else {}),
-                             **({"paused_at": since} if since is not None else {})})
+                             **({"paused_at": since} if since is not None else {}),
+                             # A retry that sent nothing does
+                             # not settle the original POST:
+                             # the uncertainty rides beside
+                             # the new deferral reason until
+                             # the ledger proves an outcome.
+                             **({"may_have_published": True}
+                                if create_uncertain or paced["rule"] == "open_uncertain" else {})})
             else:
                 entry["paced"].pop("deferred", None)
                 _landed(entry, do, intent, code, out, [], [])
         except (KeyError, ValueError) as exc:
             entry.update(status="refused",
                          result={"refused": str(exc), **({"uncertain": True} if create_uncertain else {})})
+        except subprocess.TimeoutExpired as exc:
+            if do == "open_issue":
+                # The hand timed out after launch: GitHub
+                # may have accepted the POST, so the item
+                # stays queued under the same identity
+                # for reconciliation instead of dropping
+                # as an ordinary error.
+                entry.update(status="deferred",
+                             result={"open_uncertain": True, "error": str(exc)[:300]})
+                kept.append({**item, "op": item.get("op") or _issue_op(item.get("tick"), item.get("n", 0), intent),
+                             "rule": "open_uncertain", "may_have_published": True,
+                             **({"counted": True} if do in MIND_CAPS else {})})
+            else:
+                entry.update(status="error", result={"error": str(exc)[:300]})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
             entry.update(status="error", result={"error": str(exc)[:300]})
         entry["intent"] = dict(intent)
@@ -2675,6 +2713,21 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                 media_later, media_ids = True, []
                             elif media_ids:
                                 body = {**body, "media_ids": media_ids}
+                    if do == "open_issue" and held_now is None:
+                        # The create is persisted before its
+                        # first dispatch, under the identity
+                        # it will carry: a hand that times
+                        # out after launch (GitHub may have
+                        # accepted the POST) leaves queued
+                        # work that reconciles the same
+                        # identity next beat, never an
+                        # ordinary error with nothing to
+                        # reconcile. The entry is removed
+                        # once the send answers below.
+                        _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent),
+                                "deferred_at": hand.now(), "op": body["op"],
+                                "rule": "dispatching", "may_have_published": True,
+                                **({"counted": True} if do in MIND_CAPS else {})})
                     code, out, paced = held_now or _send(do, name, argv, body, deadline)
                     counted = held_now is None and do in MIND_CAPS
                     over = _too_long(code, out) if do in REWRITTEN else None
@@ -2689,6 +2742,10 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                             if media_ids:
                                 body = {**body, "media_ids": media_ids}
                             code, out, paced = _send(do, name, argv, body, deadline, charge=False)
+                    if do == "open_issue" and held_now is None:
+                        _save_deferred([i for i in _load_deferred()
+                                        if not (i.get("tick") == tick and i.get("n") == n
+                                                and i.get("op") == body.get("op"))])
                     if paced:
                         entry["paced"] = paced
                     if paced and paced.get("deferred") and do in HELD_ONE and any(
@@ -2702,6 +2759,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                         entry.update(status="deferred", result=out)
                         _defer({"tick": tick, "n": n, "do": do, "intent": dict(intent), "deferred_at": hand.now(),
                                 **({"op": _issue_op(tick, n, intent)} if do == "open_issue" else {}),
+                                **({"may_have_published": True} if paced["rule"] == "open_uncertain" else {}),
                                 "rule": paced["rule"], "wait_seconds": paced.get("wait_seconds"),
                                 **({"counted": True} if counted else {}),
                                 **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
@@ -2715,6 +2773,15 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                 entry.update(status="refused", result={"refused": f"no such intent {do!r}"})
         except ValueError as exc:
             entry.update(status="refused", result={"refused": str(exc)})
+        except subprocess.TimeoutExpired as exc:
+            if do == "open_issue":
+                # Timed out after launch: the write-ahead
+                # queue entry stands and reconciles the
+                # same identity next beat.
+                entry.update(status="deferred",
+                             result={"open_uncertain": True, "error": str(exc)[:300]})
+            else:
+                entry.update(status="error", result={"error": str(exc)[:300]})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
             entry.update(status="error", result={"error": str(exc)[:300]})
         entry["intent"] = {k: v for k, v in intent.items() if k != "do"}
@@ -2817,10 +2884,10 @@ def _report(tick: str, n: int, entry: Mapping[str, Any]) -> None:
             text += ("; held because X's API credits had run out, it went out by itself when X was back, as you wrote it")
         else:
             text += "; held because X's API credits had run out, and tried again by itself this beat"
-    elif paced.get("resumed"):
+    elif paced.get("resumed") and not (result.get("uncertain") or result.get("open_uncertain")):
         if entry["status"] == "done":
             text += "; held by the pacing last beat, it went out by itself at the start of this one, as you wrote it"
-        elif result.get("rule") == PACED.get(do):
+        elif do in PACED and result.get("rule") == PACED[do]:
             text += "; held by the pacing since last beat, so it was not sent"
         else:
             text += "; tried again by itself this beat, after the pacing held it last beat"

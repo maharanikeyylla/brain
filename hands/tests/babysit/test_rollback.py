@@ -212,12 +212,22 @@ class RevertTest(RollbackScratch):
         self.at(25 * 60)
         self.assertIn("error", rollback.check()["reverts"][0])
         self.assertEqual(len(self.rows("deploy_revert")), 0)
-        # After two sweeps reconciling under that
-        # identity, rollback files under a fresh one:
-        # the operator still needs a live notice, and
-        # the hand's same-title check guards the send.
+        # The identity never changes while the create
+        # is unresolved: a fresh identity could post a
+        # second notice beside the one the 502 may
+        # have accepted. When the listing can see the
+        # landed issue (its body carries the
+        # operation mark), the same identity
+        # reconciles it — no second POST ever goes out.
+        import hashlib
+
+        op = hashlib.sha256(f"{REPO}\n7\n{MERGE}".encode()).hexdigest()[:32]
+        self.gh.route("GET", f"/repos/{REPO}/issues",
+                      [{"number": 99, "html_url": "https://github.com/i/99",
+                        "body": f"the notice\n\n<!-- oa-op:{op} -->", "created_at": iso(T0)}])
         self.at(45 * 60)
         self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
+        self.assertEqual(len(self.gh.requests("POST", f"/repos/{REPO}/issues")), 1)
         self.at(65 * 60)
         rollback.check()
         self.assertEqual(len(self.rows("deploy_revert")), 1)

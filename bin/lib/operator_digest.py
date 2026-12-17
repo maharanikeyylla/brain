@@ -512,8 +512,17 @@ def _load_pending() -> Json | None:
     or None when no create is unresolved."""
     try:
         state = json.loads(_pending_path().read_text())
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return None
+    except ValueError:
+        return None
+    except OSError as exc:
+        # An unreadable checkpoint is not an absent
+        # one: treating it as absent could open a
+        # second issue beside the create it records.
+        # Stop with the structured delivery error the
+        # CLI reports, before anything is written.
+        raise GitHubError(f"the pending digest checkpoint could not be read: {exc}") from None
     pending = state.get("pending_create") if isinstance(state, Mapping) else None
     if isinstance(pending, Mapping) and all(isinstance(pending.get(k), str) and pending[k]
                                              for k in ("repo", "title", "op")):
@@ -569,7 +578,7 @@ def _uncertain(out: Json, kind: str) -> Json:
     return out
 
 
-def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool]:
+def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: Json) -> tuple[int | None, bool, bool]:
     """Settles a past run's unresolved create before any new one is
     tried: the same identity goes to the hand again, so it answers with
     the issue the lost reply opened (labelled here, as its recovery
@@ -589,7 +598,7 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
             continue
         if isinstance(got, Mapping) and got.get("open_uncertain"):
             _uncertain(out, kind)
-            return None, False
+            return None, False, False
         if isinstance(got, Mapping) and got.get("open_not_sent"):
             # This retry sent nothing (the ledger could
             # not be read), which proves nothing about
@@ -603,16 +612,21 @@ def _reconcile(pending: Json, full: str, short: str, gh: GitHubApi | None, out: 
         number = got.get("number") if isinstance(got, Mapping) else None
         if not isinstance(number, int):
             _uncertain(out, kind)
-            return None, False
+            return None, False, False
         if _ensure_label(gh, repo, number):
             _save_pending(None)
         # Unlabelled still: the identity stays saved, so
         # the next run reconciles again and retries the
         # label instead of opening a second issue its
-        # label-filtered lookup cannot see.
-        return number, True
+        # label-filtered lookup cannot see. Until the
+        # hand's completion is durable the saved
+        # identity may depend on the operation marker
+        # in the issue body, so the edit that follows
+        # keeps the marker instead of replacing the
+        # body without it.
+        return number, True, True
     out["sent"] = None
-    return None, False
+    return None, False, False
 
 
 def _open(repo: str, full: str, short: str, gh: GitHubApi | None, live: bool, out: Json) -> Json:
@@ -697,20 +711,70 @@ def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
     DRY_RUN nothing is written (hands/gh says what it would have done)."""
     out: Json = {"repo": repo, "issue": None}
     live = gh is not None and not hand.dry_run()
+    if live:
+        # One delivery at a time: a manual run beside
+        # the pinned job must not read the same empty
+        # pending slot, save a different identity over
+        # it, or clear a newer run's checkpoint. The
+        # lock covers the pending lookup through
+        # reconciliation, target selection, and the
+        # final checkpoint update.
+        with hand.lock("operator-digest"):
+            return _deliver_locked(full, short, repo, gh, out, live)
+    return _deliver_locked(full, short, repo, gh, out, live)
+
+
+def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
+                    out: Json, live: bool) -> Json:
     number = None
     pending = _load_pending() if live else None
     if pending is not None:
-        number, settled = _reconcile(pending, full, short, gh, out)
+        number, settled, keep_marker = _reconcile(pending, full, short, gh, out)
         if not settled:
             return out
         if pending["repo"] != repo:
             number = None  # settled on the repository it was filed on; this run's digest goes to REPO
+        elif number is not None:
+            # A recovered number names the issue the
+            # lost reply opened — but only an open one
+            # can carry today's digest. Confirmed
+            # closed: the filing is settled and the
+            # normal open-issue lookup decides. State
+            # unreadable: keep the pending filing
+            # rather than open on a guess.
+            state = _issue_state(gh, repo, number)
+            if state == "closed":
+                _save_pending(None)
+                number = None
+            elif state is None:
+                out.setdefault("not_sent", []).append(
+                    {"digest": "full", "reason": "the recovered digest issue's state could not be read"})
+                out["sent"] = None
+                return out
+            elif keep_marker:
+                marker = f"\n\n<!-- oa-op:{pending['op']} -->"
+                full, short = full + marker, short + marker
     if number is None:
         number = find_issue(gh, repo) if gh is not None else None
     out["issue"] = number
     if number is not None:
         return _edit(repo, number, full, short, gh, out)
     return _open(repo, full, short, gh, live, out)
+
+
+def _issue_state(gh: GitHubApi | None, repo: str, number: int) -> str | None:
+    """ISSUE NUMBER's state on REPO ("open"/"closed"),
+    or None when GitHub would not say."""
+    if gh is None:
+        return None
+    owner, name = split_repo(repo)
+    try:
+        got = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}")
+    except Exception:  # noqa: BLE001 - unreadable is not closed
+        return None
+    if isinstance(got, Mapping) and got.get("state") in ("open", "closed"):
+        return str(got["state"])
+    return None
 
 
 def _gh(offline: bool) -> GitHubApi | None:

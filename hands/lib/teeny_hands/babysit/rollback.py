@@ -258,22 +258,21 @@ def _open_reverts(gh: Callable[[], PullsApi]) -> list[Json]:
 
 def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
     repo, number, sha = str(bad["repo"]), int(bad["number"]), bad["head_sha"]
-    # One identity gets two sweeps of reconciliation:
-    # the hand checks GitHub's whole listing under it
-    # each time, so a create that landed is found. An
-    # identity still uncertain after that may name a
-    # POST that never landed — or one whose issue was
-    # deleted or transferred, which no listing can
-    # reconcile — and the operator still needs a live
-    # notice, so the next generation files under a
-    # fresh identity (the hand's same-title candidate
-    # check still guards against a duplicate).
+    # One identity for the deploy's revert issue, kept
+    # while its create is unresolved: changing it
+    # would let a fresh identity post a second notice
+    # beside one GitHub accepted but never confirmed,
+    # and the own-repository create path reconciles
+    # only the identity it is given. The hand checks
+    # GitHub's whole listing under this identity each
+    # sweep, so a create that landed is found; one
+    # still unresolved after repeated sweeps is
+    # reported for the operator below, never refiled
+    # under a new name.
     uncertain = [a for a in ledger.actions_since(
         "deploy_revert_uncertain", hand.now() - REVERT_ISSUE_LOOKBACK_HOURS * 3600)
         if a["repo"] == repo and int(a["number"]) == number and a["head_sha"] == sha]
-    generation = len(uncertain) // 2
-    seed = f"{repo}\n{number}\n{sha}" + (f"\ngen{generation}" if generation else "")
-    op = hashlib.sha256(seed.encode()).hexdigest()[:32]
+    op = hashlib.sha256(f"{repo}\n{number}\n{sha}".encode()).hexdigest()[:32]
     try:
         opened = gh_actions.open_issue({"repo": repo, "title": title(number), "body": body(bad),
                                         "op": op},
@@ -293,7 +292,11 @@ def _open_revert(gh: Callable[[], PullsApi], bad: Json) -> Json:
         # second revert issue. The uncertain attempt is
         # ledgered so a later sweep can tell a wedged
         # identity from a fresh one (above).
-        ledger.record_action("deploy_revert_uncertain", repo, number, sha, op=op, generation=generation)
+        ledger.record_action("deploy_revert_uncertain", repo, number, sha, op=op)
+        if len(uncertain) >= 2:
+            return {"number": None, "error": "whether GitHub accepted the revert issue is still unknown after "
+                                             "repeated reconciliation; it needs the operator's review, and no "
+                                             "second notice was filed under a new identity"}
         return {"number": None, "error": "whether GitHub accepted the revert issue is unknown; "
                                          "the next sweep reconciles it"}
     if opened.get("open_not_sent"):
@@ -430,10 +433,20 @@ def body(bad: Json) -> str:
         lines.append("- the list of changed files was cut short, so the hold is on every self-merge, not on paths")
     listed = ", ".join(f"`{p}`" for p in paths[:LISTED_PATHS]) or "none read"
     more = f" and {len(paths) - LISTED_PATHS} more" if len(paths) > LISTED_PATHS else ""
+    hold_until = float(bad.get("at") or 0) + ROLLBACK_BLOCK_HOURS * 3600
+    hold_stamp = dt.datetime.fromtimestamp(hold_until, dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    if hold_until and hand.now() >= hold_until:
+        hold_line = (f"- the {ROLLBACK_BLOCK_HOURS}-hour self-merge hold on those paths "
+                     f"(`recently_rolled_back`) already expired at {hold_stamp}; the revert above is still owed")
+    elif hold_until:
+        hold_line = (f"- self-merge is held until {hold_stamp} on any pull request touching those paths "
+                     "(`recently_rolled_back`: it needs the operator's approval)")
+    else:
+        hold_line = (f"- self-merge is held for {ROLLBACK_BLOCK_HOURS} hours on any pull request touching those paths "
+                     "(`recently_rolled_back`: it needs the operator's approval)")
     lines += [f"- what the merge changed: {listed}{more}", "", "## What to do", "",
               f"- revert merge commit `{sha}` on main in a pull request, or fix it forward",
-              f"- self-merge is held for {ROLLBACK_BLOCK_HOURS} hours on any pull request touching those paths "
-              "(`recently_rolled_back`: it needs the operator's approval)",
+              hold_line,
               "- the babysitter restarts and rolls back nothing itself; while state/spine-fallback.json is there "
               "the box runs last-good and no deploy runs. Clear it once main is good again.",
               "", "_automated by hands/babysit (BABYSIT_SELF_MERGE_ALL)._"]

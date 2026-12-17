@@ -402,6 +402,8 @@ class DeliverTest(Fixture):
         from unittest import mock
 
         self.github()
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "open", "html_url": "u"})
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/40", {"number": 40, "html_url": "u"})
         calls = []
 

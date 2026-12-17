@@ -2063,19 +2063,20 @@ class IssueTest(Scratch):
         self.assertEqual(actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600),
                          ("none", None))
 
-    def test_a_close_decided_inside_its_window_sends_even_if_the_sending_write_outlasts_it(self):
-        # The sending row is published only after the
-        # final deadline decision passes, and the PATCH
-        # follows it immediately with no refusal in
-        # between: the decision and the publication of
-        # recovery eligibility are one step. A sending
-        # write that itself lands after the ceiling
-        # therefore does not refuse the close — the
-        # attempt was timely when it published, its
-        # PATCH goes out, and recovery may attribute
-        # that PATCH. The scratch clock stands at
-        # 2026-09-14T07:00:00Z; the sending write
-        # advances it past the 07:05 ceiling.
+    def test_a_close_whose_sending_write_outlasts_its_window_sends_no_patch(self):
+        # The deadline decision stands at the sending
+        # write's completion, not its start: a write
+        # that waited on other writers past the ceiling
+        # returns after the window closed, and the
+        # PATCH — still this hand's to initiate — must
+        # not go out. The attempt cancels its intent
+        # by name and leaves no recovery-eligible
+        # evidence: the sending row is stamped after
+        # the window recovery accepts. The scratch
+        # clock stands at 2026-09-14T07:00:00Z; the
+        # sending write advances it past the 07:05
+        # ceiling, as a lock wait completing late
+        # would.
         import os
 
         self.tracked(41, title="the standing ask")
@@ -2094,11 +2095,30 @@ class IssueTest(Scratch):
                                        "expect_creator": "tiny-terminal",
                                        "close_not_before": "2026-09-14T06:50:00Z",
                                        "close_not_after": "2026-09-14T07:05:00Z"})
+        self.assertEqual((out["close_not_sent"], out["deadline_passed"]), (True, True))
+        self.assertEqual(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41"), [])
+        self.assertEqual([r["verb"] for r in ledger()],
+                         ["close-issue-intent", "close-issue-sending", "close-issue-not-sent"])
+        status, intent_at = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
+        self.assertEqual(status, "none")
+
+    def test_a_close_inside_its_window_sends_once_and_is_recovery_eligible(self):
+        # The in-window control for the expiry case
+        # above: decided and published inside the
+        # window, the close sends exactly one PATCH
+        # and recovery may attribute it.
+        self.tracked(41, title="the standing ask")
+        self.standing(40)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "tiny-terminal",
+                                   "close_not_before": "2026-09-14T06:50:00Z",
+                                   "close_not_after": "2026-09-14T07:05:00Z"})
         self.assertEqual((out["closed_issue"], out["number"]), ("tiny-terminal/brain", 41))
         self.assertEqual(len(self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")), 1)
         self.assertEqual([r["verb"] for r in ledger()],
                          ["close-issue-intent", "close-issue-sending", "close-issue"])
-        status, intent_at = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 600)
+        status, intent_at = actions._close_intent_at("tiny-terminal/brain", 41, 40, T0 + 300)
         self.assertEqual(status, "found")
 
     def test_an_expired_close_is_never_recovery_eligible_even_when_its_cancellation_fails(self):

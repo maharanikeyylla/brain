@@ -68,6 +68,7 @@ Frozen with bin/: a candidate cannot change what is routed or where.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -585,11 +586,36 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
     record: Json = {"family": route["family"], "to": to, "findings": route["findings"], "at": at,
                     **({"recurred_after": after} if after else {})}
     labels = issue_labels(route) if labels is None else list(labels)
+    # The filing identity is persisted before the create
+    # is sent and reused while it is unresolved: a retry
+    # whose rebuilt title or body differs still reconciles
+    # the first attempt under its saved identity (and on
+    # the repository it was sent to) instead of opening a
+    # second issue.
+    settled_ops = {r.get("filing_op") for r in log if r.get("issue")}
+    pending = next((r for r in reversed(log)
+                    if r.get("family") == route["family"] and r.get("filing")
+                    and isinstance(r.get("filing_op"), str) and r.get("filing_op") not in settled_ops), None)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if pending is None:
+        seq = 1 + sum(1 for r in log if r.get("family") == route["family"] and r.get("filing"))
+        op = hashlib.sha256(f"{repo}\nrouted:{route['family']}\n{seq}".encode()).hexdigest()[:32]
+        pending = {"family": route["family"], "to": to, "filing": True, "filing_op": op,
+                   "filing_title": route["title"], "filing_repo": repo, "at": at}
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(pending, sort_keys=True) + "\n")
+    op = pending["filing_op"]
+    send_repo = pending.get("filing_repo") or repo
+    send_title = pending.get("filing_title") or route["title"]
+    record["filing_op"] = op
     try:
         try:
-            opened = publisher.open_issue(repo, route["title"], text, judge=True, labels=labels)
-        except TypeError:  # a publisher that takes no labels
-            opened = publisher.open_issue(repo, route["title"], text, judge=True)
+            opened = publisher.open_issue(send_repo, send_title, text, judge=True, labels=labels, op=op)
+        except TypeError:  # a publisher that takes no identity (or no labels)
+            try:
+                opened = publisher.open_issue(send_repo, send_title, text, judge=True, labels=labels)
+            except TypeError:
+                opened = publisher.open_issue(send_repo, send_title, text, judge=True)
         record.update(issue=opened.get("number"), url=opened.get("html_url"))
     except Exception as exc:  # noqa: BLE001 - the finding stays routed; the next run tries again
         record["error"] = evolve_findings.scrub(str(getattr(exc, "reason", None) or exc), 300)

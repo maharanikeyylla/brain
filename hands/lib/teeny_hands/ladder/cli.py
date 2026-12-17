@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -40,6 +41,15 @@ CREATE TABLE IF NOT EXISTS fence_proposals (
     fence   TEXT NOT NULL,
     repo    TEXT NOT NULL,
     number  INTEGER
+);
+CREATE TABLE IF NOT EXISTS fence_proposal_pending (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      REAL NOT NULL,
+    fence   TEXT NOT NULL,
+    repo    TEXT NOT NULL,
+    title   TEXT NOT NULL,
+    body    TEXT NOT NULL,
+    op      TEXT NOT NULL
 );
 """
 
@@ -155,45 +165,102 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     with hand.lock("fence-proposal", timeout=30):
         conn = hand.open_db(_SCHEMA)
         try:
-            if _recent(conn):
-                raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
-            # One identity per proposal occasion: the
-            # recorded-proposal count names this round, so
-            # a retry before anything is recorded
-            # reconciles under the same identity, while
-            # next week's proposal of the same words is a
-            # new create. The identity is the proposer's
-            # own words alone: the ladder's numbers in the
-            # body are read fresh on every build, and
-            # evidence moving between an uncertain create
-            # and its retry (0/5 to 1/5) must not rename
-            # the operation and file the proposal twice.
-            occasion = conn.execute("SELECT COUNT(*) FROM fence_proposals").fetchone()[0]
-            got = actions.open_issue({"repo": repo, **issue,
-                                      "op": hashlib.sha256(
-                                          f"{repo}\n{fields['fence']}\n{occasion}\n{fields['title']}\n"
-                                          f"{fields['ask']}\n{fields['evidence']}\n{fields['would_do']}\n"
-                                          f"{fields['risk']}".encode()).hexdigest()[:32]}, gh)
-            if got.get("dry_run"):
-                return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],
-                        "title": got["title"], "body": got["body"]}
-            if got.get("open_uncertain"):
-                # GitHub may have accepted it: record no
-                # proposal yet, and a retry under the
-                # same identity reconciles instead of
-                # filing a second proposal.
-                raise hand.HandError("whether GitHub accepted the fence proposal is unknown; "
-                                     "nothing was recorded, try again to reconcile it")
-            if got.get("open_not_sent"):
-                # Nothing was sent (the hand could not
-                # record its intent): record no proposal,
-                # so the weekly cap is not spent on an
-                # issue that never opened.
-                raise hand.HandError("the fence proposal was not sent: the hand could not record its intent; "
-                                     "nothing was recorded, try again")
-            with hand.transaction(conn):
-                conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
-                             (hand.now(), fields["fence"], repo, got.get("number")))
+            # The weekly slot is reserved before a
+            # proposal create is sent, not after it
+            # answers: a create GitHub accepted whose
+            # reply was lost leaves a pending row under
+            # its identity, and the next proposal —
+            # even different words — reconciles that
+            # row before it may be admitted, so the
+            # one-in-seven-days rule holds while the
+            # first create is unresolved.
+            pending = conn.execute(
+                "SELECT id, at, fence, repo, title, body, op FROM fence_proposal_pending "
+                "ORDER BY id ASC LIMIT 1").fetchone()
+            if pending is not None:
+                pid, pat, pfence, prepo, ptitle, pbody, pop = pending
+                # The same proposal retrying sends its
+                # freshly built body under the pending
+                # identity (the hand names the create by
+                # repository, title and op, and appends
+                # the marker itself); a different proposal
+                # reconciles the pending one as stored.
+                send_body = issue["body"] if ptitle == issue["title"] and prepo == repo else pbody
+                got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
+                if got.get("dry_run"):
+                    return {"dry_run": True, "would_open_issue": prepo, "label": LABEL, "fence": pfence,
+                            "title": got["title"], "body": got["body"]}
+                if got.get("open_uncertain") or got.get("open_not_sent"):
+                    raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
+                                         "unknown; the weekly slot stays reserved until it reconciles")
+                with hand.transaction(conn):
+                    conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
+                                 (pat, pfence, prepo, got.get("number")))
+                    conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                if ptitle != issue["title"] or prepo != repo:
+                    raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
+                fields = {**fields, "fence": pfence}
+                repo = prepo
+            else:
+                if _recent(conn):
+                    raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
+                # One identity per proposal occasion: the
+                # recorded-proposal count names this round, so
+                # a retry before anything is recorded
+                # reconciles under the same identity, while
+                # next week's proposal of the same words is a
+                # new create. The identity is the proposer's
+                # own words alone: the ladder's numbers in the
+                # body are read fresh on every build, and
+                # evidence moving between an uncertain create
+                # and its retry (0/5 to 1/5) must not rename
+                # the operation and file the proposal twice.
+                occasion = conn.execute("SELECT COUNT(*) FROM fence_proposals").fetchone()[0]
+                op = hashlib.sha256(
+                    f"{repo}\n{fields['fence']}\n{occasion}\n{fields['title']}\n"
+                    f"{fields['ask']}\n{fields['evidence']}\n{fields['would_do']}\n"
+                    f"{fields['risk']}".encode()).hexdigest()[:32]
+                if not hand.dry_run():
+                    with hand.transaction(conn):
+                        conn.execute(
+                            "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (hand.now(), fields["fence"], repo, issue["title"], issue["body"], op))
+                try:
+                    got = actions.open_issue({"repo": repo, **issue, "op": op}, gh)
+                except hand.Refused:
+                    # Refused before any POST: the
+                    # reservation is released, so a
+                    # corrected proposal may go.
+                    with hand.transaction(conn):
+                        conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                    raise
+                if got.get("dry_run"):
+                    return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],
+                            "title": got["title"], "body": got["body"]}
+                if got.get("open_uncertain"):
+                    # GitHub may have accepted it: the
+                    # pending row stands and reserves the
+                    # weekly slot; a retry reconciles it
+                    # under the same identity instead of
+                    # filing a second proposal.
+                    raise hand.HandError("whether GitHub accepted the fence proposal is unknown; "
+                                         "its weekly slot is reserved, try again to reconcile it")
+                if got.get("open_not_sent"):
+                    # Nothing was sent and no earlier
+                    # attempt stands under this identity
+                    # (the hand could not record its
+                    # intent): release the reservation, so
+                    # the weekly cap is not spent on an
+                    # issue that never opened.
+                    with hand.transaction(conn):
+                        conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                    raise hand.HandError("the fence proposal was not sent: the hand could not record its intent; "
+                                         "nothing was recorded, try again")
+                with hand.transaction(conn):
+                    conn.execute("INSERT INTO fence_proposals (at, fence, repo, number) VALUES (?, ?, ?, ?)",
+                                 (hand.now(), fields["fence"], repo, got.get("number")))
+                    conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
         finally:
             conn.close()
     labelled = False

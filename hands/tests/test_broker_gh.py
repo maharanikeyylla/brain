@@ -37,11 +37,24 @@ if os.environ.get("FAKE_GH_OUT_" + key):
     sys.exit(int(os.environ.get("FAKE_GH_EXIT_" + key, "0")))
 if verb == "create-outcome":
     nonce = (body or {}).get("nonce")
-    if nonce == os.environ.get("FAKE_GH_UNCERTAIN_OP"):
+    # The outcome derives from the creates this fake
+    # actually received: an identity no open-issue
+    # call carried has no record, however the test
+    # names it, so a retry can only reconcile the
+    # operation the first request really sent.
+    sent_ops = []
+    try:
+        for line in Path(os.environ["FAKE_HANDS"]).read_text().splitlines():
+            prior = json.loads(line)
+            if prior.get("argv") == ["open-issue"] and isinstance(prior.get("body"), dict):
+                sent_ops.append(prior["body"].get("op"))
+    except (OSError, ValueError):
+        pass
+    if nonce in sent_ops and nonce == os.environ.get("FAKE_GH_UNCERTAIN_OP"):
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain"}}))
-    elif nonce == os.environ.get("FAKE_GH_OPENED_OP"):
+    elif nonce in sent_ops and nonce == os.environ.get("FAKE_GH_OPENED_OP"):
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "opened",
-                                                     "number": 41, "html_url": "u41"}}))
+                                                     "number": 41, "html_url": "u41", "title": "t"}}))
     else:
         print(json.dumps({"status": "ok", "result": {"repo": (body or {}).get("repo"),
                                                      "outcome": "no_record"}}))
@@ -391,8 +404,11 @@ class GhDoOpenIssueTest(GhCase):
         self.start(MIND_ISSUES_PER_DAY="1",
                    env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": "cccccccccccccccc"})
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
-                                      "title": "t", "text": "b"})
+                                      "title": "t", "text": "b", "op": "cccccccccccccccc"})
         self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        self.assertEqual(out["op"], "cccccccccccccccc")
+        first = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(first[-1]["body"]["op"], "cccccccccccccccc")
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
                                       "title": "t", "text": "b", "op": "cccccccccccccccc"})
         self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
@@ -411,8 +427,11 @@ class GhDoOpenIssueTest(GhCase):
         self.start(MIND_ISSUES_PER_DAY="1",
                    env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": "dddddddddddddddd"})
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
-                                      "title": "t", "text": "b"})
+                                      "title": "t", "text": "b", "op": "dddddddddddddddd"})
         self.assertEqual((code, out["status"]), (500, "error"), out)
+        self.assertEqual(out["op"], "dddddddddddddddd")
+        first = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(first[-1]["body"]["op"], "dddddddddddddddd")
         before = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
                                       "title": "t", "text": "b", "op": "dddddddddddddddd"})

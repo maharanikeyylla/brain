@@ -455,6 +455,62 @@ def _settle_reply(verb: str, body: Json, code: int, out: Json) -> None:
         pass
 
 
+def _admissions_path() -> Path:
+    return hand.state_dir() / "broker" / "create-admissions.json"
+
+
+def _admissions() -> dict:
+    try:
+        got = json.loads(_admissions_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _admission_charged(op: str, repo: Any, title: Any) -> bool:
+    """Whether this broker already charged the day's
+    allowance for the create OP on REPO titled TITLE:
+    the admission is recorded when the charge is made,
+    before the hand runs, so a retry whose hand could
+    not read its ledger (and so wrote no row for the
+    ledger lookup to find) still reaches the hand
+    without a second charge. A new create under a
+    fresh identity finds no admission and meets the
+    spent cap as before."""
+    got = _admissions().get(op)
+    if not isinstance(got, dict):
+        return False
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    return got.get("repo") == repo and got.get("title") == title and got.get("day") == today
+
+
+def _record_admission(op: str, repo: Any, title: Any) -> None:
+    path = _admissions_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        got = _admissions()
+        got[op] = {"repo": repo, "title": title,
+                   "day": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(got, sort_keys=True) + "\n")
+        tmp.replace(path)
+    except OSError:
+        pass  # best effort: the hand's ledger remains the backstop
+
+
+def _drop_admission(op: str) -> None:
+    path = _admissions_path()
+    try:
+        got = _admissions()
+        if op in got:
+            del got[op]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(got, sort_keys=True) + "\n")
+            tmp.replace(path)
+    except OSError:
+        pass
+
+
 def do(body: Json, entry: Json) -> Json:
     """One intent, the way a beat carries it out (tick.carry_out): the route
     (its fields, and its daily cap where one applies), the cap counted once
@@ -503,12 +559,15 @@ def do(body: Json, entry: Json) -> Json:
                     tick._text(body)
                 except ValueError as exc:
                     raise Refused(str(exc)) from None
-                landed = tick._reconciled_create(create_op, repo)
+                landed = tick._reconciled_create(create_op, repo, body.get("title"))
+                if landed is not None and landed.get("mismatch"):
+                    raise Refused("that op already opened an issue with a different title; "
+                                  "a revised create needs a new op")
                 if landed is not None and landed.get("status") == "ok":
                     answer = _hand_answer(0, landed, entry)
                     answer["op"] = create_op
                     return _say_filed(answer, entry, "gh", {"repo": repo, "op": create_op})
-                counted_retry = landed is not None
+                counted_retry = landed is not None or _admission_charged(create_op, repo, body.get("title"))
         elif "op" not in body:
             create_op = secrets.token_hex(16)
     token = tick._counted_replay.set(True) if counted_retry else None
@@ -538,9 +597,13 @@ def do(body: Json, entry: Json) -> Json:
         if create_op is not None:
             answer["op"] = create_op
         return _say_filed(answer, entry, name, hand_body)
+    if verb == "open_issue" and create_op is not None and not counted_retry:
+        _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"))
     try:
         code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
     except ValueError as exc:  # the day's cap, spent between the check and the count
+        if verb == "open_issue" and create_op is not None and not counted_retry:
+            _drop_admission(create_op)  # refused before the charge: no admission was spent
         raise Refused(str(exc)) from None
     if not held:
         _settle_reply(verb, body, code, out)

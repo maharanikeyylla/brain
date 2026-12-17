@@ -412,18 +412,87 @@ def _path() -> Path:
     return hand.state_dir() / "health.json"
 
 
+def _pending_sidecar_path() -> Path:
+    return hand.state_dir() / "health-pending.json"
+
+
+def _unfinished(alarm: Mapping[str, Any] | None) -> bool:
+    """Whether an alarm still owes GitHub work: a
+    recovered incident whose notice is unfiled or
+    whose issue is unclosed, or a live alarm whose
+    first notice has not landed."""
+    if not alarm:
+        return False
+    if alarm.get("recovered_at") is not None:
+        return bool(alarm.get("pending")) or not alarm.get("issue") or bool(alarm.get("issue_error"))
+    return not alarm.get("issue") and bool(alarm.get("issue_error"))
+
+
+def _mirror_pendings(state: Mapping[str, Any]) -> None:
+    """The unfinished GitHub work, mirrored to a
+    sidecar the merge-base health check never reads:
+    an older check consuming health.json clears the
+    active slot on a healthy probe without filing a
+    pending notice, and ignores retired records, so
+    the slot alone cannot hand the work back when
+    this version returns. The sidecar can: every
+    save rewrites it from the records still owed,
+    and load() restores any the state file lost."""
+    def records(key: str, slot: str) -> list[Json]:
+        got = [r for r in state.get(key) or [] if isinstance(r, dict)]
+        alarm = state.get(slot)
+        if _unfinished(alarm) and all(r.get("ref") != alarm.get("ref") for r in got):
+            got.append(dict(alarm))
+        return got
+
+    payload = {"model": records("pending_recovery", "alarm"),
+               "cron": records("cron_pending_recovery", "cron_alarm")}
+    try:
+        path = _pending_sidecar_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        tmp.replace(path)
+    except OSError:
+        pass  # the state file still holds the records; the mirror is the rollback net
+
+
+def _restore_pendings(state: Json) -> None:
+    try:
+        payload = json.loads(_pending_sidecar_path().read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    for key, records_key in (("model", "pending_recovery"), ("cron", "cron_pending_recovery")):
+        records = _pending_list(state, records_key)
+        known = {r.get("ref") for r in records}
+        for slot in ("alarm", "cron_alarm"):
+            alarm = state.get(slot)
+            if isinstance(alarm, dict):
+                known.add(alarm.get("ref"))
+        for record in payload.get(key) or []:
+            if isinstance(record, dict) and record.get("ref") not in known and _unfinished(record):
+                records.append(record)
+                known.add(record.get("ref"))
+
+
 def load() -> Json:
     try:
         state = json.loads(_path().read_text())
     except (FileNotFoundError, ValueError):
-        return dict(FRESH)
-    return {**FRESH, **state} if isinstance(state, dict) else dict(FRESH)
+        state = dict(FRESH)
+        _restore_pendings(state)
+        return state
+    state = {**FRESH, **state} if isinstance(state, dict) else dict(FRESH)
+    _restore_pendings(state)
+    return state
 
 
 def save(state: Mapping[str, Any]) -> None:
     tmp = _path().with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
     tmp.replace(_path())
+    _mirror_pendings(state)
 
 
 # --- words ----------------------------------------------------------------------------------------
@@ -728,6 +797,24 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
         # keeps the record pending: the next check
         # tries again instead of the notice being
         # dropped with the alarm.
+        if _stored_notice(alarm) is None:
+            error = str(alarm.get("issue_error") or "")
+            if not error.startswith(("not sent", "refused")):
+                # A legacy alarm whose create outcome is
+                # unknown: the old create carried no
+                # identity this notice could reconcile
+                # under, so building a fresh payload
+                # could open a second issue beside one
+                # that landed. As cron recovery does,
+                # the obligation ends explicitly instead
+                # of re-creating on a guess.
+                alarm["pending"] = None
+                alarm["legacy_no_payload"] = True
+                _recovered_once(alarm, first, recovered_at, holds, errors,
+                                f"the alarm's GitHub notice could not be confirmed as filed ({error})"
+                                " and no notice payload survived the upgrade, so it cannot be retried"
+                                " without risking a duplicate; this stimulus is its record.")
+                return True
         _open_issue(alarm, _model_notice(state, alarm, holds, errors))
         if not alarm.get("issue") and alarm.get("issue_error"):
             alarm["pending"] = "notice"
@@ -947,7 +1034,7 @@ def _settle_cron_record(alarm: Json, now: float) -> bool:
                 alarm["legacy_no_payload"] = True
                 _cron_recovered_once(
                     alarm, recovered_at,
-                    f" the alarm's GitHub notice was never filed ({error}) and no notice payload"
+                    f" the alarm's GitHub notice could not be confirmed as filed ({error}) and no notice payload"
                     " survived the upgrade, so it cannot be retried without risking a duplicate;"
                     " this stimulus is its record.")
                 return True
