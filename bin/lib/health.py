@@ -635,10 +635,18 @@ def _restore_pendings(state: Json) -> None:
                         # The older checker filed this
                         # incident's notice itself while this
                         # version was away: its issue is the
-                        # incident's issue, adopted here so
-                        # recovery closes it instead of
-                        # filing a second notice beside it.
-                        record = {**record, "issue": alarm["issue"], "issue_error": None}
+                        # incident's issue, adopted here —
+                        # bound to its repository, or
+                        # provisionally when the slot record
+                        # carries none — so recovery closes
+                        # it instead of filing a second
+                        # notice beside it. Disagreeing
+                        # repository evidence adopts
+                        # nothing: the number names another
+                        # repository's issue.
+                        adopted = dict(record)
+                        if _adopt_issue(adopted, alarm):
+                            record = adopted
                     state[slot] = None
                     records.append(record)
                     known.add(ref)
@@ -654,6 +662,79 @@ def _restore_pendings(state: Json) -> None:
             else:
                 records.append(record)
             known.add(ref)
+
+
+def _repo_evidence(record: Mapping[str, Any]) -> str | None:
+    """The repository a record's own evidence names: its
+    stored notice's repo, or a `repo` an adoption bound to
+    it. None when the record carries neither — a legacy
+    record whose issue work ran under whatever
+    `HEALTH_ISSUE_REPO` said at the time, which no later
+    reader can reconstruct from the record alone."""
+    notice = record.get("notice")
+    if isinstance(notice, Mapping) and notice.get("repo"):
+        return str(notice["repo"])
+    repo = record.get("repo")
+    return str(repo) if repo else None
+
+
+def _adopt_issue(merged: Json, source: Mapping[str, Any]) -> bool:
+    """Adopts SOURCE's filed issue number onto MERGED,
+    bound to its repository: an issue number alone names
+    nothing across repositories, so the number travels
+    only with the repository evidence that filed it.
+    When SOURCE carries no repository evidence, the
+    number is adopted provisionally
+    (`issue_repo_unverified`) and verified against the
+    merged record's repository before any comment or
+    close touches it. False when the two records'
+    repository evidence disagrees — the issues belong
+    to different repositories and neither record may
+    claim the other's."""
+    number = source.get("issue")
+    if not isinstance(number, int):
+        return True
+    source_repo = _repo_evidence(source)
+    merged_repo = _repo_evidence(merged)
+    if source_repo and merged_repo and source_repo.lower() != merged_repo.lower():
+        return False
+    merged["issue"] = number
+    merged["issue_error"] = None
+    if source_repo:
+        if not merged_repo:
+            merged["repo"] = source_repo
+        merged.pop("issue_repo_unverified", None)
+    else:
+        merged["issue_repo_unverified"] = True
+    return True
+
+
+def _cron_handoff(record: Mapping[str, Any], alarm: Mapping[str, Any]) -> str:
+    """Whether a slot alarm and a pending cron record are
+    one incident ("same"), a predecessor and its
+    successor ("successor"), or cannot be told apart
+    from the records ("unknown"). Ref equality is not
+    the test: the older checker mints its cron ref from
+    its own check time, so one uninterrupted outage
+    carries two refs. The evidence is the jobs and the
+    recovery moments: overlapping stuck jobs with no
+    recovery recorded before the slot alarm opened are
+    one incident; a pending record that recovered at or
+    before the slot alarm opened is its predecessor;
+    disjoint job sets are separate incidents."""
+    record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
+    alarm_jobs = {n for n in alarm.get("stale_jobs") or [] if isinstance(n, str)}
+    if not record_jobs or not alarm_jobs:
+        return "unknown"
+    if not (record_jobs & alarm_jobs):
+        return "successor"
+    recovered_at = record.get("recovered_at")
+    opened_at = alarm.get("opened_at")
+    if _usable_stamp(recovered_at) and _usable_stamp(opened_at):
+        return "successor" if float(recovered_at) <= float(opened_at) else "same"
+    if recovered_at is None and _usable_stamp(opened_at) and _usable_stamp(record.get("opened_at")):
+        return "same" if float(opened_at) >= float(record["opened_at"]) else "unknown"
+    return "unknown"
 
 
 def _merge_primary_owners(state: Json) -> None:
@@ -681,23 +762,47 @@ def _merge_primary_owners(state: Json) -> None:
         records = _pending_list(state, records_key)
         for record in list(records):
             if record.get("ref") != alarm["ref"]:
-                continue
+                if slot != "cron_alarm":
+                    continue
+                # Cron refs are minted per checker, so
+                # ref inequality proves nothing: the
+                # handoff is decided on incident
+                # continuity (jobs and recovery
+                # moments). A successor keeps its own
+                # notice; an unverifiable handoff stays
+                # unresolved — the pending record's
+                # filing waits while the slot alarm
+                # stands — rather than opening a second
+                # notice on a guess.
+                handoff = _cron_handoff(record, alarm)
+                if handoff == "successor":
+                    continue
+                if handoff == "unknown":
+                    record["handoff_unresolved"] = True
+                    continue
             merged = dict(record)
-            for key in ("issue", "recovered_at", "recovered_by", "alarm_noted",
+            for key in ("recovered_at", "recovered_by", "alarm_noted",
                         "recovered_noted", "recovery_commented", "pending"):
                 if merged.get(key) is None and alarm.get(key) is not None:
                     merged[key] = alarm[key]
             if isinstance(alarm.get("issue"), int) and not isinstance(record.get("issue"), int):
                 # The older checker filed this incident's
                 # notice itself: its issue is the
-                # incident's issue, adopted so recovery
-                # closes it instead of filing a second.
-                merged["issue"] = alarm["issue"]
-                merged["issue_error"] = None
+                # incident's issue, adopted — bound to
+                # its repository — so recovery closes it
+                # instead of filing a second. Repository
+                # evidence that disagrees keeps the two
+                # records separate owners.
+                if not _adopt_issue(merged, alarm):
+                    continue
             if _stored_notice(merged) is None and _stored_notice(alarm) is not None:
                 merged["notice"] = alarm["notice"]
             if merged.get("issue"):
                 merged["issue_error"] = None
+            merged.pop("handoff_unresolved", None)
+            for key in ("alarm_noted", "recovered_noted", "recovery_commented"):
+                if alarm.get(key):
+                    merged[key] = True
             records.remove(record)
             if merged.get("recovered_at") is not None:
                 records.append(merged)
@@ -1039,6 +1144,32 @@ def _alarm_stimulus(state: Mapping[str, Any], alarm: Json, now: float, holds: in
     # must describe the alarm that was raised.
     failures = alarm.get("failures") if isinstance(alarm.get("failures"), int) else state.get("failures")
     error = alarm.get("last_error") or state.get("last_error")
+    recovered_at = alarm.get("recovered_at")
+    if _usable_stamp(recovered_at) and float(recovered_at) < now:
+        # First published after recovery (the raise was
+        # checkpointed but never told): the incident is
+        # historical, so the stimulus says so in past
+        # tense and ends the duration at the recovery
+        # moment — an upper bound when `recovered_by`
+        # marks it as the first healthy probe this
+        # version saw, not the moment the model came
+        # back. The owed alarm still publishes before
+        # the recovery stimulus; only its wording
+        # changes.
+        bound = "at most " if alarm.get("recovered_by") else ""
+        stimuli.add(
+            "health", "alarm", alarm["ref"],
+            f"health alarm: your model did not answer for {bound}{_span(float(recovered_at) - first)}"
+            f" ({failures} checks in a row since {_when(first)}); it recovered by {_when(float(recovered_at))}."
+            f" last error: {error}. in the last hour the guard held {holds}"
+            f" draft(s) because the judge could not be reached, and these cron runs failed: {_crons(errors)}."
+            f" {_issue_line(alarm)}",
+            payload={"failures": failures, "first_failed_at": first, "error": error,
+                     "judge_holds": holds, "cron_errors": dict(errors), "issue": alarm["issue"],
+                     "recovered_at": float(recovered_at)},
+        )
+        alarm["alarm_noted"] = True
+        return
     stimuli.add(
         "health", "alarm", alarm["ref"],
         f"health alarm: your model has not answered for {_span(now - first)} ({failures} checks in a row"
@@ -1090,6 +1221,15 @@ def _reconcile_saved_create(alarm: Json, notice: Json | None) -> str:
         alarm["issue_dry_run"] = False
         return "opened"
     if got.get("open_not_sent"):
+        if got.get("ledger_unavailable"):
+            # The hand could not read its ledger, so
+            # its not-sent answer proves nothing about
+            # the checkpointed attempt (the create may
+            # have landed before its issue number was
+            # saved): the notice stays pending until a
+            # completed read-only reconciliation proves
+            # the outcome.
+            return "uncertain"
         return "not_sent"
     return "uncertain"
 
@@ -1125,6 +1265,47 @@ def _publish_owed_cron_alarm(alarm: Json) -> None:
         payload={"stale_crons": [{"name": name} for name in names], "issue": alarm.get("issue")},
     )
     alarm["alarm_noted"] = True
+
+
+def _verify_adopted_issue(alarm: Json, lane: str) -> None:
+    """Verifies a provisionally adopted issue number
+    (`issue_repo_unverified`: adopted from a record with
+    no repository evidence) before settlement comments
+    on or closes it: the issue must exist in the
+    record's repository and read as this incident's
+    notice (the stored notice's title, or the lane's
+    notice title shape). A verified issue keeps its
+    adoption; an unverifiable one is dropped — the
+    number may name another repository's issue, filed
+    while `HEALTH_ISSUE_REPO` pointed elsewhere — and
+    settlement files this record's own notice instead.
+    A listing that cannot be read proves nothing either
+    way, so the adoption stays provisional and
+    settlement leaves the record pending."""
+    if not alarm.get("issue_repo_unverified") or not alarm.get("issue"):
+        return
+    repo = _alarm_repo(alarm)
+    from teeny_hands.gh.client import GitHubApi, split_repo
+    try:
+        owner, name = split_repo(repo)
+        found = GitHubApi.from_settings().issue(owner, name, int(alarm["issue"]))
+    except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending below
+        alarm["issue_error"] = "adopted issue could not be verified yet; the next check tries again"
+        alarm["pending"] = "notice"
+        return
+    notice = _stored_notice(alarm)
+    prefixes = [str(notice["title"])] if notice else []
+    prefixes.append("Teeny's model is not answering" if lane == "model"
+                    else "Teeny's cron jobs stopped running")
+    title = found.get("title") if isinstance(found, Mapping) else None
+    if isinstance(title, str) and any(title.startswith(p) for p in prefixes):
+        alarm.pop("issue_repo_unverified", None)
+        alarm["repo"] = repo
+        return
+    alarm["issue"] = None
+    alarm.pop("issue_repo_unverified", None)
+    alarm["issue_error"] = (f"adopted issue could not be verified as this incident's issue in {repo};"
+                            " filing this notice instead")
 
 
 def _close_issue(alarm: Json, comment: str) -> Json:
@@ -1187,6 +1368,13 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
     first = _model_first(alarm, state)
     recovered_at = alarm.setdefault("recovered_at", now)
     down = _down_span(alarm, first, recovered_at)
+    _verify_adopted_issue(alarm, "model")
+    if alarm.get("issue_repo_unverified"):
+        _publish_owed_model_alarm(state, alarm, now, holds, errors)
+        _recovered_once(alarm, first, recovered_at, holds, errors,
+                        "the alarm's adopted GitHub issue could not be verified yet;"
+                        " the next check tries again.")
+        return False
     if not alarm.get("issue") and alarm.get("recovered_by") \
             and str(alarm.get("issue_error") or "").startswith("not sent yet"):
         # This version checkpointed the notice and
@@ -1503,6 +1691,13 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     # never swept into this alarm's recovery.
     own_jobs = {name for name in alarm.get("stale_jobs") or [] if isinstance(name, str)}
     others_stale = None if still_stale is None else [n for n in still_stale if n not in own_jobs]
+    _verify_adopted_issue(alarm, "cron")
+    if alarm.get("issue_repo_unverified"):
+        _publish_owed_cron_alarm(alarm)
+        _cron_recovered_once(alarm, recovered_at,
+                             " the alarm's adopted GitHub issue could not be verified yet;"
+                             " the next check tries again.", still_stale=others_stale)
+        return False
     if not alarm.get("issue") and alarm.get("recovered_by") \
             and str(alarm.get("issue_error") or "").startswith("not sent yet"):
         # As on the model lane: the notice was
@@ -1592,18 +1787,80 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     return True
 
 
+def _cron_continuity(record: Mapping[str, Any], stale: list[Json]) -> str:
+    """Whether RECORD's cron incident is the one the
+    current stale listing shows ("same"), a predecessor
+    whose jobs recovered and stuck again ("successor"),
+    or cannot be told ("unknown"). Job-name overlap
+    alone proves nothing — the same job sticks again
+    after recovering. The evidence: an overlapping job
+    whose missed slot (`next_ms`) still predates the
+    record's opening never ran since, so its outage is
+    continuous; an overlapping job with a run recorded
+    after the record opened recovered in between. A
+    job re-armed without running moves its slot without
+    a run, so slot movement alone is not recovery, and
+    an unreadable run history proves nothing."""
+    record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
+    by_name = {str(job["name"]): job for job in stale}
+    overlap = record_jobs & set(by_name)
+    if not overlap:
+        return "successor"
+    opened_at = record.get("opened_at")
+    if not _usable_stamp(opened_at):
+        return "unknown"
+    opened_ms = float(opened_at) * 1000
+    for name in overlap:
+        next_ms = by_name[name].get("next_ms")
+        if isinstance(next_ms, (int, float)) and next_ms <= opened_ms:
+            return "same"
+    try:
+        names = {job["id"]: job.get("name") for job in cron_store.jobs()}
+        runs = cron_store.runs()
+    except cron_store.Unavailable:
+        return "unknown"
+    ran = set()
+    for run in runs:
+        name = names.get(str(run.get("job_id")))
+        if name not in overlap:
+            continue
+        at = run.get("finished_ms") or run.get("started_ms")
+        if isinstance(at, (int, float)) and at > opened_ms:
+            ran.add(name)
+    if ran and ran == overlap:
+        return "successor"
+    return "unknown"
+
+
 def _drive_cron_pendings(state: Json, now: float, lane_healthy: bool = True,
                          still_stale: list[str] | None = None) -> tuple[list[Json], list[Json]]:
     """Retries the retired cron records in
     `cron_pending_recovery`, each on its own. The records still
     pending, and the ones this check settled."""
     records = _pending_list(state, "cron_pending_recovery")
+    slot = state.get("cron_alarm")
+    slot_jobs = {n for n in slot.get("stale_jobs") or [] if isinstance(n, str)} \
+        if isinstance(slot, dict) else set()
+    for record in records:
+        if record.get("handoff_unresolved"):
+            record_jobs = {n for n in record.get("stale_jobs") or [] if isinstance(n, str)}
+            if not (record_jobs & slot_jobs):
+                # The slot alarm that made the handoff
+                # unverifiable no longer stands: the
+                # record's obligation is its own again
+                # and settles on its own evidence.
+                record.pop("handoff_unresolved", None)
     # A record with no recovery moment is an active
     # alarm restored beside a successor: it settles
     # only once its lane reports healthy, never while
-    # the jobs are still stuck.
+    # the jobs are still stuck. A record whose handoff
+    # to the standing slot alarm could not be verified
+    # does not settle — filing its notice could open a
+    # second one beside the slot's — until the slot
+    # alarm is gone.
     settled = [r for r in records
-               if (r.get("recovered_at") is not None or lane_healthy)
+               if not r.get("handoff_unresolved")
+               and (r.get("recovered_at") is not None or lane_healthy)
                and _settle_cron_record(r, now, checkpoint=lambda: save(state),
                                        still_stale=still_stale)]
     done = {id(r) for r in settled}
@@ -1651,20 +1908,36 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
     alarm = state.get("cron_alarm")
     if stale and alarm and not _is_pending_recovery(alarm):
         known_jobs = alarm.get("stale_jobs")
-        if isinstance(known_jobs, list) and known_jobs \
-                and not (set(known_jobs) & {job["name"] for job in stale}):
+        continuity = _cron_continuity(alarm, stale) \
+            if isinstance(known_jobs, list) and known_jobs else "same"
+        if continuity == "successor":
             # A live alarm restored beside an empty slot
-            # whose stuck jobs are gone and different
-            # jobs are stuck now: the predecessor
-            # recovered while this version was away (its
-            # slot survived a rolled-back primary), so
-            # it retires as recovered work and the jobs
-            # stuck now raise a fresh alarm below instead
-            # of retrying the predecessor's notice.
+            # whose stuck jobs are gone — or whose jobs
+            # ran since it opened and are stuck again:
+            # the predecessor recovered while this
+            # version was away (its slot survived a
+            # rolled-back primary, or the older checker
+            # saw the jobs healthy with the slot empty
+            # and recorded no recovery), so it retires
+            # as recovered work and the jobs stuck now
+            # raise a fresh alarm below instead of
+            # inheriting the predecessor's notice and
+            # ref. Job-name overlap alone never adopts:
+            # continuity is the evidence.
             alarm["recovered_at"] = now
             alarm["recovered_by"] = True
+            alarm.pop("handoff_unresolved", None)
             _pending_list(state, "cron_pending_recovery").append(alarm)
             alarm = None
+        elif continuity == "unknown":
+            # Continuity cannot be verified: the alarm
+            # stands and its stimulus still tells the
+            # mind, but its notice filing stays
+            # unresolved rather than opening a notice
+            # that may duplicate a predecessor's.
+            alarm["handoff_unresolved"] = True
+        else:
+            alarm.pop("handoff_unresolved", None)
     if stale and _is_pending_recovery(alarm):
         # The slot holds a previous incident whose
         # GitHub recovery is unfinished, and the jobs
@@ -1681,7 +1954,7 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         state, now, lane_healthy=listing_ok and not stale,
         still_stale=[job["name"] for job in stale] if listing_ok else None)
     if stale and alarm:
-        if not alarm.get("issue"):
+        if not alarm.get("issue") and not alarm.get("handoff_unresolved"):
             # The stored first notice, verbatim: the
             # oldest stuck job recovering first must
             # not retitle the retry under the hand's
@@ -1704,14 +1977,39 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         # back rather than raising a second alarm (a
         # second notice identity) for the same jobs.
         records = _pending_list(state, "cron_pending_recovery")
-        adopted = next((r for r in records if r.get("recovered_at") is None
-                        and isinstance(r.get("stale_jobs"), list)
-                        and set(r["stale_jobs"]) & {job["name"] for job in stale}), None)
+        adopted = None
+        for record in list(records):
+            if record.get("recovered_at") is not None \
+                    or not isinstance(record.get("stale_jobs"), list) \
+                    or not (set(record["stale_jobs"]) & {job["name"] for job in stale}):
+                continue
+            # Adoption needs incident continuity, not
+            # job-name overlap: a predecessor whose
+            # jobs ran since it opened (the older
+            # checker saw them healthy with the slot
+            # empty and recorded no recovery) retires
+            # as recovered work, and the jobs stuck
+            # now raise a fresh alarm below instead of
+            # inheriting its notice and ref. An
+            # unverifiable continuity adopts the
+            # record with its filing unresolved.
+            continuity = _cron_continuity(record, stale)
+            if continuity == "successor":
+                record["recovered_at"] = now
+                record["recovered_by"] = True
+                record.pop("handoff_unresolved", None)
+                continue
+            adopted = record
+            if continuity == "unknown":
+                adopted["handoff_unresolved"] = True
+            else:
+                adopted.pop("handoff_unresolved", None)
+            break
         if adopted is not None:
             records.remove(adopted)
             alarm = adopted
             state["cron_alarm"] = alarm
-            if not alarm.get("issue"):
+            if not alarm.get("issue") and not alarm.get("handoff_unresolved"):
                 _open_issue(alarm, _stored_notice(alarm) or _cron_notice(alarm, stale, rearmed, rearm_errors, caught),
                             checkpoint=lambda: save(state))
             if not alarm.get("alarm_noted"):

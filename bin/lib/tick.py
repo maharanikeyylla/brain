@@ -2737,9 +2737,24 @@ def resume(deadline: float) -> list[Json]:
                 # the checkpoint keeps `counted` only
                 # where a charge already stands, and the
                 # preview branch below keeps the item
-                # queued for the next live beat.
-                item = {**item, "op": op, "may_have_published": True,
+                # queued for the next live beat. Nor may
+                # a rehearsal checkpoint a new
+                # publication uncertainty: only a call
+                # that can send a live POST earns
+                # `may_have_published` before dispatch.
+                # Uncertainty from an earlier live
+                # attempt rides through the rehearsal
+                # unchanged; a known-unsent create gains
+                # none, so a beat that stops after this
+                # checkpoint never leaves expiry telling
+                # the mind to hunt for an issue a
+                # rehearsal could not have posted.
+                item = {**item, "op": op,
                         **({"counted": True} if counted else {})}
+                if not hand.dry_run() or create_uncertain or item.get("may_have_published"):
+                    item["may_have_published"] = True
+                else:
+                    item.pop("may_have_published", None)
                 _save_deferred([item, *items[index + 1:], *kept])
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted)

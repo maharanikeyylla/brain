@@ -544,9 +544,18 @@ class GhDoOpenIssueTest(GhCase):
         # charge, and the answer stays unknown.
         import datetime as dt
         op = "1212121212121212"
+        # One broker process for the whole test: the
+        # failing outcome hand is set from the first
+        # start (the fake fails only an op it has
+        # already seen in an open-issue call, so the
+        # first post is unaffected). A second start()
+        # would replace self.proc without stopping the
+        # first broker and could read its URL/token,
+        # letting the retry reach the wrong process.
         self.start(MIND_ISSUES_PER_DAY="1",
                    env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
-                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1"})
+                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1",
+                        "FAKE_GH_OUTCOME_FAIL": "1"})
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
                                       "title": "t", "text": "b", "op": op})
         self.assertEqual((code, out["status"]), (500, "error"), out)
@@ -557,16 +566,19 @@ class GhDoOpenIssueTest(GhCase):
         caps["charged"][op] = yesterday
         caps["charged"]["f" * 32] = day
         caps_path.write_text(json.dumps(caps))
-        # The lookup fails from here on: restart the
-        # broker with the failing outcome hand.
-        self.start(MIND_ISSUES_PER_DAY="1",
-                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op,
-                        "FAKE_GH_RECONCILE_LEDGER_UNAVAILABLE": "1",
-                        "FAKE_GH_OUTCOME_FAIL": "1"})
+        outcomes_before = [c for c in self.hand_calls() if c["argv"] == ["create-outcome"]]
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
                                       "title": "t", "text": "b", "op": op})
         self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
         self.assertIn("still unknown", out["error"])
+        # The retry reached the fake's failure branch:
+        # a fresh create-outcome lookup for this op —
+        # which the fake fails only for an op seen in
+        # an open-issue call — stands behind the
+        # unknown answer.
+        outcomes = [c for c in self.hand_calls() if c["argv"] == ["create-outcome"]]
+        self.assertGreater(len(outcomes), len(outcomes_before))
+        self.assertEqual(outcomes[-1]["body"].get("nonce"), op)
         sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
         self.assertEqual(sent[-1]["body"].get("reconcile_only"), True)
         caps = json.loads(caps_path.read_text())

@@ -220,11 +220,138 @@ class HealthTest(unittest.TestCase):
         state = health.load()
         self.assertIsNone(state["alarm"])
         self.assertEqual(state["pending_recovery"][0]["issue"], 41)
+        # The slot record carried no repository
+        # evidence, so the adoption is provisional
+        # until the issue verifies in the notice's
+        # repository as this incident's notice.
+        self.assertTrue(state["pending_recovery"][0]["issue_repo_unverified"])
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "Teeny's model stopped answering",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.at(1800)
         out = health.check()
         self.assertEqual(out["alarm"], "cleared")
         self.assertEqual(self.gh.requests("POST", ISSUES), [])
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_notice_stays_pending_when_the_ledger_cannot_be_read(self):
+        # open_not_sent with ledger_unavailable proves
+        # nothing about the checkpointed create: the
+        # record stays pending instead of retiring, so
+        # a create that landed before its number was
+        # saved keeps its recovery owner.
+        notice = {"repo": "tiny-terminal/brain", "op": "cccccccccccccccccccccccccccccccc",
+                  "title": "Teeny's model stopped answering", "body": "down."}
+        alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0, "first_failed_at": T0,
+                 "failures": 2, "last_error": "HTTP 401", "issue": None,
+                 "recovered_at": T0 + 900, "recovered_by": True,
+                 "issue_error": "not sent yet: the notice is checkpointed and its create is owed",
+                 "notice": notice}
+        state = {"failures": 0, "first_failed_at": None, "last_error": None}
+        with mock.patch.object(health.gh, "open_issue",
+                               return_value={"open_not_sent": True, "ledger_unavailable": True}):
+            self.assertFalse(health._settle_model_record(state, alarm, T0 + 1800, 0, {}))
+        self.assertEqual(alarm["pending"], "notice")
+        self.assertNotIn("superseded_by_rollback", alarm)
+
+    def test_an_owed_alarm_published_after_recovery_reads_as_history(self):
+        # The raise was checkpointed but never told;
+        # published at recovery it describes the
+        # incident in past tense, ending the duration
+        # at the recovery moment (an upper bound when
+        # recovered_by marks it), never as a model
+        # that still cannot answer.
+        alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0, "first_failed_at": T0,
+                 "failures": 2, "last_error": "HTTP 401", "issue": None,
+                 "recovered_at": T0 + 900, "recovered_by": True}
+        state = {"failures": 0, "first_failed_at": None, "last_error": None}
+        health._alarm_stimulus(state, alarm, T0 + 1800, 0, {})
+        (row,) = [r for r in self.inbox() if r["kind"] == "alarm"]
+        self.assertIn("did not answer for at most 15 minutes", row["text"])
+        self.assertIn("recovered by", row["text"])
+        self.assertNotIn("has not answered", row["text"])
+        self.assertNotIn("until the model answers", row["text"])
+
+    def test_a_cron_handoff_merges_across_refs_on_continuity(self):
+        # The older checker's cron ref differs from the
+        # pending record's, but the jobs overlap and
+        # no recovery stands between them: one owner,
+        # the slot's issue adopted (provisionally, the
+        # slot record carrying no repository evidence).
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "failures": 0, "first_failed_at": None, "last_ok_at": None, "last_error": None,
+            "alarm": None, "pending_recovery": [],
+            "cron_alarm": {"ref": f"cron:{int(T0 + 600)}", "opened_at": T0 + 600,
+                           "issue": 41, "stale_jobs": ["job-a"]},
+            "cron_pending_recovery": [{"ref": f"cron:{int(T0)}", "opened_at": T0,
+                                       "issue": None, "stale_jobs": ["job-a"],
+                                       "issue_error": "not sent yet: owed",
+                                       "notice": {"repo": "tiny-terminal/brain",
+                                                  "op": "dddddddddddddddddddddddddddddddd",
+                                                  "title": "Teeny's cron jobs stopped running",
+                                                  "body": "stuck."}}]}))
+        state = health.load()
+        self.assertEqual(state["cron_pending_recovery"], [])
+        self.assertEqual(state["cron_alarm"]["issue"], 41)
+        self.assertTrue(state["cron_alarm"]["issue_repo_unverified"])
+
+    def test_an_unverified_adopted_issue_is_never_closed(self):
+        # Issue 41 in the notice's repository is a
+        # different incident's issue (the adopted
+        # number came from a record with no repository
+        # evidence, filed while the setting pointed
+        # elsewhere): settlement drops the adoption,
+        # files its own notice and closes that,
+        # instead of closing the stranger's issue.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "an unrelated ask",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
+                 "issue_repo_unverified": True, "stale_jobs": ["job-a"],
+                 "alarm_noted": True, "recovered_at": T0 + 900,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "op": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "title": "Teeny's cron jobs stopped running (since x)",
+                            "body": "stuck."}}
+        self.assertTrue(health._settle_cron_record(alarm, T0 + 1800, still_stale=[]))
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertNotIn("issue_repo_unverified", alarm)
+        self.assertEqual(health._alarm_repo(alarm), "tiny-terminal/brain")
+
+    def test_a_cron_successor_does_not_inherit_the_predecessors_notice(self):
+        # The predecessor's job ran after it opened
+        # (the older checker saw it healthy with the
+        # slot empty and recorded no recovery) and is
+        # stuck again: continuity says successor, so
+        # the predecessor retires as recovered work
+        # and the stuck job raises a fresh alarm
+        # instead of reusing the old notice and ref.
+        (self.root / "state" / "health.json").write_text(json.dumps({
+            "failures": 0, "first_failed_at": None, "last_ok_at": None, "last_error": None,
+            "alarm": None, "pending_recovery": [], "cron_alarm": None,
+            "cron_pending_recovery": [{"ref": f"cron:{int(T0 - 7200)}", "opened_at": T0 - 7200,
+                                       "issue": None, "stale_jobs": ["teeny.mail-inbound"],
+                                       "issue_error": "not sent yet: owed",
+                                       "notice": {"repo": "tiny-terminal/brain",
+                                                  "op": "ffffffffffffffffffffffffffffffff",
+                                                  "title": "Teeny's cron jobs stopped running",
+                                                  "body": "stuck."}}]}))
+        self.storage([("j1", "teeny.mail-inbound", -4500, True)])
+        db = sqlite3.connect(self.root / "brain" / "storage.db")
+        db.execute("insert into docs (coll, id, body) values ('cron.runs', 'r1', ?)",
+                   (json.dumps({"job_id": "j1", "status": "ok",
+                                "started_ms": int((T0 - 3600) * 1000),
+                                "finished_ms": int((T0 - 3500) * 1000), "seq": 1}),))
+        db.commit()
+        db.close()
+        out = health.check()
+        self.assertEqual(out["cron_alarm"], "raised")
+        state = self.state()
+        self.assertEqual(state["cron_alarm"]["ref"], f"cron:{int(T0)}")
+        (predecessor,) = state["cron_pending_recovery"]
+        self.assertEqual(predecessor["ref"], f"cron:{int(T0 - 7200)}")
+        self.assertIsNotNone(predecessor["recovered_at"])
 
     def test_cron_recovery_wording_never_claims_full_recovery_over_stale_jobs(self):
         # A disjoint stale set: this alarm's jobs

@@ -2030,6 +2030,42 @@ class TickTest(unittest.TestCase):
         self.assertEqual(got[0]["result"].get("uncertain"), True)
         self.assertIn("may already have been published", got[0]["result"]["refused"])
 
+    def test_an_interrupted_rehearsal_checkpoints_no_publication_uncertainty(self):
+        # The known-unsent retry runs in DRY_RUN and the
+        # beat stops after the pre-dispatch checkpoint:
+        # a rehearsal can send no live POST, so the
+        # checkpoint carries no may_have_published, and
+        # expiry after an unreadable lookup still
+        # reports the create unsent — never telling the
+        # mind to hunt for an issue the rehearsal could
+        # not have posted.
+        self.held_issue(T0)
+        os.environ["DRY_RUN"] = "1"
+        self.at(600)
+
+        def dying_run_hand(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            raise KeyboardInterrupt
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=dying_run_hand):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick_module.resume(time.monotonic() + 300)
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("may_have_published", kept[0])
+        self.at(3700)
+
+        def unreadable(name, argv, body):
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertNotIn("uncertain", got[0]["result"])
+        self.assertIn("not sent", got[0]["result"]["refused"])
+        self.assertNotIn("may already have been published", got[0]["result"]["refused"])
+
     def test_a_held_issue_replay_reconciles_a_create_that_already_landed(self):
         # The first send's POST landed and the beat stopped
         # before the queue dropped the item: the replay

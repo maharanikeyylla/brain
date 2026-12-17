@@ -1145,20 +1145,33 @@ class IssueTest(Scratch):
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
 
     def test_a_writer_that_claimed_first_keeps_the_retry_uncertain(self):
-        # The writer claimed its send before the
-        # read-only retry reconciled: the retry's
-        # retirement re-read finds the sending marker
-        # and answers uncertain, never not-sent.
+        # The writer claims its send during the
+        # read-only retry's listing — after the
+        # retry's first ledger read, before its
+        # retirement re-read: the re-read finds the
+        # sending marker and answers uncertain, never
+        # not-sent, and the writer's intent stays
+        # live (no retirement row names it). Claiming
+        # before the retry started would let the
+        # first lookup answer uncertain without the
+        # retirement guard ever running.
         repo = "tiny-terminal/brain"
         op = "7878787878787879"
         writer_intent = actions._record_intent(repo, False, "crash", op)
-        claim, _ = actions._claim_create_send(repo, False, "crash", op,
-                                              intent_rowid=writer_intent)
-        self.assertEqual(claim, "send")
-        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        claimed: list[str] = []
+
+        def claim_during_listing(seen):
+            if not claimed:
+                claimed.append(actions._claim_create_send(
+                    repo, False, "crash", op, intent_rowid=writer_intent)[0])
+            return True
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [], when=claim_during_listing)
         out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
                                   "op": op, "reconcile_only": True})
+        self.assertEqual(claimed, ["send"])
         self.assertTrue(out["open_uncertain"])
+        self.assertEqual([r for r in ledger() if r["verb"] == "open-issue-not-sent"], [])
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
     def test_close_recovery_needs_the_sending_row_and_binds_cancellation_to_its_intent(self):
@@ -1443,6 +1456,7 @@ class IssueTest(Scratch):
         self.assertEqual([r["verb"] for r in ledger()], ["comment", "close-issue"])
 
     def standing(self, number, state="open", closed_by="tiny-terminal"):
+        self.me()
         closed = state == "closed"
         self.gh.route("GET", f"/repos/tiny-terminal/brain/issues/{number}",
                       {"number": number, "state": state, "title": "the standing ask",
@@ -1903,7 +1917,32 @@ class IssueTest(Scratch):
         self.assertEqual((out["recovery_terminal"], out["terminal_reason"]), (True, "foreign_close"))
         self.assertEqual(self.gh.requests("PATCH"), [])
 
+    def test_reopen_owed_never_reopens_the_expected_creators_own_close(self):
+        # A different login authored both matching issues and
+        # closed the target itself: the classification admits
+        # it (expect_creator names that login), but the closer
+        # is not the hand's authenticated identity, so recovery
+        # must not reopen that person's close.
+        self.me()
+        for number in (41, 40):
+            self.gh.route("GET", f"/repos/tiny-terminal/brain/issues/{number}",
+                          {"number": number, "state": "closed", "title": "the standing ask",
+                           "user": {"login": "a-person"}, "labels": [], "comments": 0,
+                           "created_at": "2026-12-16T11:59:00Z",
+                           "closed_at": "2026-12-16T12:01:00Z",
+                           "closed_by": {"login": "a-person"},
+                           "html_url": f"u{number}", "body": "b"})
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                   "reopen_owed": True, "recovery_owner": "outage-asks",
+                                   "expect_title_prefix": "the standing ask",
+                                   "expect_creator": "a-person",
+                                   "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        self.assertEqual((out["recovery_terminal"], out["terminal_reason"]), (True, "foreign_close"))
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
     def _closed_target(self, closed_at, closed_by="tiny-terminal", title="the standing ask"):
+        self.me()
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       {"number": 41, "state": "closed", "title": title,
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,

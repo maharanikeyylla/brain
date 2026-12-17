@@ -1832,7 +1832,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     was lost recovers here: nothing closes, and the target
     reopens only when the survivor no longer stands as the
     same ask and the target's close is the caller's own —
-    closed by the expected creator inside the checkpoint
+    closed by the hand's authenticated identity (never the
+    caller-selected expected creator) inside the checkpoint
     window (`close_not_before`..`close_not_after`) and
     attributed by the write-ahead close-intent row the
     original close recorded immediately before its PATCH:
@@ -2202,8 +2203,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # Recovery owns one specific closure, not the issue
             # number: the target must still read as the same
             # ask, its latest close must be this token's own
-            # (closed_by the expected creator — the identity
-            # that filed and closes these asks), and that close
+            # (closed_by the hand's authenticated identity —
+            # never the caller-selected expected creator, who
+            # may be a different login that authored both
+            # issues and closed the target itself), and that close
             # must fall inside the window the caller
             # checkpointed when its close was sent
             # (`close_not_before`..`close_not_after`; a caller
@@ -2272,7 +2275,25 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             if not isinstance(closed_by, str) or not isinstance(closed_at, str) \
                     or expect_creator is None:
                 return _refuse(None)
-            if closed_by.lower() != expect_creator.lower():
+            # The closer must be this hand's own
+            # authenticated identity, never the
+            # caller-selected expected creator: a
+            # different login that authored both
+            # matching issues passes the classification
+            # and could close the target after the
+            # original close's send record committed
+            # but before its PATCH took effect, and
+            # comparing the closer with that login
+            # would let recovery reopen a person's
+            # close. The send record proves eligibility
+            # to send, not who closed the issue. An
+            # identity that cannot be read attributes
+            # nothing and stays retryable.
+            try:
+                own_login = _own_identity(gh)
+            except Exception:  # noqa: BLE001 - unattributed stays retryable, below
+                return _refuse(None)
+            if closed_by.lower() != own_login.lower():
                 return _refuse("foreign_close")
             try:
                 closed_t = datetime.fromisoformat(closed_at.replace("Z", "+00:00"))
