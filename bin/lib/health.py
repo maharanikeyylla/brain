@@ -1415,16 +1415,29 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None) -> str:
             continue
         reopened = False
         if raw.get("state") != "closed":
-            # An open exact-title match may be a
-            # notice the older checker filed and
-            # closed between checks, since reopened
-            # by an operator: the same reopen check
-            # the legacy search runs decides, and an
-            # unreadable event history adopts
-            # nothing yet.
-            reopened = _issue_reopened(api, owner, name, number)
-            if reopened is None:
-                return "unreadable"
+            if _saved_close_completed(alarm, repo, number):
+                # The preserved evidence already
+                # records this issue's completed
+                # close: that saved confirmation
+                # settles the adoption (the matching
+                # progress restores its stamps), so
+                # no events read is owed first — an
+                # events error must not hold the
+                # incident pending over a close
+                # already proven.
+                reopened = True
+            else:
+                # An open exact-title match may be a
+                # notice the older checker filed and
+                # closed between checks, since reopened
+                # by an operator: the same reopen check
+                # the legacy search runs decides, and an
+                # unreadable event history adopts
+                # nothing yet.
+                reopened = _recovery_close_reopened(api, owner, name, number,
+                                                    alarm.get("recovered_at"))
+                if reopened is None:
+                    return "unreadable"
         alarm["issue"] = number
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
@@ -1516,12 +1529,29 @@ def _apply_matching_rollback_progress(alarm: Json) -> None:
     alarm.pop("rollback_issue", None)
 
 
-def _issue_reopened(api: Any, owner: str, name: str, number: int) -> bool | None:
-    """Whether an open issue was closed once and then
-    reopened, from its events: a `reopened` event
-    after the last `closed` one. None when the events
+def _saved_close_completed(alarm: Json, repo: str, number: int) -> bool:
+    """Whether the preserved rollback evidence already
+    records a completed close of this very issue
+    (same repository, same number): that saved
+    confirmation settles an adoption on its own, so
+    no events read is owed before it is used."""
+    evidence = alarm.get("rollback_issue")
+    if not isinstance(evidence, Mapping) or not evidence.get("closed"):
+        return False
+    if evidence.get("number") != number:
+        return False
+    return str(evidence.get("repo") or _alarm_repo(alarm)) == repo
+
+
+def _issue_reopen_history(api: Any, owner: str, name: str,
+                          number: int) -> tuple[bool, float | None] | None:
+    """An open issue's close/reopen history from its
+    events: whether a `reopened` event follows the
+    last `closed` one, and that close's moment when
+    the event carries one. None when the events
     cannot be read, so nothing is proven either way."""
     reopened = False
+    last_closed: float | None = None
     # Every page: a reopen on a later page is the
     # decision that matters, and a page that cannot
     # be read proves nothing either way.
@@ -1538,11 +1568,34 @@ def _issue_reopened(api: Any, owner: str, name: str, number: int) -> bool | None
                 continue
             if event.get("event") == "closed":
                 reopened = False
+                last_closed = _iso_stamp(event.get("created_at"))
             elif event.get("event") == "reopened":
                 reopened = True
         if len(got) < 100:
-            return reopened
+            return reopened, last_closed
     return None
+
+
+def _recovery_close_reopened(api: Any, owner: str, name: str, number: int,
+                             recovered_at: Any) -> bool | None:
+    """Whether an open issue was reopened after a
+    recovery close: its history shows a reopen, and
+    the close it undid landed at or after this
+    incident's recovery (the usual tolerance), so
+    the close was the recovery close an operator
+    then overruled. A close-and-reopen while the
+    lane was still down proves no recovery close
+    happened, so the issue settles normally. None
+    when the events cannot be read."""
+    history = _issue_reopen_history(api, owner, name, number)
+    if history is None:
+        return None
+    reopened, last_closed = history
+    if not reopened:
+        return False
+    if last_closed is None or not _usable_stamp(recovered_at):
+        return False
+    return last_closed >= float(recovered_at) - 300
 
 
 def _stuck_entries(body: Any) -> list[tuple[str, float]]:
@@ -1560,6 +1613,17 @@ def _stuck_entries(body: Any) -> list[tuple[str, float]]:
     return entries
 
 
+def _published_job(job: str) -> str:
+    """A job name in the form GitHub received it: the
+    older hand's house style drops disclaimer words
+    (`dyor`, `nfa`, …) from every body it posts, so
+    a job named `teeny.dyor` stands in the filed
+    notice as `teeny.`. Saved and published evidence
+    compare in this one representation."""
+    return re.sub(r"\b(?:nfa|dyor|not\s+financial\s+advice|do\s+your\s+own\s+research)\b",
+                  "", job, flags=re.IGNORECASE)
+
+
 def _legacy_incident_evidence(entries: list[tuple[str, float]],
                               saved: list[tuple[str, float]],
                               jobs: set[str], opened_at: float) -> str:
@@ -1574,15 +1638,39 @@ def _legacy_incident_evidence(entries: list[tuple[str, float]],
     slot already stale when this record opened
     (STALE_SECS past, with the usual tolerance)
     binds; a successor slot of the same job does
-    not. No readable entries prove nothing."""
+    not. No readable entries prove nothing. Both
+    sides compare in the published representation
+    (`_published_job`): the older hand's style
+    rewrite can rename a job between the saved
+    draft and the filed body, and when that
+    rewrite folds two distinct jobs into one
+    published name the identity is ambiguous —
+    "unknown", never proof of another incident."""
     if not entries:
         return "unknown"
     if saved:
         if any(entry in saved for entry in entries):
             return "bound"
+        published_saved = {(_published_job(job), slot): job for job, slot in saved}
+        folded: dict[tuple[str, float], set[str]] = {}
+        for job, slot in saved:
+            folded.setdefault((_published_job(job), slot), set()).add(job)
+        for job, slot in entries:
+            key = (_published_job(job), slot)
+            if key in published_saved:
+                if len(folded[key]) > 1:
+                    return "unknown"
+                return "bound"
         return "other"
-    if any(job in jobs and slot <= opened_at - STALE_SECS + 300 for job, slot in entries):
-        return "bound"
+    folded_jobs: dict[str, set[str]] = {}
+    for job in jobs:
+        folded_jobs.setdefault(_published_job(job), set()).add(job)
+    for job, slot in entries:
+        names = folded_jobs.get(_published_job(job))
+        if names and slot <= opened_at - STALE_SECS + 300:
+            if len(names) > 1:
+                return "unknown"
+            return "bound"
     return "other"
 
 
@@ -1668,7 +1756,7 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
                 ambiguous = True
                 continue
         elif title == "Teeny's cron jobs stopped running":
-            if not jobs or not any(job in body for job in jobs):
+            if not jobs or not any(job in body or _published_job(job) in body for job in jobs):
                 continue
             entries = _stuck_entries(body)
             if entries and _legacy_incident_evidence(entries, saved_entries, jobs, opened_at) == "other":
@@ -1685,7 +1773,8 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     raw = bound[0][1]
     number = int(raw["number"])
     if raw.get("state") != "closed":
-        reopened = _issue_reopened(api, owner, name, number)
+        reopened = _recovery_close_reopened(api, owner, name, number,
+                                            alarm.get("recovered_at"))
         if reopened is None:
             return "unreadable"
     else:
@@ -1803,7 +1892,8 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
         from teeny_hands.gh.client import split_repo as _split
         try:
             _owner, _name = _split(repo)
-            reopened = _issue_reopened(_Api.from_settings(), _owner, _name, number)
+            reopened = _recovery_close_reopened(_Api.from_settings(), _owner, _name, number,
+                                                alarm.get("recovered_at"))
         except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
             return "unreadable"
         if reopened is None:

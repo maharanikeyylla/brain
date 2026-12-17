@@ -768,8 +768,11 @@ class HealthTest(unittest.TestCase):
                       {"number": 41, "state": "open", "title": title,
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:40:00Z"})
-        self.gh.route("GET", f"{ISSUES}/41/events",
-                      [{"event": "closed"}, {"event": "reopened"}])
+        # The saved close confirmation settles the
+        # adoption on its own: the events read is
+        # not owed first, so even an unreadable
+        # history cannot hold the incident pending.
+        self.gh.route("GET", f"{ISSUES}/41/events", {"message": "Server Error"}, status=500)
         record = self.rollback_record(
             {"number": 41, "repo": "tiny-terminal/brain", "slot_opened_at": T0 + 600,
              "recovery_commented": True, "closed": True, "close_attempted_at": T0 + 1200})
@@ -777,7 +780,12 @@ class HealthTest(unittest.TestCase):
         records, settled = health._drive_cron_pendings(state, T0 + 3600)
         self.assertEqual(settled, [record])
         self.assertEqual(record["issue"], 41)
+        # Settlement restores the saved close
+        # progress: the attempt stamp is the slot's
+        # own, not this check's moment.
+        self.assertEqual(record["close_attempted_at"], T0 + 1200)
         self.assertTrue(record["close_superseded_by_reopen"])
+        self.assertEqual(len(self.gh.requests("GET", f"{ISSUES}/41/events")), 0)
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
         self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
@@ -996,8 +1004,12 @@ class HealthTest(unittest.TestCase):
                       {"number": 41, "state": "open", "title": title,
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:40:00Z"})
+        # The close landed after the recovery
+        # (recovered_at is T0 + 900): a recovery
+        # close, reopened by an operator.
         self.gh.route("GET", f"{ISSUES}/41/events",
-                      [{"event": "closed"}, {"event": "reopened"}])
+                      [{"event": "closed", "created_at": "2026-11-11T12:20:00Z"},
+                       {"event": "reopened", "created_at": "2026-11-11T12:30:00Z"}])
         record = self.rollback_record({}, handoff_unresolved=False)
         record.pop("rollback_issue")
         state = {"cron_alarm": None, "cron_pending_recovery": [record]}
@@ -1007,6 +1019,87 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(record["close_superseded_by_reopen"])
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+
+    def test_a_reopen_during_the_outage_is_not_a_recovery_close(self):
+        # The operator closed and reopened the
+        # notice while the lane was still down
+        # (both before recovered_at, T0 + 900):
+        # no recovery close ever landed, so the
+        # adoption settles normally — the recovery
+        # comment is posted and the issue closed.
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open", "title": title,
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "created_at": "2026-11-11T12:02:00Z",
+                        "updated_at": "2026-11-11T12:10:00Z"}])
+        self.gh.route("GET", f"{ISSUES}/41/events",
+                      [{"event": "closed", "created_at": "2026-11-11T12:05:00Z"},
+                       {"event": "reopened", "created_at": "2026-11-11T12:10:00Z"}])
+        self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 7, "html_url": "c41"}, status=201)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        record = self.rollback_record({}, handoff_unresolved=False)
+        record.pop("rollback_issue")
+        state = {"cron_alarm": None, "cron_pending_recovery": [record]}
+        records, settled = health._drive_cron_pendings(state, T0 + 3600)
+        self.assertEqual(settled, [record])
+        self.assertEqual(record["issue"], 41)
+        self.assertNotIn("close_superseded_by_reopen", record)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+
+    def test_a_legacy_filing_binds_a_job_the_style_guard_renamed(self):
+        # The saved notice names two jobs, with
+        # `teeny.dyor` in the later slot; the older
+        # hand's style guard drops `dyor`, so the
+        # filed body names `teeny.` at that slot.
+        # Compared in the published form, the
+        # filing is this incident's and is adopted
+        # instead of a second notice being filed.
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open",
+                        "title": "Teeny's cron jobs stopped running (since 2026-11-11T11:45:00Z)",
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": "- stuck: teeny. (next run was 2026-11-11T11:45:00Z)",
+                        "created_at": "2026-11-11T12:05:00Z"}])
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 7, "html_url": "c41"}, status=201)
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        record = self.rollback_record({}, handoff_unresolved=False)
+        record.pop("rollback_issue")
+        record["stale_jobs"] = ["job-a", "teeny.dyor"]
+        record["notice"]["body"] = ("- stuck: job-a (next run was 2026-11-11T11:30:00Z), "
+                                    "teeny.dyor (next run was 2026-11-11T11:45:00Z)")
+        state = {"cron_alarm": None, "cron_pending_recovery": [record]}
+        records, settled = health._drive_cron_pendings(state, T0 + 3600)
+        self.assertEqual(settled, [record])
+        self.assertEqual(record["issue"], 41)
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_style_folded_job_identity_stays_pending(self):
+        # Two saved jobs fold into one published
+        # name at the same slot: which job the
+        # filing names is ambiguous, so the record
+        # stays pending rather than adopting the
+        # filing or filing beside it.
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open",
+                        "title": "Teeny's cron jobs stopped running (since 2026-11-11T11:45:00Z)",
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": "- stuck: teeny. (next run was 2026-11-11T11:45:00Z)",
+                        "created_at": "2026-11-11T12:05:00Z"}])
+        record = self.rollback_record({}, handoff_unresolved=False)
+        record.pop("rollback_issue")
+        record["stale_jobs"] = ["teeny.dyor", "teeny.nfa"]
+        record["notice"]["body"] = ("- stuck: teeny.dyor (next run was 2026-11-11T11:45:00Z), "
+                                    "teeny.nfa (next run was 2026-11-11T11:45:00Z)")
+        state = {"cron_alarm": None, "cron_pending_recovery": [record]}
+        records, settled = health._drive_cron_pendings(state, T0 + 3600)
+        self.assertEqual(settled, [])
+        self.assertEqual(record["pending"], "notice")
+        self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
 
     def test_an_exact_title_adoption_waits_when_events_cannot_be_read(self):
         title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
