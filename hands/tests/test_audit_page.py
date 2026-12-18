@@ -798,5 +798,146 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["files_checked"], 3)
 
 
+    def test_dangling_link_through_missing_dotdot_exits_3(self):
+        # "missing/../notes.txt" names nothing when
+        # "missing" does not exist: the kernel cannot
+        # traverse it, so the gate must not verify the
+        # normalized path normpath() would invent.
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to("missing/../notes.txt")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3,
+                         result.stdout + result.stderr)
+        self.assertIn("notes.txt",
+                      json.loads(result.stdout)["mismatch"])
+
+    def test_link_through_existing_dotdot_verifies(self):
+        # The same shape through a directory that does
+        # exist is an ordinary in-folder link and the
+        # gate verifies the file it names.
+        (self.folder / "sub").mkdir()
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "real.txt").write_text("counts\n")
+        (self.folder / "notes.txt").symlink_to("sub/../real.txt")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+
+    def test_deeply_nested_summary_json_exits_2(self):
+        # A field nested past the decoder's recursion
+        # limit raises RecursionError, not ValueError:
+        # invalid input (exit 2), not a traceback.
+        nested = "[" * 20000 + "]" * 20000
+        text = json.dumps(summary()).replace(
+            '"planned_total": 516', f'"planned_total": {nested}')
+        (self.folder / "summary.json").write_text(text)
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2,
+                         result.stdout + result.stderr)
+        self.assertIn("error", json.loads(result.stdout))
+
+    def test_carriage_return_in_filename_is_escaped_in_the_page(self):
+        # An interior carriage return is legal in a
+        # filename and survives the manifest reader
+        # (only a trailing one is the CRLF case);
+        # rendered raw it would split the table row.
+        (self.folder / "a\rb.txt").write_text("cr\n")
+        names = ["planned.csv", "notes.txt", "a\rb.txt"]
+        lines = []
+        for name in names:
+            digest = hashlib.sha256(
+                (self.folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (self.folder / "files.sha256").write_text(
+            "\n".join(lines) + "\n")
+        self.write_summary(summary(files=names))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        page = self.page.read_text()
+        self.assertIn("| a\\rb.txt |", page)
+
+    def test_nul_in_listed_filename_exits_2(self):
+        # A NUL in a listed name would make the gate's
+        # stat raise ValueError instead of OSError:
+        # the summary is rejected before verification.
+        self.write_summary(summary(
+            files=["planned.csv", "notes.txt", "a\x00b.txt"]))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2,
+                         result.stdout + result.stderr)
+
+    def test_page_refuses_to_overwrite_a_verified_input(self):
+        # When the input folder is the output folder
+        # and lists the page name itself, publishing
+        # would replace the verified input with the
+        # generated page: refuse (exit 4) and leave
+        # the input bytes untouched.
+        folder = self.root / "audit-page"
+        folder.mkdir()
+        (folder / "audit-page.md").write_text("source data\n")
+        digest = hashlib.sha256(b"source data\n").hexdigest()
+        (folder / "files.sha256").write_text(
+            f"{digest}  audit-page.md\n")
+        (folder / "summary.json").write_text(
+            json.dumps(summary(files=["audit-page.md"])))
+        result = self.run_tool("audit-page")
+        self.assertEqual(result.returncode, 4,
+                         result.stdout + result.stderr)
+        self.assertEqual((folder / "audit-page.md").read_text(),
+                         "source data\n")
+
+    def test_published_entry_swapped_for_fifo_exits_4(self):
+        # The published entry is replaced by a FIFO
+        # between the rename and the verification
+        # open: the open must not block waiting for a
+        # writer, and the run fails (exit 4) instead
+        # of vouching for the entry.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_replace = os.replace
+        swapped = []
+
+        def fifo_replace(src, dst, **kwargs):
+            result = real_replace(src, dst, **kwargs)
+            if not swapped:
+                swapped.append(True)
+                dir_fd = kwargs["dst_dir_fd"]
+                os.unlink(dst, dir_fd=dir_fd)
+                os.mkfifo(dst, dir_fd=dir_fd)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", fifo_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+
+    def test_large_listed_file_verifies_by_streaming_hash(self):
+        # A listed file far larger than the read
+        # chunk verifies: the gate streams the hash
+        # from the descriptor instead of buffering
+        # the whole file.
+        blob = os.urandom(8 * 1024 * 1024)
+        (self.folder / "big.bin").write_bytes(blob)
+        names = ["planned.csv", "notes.txt", "big.bin"]
+        lines = []
+        for name in names:
+            digest = hashlib.sha256(
+                (self.folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (self.folder / "files.sha256").write_text(
+            "\n".join(lines) + "\n")
+        self.write_summary(summary(files=names))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["files_checked"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

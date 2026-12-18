@@ -63,6 +63,110 @@ def _encodable(value) -> bool:
     return True
 
 
+def _walk_to(folder_fd: int, stack) -> int:
+    """Descriptor for the in-folder directory named by stack.
+
+    Each component is stat-checked and opened relative to the
+    descriptor before it, so the returned descriptor names the
+    directory the components named when they were checked.
+    """
+    cur = os.dup(folder_fd)
+    try:
+        for part in stack:
+            checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+            if not stat.S_ISDIR(checked.st_mode):
+                raise OSError("not a directory")
+            nxt = os.open(part,
+                          getattr(os, "O_PATH", os.O_RDONLY)
+                          | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=cur)
+            opened = os.fstat(nxt)
+            if (opened.st_dev, opened.st_ino) != \
+                    (checked.st_dev, checked.st_ino):
+                os.close(nxt)
+                raise OSError("folder changed while opening")
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _resolve_link_target(folder_dir: Path, folder_fd: int,
+                         lex_parts, target: str, hops: int):
+    """(parts, hops): the in-folder components a link target names.
+
+    Components are walked in order under the bound folder, the
+    way the kernel resolves them: a ".." is applied only after
+    the component before it has been confirmed to exist, so a
+    target like "missing/../notes.txt" is the dangling link it
+    is instead of the normalized path normpath() would invent.
+    A move above the bound folder is refused. Nested links are
+    resolved the same way, under the same hop budget.
+    """
+    if os.path.isabs(target):
+        tparts = [q for q in Path(target).parts if q not in ("", "/")]
+        fparts = [q for q in folder_dir.parts if q not in ("", "/")]
+        if tparts[:len(fparts)] != fparts:
+            raise OSError("name escapes the folder")
+        stack = []
+        rest = tparts[len(fparts):]
+    else:
+        stack = list(lex_parts)
+        rest = target.split("/")
+    cur = _walk_to(folder_fd, stack)
+    try:
+        i = 0
+        while i < len(rest):
+            part = rest[i]
+            if part in ("", "."):
+                i += 1
+                continue
+            if part == "..":
+                if not stack:
+                    raise OSError("name escapes the folder")
+                stack.pop()
+                os.close(cur)
+                cur = _walk_to(folder_fd, stack)
+                i += 1
+                continue
+            checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+            last = i == len(rest) - 1
+            if stat.S_ISLNK(checked.st_mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError("too many symlinks")
+                nested = os.readlink(part, dir_fd=cur)
+                sub, hops = _resolve_link_target(
+                    folder_dir, folder_fd, stack, nested, hops)
+                if last:
+                    return sub, hops
+                if not sub:
+                    raise OSError("not a directory")
+                # The nested link named a directory the
+                # remaining components continue from.
+                os.close(cur)
+                cur = _walk_to(folder_fd, sub)
+                stack = sub
+                i += 1
+                continue
+            if stat.S_ISDIR(checked.st_mode):
+                if last:
+                    return stack + [part], hops
+                stack.append(part)
+                os.close(cur)
+                cur = _walk_to(folder_fd, stack)
+                i += 1
+                continue
+            if not last:
+                raise OSError("not a directory")
+            return stack + [part], hops
+        return stack, hops
+    finally:
+        os.close(cur)
+
+
 def _open_in_folder(folder_dir: Path, folder_fd: int, name: str) -> int:
     """Open a regular file the folder itself holds, by descriptor.
 
@@ -96,14 +200,9 @@ def _open_in_folder(folder_dir: Path, folder_fd: int, name: str) -> int:
                 if hops > 40:
                     raise OSError("too many symlinks")
                 target = os.readlink(part, dir_fd=cur)
-                lex_dir = folder_dir.joinpath(*lex_parts)
-                raw = target if os.path.isabs(target) \
-                    else os.path.join(str(lex_dir), target)
-                candidate = Path(os.path.normpath(raw))
-                if not candidate.is_relative_to(folder_dir):
-                    raise OSError("name escapes the folder")
-                parts = list(candidate.relative_to(folder_dir).parts) \
-                    + parts[1:]
+                resolved, hops = _resolve_link_target(
+                    folder_dir, folder_fd, lex_parts, target, hops)
+                parts = resolved + parts[1:]
                 if not parts:
                     raise OSError("not a regular file")
                 os.close(cur)
@@ -159,7 +258,22 @@ def _read_fd(fd: int) -> bytes:
         chunks.append(chunk)
 
 
-def load_summary(folder_dir: Path, folder_fd: int):
+def _hash_fd(fd: int) -> str:
+    """SHA-256 of a descriptor's bytes, streamed.
+
+    The gate needs the digest, not the bytes: buffering a
+    whole listed file would fail a large file the streaming
+    hash verifies under the same memory limit.
+    """
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return digest.hexdigest()
+        digest.update(chunk)
+
+
+def load_summary(folder_dir: Path, folder_fd: int, input_ids=None):
     # The summary is read through the folder descriptor, so a
     # summary.json swapped for a symlink out of the folder —
     # or metadata that cannot be read at all — is a bad
@@ -171,6 +285,9 @@ def load_summary(folder_dir: Path, folder_fd: int):
         return None, {"missing": list(FIELDS)}
     except OSError as exc:
         return None, {"error": f"summary.json: {exc}"}
+    if input_ids is not None:
+        bound = os.fstat(fd)
+        input_ids.add((bound.st_dev, bound.st_ino))
     try:
         raw = _read_fd(fd)
     except OSError as exc:
@@ -179,10 +296,11 @@ def load_summary(folder_dir: Path, folder_fd: int):
         os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         # ValueError covers JSONDecodeError and the integer
-        # digit limit: a count with thousands of digits is
-        # invalid input (exit 2), not a traceback.
+        # digit limit, and RecursionError a field nested past
+        # the decoder's limit: both are invalid input
+        # (exit 2), not a traceback.
         return None, {"error": f"summary.json: {exc}"}
     if not isinstance(data, dict):
         return None, {"error": "summary.json is not an object"}
@@ -208,6 +326,10 @@ def load_summary(folder_dir: Path, folder_fd: int):
             isinstance(data["files"], list)
             and all(isinstance(f, str) and f and _encodable(f)
                     and "/" not in f and ".." not in f
+                    # A NUL in a name would make the gate's
+                    # stat raise ValueError, not OSError:
+                    # reject it here as the bad summary it is.
+                    and "\x00" not in f
                     for f in data["files"])
             # An empty list would pass the hash gate vacuously, and a
             # duplicate would overstate how many files were checked.
@@ -243,31 +365,45 @@ def _manifest_entry(line: str):
     return name, line[:i].lower()
 
 
-def read_manifest(folder_dir: Path, folder_fd: int):
+def read_manifest(folder_dir: Path, folder_fd: int, input_ids=None):
     """(entries, unreadable): entries maps name -> hash (None when two
     manifests disagree on that name, so it can never match); unreadable
     is the name of a manifest that could not be read, else None. With
     no manifest at all, entries is None."""
+    # Enumerate through the folder descriptor, the same
+    # folder the manifests are read from: globbing the
+    # pathname would take the names from whatever folder
+    # the pathname names at that moment, which a swap can
+    # make a different folder than the bound one.
     try:
-        manifests = sorted(folder_dir.glob("*.sha256"))
+        list_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY,
+                          dir_fd=folder_fd)
+        try:
+            names = os.listdir(list_fd)
+        finally:
+            os.close(list_fd)
     except OSError:
         return None, "manifests"
+    manifests = sorted(n for n in names if n.endswith(".sha256"))
     if not manifests:
         return None, None
     entries = {}
-    for manifest in manifests:
+    for manifest_name in manifests:
         # Read through the folder descriptor: a manifest that
         # is a FIFO, a directory, or a symlink out of the
         # folder is unreadable (exit 3) — and the descriptor
         # open never blocks waiting for a FIFO writer.
         try:
-            fd = _open_in_folder(folder_dir, folder_fd, manifest.name)
+            fd = _open_in_folder(folder_dir, folder_fd, manifest_name)
+            if input_ids is not None:
+                bound = os.fstat(fd)
+                input_ids.add((bound.st_dev, bound.st_ino))
             try:
                 text = _read_fd(fd).decode("utf-8")
             finally:
                 os.close(fd)
         except (OSError, UnicodeDecodeError):
-            return None, manifest.name
+            return None, manifest_name
         # Split on newline only: str.splitlines() also breaks
         # on \x0b, \x0c, \x85 and the Unicode line separators,
         # all legal inside a filename. One trailing \r per
@@ -312,10 +448,16 @@ def render(summary: dict, hashes: dict) -> str:
     ]
     for name in summary["files"]:
         # A "|" in a filename is legal and would split the
-        # table cell; escape it in the rendered cell only —
-        # the hash lookup keeps the real name.
-        lines.append(f"| {name.replace('|', chr(92) + '|')} "
-                     f"| `{hashes[name]}` |")
+        # table cell, and a line break inside one would
+        # split the row itself; escape both in the rendered
+        # cell only — the hash lookup keeps the real name.
+        display = name.replace("|", chr(92) + "|")
+        for brk, shown in (("\r", chr(92) + "r"), ("\n", chr(92) + "n"),
+                           ("\x85", chr(92) + "u0085"),
+                           ("\u2028", chr(92) + "u2028"),
+                           ("\u2029", chr(92) + "u2029")):
+            display = display.replace(brk, shown)
+        lines.append(f"| {display} | `{hashes[name]}` |")
     lines += [
         "",
         "The figures above come from the audit summary supplied by its "
@@ -465,10 +607,14 @@ def main(argv) -> int:
     except OSError:
         return fail(2, {"error": "bad folder"})
     try:
-        summary, problem = load_summary(folder_dir, folder_fd)
+        # Identities of every input the gate verifies, so
+        # publication can refuse to replace one of them.
+        input_ids = set()
+        summary, problem = load_summary(folder_dir, folder_fd, input_ids)
         if problem is not None:
             return fail(2, problem)
-        manifest, unreadable = read_manifest(folder_dir, folder_fd)
+        manifest, unreadable = read_manifest(folder_dir, folder_fd,
+                                             input_ids)
         if unreadable is not None:
             return fail(3, {"mismatch": [f"<unreadable manifest: {unreadable}>"]})
         if manifest is None:
@@ -490,7 +636,9 @@ def main(argv) -> int:
             try:
                 fd = _open_in_folder(folder_dir, folder_fd, name)
                 try:
-                    digest = hashlib.sha256(_read_fd(fd)).hexdigest()
+                    bound = os.fstat(fd)
+                    input_ids.add((bound.st_dev, bound.st_ino))
+                    digest = _hash_fd(fd)
                 finally:
                     os.close(fd)
             except OSError:
@@ -552,6 +700,24 @@ def main(argv) -> int:
                         with os.fdopen(fd, "wb") as fh:
                             fh.write(page_bytes)
                             staged = os.fstat(fh.fileno())
+                        # Refuse to publish over a verified
+                        # input: when the input folder is the
+                        # output folder and lists the page
+                        # name itself, the replace would
+                        # destroy the file the gate just
+                        # vouched for and the next run would
+                        # reject the page's own bytes.
+                        try:
+                            existing = os.stat(page_name, dir_fd=dir_fd,
+                                               follow_symlinks=False)
+                        except FileNotFoundError:
+                            existing = None
+                        if existing is not None and \
+                                stat.S_ISREG(existing.st_mode) and \
+                                (existing.st_dev, existing.st_ino) \
+                                in input_ids:
+                            raise OSError(
+                                "page would overwrite a verified input")
                         os.replace(tmp_name, page_name,
                                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                         # The receipt vouches for the page
@@ -562,16 +728,22 @@ def main(argv) -> int:
                         # the replace publishes someone
                         # else's page under this name, and
                         # no success receipt may name it.
+                        # O_NONBLOCK: an entry swapped for a
+                        # FIFO after the replace must fail the
+                        # identity check, not block the open
+                        # waiting for a writer.
                         pub_fd = os.open(page_name,
-                                         os.O_RDONLY | os.O_NOFOLLOW,
+                                         os.O_RDONLY | os.O_NOFOLLOW
+                                         | os.O_NONBLOCK,
                                          dir_fd=dir_fd)
                         try:
                             published = os.fstat(pub_fd)
-                            if (published.st_dev, published.st_ino) != \
+                            if not stat.S_ISREG(published.st_mode) or \
+                                    (published.st_dev, published.st_ino) != \
                                     (staged.st_dev, staged.st_ino):
                                 raise OSError(
                                     "published page is not the staged page")
-                            if hashlib.sha256(_read_fd(pub_fd)).hexdigest() != \
+                            if _hash_fd(pub_fd) != \
                                     hashlib.sha256(page_bytes).hexdigest():
                                 raise OSError(
                                     "published page differs from the staged page")
