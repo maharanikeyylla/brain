@@ -422,7 +422,7 @@ class HealthTest(unittest.TestCase):
         # operator.
         self.gh.route("GET", f"{ISSUES}/41",
                       {"number": 41, "state": "open",
-                       "title": "Teeny's model is not answering (since x)",
+                       "title": f"Teeny's model is not answering (since {health._when(T0)})",
                        "updated_at": "2026-11-11T12:10:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("GET", f"{ISSUES}/41/events",
@@ -444,7 +444,7 @@ class HealthTest(unittest.TestCase):
         # instead of retiring the close as superseded.
         self.gh.route("GET", f"{ISSUES}/41",
                       {"number": 41, "state": "open",
-                       "title": "Teeny's model is not answering (since x)",
+                       "title": f"Teeny's model is not answering (since {health._when(T0)})",
                        "updated_at": "2026-11-11T12:40:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("GET", f"{ISSUES}/41/events", [])
@@ -453,6 +453,73 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(health._close_issue(alarm, "closing"), {})
         self.assertNotIn("close_superseded_by_reopen", alarm)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_close_retry_rejects_a_same_family_title_from_another_incident(self):
+        # The still-open issue carries this lane's
+        # title family but another incident's slot:
+        # a family match would close another
+        # incident's issue by number, so the retry
+        # binds to this incident's exact title and
+        # leaves the repurposed issue open.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": f"Teeny's model is not answering (since {health._when(T0 + 3600)})",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "recovery_commented": True, "close_attempted_at": T0,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "title": f"Teeny's model is not answering (since {health._when(T0)})",
+                            "body": "b"}}
+        got = health._close_issue(alarm, "closing")
+        self.assertTrue(got.get("reopened"))
+        self.assertTrue(got.get("retitled"))
+        self.assertTrue(alarm["close_superseded_by_retitle"])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+
+    def test_a_close_retry_binds_to_the_verified_title(self):
+        # An adopted rollback filing carries its own
+        # slot's title, bound verbatim when its
+        # number was adopted: the retry matches that
+        # verified title exactly and still closes,
+        # where the stored notice's different title
+        # alone would have ended the obligation.
+        adopted = f"Teeny's model is not answering (since {health._when(T0 + 600)})"
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": adopted,
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "recovery_commented": True, "close_attempted_at": T0,
+                 "verified_issue_title": adopted,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "title": f"Teeny's model is not answering (since {health._when(T0)})",
+                            "body": "b"}}
+        self.assertEqual(health._close_issue(alarm, "closing"), {})
+        self.assertNotIn("close_superseded_by_retitle", alarm)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_close_retry_without_a_bindable_identity_waits(self):
+        # No verified title, no stored notice, and no
+        # exact title this record can rebuild: the
+        # issue's identity cannot be verified, so
+        # the retry waits instead of closing by
+        # number — and does not retire the close as
+        # superseded, since nothing proved a retitle.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's playbook studio has failed 3 runs in a row",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        alarm = {"ref": f"playbook:studio:{int(T0)}", "issue": 41,
+                 "repo": "tiny-terminal/brain",
+                 "recovery_commented": True, "close_attempted_at": T0}
+        got = health._close_issue(alarm, "closing")
+        self.assertIn("identity could not be verified", got.get("issue_error", ""))
+        self.assertNotIn("close_superseded_by_retitle", alarm)
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
 
     def test_a_close_retry_stops_when_the_issue_was_retitled(self):
         # The recovery close never landed and an

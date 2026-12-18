@@ -2417,9 +2417,18 @@ def _op_key(item: Mapping[str, Any]) -> str | None:
     return op if isinstance(op, str) and re.fullmatch(r"[0-9a-f]{8,64}", op) else None
 
 
+def _create_key(item: Mapping[str, Any]) -> str:
+    """A create's identity apart from the stamps that
+    say where it lives: the fenced copy and the shared
+    copy of one create differ only in `do` and
+    `fenced`, so the key drops both."""
+    return _queue_key({k: v for k, v in item.items() if k not in ("do", "fenced")})
+
+
 def _load_deferred() -> list[Json]:
     fenced: list[Json] = []
     fenced_ops: set[str] = set()
+    fenced_create_keys: set[str] = set()
     seen: set[str] = set()
     for raw in _read_queue(_fenced_path()):
         item = {**raw, "do": "open_issue", "fenced": True} \
@@ -2432,10 +2441,23 @@ def _load_deferred() -> list[Json]:
         elif _queue_key(item) in seen:
             continue
         seen.add(_queue_key(item))
+        if item.get("do") == "open_issue":
+            fenced_create_keys.add(_create_key(item))
         fenced.append(item)
     queued: list[Json] = []
     for item in _read_queue(_deferred_path()):
         op = _op_key(item)
+        if op is None and item.get("do") == "open_issue" \
+                and _create_key(item) in fenced_create_keys:
+            # A create with no operation identity whose
+            # fenced copy already stands: the shared
+            # copy is the stale half of a stop between
+            # the fenced write and the shared rewrite.
+            # Without an `op` the copies cannot merge
+            # by identity, so they merge by the create
+            # itself — the fenced checkpoint wins and
+            # the create is never dispatched twice.
+            continue
         if op is not None and op in fenced_ops:
             # The fenced copy of this operation is the
             # checkpoint; the shared copy is stale — a

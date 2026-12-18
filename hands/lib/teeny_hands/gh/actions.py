@@ -2308,11 +2308,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
                 return out
 
+            authorizing_closed_at: Any = None
             if close_mark is not None:
                 try:
                     standing_now = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                if standing_now is not None:
+                    authorizing_closed_at = standing_now.get("closed_at")
                 if standing_now is not None and standing_now.get("state") == "open":
                     if not _classified(standing_now):
                         # Open again, but retitled out of the
@@ -2343,57 +2346,160 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # unconfirmed. Unrelated updates that keep the
                     # classification do not block recovery.
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            # Bind the reopen to the closure it reverses
+            # at the last moment before the PATCH: the
+            # target is read again and must still stand
+            # closed under the classification, closed by
+            # the same closure the authorizing read
+            # named. A retitle or a person's reopen and
+            # reclose since that read makes this a
+            # different closure than the one this verb
+            # made, and reopening it would override that
+            # decision, so the undo answers unconfirmed
+            # and sends nothing. An unrelated edit that
+            # keeps the classification and the closure
+            # does not block recovery.
             try:
-                reopened = gh.reopen_issue(owner, name, number)
-                if reopened.get("state") != "open":
-                    # The reply does not confirm the reopen:
-                    # read the issue back before claiming it.
-                    standing = gh.issue(owner, name, number)
-                    if standing is None or standing.get("state") != "open":
-                        return {**base, "reopen_failed": True}
-                    reopened = standing
+                pre = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if pre is None:
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if pre.get("state") == "open":
+                if not _classified(pre):
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                _forget_issues()
+                return finish({**base, "already_open": True, "target_open": True})
+            if pre.get("state") != "closed" or not _classified(pre):
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if (authorizing_closed_at is not None
+                    and pre.get("closed_at") != authorizing_closed_at):
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            try:
+                reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True}
-            # GitHub's PATCH is unconditional, so the
-            # classification read above cannot serialize
-            # an independent edit: a retitle out of the
-            # granted family can land between that read
-            # and this reopen. The reopen is therefore
-            # verified against the classification again
-            # before it is claimed, and an issue proven
-            # to no longer read as the ask this undo was
-            # authorized for is closed back, so the
-            # retitle, not this undo, decides its state.
-            # Only a read that itself shows the reopened
-            # issue can prove that: a fresh read still
-            # showing the closure is a stale view of the
-            # moment before the PATCH, never evidence
-            # against the confirmed reply, so the reply
-            # speaks then — and a reply whose own title
-            # is already out of the family proves the
-            # retitle landed before the PATCH answered.
-            after = reopened
-            try:
-                fresh = gh.issue(owner, name, number)
-            except Exception:  # noqa: BLE001 - the confirmed reply still speaks
-                fresh = None
-            if fresh is not None and fresh.get("state") == "open":
-                after = fresh
-            # A witness with no title proves no retitle:
-            # the classification read before the PATCH
-            # stands until a readable title (or creator)
-            # disproves it.
-            if isinstance(after.get("title"), str) and not _classified(after):
+            patched = reply
+            if not isinstance(reply, dict) or reply.get("state") != "open":
+                # The reply does not confirm the reopen:
+                # read the issue back before claiming it.
                 try:
-                    gh.close_issue(owner, name, number)
-                    _record("close-issue", repo, False, number, url=after.get("html_url"))
-                    _forget_issues()
+                    standing = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
+                    return {**base, "reopen_failed": True}
+                if standing is None or standing.get("state") != "open":
+                    return {**base, "reopen_failed": True}
+                patched = standing
+            # GitHub's PATCH is unconditional, so the
+            # binding read above cannot serialize an
+            # independent edit: a retitle out of the
+            # granted family can still land between
+            # that read and the PATCH. The PATCH reply
+            # is the witness that separates the two
+            # interleavings. A reply whose own readable
+            # title is already out of the family proves
+            # the retitle landed before the PATCH
+            # answered, so this reopen restored an ask
+            # it was never authorized to restore and
+            # the compensation below closes it back. A
+            # reply that confirms the reopen under the
+            # classification proves the reopen was
+            # valid when it landed: a retitle a later
+            # read shows is an operator's decision
+            # after a valid reopen, and reversing it
+            # would overwrite that decision, so the
+            # undo answers unconfirmed and closes
+            # nothing. A reply with no readable title
+            # proves neither, so a fresh read that
+            # itself shows the reopened issue speaks,
+            # as before; a fresh read still showing
+            # the closure is a stale view of the moment
+            # before the PATCH, never evidence against
+            # the confirmed reply.
+            def _out_of_family(issue: Json) -> bool:
+                # Proven out of the classification, as
+                # opposed to merely unproven in it: a
+                # readable title outside the prefix, or
+                # a readable creator other than the one
+                # selected. A witness that cannot be
+                # read proves no retitle.
+                title = issue.get("title")
+                if not isinstance(title, str):
+                    return False
+                if expect_prefix is not None and not title.startswith(expect_prefix):
+                    return True
+                if expect_creator is not None:
+                    user = issue.get("user")
+                    if isinstance(user, str) and user.lower() != expect_creator.lower():
+                        return True
+                return False
+
+            witness = None
+            if _out_of_family(patched):
+                witness = patched
+            elif isinstance(patched.get("title"), str) and _classified(patched):
+                try:
+                    fresh = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - the confirmed reply still speaks
+                    fresh = None
+                if (fresh is not None and fresh.get("state") == "open"
+                        and _out_of_family(fresh)):
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                            "classification_changed": True}
+            else:
+                try:
+                    fresh = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - the confirmed reply still speaks
+                    fresh = None
+                if (fresh is not None and fresh.get("state") == "open"
+                        and _out_of_family(fresh)):
+                    witness = fresh
+            if witness is not None:
+                # The compensation closes only the open
+                # state this reopen made: the issue is
+                # read again and must still stand open
+                # at the witness's own update stamp. An
+                # operator who closed and reopened the
+                # repurposed issue since the witness
+                # owns the open state now, and closing
+                # it would overwrite their decision, so
+                # the undo answers unconfirmed instead.
+                try:
+                    current = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                            "classification_changed": True}
+                if (current is None or current.get("state") != "open"
+                        or current.get("updated_at") != witness.get("updated_at")):
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                            "classification_changed": True}
+                try:
+                    closed_reply = gh.close_issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True,
                             "classification_changed": True, "restore_failed": True}
+                # The compensation counts only when the
+                # close is confirmed, by its reply or a
+                # readback: recording a restore GitHub
+                # never confirmed would claim the issue
+                # stands closed while it may still stand
+                # open under the retitle.
+                confirmed = (isinstance(closed_reply, dict)
+                             and closed_reply.get("state") == "closed")
+                if not confirmed:
+                    try:
+                        back = gh.issue(owner, name, number)
+                    except Exception:  # noqa: BLE001 - unconfirmed is an answer the caller acts on
+                        back = None
+                    confirmed = back is not None and back.get("state") == "closed"
+                if not confirmed:
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                            "classification_changed": True, "restore_failed": True}
+                _record("close-issue", repo, False, number, url=witness.get("html_url"))
+                _forget_issues()
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True,
                         "classification_changed": True, "reclosed": True}
-            _record("reopen-issue", repo, False, number, url=reopened.get("html_url"))
+            _record("reopen-issue", repo, False, number, url=patched.get("html_url"))
             _forget_issues()
             return finish({**base, "reopened": True})
 

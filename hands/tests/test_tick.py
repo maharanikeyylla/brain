@@ -1987,6 +1987,34 @@ class TickTest(unittest.TestCase):
         self.assertTrue(loaded[0]["may_have_published"])
         self.assertEqual(loaded[0]["rule"], "open_uncertain")
 
+    def test_an_op_less_create_dedupes_across_an_interrupted_migration(self):
+        # A create with no operation identity stops
+        # between the fenced write and the shared
+        # rewrite: both files hold a copy, differing
+        # only in the stamps that say where each
+        # lives. With no `op` to merge by, the copies
+        # merge by the create itself — one create
+        # loads, the fenced checkpoint, and a
+        # distinct op-less create beside it still
+        # loads on its own.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        create = {"do": "open_issue", "intent": {"repo": "tiny-terminal/brain",
+                                                  "title": "t", "text": "b"},
+                  "tick": "2026-12-16T12:00:00Z", "n": 1, "deferred_at": 0.0}
+        tick._fenced_path().parent.mkdir(parents=True, exist_ok=True)
+        tick._fenced_path().write_text(
+            json.dumps([{**create, "do": "open_issue_fenced"}]) + "\n")
+        other = {**create, "n": 2}
+        tick._deferred_path().write_text(json.dumps([create, other]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 2)
+        self.assertTrue(loaded[0]["fenced"])
+        self.assertEqual(loaded[0]["n"], 1)
+        self.assertEqual(loaded[1]["n"], 2)
+
     def test_a_fenced_create_proved_unsent_stays_fenced_until_it_settles(self):
         # Reconciliation settles the outcome, not
         # the residence: a fenced create proved

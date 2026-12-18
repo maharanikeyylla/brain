@@ -1055,16 +1055,27 @@ def _pending_list(state: Json, key: str) -> list[Json]:
     return records
 
 
-# The title family every alarm issue this module files
-# carries, by alarm kind: the identity a close retry is
-# bound to when the alarm stored no notice of its own.
-_ALARM_TITLE_PREFIXES = (
-    "Teeny's model is not answering",
-    "Teeny's cron jobs stopped running",
-    "Teeny's playbook drafts fail on the model provider",
-    "Teeny's memory has no embeddings",
-    "Teeny's playbook ",
-)
+def _bind_verified_issue_title(alarm: Json, fallback: Any) -> None:
+    """Bind the alarm to the exact title GitHub holds for
+    its issue, read back at the moment the number is
+    bound: the identity a later close retry must match
+    exactly. A title family would also match another
+    incident's issue filed under the same lane, so the
+    binding is the verified title itself — the readback
+    when GitHub answers, else the title this incident
+    filed under, which the hand's reconciliation already
+    binds its creates by."""
+    title = fallback if isinstance(fallback, str) and fallback else None
+    try:
+        from teeny_hands.gh.client import GitHubApi, split_repo
+        owner, name = split_repo(_alarm_repo(alarm))
+        found = GitHubApi.from_settings().issue(owner, name, int(alarm["issue"]))
+        if isinstance(found, Mapping) and isinstance(found.get("title"), str):
+            title = found["title"]
+    except Exception:  # noqa: BLE001 - the fallback binding stands
+        pass
+    if title:
+        alarm["verified_issue_title"] = title
 
 
 def _stored_notice(alarm: Mapping[str, Any]) -> Json | None:
@@ -1200,6 +1211,7 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
         number = got.get("number")
         if isinstance(number, int) and number > 0:
             alarm["issue"] = number
+            _bind_verified_issue_title(alarm, notice.get("title"))
             alarm["issue_error"] = None
             alarm["issue_dry_run"] = False
         else:
@@ -1377,6 +1389,7 @@ def _reconcile_saved_create(alarm: Json, notice: Json | None) -> str:
     number = got.get("number")
     if isinstance(number, int) and number > 0 and got.get("opened_issue"):
         alarm["issue"] = number
+        _bind_verified_issue_title(alarm, notice.get("title"))
         alarm["issue_error"] = None
         alarm["issue_dry_run"] = False
         return "opened"
@@ -1914,6 +1927,13 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
                     return "unreadable"
                 reopened, comment_stands = verdict
         alarm["issue"] = number
+        if isinstance(raw.get("title"), str):
+            # The adopted filing's own verified title:
+            # a close retry binds to it exactly, so an
+            # adopted rollback notice under its own
+            # slot's words still closes, and another
+            # incident's filing never does.
+            alarm["verified_issue_title"] = raw["title"]
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
         alarm["issue_error"] = None
@@ -2665,6 +2685,8 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     else:
         reopened = False
     alarm["issue"] = number
+    if isinstance(raw.get("title"), str):
+        alarm["verified_issue_title"] = raw["title"]
     alarm["repo"] = repo
     alarm["issue_repo"] = repo
     alarm["issue_error"] = None
@@ -2791,6 +2813,8 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
             return "unreadable"
         reopened, comment_stands = verdict
     alarm["issue"] = number
+    if isinstance(found.get("title"), str):
+        alarm["verified_issue_title"] = found["title"]
     alarm["repo"] = repo
     # The verified repository travels with the number:
     # recovery writes and references use it, while the
@@ -2885,6 +2909,7 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
         alarm["pending"] = "notice"
         return
     alarm["issue"] = None
+    alarm.pop("verified_issue_title", None)
     alarm.pop("issue_repo_unverified", None)
     alarm["issue_error"] = (f"adopted issue could not be verified as this incident's issue in {repo};"
                             " filing this notice instead")
@@ -3026,30 +3051,63 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             # different incident now — an operator
             # repurposed it — and no reopen event marks
             # that change, because it was never closed.
-            # The identity is the stored notice's title
-            # family: the exact title, or the same family
-            # under another slot's words — an adopted
-            # rollback filing carries its own slot time
-            # in the same family, and adoption already
-            # bound that filing to this incident's
-            # evidence before its number reached this
-            # record. An alarm saved before notices were
-            # stored is bound to the alarm title family
-            # instead. A title that cannot be read proves
-            # nothing, so the retry waits; a readable
-            # title outside the family ends the
-            # obligation instead of closing another
-            # incident's issue by number.
+            # The identity is an exact title, never a
+            # family: the verified title bound when the
+            # number was bound (an adopted rollback
+            # filing carries its own slot's words, and
+            # adoption verified that filing before its
+            # number reached this record), else the
+            # stored notice's title, else this
+            # incident's own expected title rebuilt from
+            # its first-failure or opening moment. A
+            # family match would also accept another
+            # incident's issue filed under the same
+            # lane. A title that cannot be read, or an
+            # alarm no exact title can be bound for,
+            # proves nothing, so the retry waits; a
+            # readable title that is not this
+            # incident's ends the obligation instead of
+            # closing another incident's issue by
+            # number.
             title = found.get("title")
             if not isinstance(title, str):
                 return {"issue_error": "the alarm issue's title could not be verified before"
                                        " retrying its close; the next check tries again"}
             notice = _stored_notice(alarm)
-            if notice is not None:
-                family = str(notice["title"]).split(" (since", 1)[0]
-                same_alarm = title == notice["title"] or title.startswith(family + " (since")
+            verified = alarm.get("verified_issue_title")
+            expected: list[str] = []
+            if isinstance(verified, str) and verified:
+                expected.append(verified)
+            elif notice is not None:
+                expected.append(str(notice["title"]))
             else:
-                same_alarm = title.startswith(_ALARM_TITLE_PREFIXES)
+                ref = str(alarm.get("ref") or "")
+                if ref.startswith("outage:"):
+                    first = alarm.get("first_failed_at")
+                    if not _usable_stamp(first):
+                        try:
+                            first = float(ref.split(":", 1)[1])
+                        except (ValueError, IndexError):
+                            first = None
+                    if not _usable_stamp(first):
+                        first = alarm.get("opened_at")
+                    if _usable_stamp(first):
+                        expected.append(
+                            f"Teeny's model is not answering (since {_when(first)})")
+                elif ref.startswith("cron:") and _usable_stamp(alarm.get("opened_at")):
+                    expected.append(
+                        f"Teeny's cron jobs stopped running (since {_when(alarm['opened_at'])})")
+                elif ref.startswith("act:") and _usable_stamp(alarm.get("since")):
+                    expected.append(
+                        "Teeny's playbook drafts fail on the model provider"
+                        f" (since {_when(alarm['since'])})")
+                elif ref.startswith("memory:") and _usable_stamp(alarm.get("since")):
+                    expected.append(
+                        f"Teeny's memory has no embeddings (since {_when(alarm['since'])})")
+            if not expected:
+                return {"issue_error": "the alarm issue's identity could not be verified before"
+                                       " retrying its close; the next check tries again"}
+            same_alarm = title in expected
             if not same_alarm:
                 alarm["close_superseded_by_retitle"] = True
                 return {"reopened": True, "retitled": True,
