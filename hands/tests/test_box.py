@@ -665,6 +665,97 @@ class NetworkTest(Scratch):
         self.assertTrue((headers.get("X-Teeny-Tool") or "").startswith("asks:"), headers)
 
 
+@unittest.skipUnless(jail.abi() >= 4, "the network rule needs Landlock ABI 4")
+class RealBrokerTest(Scratch):
+    """The boxed call against the real broker, not a stand-in that
+    answers ok to anything: the broker accepts the per-run tool
+    token bin/box minted and binds the request to that tool's
+    principal, and a forged tool token binds to no one."""
+
+    def setUp(self):
+        super().setUp()
+        import time
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        self.port = probe.getsockname()[1]
+        probe.close()
+        self.settings(BOX="1", BOX_NETWORK="0", MIND="1", BROKER_PORT=str(self.port))
+        hands = self.root / "hands"
+        hands.mkdir()
+        gh = hands / "gh"
+        gh.write_text("#!/usr/bin/env python3\n"
+                      "import json, sys\n"
+                      "sys.stdin.read()\n"
+                      "print(json.dumps({'ok': True, 'issues': []}))\n")
+        gh.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "TEENY_ROOT": str(self.root), "TEENY_HANDS": str(hands)}
+        self.proc = subprocess.Popen([sys.executable, "-I", str(REPO / "bin" / "lib" / "broker.py"), "serve"],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self._stop_broker)
+        url_file = self.root / "state" / "home" / ".broker-url"
+        deadline = time.monotonic() + 20
+        while not url_file.exists():
+            if self.proc.poll() is not None:
+                self.fail(f"broker exited {self.proc.returncode}: {self.proc.stderr.read()}")
+            if time.monotonic() > deadline:
+                self.fail("broker never wrote its url")
+            time.sleep(0.05)
+        self.url = url_file.read_text().strip()
+        self.token = (self.root / "state" / "home" / ".broker-token").read_text().strip()
+
+    def _stop_broker(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream:
+                stream.close()
+
+    def test_a_boxed_call_is_bound_to_its_tool_by_the_real_broker(self):
+        # A recovery-bearing close names its owner;
+        # the real broker lets it through only when
+        # the per-run token bin/box minted proves
+        # this caller is that owner. A stand-in
+        # broker that answers ok to anything could
+        # not tell the two apart.
+        body = {"repo": "tiny-terminal/brain", "number": 3,
+                "recovery_owner": "asks", "recovery_nonce": "0123456789abcdef"}
+        self.tool("asks", "import json, os, subprocess, sys\n"
+                          "proc = subprocess.run([sys.executable, os.environ['TEENY_CLI'], 'gh', 'close-issue', '-'],\n"
+                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True)\n"
+                          "print(json.dumps({'code': proc.returncode, 'answer': json.loads(proc.stdout)}))\n")
+        code, out = self.box("run", "asks")
+        self.assertEqual(code, 0, out)
+        got = json.loads(out["output"].strip().splitlines()[-1])
+        self.assertEqual(got["answer"]["status"], "ok", got)
+
+    def test_a_forged_tool_token_binds_to_no_principal(self):
+        import urllib.request
+
+        body = {"verb": "close-issue",
+                "args": {"repo": "tiny-terminal/brain", "number": 3,
+                         "recovery_owner": "asks", "recovery_nonce": "0123456789abcdef"}}
+        for tool in ("asks:not-the-registered-token", None):
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"}
+            if tool is not None:
+                headers["X-Teeny-Tool"] = tool
+            req = urllib.request.Request(self.url + "/gh", data=json.dumps(body).encode(),
+                                         method="POST", headers=headers)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    answer = json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    answer = json.loads(exc.read() or b"{}")
+            self.assertEqual(answer["status"], "refused", answer)
+            self.assertIn("authenticates as", answer.get("reason", ""), answer)
+
+
 class RefusalTest(Scratch):
     def test_off_is_quiet_and_runs_nothing(self):
         self.settings()
