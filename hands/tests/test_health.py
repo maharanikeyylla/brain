@@ -421,7 +421,8 @@ class HealthTest(unittest.TestCase):
         # stops: no second close overrides the
         # operator.
         self.gh.route("GET", f"{ISSUES}/41",
-                      {"number": 41, "state": "open", "title": "t",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's model is not answering (since x)",
                        "updated_at": "2026-11-11T12:10:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("GET", f"{ISSUES}/41/events",
@@ -442,7 +443,8 @@ class HealthTest(unittest.TestCase):
         # stands, so the retry still owes its PATCH
         # instead of retiring the close as superseded.
         self.gh.route("GET", f"{ISSUES}/41",
-                      {"number": 41, "state": "open", "title": "t",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's model is not answering (since x)",
                        "updated_at": "2026-11-11T12:40:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("GET", f"{ISSUES}/41/events", [])
@@ -451,6 +453,30 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(health._close_issue(alarm, "closing"), {})
         self.assertNotIn("close_superseded_by_reopen", alarm)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_a_close_retry_stops_when_the_issue_was_retitled(self):
+        # The recovery close never landed and an
+        # operator retitled the still-open issue for
+        # another incident: no reopen event marks the
+        # change, so the retry binds to the alarm's
+        # identity instead — the stored notice's exact
+        # title — and leaves the repurposed issue open
+        # rather than closing it by number.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "a different incident",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "recovery_commented": True, "close_attempted_at": T0,
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "title": "Teeny's model is not answering (since x)",
+                            "body": "b"}}
+        got = health._close_issue(alarm, "closing")
+        self.assertTrue(got.get("reopened"))
+        self.assertTrue(got.get("retitled"))
+        self.assertTrue(alarm["close_superseded_by_retitle"])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
 
     def test_a_close_attempt_is_checkpointed_before_dispatch(self):
         # The attempt stamp stands on the record

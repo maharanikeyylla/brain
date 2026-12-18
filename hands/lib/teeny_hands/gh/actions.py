@@ -2354,6 +2354,45 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     reopened = standing
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True}
+            # GitHub's PATCH is unconditional, so the
+            # classification read above cannot serialize
+            # an independent edit: a retitle out of the
+            # granted family can land between that read
+            # and this reopen. The reopen is therefore
+            # verified against the classification again
+            # before it is claimed, and an issue proven
+            # to no longer read as the ask this undo was
+            # authorized for is closed back, so the
+            # retitle, not this undo, decides its state.
+            # Only a read that itself shows the reopened
+            # issue can prove that: a fresh read still
+            # showing the closure is a stale view of the
+            # moment before the PATCH, never evidence
+            # against the confirmed reply, so the reply
+            # speaks then — and a reply whose own title
+            # is already out of the family proves the
+            # retitle landed before the PATCH answered.
+            after = reopened
+            try:
+                fresh = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - the confirmed reply still speaks
+                fresh = None
+            if fresh is not None and fresh.get("state") == "open":
+                after = fresh
+            # A witness with no title proves no retitle:
+            # the classification read before the PATCH
+            # stands until a readable title (or creator)
+            # disproves it.
+            if isinstance(after.get("title"), str) and not _classified(after):
+                try:
+                    gh.close_issue(owner, name, number)
+                    _record("close-issue", repo, False, number, url=after.get("html_url"))
+                    _forget_issues()
+                except Exception:  # noqa: BLE001 - reported below; the caller re-lists
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                            "classification_changed": True, "restore_failed": True}
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                        "classification_changed": True, "reclosed": True}
             _record("reopen-issue", repo, False, number, url=reopened.get("html_url"))
             _forget_issues()
             return finish({**base, "reopened": True})

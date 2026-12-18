@@ -1055,6 +1055,18 @@ def _pending_list(state: Json, key: str) -> list[Json]:
     return records
 
 
+# The title family every alarm issue this module files
+# carries, by alarm kind: the identity a close retry is
+# bound to when the alarm stored no notice of its own.
+_ALARM_TITLE_PREFIXES = (
+    "Teeny's model is not answering",
+    "Teeny's cron jobs stopped running",
+    "Teeny's playbook drafts fail on the model provider",
+    "Teeny's memory has no embeddings",
+    "Teeny's playbook ",
+)
+
+
 def _stored_notice(alarm: Mapping[str, Any]) -> Json | None:
     """The alarm's stored first notice, when it is one: a dict
     naming its repository, title and body. Anything else (an
@@ -3008,6 +3020,41 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         if isinstance(found, Mapping):
             if found.get("state") == "closed":
                 return {}
+            # The retry is bound to the alarm's identity,
+            # not only to its number: an issue still open
+            # but retitled since the first attempt is a
+            # different incident now — an operator
+            # repurposed it — and no reopen event marks
+            # that change, because it was never closed.
+            # The identity is the stored notice's title
+            # family: the exact title, or the same family
+            # under another slot's words — an adopted
+            # rollback filing carries its own slot time
+            # in the same family, and adoption already
+            # bound that filing to this incident's
+            # evidence before its number reached this
+            # record. An alarm saved before notices were
+            # stored is bound to the alarm title family
+            # instead. A title that cannot be read proves
+            # nothing, so the retry waits; a readable
+            # title outside the family ends the
+            # obligation instead of closing another
+            # incident's issue by number.
+            title = found.get("title")
+            if not isinstance(title, str):
+                return {"issue_error": "the alarm issue's title could not be verified before"
+                                       " retrying its close; the next check tries again"}
+            notice = _stored_notice(alarm)
+            if notice is not None:
+                family = str(notice["title"]).split(" (since", 1)[0]
+                same_alarm = title == notice["title"] or title.startswith(family + " (since")
+            else:
+                same_alarm = title.startswith(_ALARM_TITLE_PREFIXES)
+            if not same_alarm:
+                alarm["close_superseded_by_retitle"] = True
+                return {"reopened": True, "retitled": True,
+                        "issue_error": "the alarm issue was retitled for another incident after"
+                                       " the recovery close was sent, so it is left open"}
             if alarm.get("rollback_close_completed"):
                 # The rollback slot already closed this
                 # issue once and settled: open again

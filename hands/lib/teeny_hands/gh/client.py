@@ -558,8 +558,13 @@ class GitHubApi:
             "PATCH", self._path("repos", owner, name, "issues", str(number)),
             body={"state": "open"},
         )
-        return {"number": got.get("number"), "state": got.get("state"), "html_url": got.get("html_url"),
-                "updated_at": got.get("updated_at"), "closed_at": got.get("closed_at")}
+        # The whole issue, as `issue` reads it: the
+        # caller verifies the reopened issue still
+        # reads as the ask it was authorized to
+        # restore, and the PATCH reply is the freshest
+        # witness of its title when a re-read still
+        # shows the closure.
+        return to_issue(got)
 
     def close_issue(self, owner: str, name: str, number: int) -> Json:
         got = self.call(

@@ -1883,9 +1883,10 @@ class TickTest(unittest.TestCase):
         # handoff cannot rebuild and resend it without
         # its operation identity; this reader loads it
         # back as the create it is and reconciles it.
-        # A create never sent keeps its plain `do`:
-        # the old reader sending it once publishes
-        # nothing twice.
+        # A create never sent is fenced the same way:
+        # the old reader checks a hold's age only after
+        # dispatch, so sending it once would publish
+        # it stale once its hold expired.
         tick = _tick_module()
         patcher = mock.patch.object(tick, "ROOT", self.root)
         patcher.start()
@@ -1903,9 +1904,10 @@ class TickTest(unittest.TestCase):
         unsent.pop("may_have_published")
         tick._save_deferred([unresolved, unsent])
         stored = json.loads(tick._deferred_path().read_text())
-        self.assertEqual([i["do"] for i in stored], ["open_issue"])
+        self.assertEqual([i["do"] for i in stored], [])
         fenced = json.loads(tick._fenced_path().read_text())
-        self.assertEqual([i["do"] for i in fenced], ["open_issue_fenced"])
+        self.assertEqual([i["do"] for i in fenced],
+                         ["open_issue_fenced", "open_issue_fenced"])
         loaded = tick._load_deferred()
         self.assertEqual([i["do"] for i in loaded], ["open_issue", "open_issue"])
         self.assertEqual(loaded[0]["op"], "aaaaaaaaaaaaaaaa")
@@ -2011,6 +2013,31 @@ class TickTest(unittest.TestCase):
         tick._save_deferred([])
         self.assertEqual(json.loads(tick._fenced_path().read_text()), [])
         self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+
+    def test_a_plain_create_is_fenced_from_the_older_reader(self):
+        # A create that was never sent is fenced too:
+        # the merge-base reader checks a hold's age
+        # only after dispatch, so a plain create left
+        # in the shared queue would be published stale
+        # by a rollback once its hold expired. Fenced,
+        # it waits where that reader cannot reach it
+        # and meets this reader's send-expiry refusal
+        # instead.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        plain = {"do": "open_issue", "intent": {"repo": "tiny-terminal/brain",
+                                                 "title": "t", "text": "b"},
+                 "tick": "2026-12-16T12:00:00Z", "n": 1, "deferred_at": 0.0}
+        tick._save_deferred([plain])
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+        fenced = json.loads(tick._fenced_path().read_text())
+        self.assertEqual(len(fenced), 1)
+        self.assertEqual(fenced[0]["do"], "open_issue_fenced")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["do"], "open_issue")
 
     def test_an_unreadable_queue_file_is_never_overwritten(self):
         # A fenced file that cannot be read is not

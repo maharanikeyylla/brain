@@ -2351,24 +2351,30 @@ def _fenced_path() -> Path:
 
 
 def _fenced_create(item: Mapping[str, Any]) -> bool:
-    """A queued create whose outcome is unresolved —
-    its POST may already have published, or it is a
-    rehearsal preview no live beat may dispatch. Such
-    a record is fenced from the merge-base reader,
-    which rebuilds a plain create from the shared
-    queue without the operation identity: it stands
+    """A queued issue create. Every create is fenced
+    from the merge-base reader, not only one whose
+    outcome is unresolved: that reader rebuilds a
+    plain create from the shared queue without the
+    operation identity and checks the hold's age
+    only after dispatch, so a plain create still
+    queued when its hold expires — one that survived
+    a handoff unsent — would be published stale by
+    a rollback, and restoring this reader afterwards
+    could not unpublish it. Fenced, the record stands
     in a file of its own, under a `do` that reader
     refuses, so a version handoff can neither
-    publish it a second time nor discard it — the
-    older reader clears `deferred.json` before
-    dispatch and drops the verbs it does not know,
-    so an unresolved create kept there would lose
-    its pending recovery on rollback. This reader
-    translates it back and reconciles it first, as
-    it always did."""
-    return item.get("do") == "open_issue" and bool(
-        item.get("may_have_published") or item.get("preview_only")
-        or item.get("rule") == "open_uncertain")
+    publish it late, publish it a second time, nor
+    discard it — the older reader clears
+    `deferred.json` before dispatch and drops the
+    verbs it does not know, so a create kept there
+    would also lose its pending recovery on
+    rollback. This reader translates it back and
+    reconciles it first, as it always did; a create
+    the rollback could not send simply waits in the
+    fenced file until this reader runs again, and
+    meets the send-expiry refusal then if its hold
+    has passed."""
+    return item.get("do") == "open_issue"
 
 
 class QueueUnreadable(Exception):
