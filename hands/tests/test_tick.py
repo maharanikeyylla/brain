@@ -2036,6 +2036,29 @@ class TickTest(unittest.TestCase):
         self.assertEqual((tick._fenced_path().read_text(),
                           tick._deferred_path().read_text()), before)
 
+    def test_a_queue_file_that_is_not_utf8_is_unreadable_not_fatal(self):
+        # Bytes that do not decode are unreadable
+        # the same way bytes that are not JSON are:
+        # the load refuses with QueueUnreadable (so
+        # the beat reports the queue error and sends
+        # nothing deferred) instead of dying on the
+        # decode, and neither file is overwritten.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tick._save_deferred([self._fenced_item()])
+        tick._fenced_path().write_bytes(b"\xff\xfe not utf-8 \x80\n")
+        before = (tick._fenced_path().read_bytes(), tick._deferred_path().read_bytes())
+        with self.assertRaises(tick.QueueUnreadable):
+            tick._load_deferred()
+        with self.assertRaises(tick.QueueUnreadable):
+            tick._save_deferred([])
+        with self.assertRaises(tick.QueueUnreadable):
+            tick.resume(time.monotonic() + 300)
+        self.assertEqual((tick._fenced_path().read_bytes(),
+                          tick._deferred_path().read_bytes()), before)
+
     def test_a_held_picture_is_not_sent_bare_by_a_short_wait_before_the_pause_ends(self):
         from teeny_hands.x import credit
 

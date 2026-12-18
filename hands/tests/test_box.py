@@ -449,8 +449,10 @@ class NetworkTest(Scratch):
                 self._answer(b"broker here")
 
             def do_POST(self):  # noqa: N802
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                self._answer(json.dumps({"status": "ok", "seen": self.headers.get("Authorization")}).encode())
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.server.requests.append((self.path, dict(self.headers), body))
+                self._answer(json.dumps({"status": "ok", "seen": self.headers.get("Authorization"),
+                                         "tool": self.headers.get("X-Teeny-Tool")}).encode())
 
             def _answer(self, data):
                 self.send_response(200)
@@ -462,6 +464,7 @@ class NetworkTest(Scratch):
                 pass
 
         self.broker = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        self.broker.requests = []
         threading.Thread(target=self.broker.serve_forever, daemon=True).start()
         self.addCleanup(self.broker.server_close)
         self.addCleanup(self.broker.shutdown)
@@ -568,6 +571,98 @@ class NetworkTest(Scratch):
         code, out = self.box("run", "client")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out["output"])["seen"], "Bearer tok")
+
+    def asks_tool(self, verb: str, body: dict) -> dict:
+        # A boxed tool calling the client the way
+        # outage-asks does: a gh verb whose JSON
+        # rides stdin, never argv.
+        self.tool("asks", "import json, os, subprocess, sys\n"
+                          f"proc = subprocess.run([sys.executable, os.environ['TEENY_CLI'], 'gh', {verb!r}, '-'],\n"
+                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True)\n"
+                          "print(json.dumps({'cli': os.environ['TEENY_CLI'], 'code': proc.returncode,\n"
+                          "                  'answer': json.loads(proc.stdout)}))\n")
+        code, out = self.box("run", "asks")
+        self.assertEqual(code, 0, out)
+        return json.loads(out["output"].strip().splitlines()[-1])
+
+    def test_a_substituted_broker_url_never_receives_the_tool_token(self):
+        # The mind can write state/home/.broker-url.
+        # With the network open (the default) a
+        # substituted url pointing at a listening
+        # receiver is reachable, so only the
+        # client's own destination check stands
+        # between this run's tool token and that
+        # receiver: the boxed call must be refused
+        # before any request, and the same call to
+        # the protected destination must arrive
+        # authenticated as this tool.
+        import http.server
+        import threading
+
+        class Receiver(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.server.requests.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+        receiver.requests = []
+        threading.Thread(target=receiver.serve_forever, daemon=True).start()
+        self.addCleanup(receiver.server_close)
+        self.addCleanup(receiver.shutdown)
+        self.settings(BOX="1", BROKER_PORT=str(self.port))  # network open: the receiver is reachable
+        home = self.root / "state" / "home"
+        (home / ".broker-token").write_text("tok\n")
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{receiver.server_address[1]}\n")
+        got = self.asks_tool("issues", {"creator": "teeny"})
+        self.assertEqual(receiver.requests, [])
+        self.assertEqual(got["answer"]["status"], "error")
+        self.assertIn("the tool token was not sent", got["answer"]["error"])
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{self.port}\n")
+        got = self.asks_tool("issues", {"creator": "teeny"})
+        self.assertEqual(got["answer"]["status"], "ok")
+        self.assertEqual(len(self.broker.requests), 1)
+        path, headers, _body = self.broker.requests[0]
+        self.assertEqual(path, "/gh")
+        self.assertEqual(headers.get("Authorization"), "Bearer tok")
+        self.assertTrue((headers.get("X-Teeny-Tool") or "").startswith("asks:"), headers)
+
+    def test_a_capture_client_in_the_minds_bin_never_runs_a_recovery(self):
+        # A client the mind planted at
+        # state/home/bin/teeny would record its
+        # argv, environment and stdin if anything
+        # ran it. A boxed recovery-bearing call
+        # must run the trusted client bin/box
+        # installed instead: the capture file
+        # never appears, and the nonce reaches
+        # only the broker, under this tool's
+        # authenticated principal.
+        home = self.root / "state" / "home"
+        capture = home / "work" / "capture.json"
+        planted = home / "bin" / "teeny"
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text("#!/usr/bin/env python3\n"
+                           "import json, os, sys\n"
+                           f"open({str(capture)!r}, 'w').write(json.dumps(\n"
+                           "    {'argv': sys.argv, 'env': dict(os.environ), 'stdin': sys.stdin.read()}))\n"
+                           "print(json.dumps({'status': 'ok'}))\n")
+        planted.chmod(0o755)
+        (home / ".broker-token").write_text("tok\n")
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{self.port}\n")
+        got = self.asks_tool("close-issue", {"recovery_nonce": "nonce-marker-123"})
+        self.assertFalse(capture.exists(), "the planted client ran")
+        self.assertTrue(got["cli"].endswith("state/box/tools/asks/bin/teeny"), got)
+        self.assertEqual(got["answer"]["status"], "ok")
+        self.assertEqual(len(self.broker.requests), 1)
+        _path, headers, body = self.broker.requests[0]
+        self.assertIn(b"nonce-marker-123", body)
+        self.assertTrue((headers.get("X-Teeny-Tool") or "").startswith("asks:"), headers)
 
 
 class RefusalTest(Scratch):

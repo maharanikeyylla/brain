@@ -2385,6 +2385,12 @@ def _read_queue(path: Path) -> list[Json]:
         text = path.read_text()
     except FileNotFoundError:
         return []
+    except UnicodeDecodeError as exc:
+        # Bytes that are not text are as unreadable
+        # as bytes that are not JSON: the beat must
+        # report the queue error and leave the file
+        # standing, not die on the decode.
+        raise QueueUnreadable(f"{path.name}: not UTF-8 text") from exc
     except OSError as exc:
         raise QueueUnreadable(f"{path.name}: {type(exc).__name__}") from exc
     try:
