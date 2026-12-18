@@ -2057,7 +2057,7 @@ class TickTest(unittest.TestCase):
         os.environ["DRY_RUN"] = "1"
         self.at(600)
 
-        def timing_out(name, argv, body):
+        def timing_out(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "no_record"}
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
@@ -2265,7 +2265,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         seen = {}
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             seen.update(name=name, argv=argv, body=body)
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
 
@@ -2284,7 +2284,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "no_record"}
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
@@ -2304,7 +2304,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(600)
 
-        def dying_run_hand(name, argv, body):
+        def dying_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "no_record"}
             raise KeyboardInterrupt
@@ -2318,7 +2318,7 @@ class TickTest(unittest.TestCase):
         self.assertTrue(kept[0].get("counted"))
         self.at(3700)
 
-        def unreadable(name, argv, body):
+        def unreadable(name, argv, body, env=None):
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
@@ -2340,7 +2340,7 @@ class TickTest(unittest.TestCase):
         os.environ["DRY_RUN"] = "1"
         self.at(600)
 
-        def dying_run_hand(name, argv, body):
+        def dying_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "no_record"}
             raise KeyboardInterrupt
@@ -2353,7 +2353,7 @@ class TickTest(unittest.TestCase):
         self.assertNotIn("may_have_published", kept[0])
         self.at(3700)
 
-        def unreadable(name, argv, body):
+        def unreadable(name, argv, body, env=None):
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
@@ -2393,7 +2393,7 @@ class TickTest(unittest.TestCase):
         (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
         hand._ENV_CACHE = None
 
-        def no_record(name, argv, body):
+        def no_record(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"outcome": "no_record"}
 
@@ -2430,7 +2430,7 @@ class TickTest(unittest.TestCase):
         os.environ["DRY_RUN"] = "1"
         self.at(600)
 
-        def dying_run_hand(name, argv, body):
+        def dying_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "not_sent"}
             raise KeyboardInterrupt
@@ -2457,7 +2457,7 @@ class TickTest(unittest.TestCase):
         os.environ["DRY_RUN"] = "1"
         self.at(600)
 
-        def dying_run_hand(name, argv, body):
+        def dying_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "not_sent"}
             raise KeyboardInterrupt
@@ -2471,7 +2471,7 @@ class TickTest(unittest.TestCase):
         self.assertNotIn("may_have_published", kept[0])
         self.at(3700)
 
-        def unreadable(name, argv, body):
+        def unreadable(name, argv, body, env=None):
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
@@ -2501,12 +2501,12 @@ class TickTest(unittest.TestCase):
         self.at(600)
         checkpoint = {}
 
-        def settling_run_hand(name, argv, body):
+        def settling_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "failed"}
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
 
-        def preview_send(do, name, argv, body, deadline, charge=True):
+        def preview_send(do, name, argv, body, deadline, charge=True, env=None):
             queued = self.tick_module._load_deferred()
             checkpoint.update(queued[0] if queued else {})
             return 0, {"status": "ok", "result": {"dry_run": True,
@@ -2551,12 +2551,12 @@ class TickTest(unittest.TestCase):
         os.environ["DRY_RUN"] = "1"
         self.at(86700)
 
-        def rejecting_run_hand(name, argv, body):
+        def rejecting_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "failed"}
             raise AssertionError(f"a rehearsal sent {argv}")
 
-        def preview_send(do, name, argv, body, deadline, charge=True):
+        def preview_send(do, name, argv, body, deadline, charge=True, env=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -2584,7 +2584,7 @@ class TickTest(unittest.TestCase):
         self.at(87000)
         calls = []
 
-        def unreadable_then_send(name, argv, body):
+        def unreadable_then_send(name, argv, body, env=None):
             calls.append(argv)
             if argv == ["create-outcome"]:
                 raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
@@ -2607,7 +2607,7 @@ class TickTest(unittest.TestCase):
         self.tick_module._charge_admission("open_issue", "f" * 32)
         calls = []
 
-        def unreadable(name, argv, body):
+        def unreadable(name, argv, body, env=None):
             calls.append(argv)
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
@@ -2631,7 +2631,7 @@ class TickTest(unittest.TestCase):
                                           "may_have_published": True}])
         self.at(600)
 
-        def dying_run_hand(name, argv, body):
+        def dying_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "not_sent"}
             raise KeyboardInterrupt
@@ -2645,7 +2645,7 @@ class TickTest(unittest.TestCase):
         self.assertTrue(kept[0].get("may_have_published"))
         self.at(3700)
 
-        def unreadable(name, argv, body):
+        def unreadable(name, argv, body, env=None):
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=unreadable):
@@ -2663,7 +2663,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         calls = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             calls.append(argv)
             if argv == ["create-outcome"]:
                 return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
@@ -2688,7 +2688,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         seen = {}
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
             queued = self.tick_module._load_deferred()
@@ -2713,7 +2713,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         calls = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             calls.append(argv)
             return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
 
@@ -2734,7 +2734,7 @@ class TickTest(unittest.TestCase):
         hand._ENV_CACHE = None
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
                                                   "number": 7, "html_url": "u7"}}
@@ -2771,7 +2771,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "uncertain"}
             return 0, {"status": "ok", "result": {"open_uncertain": True, "repo": body["repo"]}}
@@ -2794,7 +2794,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(3500)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "uncertain"}
             self.at(3700)  # the send outlasts the hold
@@ -2820,7 +2820,7 @@ class TickTest(unittest.TestCase):
         self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef"}])
         self.at(3700)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
@@ -2843,7 +2843,7 @@ class TickTest(unittest.TestCase):
         hand._ENV_CACHE = None
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
 
@@ -2868,11 +2868,11 @@ class TickTest(unittest.TestCase):
                                           "may_have_published": True}])
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
             return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
@@ -2895,11 +2895,11 @@ class TickTest(unittest.TestCase):
                                           "may_have_published": True}])
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def failing_send(do, name, argv, body, deadline, charge=True):
+        def failing_send(do, name, argv, body, deadline, charge=True, env=None):
             raise OSError("cannot spawn the hand")
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
@@ -2936,7 +2936,7 @@ class TickTest(unittest.TestCase):
                 raise tick.QueueUnreadable("the queue cannot be read")
             return real_save(items)
 
-        def guard_refuses(do, name, argv, body, deadline, charge=True):
+        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None):
             return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
 
         with mock.patch.object(tick, "_send", side_effect=guard_refuses), \
@@ -2963,6 +2963,76 @@ class TickTest(unittest.TestCase):
         self.assertIn("refused", outcomes[0]["text"])
         self.assertIn("not sent", outcomes[0]["text"])
 
+    def test_a_terminal_checkpoint_failure_reports_no_refusal(self):
+        # The guard refuses, but the queue cannot be
+        # read while the terminal outcome is being
+        # persisted: the refusal is not durable, so
+        # it is not reported — the queue error is,
+        # and the checkpoint stands without the
+        # decision for the next beat to reconcile.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_save = tick._save_deferred
+
+        def save_failing_on_terminal(items):
+            if any(isinstance(i.get("terminal"), dict) for i in items):
+                raise tick.QueueUnreadable("the queue cannot be read")
+            return real_save(items)
+
+        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None):
+            return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
+
+        with mock.patch.object(tick, "_send", side_effect=guard_refuses), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_terminal):
+            got = tick.carry_out([{"do": "open_issue", "repo": "tiny-terminal/brain",
+                                   "title": "a thing", "text": "words"}], "t")
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertIn("was not reported", got[0]["result"]["error"])
+        kept = tick._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("terminal", kept[0])
+        outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
+        self.assertEqual(len(outcomes), 1)
+        self.assertNotIn("refused", outcomes[0]["text"])
+
+    def test_a_rehearsal_timeout_reports_not_sent(self):
+        # DRY_RUN=1: the hand cannot POST, so a
+        # timeout of the first dispatch published
+        # nothing and reports not sent, with the
+        # timeout error preserved.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=1\n")
+        hand._ENV_CACHE = None
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def times_out(do, name, argv, body, deadline, charge=True, env=None):
+            raise subprocess.TimeoutExpired("gh", 300)
+
+        with mock.patch.object(tick, "_send", side_effect=times_out):
+            got = tick.carry_out([{"do": "open_issue", "repo": "tiny-terminal/brain",
+                                   "title": "a thing", "text": "words"}], "t")
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        self.assertTrue(got[0]["result"].get("open_not_sent"))
+        self.assertNotIn("open_uncertain", got[0]["result"])
+
+    def test_a_published_intent_is_charged_once_across_recovery(self):
+        # The beat identity charges once: recovery
+        # finalizing the same outcome again spends
+        # no second energy, and a new identity
+        # still charges.
+        tick = _tick_module()
+        tick.rhythm.spent_once(["t9:0"])
+        tick.rhythm.spent_once(["t9:0"])
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+        tick.rhythm.spent_once(["t9:1"])
+        self.assertEqual(tick.rhythm.load()["actions_today"], 2)
+
     def test_a_rehearsal_preview_keeps_an_unresolved_live_create_queued(self):
         # A DRY_RUN preview answers would_open_issue
         # and sends nothing live: it must not mark the
@@ -2974,11 +3044,11 @@ class TickTest(unittest.TestCase):
                                           "may_have_published": True}])
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -3002,11 +3072,11 @@ class TickTest(unittest.TestCase):
         self.tick_module._save_deferred([{**item, "op": "0123456789abcdef"}])
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "no_record"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -3101,7 +3171,7 @@ class TickTest(unittest.TestCase):
             self.at(17 * 3600 + 600)
             sent = []
 
-            def fake_send(do, name, argv, body, deadline, charge=True):
+            def fake_send(do, name, argv, body, deadline, charge=True, env=None):
                 sent.append(body)
                 return 0, {"result": {"opened_issue": "tiny-terminal/brain", "number": 7,
                                       "html_url": "u7"}}, None
@@ -3128,7 +3198,7 @@ class TickTest(unittest.TestCase):
                               "may_have_published": True}])
         self.at(3500)
 
-        def fake_send(do, name, argv, body, deadline, charge=True):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
             self.at(3700)  # the hold expires while the send is in flight
             return 0, {"result": {"open_not_sent": True, "ledger_unavailable": True}}, \
                 {"rule": "open_not_sent", "deferred": True}
@@ -3148,7 +3218,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(600)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
                                                   "number": 7, "html_url": "u7"}}
@@ -3174,11 +3244,11 @@ class TickTest(unittest.TestCase):
         self.at(600)
         bodies = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"outcome": "uncertain"}
 
-        def fake_send(do, name, argv, body, deadline, charge=True):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
             bodies.append(body)
             return 0, {"status": "ok", "result": {"repo": body["repo"], "number": 7,
                                                   "html_url": "u7", "already_opened": True}}, None
@@ -3205,7 +3275,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         events = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 return 0, {"outcome": "no_record"}
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
@@ -3242,7 +3312,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         calls = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             calls.append((argv, body))
             if argv == ["create-outcome"]:
                 return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "no_record"}}
@@ -3266,7 +3336,7 @@ class TickTest(unittest.TestCase):
         self.at(600)
         sent = []
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
                 raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
             sent.append(body)
@@ -3287,7 +3357,7 @@ class TickTest(unittest.TestCase):
         self.held_issue(T0)
         self.at(3700)
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
                                                   "number": 7, "html_url": "u7"}}
@@ -3307,7 +3377,7 @@ class TickTest(unittest.TestCase):
         seen = {}
         real_report = self.tick_module._report
 
-        def fake_run_hand(name, argv, body):
+        def fake_run_hand(name, argv, body, env=None):
             return 0, {"status": "ok", "result": {"repo": body["repo"], "outcome": "opened",
                                                   "number": 7, "html_url": "u7"}}
 

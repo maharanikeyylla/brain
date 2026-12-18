@@ -168,6 +168,30 @@ def spent(actions: int) -> None:
     save(state)
 
 
+def spent_once(keys: list[str]) -> None:
+    """spent(), once per beat identity: a published intent
+    whose outcome is finalized again on recovery (its
+    checkpoint outlived the beat that charged it) spends
+    no second energy, and one whose beat stopped before
+    charging still charges when recovery reports it."""
+    keys = [k for k in keys if isinstance(k, str) and k]
+    if not keys:
+        return
+    state = load()
+    charged = state.get("charged_beats")
+    charged = [k for k in charged if isinstance(k, str)] if isinstance(charged, list) else []
+    fresh = [k for k in keys if k not in charged]
+    if not fresh:
+        return
+    charged.extend(fresh)
+    state["charged_beats"] = charged[-2000:]
+    actions = len(fresh)
+    state["actions_today"] = int(state.get("actions_today", 0)) + actions
+    state["last_action_at"] = hand.now()
+    state.update(energy=max(0.0, _level(state) - ACTION_COST * actions), energy_at=hand.now(), quiet_streak=0)
+    save(state)
+
+
 def stirred() -> None:
     """Something came in: the next quiet moment comes at once again."""
     state = load()

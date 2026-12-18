@@ -153,6 +153,15 @@ if sys.argv[1] == "gh":
                                                              "restore_owed": True,
                                                              "number": body["number"],
                                                              "survivor": survivor}})); sys.exit(0)
+            if os.environ.get("FAKE_CLOSE") == "reopen_unconfirmed_cleanup":
+                # The reopen lands but the issue no
+                # longer reads as the selected ask:
+                # reopened, undo unconfirmed.
+                print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopened": True,
+                                                             "undo_unconfirmed": True,
+                                                             "classification_changed": True,
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
             if os.environ.get("FAKE_CLOSE") == "reopen_fail":
                 print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
                                                              "number": body["number"],
@@ -1453,6 +1462,26 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["phase"], record["reopens"], record["dup_pending"], record["dup_undo"]),
                          ("asked", 0, True, 4243))
         self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_an_unconfirmed_cleanup_reopen_keeps_the_pair(self):
+        # Cleanup's reopen lands but its undo is
+        # unconfirmed against the ask's
+        # classification: the pair stays owed and
+        # the unconfirmed issue is not adopted as
+        # the lane's ask.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "dup_undo": 4243, "dup_survivor": 4242,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="reopen_unconfirmed_cleanup")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["issue"], record["dup_undo"], record["dup_survivor"]),
+                         (4242, 4243, 4242))
 
     def test_recovery_names_the_checkpoint_window_to_the_hand(self):
         # Both asks closed after a checkpointed duplicate

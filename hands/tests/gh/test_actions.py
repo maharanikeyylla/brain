@@ -1683,7 +1683,7 @@ class IssueTest(Scratch):
 
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
-                         reply_title=True):
+                         reply_title=True, reply_empty=False):
         # The retitle lands before the reopen PATCH
         # answers: the PATCH reply itself carries the
         # repurposed title at the reopen's stamp, and
@@ -1716,6 +1716,8 @@ class IssueTest(Scratch):
         reply = view("2026-12-16T12:02:00Z")
         if not reply_title:
             reply.pop("title")
+        if reply_empty:
+            reply = {}
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       reply, when=open_lands_retitled)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
@@ -1757,6 +1759,21 @@ class IssueTest(Scratch):
         # not close an issue that reads as the ask
         # again.
         out = self._retitled_reopen(guard_title="the standing ask")
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+
+    def test_an_empty_reply_cannot_witness_a_compensating_close(self):
+        # The reopen PATCH answers with an empty
+        # reply and the confirmation GET then shows
+        # the retitle: the GET cannot date that
+        # retitle to before the PATCH, so it is no
+        # witness and the undo closes nothing.
+        out = self._retitled_reopen(reply_empty=True)
         self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))

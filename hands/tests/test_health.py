@@ -480,7 +480,7 @@ class HealthTest(unittest.TestCase):
                             "title": f"Teeny's model is not answering (since {health._when(T0)})",
                             "body": "b"}}
         got = health._close_issue(alarm, "closing")
-        self.assertTrue(got.get("reopened"))
+        self.assertFalse(got.get("reopened"))
         self.assertTrue(got.get("retitled"))
         self.assertTrue(alarm["close_superseded_by_retitle"])
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
@@ -596,7 +596,7 @@ class HealthTest(unittest.TestCase):
                             "title": "Teeny's model is not answering (since x)",
                             "body": "b"}}
         got = health._close_issue(alarm, "closing")
-        self.assertTrue(got.get("reopened"))
+        self.assertFalse(got.get("reopened"))
         self.assertTrue(got.get("retitled"))
         self.assertTrue(alarm["close_superseded_by_retitle"])
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
@@ -620,7 +620,7 @@ class HealthTest(unittest.TestCase):
                             "title": "Teeny's model is not answering (since x)",
                             "body": "b"}}
         got = health._close_issue(alarm, "closing")
-        self.assertTrue(got.get("reopened"))
+        self.assertFalse(got.get("reopened"))
         self.assertTrue(got.get("retitled"))
         self.assertIn("before its recovery close was sent", got["issue_error"])
         self.assertTrue(alarm["close_superseded_by_retitle"])
@@ -2554,6 +2554,26 @@ class HealthTest(unittest.TestCase):
                                checkpoint=lambda: (_ for _ in ()).throw(OSError("full")))
         self.assertEqual(sent, [])
         self.assertTrue(alarm["issue_error"].startswith("uncertain"))
+
+    def test_a_saved_checkpoint_preserves_an_uncertain_create(self):
+        # The retry's checkpoint succeeds this time:
+        # the saved record must still carry the
+        # earlier uncertainty, not a fresh
+        # `not sent yet` that would send recovery
+        # down the adoption path. And the binding
+        # takes the title the hand published (its
+        # styled create title), not the draft's.
+        alarm = {"ref": "cron:1", "opened_at": T0, "issue": None,
+                 "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it",
+                 "notice": {"repo": "tiny-terminal/brain", "title": "draft title", "body": "b",
+                            "op": "ab" * 16}}
+        saved = []
+        with mock.patch.object(health.gh, "open_issue",
+                               return_value={"number": 41, "title": "published title"}):
+            health._open_issue(alarm, alarm["notice"],
+                               checkpoint=lambda: saved.append(alarm["issue_error"]))
+        self.assertTrue(saved[0].startswith("uncertain"))
+        self.assertEqual(alarm["verified_issue_title"], "published title")
 
     def test_a_recovered_record_never_occupies_the_published_active_slot(self):
         state = health.load()

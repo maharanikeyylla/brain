@@ -1531,7 +1531,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # retry instead of the exception escaping.
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
         if state == "opened":
-            return {"opened_issue": repo, "number": recorded.get("number"),
+            return {"opened_issue": repo, "number": recorded.get("number"), "title": fields["title"],
                     "html_url": recorded.get("html_url"), "already_opened": True}
         proven_unsent = False
         if state == "uncertain":
@@ -1568,7 +1568,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             if state == "uncertain" and proven_unsent:
                 retired, rinfo = _retire_unsent_intent(repo, False, fields["title"], identity)
                 if retired == "opened":
-                    return {"opened_issue": repo, "number": rinfo.get("number"),
+                    return {"opened_issue": repo, "number": rinfo.get("number"), "title": fields["title"],
                             "html_url": rinfo.get("html_url"), "already_opened": True}
                 if retired != "retired":
                     return {"open_uncertain": True, "repo": repo, "op": identity}
@@ -1615,7 +1615,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         claim, claimed = _claim_create_send(repo, False, fields["title"], identity,
                                             intent_rowid=intent_rowid)
         if claim == "opened":
-            return {"opened_issue": repo, "number": claimed.get("number"),
+            return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                     "html_url": claimed.get("html_url"), "already_opened": True,
                     **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
         if claim == "uncertain":
@@ -1688,7 +1688,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                 **({"op": identity} if identity else {})}
     _record("open-issue", repo, False, number, url=opened.get("html_url"), title=fields["title"],
             **({"op": identity} if identity else {}))
-    out = {"opened_issue": repo, "number": number, "html_url": opened.get("html_url")}
+    out = {"opened_issue": repo, "number": number, "html_url": opened.get("html_url"),
+           "title": fields["title"]}
     if labels:
         # Asked for, never required (as hands/ladder labels its proposals): a
         # label the repository does not have leaves the issue open, unlabelled.
@@ -2379,8 +2380,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True}
-            patched = reply
-            if not isinstance(reply, dict) or reply.get("state") != "open":
+            # Only the PATCH reply itself can witness
+            # the reopen for compensation below: a
+            # confirmation GET read after the PATCH
+            # cannot date a retitle to before it, so
+            # the GET confirms the open state and
+            # nothing more. A reply that does not
+            # itself confirm the open state leaves
+            # the witness empty, and the fresh-read
+            # branch below answers unconfirmed.
+            patched = reply if isinstance(reply, dict) and reply.get("state") == "open" else {}
+            if not patched:
                 # The reply does not confirm the reopen:
                 # read the issue back before claiming it.
                 try:
@@ -2389,7 +2399,6 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     return {**base, "reopen_failed": True}
                 if standing is None or standing.get("state") != "open":
                     return {**base, "reopen_failed": True}
-                patched = standing
             # The reopen stands confirmed by the reply
             # or the readback above: ordinary listings
             # cached while the issue stood closed are

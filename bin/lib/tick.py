@@ -2297,7 +2297,7 @@ def _rewrite(do: str, intent: Mapping[str, Any], length: int, limit: int, deadli
 
 
 def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
-          charge: bool = True) -> tuple[int, Json, Json | None]:
+          charge: bool = True, env: Mapping[str, str] | None = None) -> tuple[int, Json, Json | None]:
     """The hand call, and once more after a short pacing wait when the beat
     has the time. The third value says how it was held back (None when it
     was not): its `rule` (the pacing's, or JUDGE_OUTAGE), and `deferred` when
@@ -2308,7 +2308,7 @@ def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
     intent is charged once, however often its send is retried."""
     if charge and do in MIND_CAPS:
         _count_capped(do)
-    code, out = _run_hand(name, argv, body)
+    code, out = _run_hand(name, argv, body, **({"env": env} if env is not None else {}))
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if do == "open_issue" and code == 0 and result.get("open_not_sent"):
         # The hand sent nothing (its ledger could not
@@ -2334,7 +2334,7 @@ def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
         return code, out, {**paced, "deferred": True}
     time.sleep(pause)
     paced["waited"] = round(pause, 3)
-    code, out = _run_hand(name, argv, body)
+    code, out = _run_hand(name, argv, body, **({"env": env} if env is not None else {}))
     if do in RETRIED and _judge_failed(code, out):
         paced.update(rule=JUDGE_OUTAGE, deferred=True)
     elif _paced_wait(do, code, out) is not None:
@@ -2496,6 +2496,13 @@ def _load_deferred() -> list[Json]:
             # the stale copy cannot replay the create
             # a second time beside its fenced twin.
             continue
+        if isinstance(item.get("terminal"), dict) and _queue_key(item) in seen:
+            # The fenced twin of this decided record
+            # already stands (a stop between the
+            # fenced write and the shared rewrite):
+            # the shared copy is stale and must not
+            # replay beside it.
+            continue
         if item.get("do") == "open_issue_fenced":
             # A fenced record an older build of this
             # reader left in the shared queue: it joins
@@ -2532,12 +2539,21 @@ def _resides_fenced(item: Mapping[str, Any]) -> bool:
     between the two replacements turns into a lost
     request."""
     return _fenced_create(item) or (
-        item.get("do") == "open_issue" and item.get("fenced") is True)
+        item.get("do") == "open_issue" and item.get("fenced") is True) or (
+        # A decided outcome lives fenced whatever
+        # its verb: the merge-base reader ignores
+        # the terminal record and would dispatch
+        # the work again — a refused reply could
+        # publish under a later allow — so the
+        # record waits where only this reader
+        # finalizes it.
+        isinstance(item.get("terminal"), dict))
 
 
 def _save_deferred(items: list[Json]) -> None:
     stamped = [{**i, "fenced": True} if _fenced_create(i) else i for i in items]
-    fenced = [{**i, "do": "open_issue_fenced"} for i in stamped if _resides_fenced(i)]
+    fenced = [{**i, "do": "open_issue_fenced"} if i.get("do") == "open_issue" else i
+              for i in stamped if _resides_fenced(i)]
     queued = [i for i in stamped if not _resides_fenced(i)]
     # Ownership moves between two independently
     # replaced files, so the writes are ordered to
@@ -2584,7 +2600,8 @@ def _terminal_record(entry: Mapping[str, Any]) -> Json:
     holds the refusal under the same `tick:n`
     identity (`stimuli.add` keeps the first)."""
     return {k: entry[k] for k in
-            ("status", "result", "paced", "rewrite", "rewritten", "resolved", "pitched", "note", "learned")
+            ("status", "result", "paced", "rewrite", "rewritten", "resolved", "pitched", "note", "learned",
+             "charge_key")
             if k in entry}
 
 
@@ -2752,7 +2769,7 @@ def resume(deadline: float) -> list[Json]:
     kept: list[Json] = []
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
-        entry: Json = {"do": do}
+        entry: Json = {"do": do, "charge_key": f"{item.get('tick')}:{item.get('n', 0)}"}
         # A create already queued as uncertain keeps
         # that state until reconciliation proves an
         # outcome: a lookup that cannot be read proves
@@ -2777,7 +2794,17 @@ def resume(deadline: float) -> list[Json]:
                 entry["intent"] = dict(intent)
                 results.append(entry)
                 _report(str(item.get("tick")), item.get("n", 0), entry)
-                _save_deferred([*items[index + 1:], *kept])
+                try:
+                    _save_deferred([*items[index + 1:], *kept])
+                except (OSError, QueueUnreadable):
+                    # The decided outcome is already
+                    # appended and reported exactly
+                    # once; a cleanup failure leaves
+                    # the terminal record standing for
+                    # the next beat to finalize again,
+                    # never a dispatch failure that
+                    # rewrites or repeats this entry.
+                    pass
                 continue
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
@@ -2786,7 +2813,10 @@ def resume(deadline: float) -> list[Json]:
                 kept.append(item)
                 entry["intent"] = dict(intent)
                 results.append(entry)
-                _save_deferred([*items[index + 1:], *kept])
+                try:
+                    _save_deferred([*items[index + 1:], *kept])
+                except (OSError, QueueUnreadable):
+                    pass  # as above: the entry stands once; the queue is re-read next beat
                 continue
             if do == "open_issue":
                 # Reconciliation is read-only, so it runs
@@ -2860,8 +2890,29 @@ def resume(deadline: float) -> list[Json]:
                     _landed(entry, do, intent, 0, landed, [], [])
                     entry["intent"] = dict(intent)
                     results.append(entry)
+                    # A confirmed opening is a decided
+                    # outcome like any other: persist it
+                    # as the item's terminal record
+                    # before reporting, so a stop before
+                    # removal leaves recovery the
+                    # confirmation to finalize instead
+                    # of a lookup that may come back
+                    # unreadable and contradict it.
+                    try:
+                        _save_deferred([{**item, "terminal": _terminal_record(entry)},
+                                        *items[index + 1:], *kept])
+                    except (OSError, QueueUnreadable) as exc:
+                        entry.update(status="error",
+                                     result={"error": f"the deferred queue cannot be read ({exc}); "
+                                                      "the confirmed opening was not reported and its "
+                                                      "checkpoint stands for the next beat"})
+                        _report(str(item.get("tick")), item.get("n", 0), entry)
+                        continue
                     _report(str(item.get("tick")), item.get("n", 0), entry)
-                    _save_deferred([*items[index + 1:], *kept])
+                    try:
+                        _save_deferred([*items[index + 1:], *kept])
+                    except (OSError, QueueUnreadable):
+                        pass  # the terminal record stands; the next beat finalizes it
                     continue
             if do == "open_issue" and not hand.dry_run() and (
                     item.get("preview_only")
@@ -3060,7 +3111,8 @@ def resume(deadline: float) -> list[Json]:
                     item["charge_required"] = True
                 _save_deferred([item, *items[index + 1:], *kept])
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
-                                                 charge=False if do == "open_issue" else not counted)
+                                                 charge=False if do == "open_issue" else not counted,
+                                                 env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
             entry["paced"] = {**(paced or {}), "resumed": True, "deferred_at": item.get("deferred_at"),
                               "held_by": item.get("rule") or PACED.get(do)}
             held = bool(paced and paced.get("deferred"))
@@ -3236,10 +3288,27 @@ def resume(deadline: float) -> list[Json]:
         # absorbs — never a dispatch repeated over an
         # outcome the mind already heard.
         if entry["status"] != "deferred":
-            _save_deferred([{**item, "terminal": _terminal_record(entry)},
-                            *items[index + 1:], *kept])
+            try:
+                _save_deferred([{**item, "terminal": _terminal_record(entry)},
+                                *items[index + 1:], *kept])
+            except (OSError, QueueUnreadable) as exc:
+                # The decision is not durable, so it
+                # is not reported: publishing it now
+                # could let a later beat dispatch
+                # over an outcome the mind already
+                # heard. The queue error is reported
+                # instead and the checkpoint stands.
+                entry.update(status="error",
+                             result={"error": f"the deferred queue cannot be read ({exc}); "
+                                              "the outcome was not reported and its checkpoint "
+                                              "stands for the next beat"})
+                _report(str(item.get("tick")), item.get("n", 0), entry)
+                continue
             _report(str(item.get("tick")), item.get("n", 0), entry)
-        _save_deferred([*items[index + 1:], *kept])
+        try:
+            _save_deferred([*items[index + 1:], *kept])
+        except (OSError, QueueUnreadable):
+            pass  # a persisted terminal record (or the kept item) stands for the next beat
     return results
 
 
@@ -3372,8 +3441,16 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                             if i.get("tick") == tick and i.get("n") == n
                                             and i.get("op") == checkpoint_op else i
                                             for i in _load_deferred()])
+                    # The rehearsal decision is captured
+                    # here, where the admission charge
+                    # was skipped, and carried into the
+                    # child hand: DRY_RUN flipping to
+                    # live before the hand starts must
+                    # not turn this preview into an
+                    # uncharged live create.
                     code, out, paced = held_now or _send(do, name, argv, body, deadline,
-                                                         charge=do != "open_issue")
+                                                         charge=do != "open_issue",
+                                                         env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
                     counted = held_now is None and do in MIND_CAPS
                     over = _too_long(code, out) if do in REWRITTEN else None
                     if over:
@@ -3449,13 +3526,19 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
             if do == "open_issue":
                 # Timed out after launch: the write-ahead
                 # queue entry stands and reconciles the
-                # same identity next beat.
+                # same identity next beat. A rehearsal's
+                # hand cannot POST, so its timeout
+                # published nothing and reports not
+                # sent, exactly as resume() reports it.
                 entry.update(status="deferred",
-                             result={"open_uncertain": True, "error": str(exc)[:300]})
+                             result={**({"open_not_sent": True} if hand.dry_run()
+                                        else {"open_uncertain": True}),
+                                     "error": str(exc)[:300]})
             else:
                 entry.update(status="error", result={"error": str(exc)[:300]})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
             entry.update(status="error", result={"error": str(exc)[:300]})
+        entry["charge_key"] = f"{tick}:{n}"
         entry["intent"] = {k: v for k, v in intent.items() if k != "do"}
         if entry["status"] == "done" and (do in beat_asks.INTENTS or entry.get("pitched")):
             _track(do, entry, body)
@@ -3479,14 +3562,23 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                     if i.get("tick") == tick and i.get("n") == n
                                     and i.get("op") == checkpoint_op else i
                                     for i in _load_deferred()])
-                except QueueUnreadable as exc:
-                    # The checkpoint stands without the
-                    # decision: the report below still
-                    # goes out, and the removal after it
-                    # will fail the same way, leaving the
-                    # create to reconcile next beat.
-                    print(f"[tick] deferred queue unreadable ({exc}); terminal outcome not persisted",
-                          file=sys.stderr)
+                except (OSError, QueueUnreadable) as exc:
+                    # The decision is not durable, so
+                    # the terminal outcome is not
+                    # reported: the inbox would hold
+                    # a refusal (or a success) the
+                    # queue cannot finalize, and a
+                    # later beat could dispatch over
+                    # it. The queue error is reported
+                    # instead; the checkpoint stands
+                    # without the decision and the
+                    # create reconciles next beat.
+                    entry.update(status="error",
+                                 result={"error": f"the deferred queue cannot be read ({exc}); "
+                                                  "the outcome was not reported and its checkpoint "
+                                                  "stands for the next beat"})
+                    _report(tick, n, entry)
+                    continue
             _report(tick, n, entry)
             if checkpoint_op:
                 # The outcome is reported; only now does
@@ -3964,6 +4056,19 @@ def _sent(results: list[Mapping[str, Any]]) -> int:
                and not (r.get("paced") or {}).get("reconciled"))
 
 
+def _sent_keys(results: list[Mapping[str, Any]]) -> list[str]:
+    """The beat identities _sent counts, so the rhythm charge
+    lands once per published intent: a terminal outcome
+    finalized again after its checkpoint outlived the beat
+    that charged it carries its original identity and is
+    not charged a second time, while one whose beat stopped
+    before charging still charges on recovery."""
+    return [str(r["charge_key"]) for r in results
+            if r["do"] in ROUTES and r["status"] == "done"
+            and not (r.get("paced") or {}).get("reconciled")
+            and isinstance(r.get("charge_key"), str) and r["charge_key"]]
+
+
 def _failed_beat(tick: str, text: str) -> None:
     """A failed beat, told to the next one first (stimuli.FIRST): its prose
     stays on the mind's thread, and live, 2026-11-19 02:21, an answer cut off
@@ -3998,7 +4103,7 @@ def _beat(deadline: float) -> Json:
         resumed = [{"do": "deferred_queue", "status": "error", "intent": {},
                     "result": {"error": f"the deferred queue cannot be read ({exc}); "
                                          "nothing deferred was sent and the queue was left unchanged"}}]
-    rhythm.spent(_sent(resumed))
+    rhythm.spent_once(_sent_keys(resumed))
     more: Json = {"resumed": resumed} if resumed else {}
     dispatched = dispatch()
     if dispatched:
@@ -4072,7 +4177,7 @@ def _beat(deadline: float) -> Json:
     # batch to the next one and answer it twice.
     stimuli.settle(tick)
     results = carry_out(intents, tick, items, deadline)
-    rhythm.spent(_sent(results))
+    rhythm.spent_once(_sent_keys(results))
     if not any(r["do"] != "skip" for r in results):
         # Silence toward others is fine; silence inward is not. Without
         # asking again (a turn costs), the thought becomes the beat's act:

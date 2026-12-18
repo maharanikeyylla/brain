@@ -1153,7 +1153,17 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
         alarm["notice"] = notice
     prior_error = alarm.get("issue_error")
     if checkpoint is not None and not hand.dry_run():
-        alarm["issue_error"] = "not sent yet: the notice is checkpointed and its create is owed"
+        # The checkpoint records this attempt's owed
+        # create, but an earlier attempt the record
+        # still calls uncertain (or checkpointed and
+        # owed) keeps that standing in the saved
+        # record too: overwriting it with a fresh
+        # `not sent yet` would send recovery down
+        # the adoption path, which never asks the
+        # hand to reconcile the saved operation.
+        prior = str(prior_error or "")
+        if not (prior.startswith("uncertain") or prior.startswith("not sent yet")):
+            alarm["issue_error"] = "not sent yet: the notice is checkpointed and its create is owed"
         try:
             checkpoint()
         except OSError:
@@ -1231,7 +1241,7 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
         number = got.get("number")
         if isinstance(number, int) and number > 0:
             alarm["issue"] = number
-            _bind_verified_issue_title(alarm, notice.get("title"))
+            _bind_verified_issue_title(alarm, got.get("title") or notice.get("title"))
             alarm["issue_error"] = None
             alarm["issue_dry_run"] = False
         else:
@@ -1409,7 +1419,7 @@ def _reconcile_saved_create(alarm: Json, notice: Json | None) -> str:
     number = got.get("number")
     if isinstance(number, int) and number > 0 and got.get("opened_issue"):
         alarm["issue"] = number
-        _bind_verified_issue_title(alarm, notice.get("title"))
+        _bind_verified_issue_title(alarm, got.get("title") or notice.get("title"))
         alarm["issue_error"] = None
         alarm["issue_dry_run"] = False
         return "opened"
@@ -3159,7 +3169,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             same_alarm = title in expected
             if not same_alarm:
                 alarm["close_superseded_by_retitle"] = True
-                return {"reopened": True, "retitled": True,
+                return {"retitled": True,
                         "issue_error": "the alarm issue was retitled for another incident "
                                        + ("after the recovery close was sent" if retry
                                           else "before its recovery close was sent")
@@ -3232,6 +3242,37 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             if not made.get("commented"):
                 return {"issue_error": "the recovery comment was not confirmed; the next check tries again"}
             alarm["recovery_commented"] = True
+    if (retry or expected) and not hand.dry_run():
+        # The binding read above predates the
+        # recovery comment and its checkpoint: an
+        # operator who repurposed the issue during
+        # that work must not meet a number-only
+        # PATCH. Read the bound title again
+        # immediately before dispatch; a changed
+        # title keeps the confirmed comment
+        # progress and leaves the issue open. The
+        # final PATCH stays unconditional — GitHub
+        # offers no conditional write — so this
+        # narrows the window to the PATCH itself.
+        from teeny_hands.gh.client import GitHubApi, split_repo
+        try:
+            owner, name = split_repo(repo)
+            standing = GitHubApi.from_settings().issue(owner, name, int(number))
+        except Exception:  # noqa: BLE001 - unverifiable state: do not close blind
+            return {"issue_error": "the alarm issue's title could not be verified before"
+                                   " its recovery close; the next check tries again"}
+        if isinstance(standing, Mapping):
+            if standing.get("state") == "closed":
+                return {}
+            now_title = standing.get("title")
+            if not isinstance(now_title, str):
+                return {"issue_error": "the alarm issue's title could not be verified before"
+                                       " its recovery close; the next check tries again"}
+            if expected and now_title not in expected:
+                alarm["close_superseded_by_retitle"] = True
+                return {"retitled": True,
+                        "issue_error": "the alarm issue was retitled for another incident "
+                                       "before its recovery close was sent, so it is left open"}
     if not hand.dry_run():
         # Checkpoint the attempt immediately before
         # dispatch, after the recovery comment: a
@@ -3408,6 +3449,13 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
     _publish_owed_model_alarm(state, alarm, now, holds, errors)
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.",
                           checkpoint=lambda: save(state))
+    if closed.get("retitled"):
+        alarm["pending"] = None
+        alarm["issue_error"] = None
+        _recovered_once(alarm, first, recovered_at, holds, errors,
+                        f"the alarm issue {_alarm_repo(alarm)}#{alarm['issue']} was retitled for"
+                        " another incident, so it is left open for the operators.")
+        return True
     if closed.get("reopened"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -3787,6 +3835,13 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     else:
         close_comment = "Every enabled cron job is on schedule again. Closing."
     closed = _close_issue(alarm, close_comment, checkpoint=checkpoint)
+    if closed.get("retitled"):
+        alarm["pending"] = None
+        alarm["issue_error"] = None
+        _cron_recovered_once(alarm, recovered_at,
+                             " the alarm issue was retitled for another incident,"
+                             " so it is left open for the operators.", still_stale=others_stale)
+        return True
     if closed.get("reopened"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -4285,11 +4340,21 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         down = f"from {_when(alarm['since'])} to {_when(outage['answered_at'])}"
         closed = _close_issue(alarm, f"A playbook draft was answered again. The drafts failed {down}. Closing.")
         out.update(closed)
-        stimuli.add("health", "recovered", alarm["ref"],
-                    f"health: your playbook drafts are answered again. the model provider failed them {down}.",
-                    payload={"since": alarm["since"], "recovered_at": now, "issue": _confirmed_issue(alarm)})
-        out["act_alarm"] = "cleared"
-        alarm = None
+        if not alarm.get("recovered"):
+            stimuli.add("health", "recovered", alarm["ref"],
+                        f"health: your playbook drafts are answered again. the model provider failed them {down}.",
+                        payload={"since": alarm["since"], "recovered_at": now, "issue": _confirmed_issue(alarm)})
+            alarm["recovered"] = True
+        if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+            # The close could not be verified or
+            # confirmed: the alarm stands so the next
+            # healthy check retries it, instead of
+            # clearing over an issue nothing closed.
+            alarm["issue_error"] = closed["issue_error"]
+            out["act_alarm"] = "closing"
+        else:
+            out["act_alarm"] = "cleared"
+            alarm = None
     elif alarm:
         if not alarm.get("issue") and runs:
             _open_issue(alarm, _act_issue(outage))
@@ -4411,7 +4476,7 @@ def _watch_memory(state: Json, now: float) -> Json:
                 alarm["recovered"] = True
             closed = _close_issue(alarm, f"An embedding worked again. Memory had none {down}. Closing.")
             out.update(closed)
-            if closed.get("issue_error"):
+            if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
                 state["memory_alarm"] = alarm
                 out["memory_alarm"] = "closing"
                 return out
@@ -4539,12 +4604,22 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                 said = (f"health: your {book} playbook has had no failed run for {days} days. its runs failed"
                         f" since {_when(alarm['since'])}. closing the alarm.")
             closed = _close_issue(alarm, note)
-            stimuli.add("health", "recovered", alarm["ref"], said,
-                        payload={"playbook": book, "since": alarm["since"], "recovered_at": now,
-                                 "issue": _confirmed_issue(alarm)})
-            alarms.pop(book)
-            out[book] = "cleared"
-            problems += [f"{book}: {closed['issue_error']}"] if closed else []
+            if not alarm.get("recovered"):
+                stimuli.add("health", "recovered", alarm["ref"], said,
+                            payload={"playbook": book, "since": alarm["since"], "recovered_at": now,
+                                     "issue": _confirmed_issue(alarm)})
+                alarm["recovered"] = True
+            if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+                # As in _watch_act: an unverified or
+                # unconfirmed close keeps the alarm for
+                # the next healthy check to retry.
+                alarm["issue_error"] = closed["issue_error"]
+                out[book] = "closing"
+                problems += [f"{book}: {closed['issue_error']}"]
+            else:
+                alarms.pop(book)
+                out[book] = "cleared"
+                problems += [f"{book}: {closed['issue_error']}"] if closed else []
         elif alarm:
             if not alarm.get("issue") and now_found["runs"]:
                 _open_issue(alarm, _playbook_issue(book, now_found))

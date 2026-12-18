@@ -1480,6 +1480,16 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
             result, _, close_refused, _, _ = gh_call("close-issue", body)
+            if result is not None and result.get("undo_unconfirmed") \
+                    and not result.get("recovery_terminal") and not result.get("restore_owed"):
+                # The reopen stands but its undo could
+                # not be confirmed against the ask's
+                # classification: the pair stays owed
+                # until a later run settles it, instead
+                # of adopting an issue that may no
+                # longer read as this lane's ask.
+                errors.append(f"{lane}: ask #{owed} reopen is unconfirmed; its duplicate recovery stays pending")
+                return
             if result is not None and (result.get("reopened") or result.get("target_open")):
                 clear_pair()
                 # The reopen may have landed beside another
