@@ -623,7 +623,7 @@ def to_issue(got: Mapping[str, Any]) -> Json:
         "state": got.get("state"),
         "title": got.get("title"),
         "user": _login(got.get("user")),
-        "labels": [label.get("name") for label in got.get("labels") or [] if isinstance(label, Mapping)],
+        "labels": [label.get("name") for label in (got.get("labels") if isinstance(got.get("labels"), list) else []) if isinstance(label, Mapping)],
         "comments": got.get("comments"),
         "created_at": got.get("created_at"),
         "updated_at": got.get("updated_at"),

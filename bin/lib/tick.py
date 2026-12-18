@@ -2822,7 +2822,8 @@ def resume(deadline: float) -> list[Json]:
                 entry["intent"] = dict(intent)
                 results.append(entry)
                 _report(str(item.get("tick")), item.get("n", 0), entry)
-                _charge_entry(entry)
+                if not _charge_entry(entry):
+                    continue  # the terminal record stands; the next beat charges it
                 try:
                     _save_deferred([*items[index + 1:], *kept])
                 except (OSError, QueueUnreadable):
@@ -2937,20 +2938,19 @@ def resume(deadline: float) -> list[Json]:
                                                       "checkpoint stands for the next beat"})
                         _report(str(item.get("tick")), item.get("n", 0), entry,
                                 identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
-                        # The failed save wrote nothing
-                        # durable for this item, so it
-                        # rides in `kept`: a later item's
-                        # successful save writes the
-                        # remaining items and `kept`, and
-                        # omitting this one here would
-                        # drop its checkpoint from that
-                        # write — the next beat would
-                        # have no queue entry left to
-                        # reconcile it with.
-                        kept.append(item)
-                        continue
+                        # Stop the replay pass: the save
+                        # may have committed the terminal
+                        # record to the fenced file before
+                        # failing, and a later item's save
+                        # could overwrite that decision
+                        # with this older item. The queue
+                        # on disk — checkpoint and any
+                        # committed terminal record —
+                        # stands for the next beat.
+                        break
                     _report(str(item.get("tick")), item.get("n", 0), entry)
-                    _charge_entry(entry)
+                    if not _charge_entry(entry):
+                        continue  # the terminal record stands; the next beat charges it
                     try:
                         _save_deferred([*items[index + 1:], *kept])
                     except (OSError, QueueUnreadable):
@@ -3348,15 +3348,22 @@ def resume(deadline: float) -> list[Json]:
                                               "stands for the next beat"})
                 _report(str(item.get("tick")), item.get("n", 0), entry,
                         identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
-                # As in the reconciled branch above:
-                # the item rides in `kept` so a
-                # later item's save cannot omit the
-                # checkpoint this failed save left
-                # standing.
-                kept.append(item)
-                continue
+                # Stop the replay pass, as in the
+                # reconciled branch above: a partial
+                # save may already have committed
+                # this terminal record, and requeueing
+                # a dispatched non-issue intent would
+                # dispatch it again. The queue on
+                # disk stands for the next beat.
+                break
             _report(str(item.get("tick")), item.get("n", 0), entry)
-            _charge_entry(entry)
+            if not _charge_entry(entry):
+                # Accounting failed after the report:
+                # the terminal record rides in kept so
+                # the removal save below cannot drop
+                # the only record the charge can be
+                # retried from.
+                kept.append({**item, "terminal": _terminal_record(entry)})
         try:
             _save_deferred([*items[index + 1:], *kept])
         except (OSError, QueueUnreadable):
@@ -3638,8 +3645,8 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
             # the beat-level charge would otherwise
             # leave a published intent nobody charged
             # and no record left to charge it from.
-            _charge_entry(entry)
-            if checkpoint_op:
+            charged = _charge_entry(entry)
+            if checkpoint_op and charged:
                 # The outcome is reported; only now does
                 # the dispatch checkpoint leave the
                 # queue, so a beat stopped between the
@@ -4166,7 +4173,7 @@ def _terminal_charge_keys() -> list[str]:
             if isinstance(i.get("terminal"), dict)]
 
 
-def _charge_entry(entry: Mapping[str, Any]) -> None:
+def _charge_entry(entry: Mapping[str, Any]) -> bool:
     """Records one decided outcome's rhythm charge
     durably, while its terminal record still stands:
     the checkpoint is removed only after this, so a
@@ -4176,7 +4183,17 @@ def _charge_entry(entry: Mapping[str, Any]) -> None:
     intent nobody charged, and never a second charge
     (`spent_once` dedupes by key, and the beat-level
     call that follows is then a no-op for it)."""
-    rhythm.spent_once(_sent_keys([entry]), keep=_terminal_charge_keys())
+    try:
+        rhythm.spent_once(_sent_keys([entry]), keep=_terminal_charge_keys())
+    except OSError:
+        # An accounting failure is not a dispatch
+        # outcome: the caller keeps the terminal
+        # record standing, so the next beat
+        # finalizes and charges it — the entry is
+        # never rewritten as a dispatch error and
+        # the remaining intents still run.
+        return False
+    return True
 
 
 def _failed_beat(tick: str, text: str) -> None:

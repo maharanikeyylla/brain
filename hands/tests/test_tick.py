@@ -3052,6 +3052,30 @@ class TickTest(unittest.TestCase):
         tick.rhythm.spent_once(["t9:0"], keep=["t9:0"])
         self.assertEqual(tick.rhythm.load()["actions_today"], before)
 
+    def test_no_unprotected_key_survives_a_zero_remaining_capacity(self):
+        # With 2,000 protected keys the remaining
+        # capacity is zero: the unprotected tail is
+        # empty (a `rest[-0:]` slice would keep it
+        # all), while every protected key stays.
+        tick = _tick_module()
+        keep = [f"p:{i}" for i in range(2000)]
+        tick.rhythm.spent_once(keep + ["u:1"], keep=keep)
+        charged = tick.rhythm.load()["charged_beats"]
+        self.assertNotIn("u:1", charged)
+        self.assertEqual(len(charged), 2000)
+
+    def test_an_accounting_failure_does_not_abort_the_remaining_intents(self):
+        # The rhythm charge raises after the first
+        # intent is reported: the failure is
+        # accounting, not dispatch, so the beat
+        # still carries out the remaining intents
+        # instead of rewriting the entry or stopping.
+        tick = _tick_module()
+        with mock.patch.object(tick.rhythm, "spent_once", side_effect=OSError("disk full")):
+            results = tick.carry_out(
+                [{"do": "remember", "note": "one"}, {"do": "remember", "note": "two"}], "t9")
+        self.assertEqual([r["status"] for r in results], ["done", "done"])
+
     def test_a_plain_twin_of_a_terminal_record_does_not_dispatch_beside_it(self):
         # A post_x refusal is decided and its terminal
         # record lands in the fenced file; the beat

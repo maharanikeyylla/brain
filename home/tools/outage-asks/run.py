@@ -1193,6 +1193,31 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 remaining = max(1, len(matches) - 1)
                 break
             continue
+        if result is not None and result.get("target_restored"):
+            # The close hit a repurposed issue and the
+            # hand restored it open: that is a
+            # restoration to report and re-list from,
+            # never a duplicate counted as closed.
+            errors.append(f"{lane}: ask #{number} was retitled before its duplicate close "
+                          f"landed and has been restored open; re-listing")
+            clear_intent()
+            if login is None:
+                remaining = max(1, len(matches) - 1)
+                break
+            continue
+        if result is not None and result.get("classification_changed") \
+                and (result.get("reopen_failed") or result.get("undo_unconfirmed")) \
+                and not result.get("survivor_closed"):
+            # A post-close result the hand could not
+            # settle: the repurposed issue may remain
+            # closed by this pair's close, so the
+            # checkpointed intent stays for recovery
+            # instead of clearing as a pre-close
+            # refusal.
+            errors.append(f"{lane}: ask #{number} was retitled during its duplicate close "
+                          f"and restoring it is unconfirmed; recovery pending")
+            remaining = max(1, len(matches) - 1)
+            break
         if result is not None and result.get("classification_changed") and not result.get("reopened") and not result.get("survivor_closed"):
             # The pair no longer matches the classification
             # this listing selected under (a retitle between
@@ -1205,6 +1230,18 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 break
             continue
         if result is not None and result.get("close_unconfirmed"):
+            if result.get("target_unverified"):
+                # The close reply carried no usable
+                # classification and the target read
+                # could not settle it: nothing proves
+                # the duplicate closed as this lane's
+                # ask, so the checkpoint stays for
+                # recovery rather than clearing as a
+                # confirmed cleanup.
+                errors.append(f"{lane}: duplicate ask #{number} close could not be "
+                              f"verified against its classification; recovery pending")
+                remaining = max(1, len(matches) - 1)
+                break
             if not result.get("survivor_closed"):
                 # The duplicate is closed and the survivor
                 # stands, whoever's close it was: the outcome

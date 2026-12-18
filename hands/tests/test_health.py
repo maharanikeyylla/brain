@@ -3743,7 +3743,7 @@ class HealthTest(unittest.TestCase):
             out, _ = health._watch_act(state, T0)
         self.assertEqual(out["act_alarm"], "closing")
         self.assertIsNone(state["act_alarm"])
-        recovery = state["act_recovery"]
+        recovery = state["act_recovery"]["act:100"]
         self.assertEqual((recovery["issue"], recovery["recovered_at"]), (41, T0 - 300))
         # A new outage raises its own alarm beside
         # the retained recovery.
@@ -3758,14 +3758,29 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out["act_alarm"], "raised")
         self.assertEqual(state["act_alarm"]["issue"], 42)
         self.assertNotEqual(state["act_alarm"]["ref"], "act:100")
-        self.assertEqual(state["act_recovery"]["issue"], 41)
+        self.assertEqual(state["act_recovery"]["act:100"]["issue"], 41)
+        # The successor's own recovery is exercised
+        # while the predecessor's close is still
+        # pending: its answered draft earns its own
+        # recovered stimulus, and its failed close
+        # is retained beside — never over — the
+        # predecessor's record.
+        self.act_runs("moltbook-general", (1500, self.ANSWERED))
+        successor_ref = state["act_alarm"]["ref"]
+        with mock.patch.object(health, "_close_issue", return_value=failing):
+            out, _ = health._watch_act(state, T0 + 1560)
+        recovered = [s for s in self.inbox() if s.get("kind") == "recovered"]
+        self.assertEqual([s["ref"] for s in recovered].count(successor_ref), 1)
+        self.assertEqual(sorted(state["act_recovery"]), sorted(["act:100", successor_ref]))
+        self.assertEqual(state["act_recovery"]["act:100"]["issue"], 41)
+        self.assertEqual(state["act_recovery"][successor_ref]["issue"], 42)
         # Two days on, the answered draft has left
-        # the log window; the saved recovery still
-        # retries and settles.
+        # the log window; the saved recoveries still
+        # retry and settle, each on its own record.
         with mock.patch.object(health, "_close_issue", return_value={}) as close:
             out, _ = health._watch_act(state, T0 + 2 * 86400)
         self.assertIsNone(state["act_recovery"])
-        self.assertEqual(close.call_args.args[0]["issue"], 41)
+        self.assertEqual(sorted(c.args[0]["issue"] for c in close.call_args_list), [41, 42])
         self.assertIn("answered again", close.call_args.args[1])
 
     def test_a_playbooks_own_failures_are_no_provider_outage(self):

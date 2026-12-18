@@ -2432,6 +2432,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # compensating close confirmed below
             # invalidates again for its own change.
             _forget_issues()
+            _record("reopen-issue", repo, False, number,
+                    url=(patched or confirmed_by_read or {}).get("html_url"))
             # GitHub's PATCH is unconditional, so the
             # binding read above cannot serialize an
             # independent edit: a retitle out of the
@@ -2582,7 +2584,6 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _forget_issues()
                 return {**base, "reopened": True, "undo_unconfirmed": True,
                         "classification_changed": True, "reclosed": True}
-            _record("reopen-issue", repo, False, number, url=patched.get("html_url"))
             _forget_issues()
             return finish({**base, "reopened": True})
 
@@ -3193,6 +3194,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 and not _classified(target_last):
             _record_close_not_sent(repo, number, survivor, intent_at)
             return {"classification_changed": True, "number": number, "survivor": survivor}
+        if target_last is not None and target_last.get("state") not in ("open", "closed"):
+            # An empty or malformed success reply proves
+            # no state at all: send no PATCH, and claim
+            # no closure the reads never showed.
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"close_unconfirmed": True, "target_unverified": True,
+                    "number": number, "survivor": survivor}
         if target_last is None or target_last.get("state") != "open":
             _record_close_not_sent(repo, number, survivor, intent_at)
             _forget_issues()
@@ -3203,11 +3211,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return {"survivor_closed": True, "already_closed": True,
                     "number": number, "survivor": survivor,
                     **({"classification_changed": True} if standing is True else {})}
+        if _close_deadline_passed():
+            # The final target GET itself can finish
+            # after the checkpoint ceiling: the PATCH
+            # is still this hand's to initiate, so an
+            # expired attempt sends nothing and cancels
+            # its intent by name.
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"close_not_sent": True, "deadline_passed": True,
+                    "number": number, "survivor": survivor}
         close_not_standing = False
         patch_answered = False
+        patch_witness = False
         try:
             closed = gh.close_issue(owner, name, number)
             patch_answered = True
+            patch_witness = closed.get("state") == "closed"
             if closed.get("state") != "closed":
                 standing_target = gh.issue(owner, name, number)
                 if standing_target is None or standing_target.get("state") != "closed":
@@ -3264,6 +3283,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return _reconcile_ambiguous_close(intent_at)
         _record_close_dispatched(repo, number, survivor, intent_at, "confirmed",
                                  close_mark if isinstance(close_mark, str) else None)
+        _forget_issues()
         # The success path verifies the target, not
         # only the survivor: the close reply is the
         # witness for the one call between the
@@ -3302,6 +3322,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             except Exception:  # noqa: BLE001 - the reopen still runs; the note goes unsaid
                 note = None
             try:
+                standing_now = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if (standing_now is None or standing_now.get("state") != "closed"
+                    or standing_now.get("title") != closed.get("title")
+                    or (isinstance(close_mark, str) and close_mark
+                        and standing_now.get("closed_at") not in (close_mark, None)
+                        and standing_now.get("updated_at") != close_mark)):
+                # The closure this compensation would
+                # reverse is no longer identifiably the
+                # one the PATCH witness named (an
+                # operator reopened and reclosed, or
+                # retitled again, while the note was
+                # screened): reopening would undo a
+                # newer decision, so nothing is sent.
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            try:
                 reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
@@ -3330,6 +3367,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return out
 
         if _target_out_of_family(closed):
+            if not patch_witness:
+                # Only a confirmation GET showed the
+                # new title: it proves the issue stands
+                # closed, never that the retitle
+                # preceded this PATCH, so it cannot
+                # authorize a reopen.
+                return {"close_unconfirmed": True, "classification_changed": True,
+                        "number": number, "survivor": survivor, "target_unverified": True}
             return _restore_repurposed()
         if not _classified(closed):
             # The reply itself carried no readable
@@ -3373,7 +3418,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                   classification_changed=standing is True)
         _record("close-issue", repo, False, number, url=closed.get("html_url"))
         _forget_issues()
-        out = {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
+        out = {"closed_issue": repo, "number": number, "html_url": closed.get("html_url"),
+               "closed_title": closed.get("title"), "closed_at": closed.get("closed_at")}
         if comment_failed:
             out["comment_failed"] = True
         return out
@@ -3382,7 +3428,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     except Exception:  # noqa: BLE001 - the issue is closed either way; a stale listing only delays seeing it
         pass
     _record("close-issue", repo, False, number, url=closed.get("html_url"))
-    return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url")}
+    return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url"),
+            "closed_title": closed.get("title"), "closed_at": closed.get("closed_at")}
 
 
 def edit_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:

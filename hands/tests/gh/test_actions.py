@@ -1588,6 +1588,15 @@ class IssueTest(Scratch):
                       when=close_lands)
         return box
 
+    def test_malformed_labels_do_not_mask_a_confirmed_close(self):
+        # A PATCH reply confirming the close but
+        # carrying `labels: 7` must not raise in
+        # the projection: the close is recorded.
+        from teeny_hands.gh.client import to_issue
+        self.assertEqual(to_issue({"number": 41, "state": "closed", "labels": 7})["labels"], [])
+        self.assertEqual(to_issue({"number": 41, "state": "closed",
+                                   "labels": [{"name": "x"}, "junk"]})["labels"], ["x"])
+
     def test_a_close_naming_a_survivor_checks_it_is_still_open(self):
         # A duplicate closes in favour of the ask that stands:
         # the survivor is read back at close time, and while it
@@ -1796,9 +1805,26 @@ class IssueTest(Scratch):
         def close_lands_retitled(seen):
             if seen.json().get("state") != "closed":
                 return False
+            # The retitle persists in the issue itself,
+            # not only in the close reply: later GETs
+            # and the reopen reply carry it too.
             box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
-                       closed_at="2026-12-16T12:01:00Z")
+                       closed_at="2026-12-16T12:01:00Z",
+                       title="repurposed by an operator")
             return True
+
+        def repurposed(state, updated_at, closed_at):
+            return {"number": 41, "state": state, "title": "repurposed by an operator",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed" and box.get("title") == "repurposed by an operator")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None),
+                      when=lambda seen: box["state"] == "open" and box.get("title") == "repurposed by an operator")
 
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       {"number": 41, "state": "closed", "title": "repurposed by an operator",
@@ -1812,6 +1838,7 @@ class IssueTest(Scratch):
                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["classification_changed"], out["reopened"],
                           out["target_restored"]), (True, True, True))
+        self.assertEqual((box["state"], box["title"]), ("open", "repurposed by an operator"))
         self.assertNotIn("closed_issue", out)
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},

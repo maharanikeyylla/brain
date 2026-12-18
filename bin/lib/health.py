@@ -3205,6 +3205,59 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                     return {"reopened": True,
                             "issue_error": "the alarm issue was reopened after the recovery close"
                                            " was sent, so it is left open"}
+    owed = alarm.get("undo_owed")
+    if isinstance(owed, Mapping) and not hand.dry_run():
+        # A compensating reopen owed from an
+        # earlier confirmed wrong close: retry it
+        # only while the closure it reverses is
+        # identifiably the same one (same
+        # closed_at and witness title). A newer
+        # operator closure retires the obligation
+        # without touching it.
+        from teeny_hands.gh.client import GitHubApi, split_repo
+        try:
+            owner, name = split_repo(repo)
+            api = GitHubApi.from_settings()
+            standing = api.issue(owner, name, int(number))
+        except Exception:  # noqa: BLE001 - unverifiable: the obligation stands
+            return {"retitled": True, "undo_owed": True,
+                    "issue_error": "reopening the retitled alarm issue could not be "
+                                   "verified; the next check tries again"}
+        if isinstance(standing, Mapping) and standing.get("state") == "open":
+            alarm.pop("undo_owed", None)
+            alarm["close_superseded_by_retitle"] = True
+            return {"retitled": True,
+                    "issue_error": "the alarm issue was retitled for another incident "
+                                   "as its recovery close landed, so the close was "
+                                   "undone and it is left open"}
+        if (isinstance(standing, Mapping) and standing.get("state") == "closed"
+                and standing.get("title") == owed.get("title")
+                and (not isinstance(owed.get("closed_at"), str) or not owed.get("closed_at")
+                     or standing.get("closed_at") in (owed.get("closed_at"), None))):
+            try:
+                api.reopen_issue(owner, name, int(number))
+            except Exception:  # noqa: BLE001 - the obligation stands for the next check
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "the alarm issue was retitled for another incident "
+                                       "as its recovery close landed, and reopening it "
+                                       "could not be confirmed"}
+            alarm.pop("undo_owed", None)
+            try:
+                from teeny_hands.gh import cache as _gh_cache
+                _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+            except Exception:  # noqa: BLE001 - the reopen stands either way
+                pass
+            alarm["close_superseded_by_retitle"] = True
+            return {"retitled": True,
+                    "issue_error": "the alarm issue was retitled for another incident "
+                                   "as its recovery close landed, so the close was "
+                                   "undone and it is left open"}
+        alarm.pop("undo_owed", None)
+        alarm["close_superseded_by_retitle"] = True
+        return {"retitled": True,
+                "issue_error": "the alarm issue was retitled for another incident and "
+                               "its closure no longer reads as the one this close made, "
+                               "so it is left as the operators left it"}
     if comment and not alarm.get("recovery_commented"):
         if not hand.dry_run():
             attempted_at = alarm.get("recovery_comment_attempted_at")
@@ -3323,6 +3376,16 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             # path's binding read governs any later
             # attempt, and nothing here reopens on
             # a guess.
+            # The close PATCH reply is the witness:
+            # its own title dates the retitle to
+            # before the PATCH answered. A title only
+            # a later GET shows may be an operator's
+            # retitle of the already-closed issue,
+            # and reopening on it would undo a valid
+            # close — or a newer operator close.
+            witness_title = got.get("closed_title")
+            if isinstance(witness_title, str) and witness_title in expected:
+                return {}
             from teeny_hands.gh.client import GitHubApi, split_repo
             try:
                 owner, name = split_repo(repo)
@@ -3332,15 +3395,35 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 return {}
             if isinstance(after, Mapping) and after.get("state") == "closed":
                 after_title = after.get("title")
-                if isinstance(after_title, str) and after_title not in expected:
+                witness_at = got.get("closed_at")
+                same_closure = (not isinstance(witness_at, str) or not witness_at
+                                or after.get("closed_at") in (witness_at, None))
+                if (isinstance(witness_title, str) and witness_title not in expected
+                        and isinstance(after_title, str) and after_title == witness_title
+                        and same_closure):
+                    # Persist the undo obligation before
+                    # sending it: a stop or a rejected
+                    # reopen leaves a retryable record,
+                    # never a retired one.
+                    alarm["undo_owed"] = {"repo": repo, "number": number,
+                                          "closed_at": witness_at,
+                                          "title": witness_title}
+                    if checkpoint is not None:
+                        checkpoint()
                     try:
                         api.reopen_issue(owner, name, int(number))
                     except Exception:  # noqa: BLE001 - the wrong close is reported either way
                         alarm["close_superseded_by_retitle"] = True
-                        return {"retitled": True,
+                        return {"retitled": True, "undo_owed": True,
                                 "issue_error": "the alarm issue was retitled for another incident "
                                                "as its recovery close landed, and reopening it "
                                                "could not be confirmed"}
+                    alarm.pop("undo_owed", None)
+                    try:
+                        from teeny_hands.gh import cache as _gh_cache
+                        _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+                    except Exception:  # noqa: BLE001 - the reopen stands either way
+                        pass
                     alarm["close_superseded_by_retitle"] = True
                     return {"retitled": True,
                             "issue_error": "the alarm issue was retitled for another incident "
@@ -3517,6 +3600,13 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
     _publish_owed_model_alarm(state, alarm, now, holds, errors)
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.",
                           checkpoint=lambda: save(state))
+    if closed.get("retitled") and closed.get("undo_owed"):
+        alarm["pending"] = "close"
+        alarm["issue_error"] = closed["issue_error"]
+        _recovered_once(alarm, first, recovered_at, holds, errors,
+                        "the alarm issue was retitled as its recovery close landed and "
+                        "reopening it is still owed; the next check tries again.")
+        return False
     if closed.get("retitled"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -3817,6 +3907,16 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
             if adopted == "adopted":
                 _apply_matching_rollback_progress(alarm)
             if adopted == "unreadable":
+                # The legacy listing could not settle
+                # it, but the preserved rollback issue
+                # is checked by number before deferring:
+                # it may already be this incident's
+                # notice, readable even when the
+                # listing is not.
+                if _reconcile_rollback_issue(
+                        alarm, _stored_notice(alarm) or _legacy_cron_notice(alarm)) == "adopted":
+                    adopted = "adopted"
+            if adopted == "unreadable":
                 alarm["pending"] = "notice"
                 _publish_owed_cron_alarm(alarm)
                 _cron_recovered_once(alarm, recovered_at,
@@ -3914,6 +4014,14 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     else:
         close_comment = "Every enabled cron job is on schedule again. Closing."
     closed = _close_issue(alarm, close_comment, checkpoint=checkpoint)
+    if closed.get("retitled") and closed.get("undo_owed"):
+        alarm["pending"] = "close"
+        alarm["issue_error"] = closed["issue_error"]
+        _cron_recovered_once(alarm, recovered_at,
+                             " the alarm issue was retitled as its recovery close landed"
+                             " and reopening it is still owed; the next check tries again.",
+                             still_stale=others_stale)
+        return False
     if closed.get("retitled"):
         alarm["pending"] = None
         alarm["issue_error"] = None
@@ -4431,15 +4539,29 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
     # and never occupying the alarm slot a new
     # outage needs for its own ref, issue and
     # notification state.
-    recovery = state.get("act_recovery")
-    if isinstance(recovery, dict):
+    # Pending recoveries are keyed by incident
+    # ref: a later outage's failed close never
+    # overwrites an earlier incident's retained
+    # recovery, and each record retires on its
+    # own settlement. A pre-keying single record
+    # migrates under its own ref.
+    recoveries: Json = {}
+    stored = state.get("act_recovery")
+    if isinstance(stored, dict) and stored.get("ref"):
+        recoveries[str(stored["ref"])] = stored
+    elif isinstance(stored, dict):
+        recoveries = {str(k): v for k, v in stored.items() if isinstance(v, dict)}
+    recovery_closed: Json | None = None
+    for ref in sorted(recoveries):
+        recovery = recoveries[ref]
         closed = _close_issue(recovery, str(recovery.get("close_note") or
                                             "A playbook draft was answered again. Closing."))
-        if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
             recovery["issue_error"] = closed["issue_error"]
         else:
-            state["act_recovery"] = None
-            recovery = None
+            recovery_closed = closed or {"closed": True}
+            recoveries.pop(ref, None)
+    state["act_recovery"] = recoveries or None
     runs = outage["runs"]
     due = runs >= _setting_int("ACT_ALARM_RUNS", ACT_ALARM_RUNS) or (
         runs >= 2 and outage["last"] - outage["since"] >= 60 * _setting_int("ACT_ALARM_MINUTES", ACT_ALARM_MINUTES))
@@ -4456,7 +4578,7 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
                         f"health: your playbook drafts are answered again. the model provider failed them {down}.",
                         payload={"since": alarm["since"], "recovered_at": now, "issue": _confirmed_issue(alarm)})
             alarm["recovered"] = True
-        if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
             # The close could not be verified or
             # confirmed: the retained recovery work
             # moves to its own record — with the
@@ -4469,12 +4591,13 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
             # a recovery stimulus no stale
             # `recovered` flag suppresses) while the
             # record above retries this close.
-            state["act_recovery"] = {
+            recoveries[str(alarm.get("ref"))] = {
                 **alarm,
                 "recovered_at": outage["answered_at"],
                 "close_note": f"A playbook draft was answered again. The drafts failed {down}. Closing.",
                 "issue_error": closed["issue_error"],
             }
+            state["act_recovery"] = recoveries
             out["act_alarm"] = "closing"
             alarm = None
         else:
@@ -4497,7 +4620,19 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         )
         out["act_alarm"] = "raised"
     state["act_alarm"] = alarm
-    shown = alarm if alarm else state.get("act_recovery")
+    if recovery_closed is not None:
+        # A retained recovery settled this check:
+        # report its disposition. With no successor
+        # alarm it is this lane's outcome; beside
+        # one it rides separately, never overwriting
+        # the successor's status.
+        if not alarm and out["act_alarm"] is None:
+            out["act_alarm"] = "cleared"
+            if recovery_closed.get("retitled") or recovery_closed.get("reopened"):
+                out.update(recovery_closed)
+        else:
+            out["act_recovery_closed"] = recovery_closed
+    shown = alarm if alarm else (next(iter(recoveries.values())) if recoveries else None)
     if isinstance(shown, dict):
         out.update(act_issue=_confirmed_issue(shown), act_issue_error=shown.get("issue_error"))
         if not alarm and out["act_alarm"] is None:
@@ -4604,7 +4739,7 @@ def _watch_memory(state: Json, now: float) -> Json:
                 alarm["recovered"] = True
             closed = _close_issue(alarm, f"An embedding worked again. Memory had none {down}. Closing.")
             out.update(closed)
-            if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
                 state["memory_alarm"] = alarm
                 out["memory_alarm"] = "closing"
                 return out
@@ -4725,21 +4860,29 @@ def _watch_playbooks(state: Json, now: float) -> Json:
     # for a new run of failures to raise its own
     # alarm with its own ref, issue and
     # notification state.
-    recoveries: Json = dict(state.get("playbook_recovery") or {})
+    recoveries: Json = {}
+    for _book, _value in dict(state.get("playbook_recovery") or {}).items():
+        if isinstance(_value, dict) and _value.get("ref"):
+            recoveries[_book] = {str(_value["ref"]): _value}
+        elif isinstance(_value, dict):
+            recoveries[_book] = {str(k): v for k, v in _value.items() if isinstance(v, dict)}
     out: dict[str, str] = {}
     problems: list[str] = []
     for book in sorted(set(alarms) | set(recoveries) | {b for b, f in found.items() if f["runs"] >= threshold}):
-        recovery = recoveries.get(book)
-        if isinstance(recovery, dict):
+        for _ref in sorted(recoveries.get(book) or {}):
+            recovery = recoveries[book][_ref]
             closed = _close_issue(recovery, str(recovery.get("close_note") or
                                                 f"The {book} playbook had an ok run again. Closing."))
-            if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
                 recovery["issue_error"] = closed["issue_error"]
                 out[book] = "closing"
                 problems += [f"{book}: {closed['issue_error']}"]
             else:
-                recoveries.pop(book, None)
-                recovery = None
+                recoveries[book].pop(_ref, None)
+                if closed:
+                    problems += [f"{book}: {closed['issue_error']}"]
+        if recoveries.get(book) == {}:
+            recoveries.pop(book, None)
         now_found, alarm = found.get(book) or {"runs": 0, "ok_at": None, "recent": False}, alarms.get(book)
         if alarm and not now_found["runs"] and (now_found["ok_at"] is not None or not now_found["recent"]):
             if now_found["ok_at"] is not None:
@@ -4758,7 +4901,7 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                             payload={"playbook": book, "since": alarm["since"], "recovered_at": now,
                                      "issue": _confirmed_issue(alarm)})
                 alarm["recovered"] = True
-            if closed.get("issue_error") and not closed.get("retitled") and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
                 # As in _watch_act: an unverified or
                 # unconfirmed close moves to the
                 # playbook's recovery record — its
@@ -4769,7 +4912,7 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                 # own alarm instead of reusing this
                 # one's ref and suppressed recovery
                 # stimulus.
-                recoveries[book] = {
+                recoveries.setdefault(book, {})[str(alarm.get("ref"))] = {
                     **alarm,
                     "recovered_at": now_found["ok_at"] if now_found["ok_at"] is not None else now,
                     "close_note": note,
