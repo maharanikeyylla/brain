@@ -3217,6 +3217,25 @@ class TickTest(unittest.TestCase):
         tick.rhythm.spent_once(["u:1"], keep=keep)
         self.assertEqual(tick.rhythm.load()["actions_today"], before)
 
+    def test_an_owed_charge_retries_once_and_spends_once(self):
+        # A beat whose charge failed owes its fresh
+        # keys durably: the next charge retries them,
+        # each spends exactly once, and a key found
+        # already charged leaves the owed set instead
+        # of charging again.
+        tick = _tick_module()
+        tick.rhythm.owe_charges(["like:1", "like:1"])
+        self.assertEqual(tick.rhythm.owed_charges(), ["like:1"])
+        tick.rhythm.spent_once(tick.rhythm.owed_charges())
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+        self.assertEqual(tick.rhythm.owed_charges(), [])
+        tick.rhythm.spent_once(["like:1"])
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+        tick.rhythm.owe_charges(["like:1"])
+        tick.rhythm.spent_once(tick.rhythm.owed_charges())
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+        self.assertEqual(tick.rhythm.owed_charges(), [])
+
     def test_an_accounting_failure_does_not_abort_the_remaining_intents(self):
         # The rhythm charge raises after the first
         # intent is reported: the failure is

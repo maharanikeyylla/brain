@@ -646,17 +646,20 @@ queue before that tick's first beat: the current reader's load runs once
 over `deferred.json` and `deferred-fenced.json` (the fenced terminal
 records merge their plain twins away by admission identity, and the
 merged queue is saved), or, where that reader cannot run, every held
-`post_x` whose admission identity carries a terminal record in
-`deferred-fenced.json` is refused by hand, whatever its age — a refused
-plain twin still inside its hold is already decided, and refusing only
-posts older than their hold would leave it dispatchable. If the fenced
-file cannot be read, every held `post_x` is refused, or the older
-dispatcher stays stopped until the repair can run. The older reader
-dispatches plain items without the terminal-record merge and checks a
-held post's age only after a held outcome, so a post the current tick
-already refused — its terminal record fenced, its plain copy left by a
-stop between the two queue writes — would otherwise publish under the
-older tick as if never decided.
+item of any verb — `post_x`, `reply_x`, or any other — whose admission
+identity carries a terminal record in `deferred-fenced.json` is refused
+by hand, whatever its age: an expired `reply_x` is a terminal refusal
+like any other, and its plain twin would publish under an older
+dispatcher just as a `post_x` twin would. A refused plain twin still
+inside its hold is already decided, and refusing only items older than
+their hold would leave it dispatchable. If the fenced file cannot be
+read, every held item is refused, or the older dispatcher stays stopped
+until the repair can run. The older reader dispatches plain items
+without the terminal-record merge and checks a held item's age only
+after a held outcome, so an item the current tick already refused — its
+terminal record fenced, its plain copy left by a stop between the two
+queue writes — would otherwise publish under the older tick as if never
+decided.
 
 ## Its diary
 

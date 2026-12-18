@@ -3846,6 +3846,154 @@ class HealthTest(unittest.TestCase):
         self.assertIn("undo_owed", alarm)
         self.assertTrue(out.get("undo_owed"))
 
+    def _witness_close(self, after):
+        # A close whose PATCH reply witnesses a
+        # retitle (its own title is another
+        # incident's), with the confirmation read
+        # answering AFTER: the witness alone proves
+        # the wrong close, whatever that read can
+        # still prove.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, standing, after]
+        from teeny_hands.gh.client import GitHubApi
+        snapshots = []
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain",
+                                                "closed_title": "Another incident entirely",
+                                                "closed_at": "2026-11-11T12:15:00Z"}):
+            out = health._close_issue(alarm, "Closing.",
+                                      checkpoint=lambda: snapshots.append(dict(alarm)))
+        return alarm, out, snapshots
+
+    def test_a_failed_confirmation_read_keeps_the_witnessed_undo_owed(self):
+        # The confirmation GET raises after the PATCH
+        # witness proved the wrong close: the undo
+        # was checkpointed with the witness, before
+        # the read, and stays owed — a transient read
+        # failure never retires it as a clean close.
+        alarm, out, snapshots = self._witness_close(RuntimeError("read failed"))
+        self.assertTrue(out.get("undo_owed"))
+        self.assertEqual(alarm["undo_owed"]["title"], "Another incident entirely")
+        self.assertTrue(any("undo_owed" in s for s in snapshots))
+
+    def test_a_second_retitle_keeps_the_witnessed_undo_owed(self):
+        # The confirmation read shows yet another
+        # title: the closure this close made can no
+        # longer be identified, and the witness's
+        # obligation stays pending for an operator.
+        alarm, out, _ = self._witness_close(
+            {"state": "closed", "title": "A third incident", "closed_at": "2026-11-11T12:20:00Z"})
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+
+    def test_an_already_reopened_witness_close_ends_superseded(self):
+        # The confirmation read shows the repurposed
+        # issue open again: nothing is owed a reopen,
+        # and the record ends superseded by the
+        # retitle, never as a successful close.
+        alarm, out, _ = self._witness_close(
+            {"state": "open", "title": "Another incident entirely", "closed_at": None})
+        self.assertTrue(out.get("retitled"))
+        self.assertNotIn("undo_owed", out)
+        self.assertNotIn("undo_owed", alarm)
+
+    def test_an_owed_undo_alone_keeps_the_record_unfinished(self):
+        # A recovered record whose only debt is an
+        # owed undo is unfinished GitHub work: save()
+        # demotes it out of the active slot and into
+        # the pending sidecar, so a rollback checker
+        # clearing the slot cannot retire the undo.
+        alarm = {"ref": f"outage:{int(T0)}", "recovered_at": T0 + 900, "issue": 41,
+                 "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                               "closed_at": "2026-11-11T12:15:00Z",
+                               "title": "Another incident entirely"}}
+        self.assertTrue(health._unfinished(alarm))
+        health.save({"alarm": alarm})
+        written = json.loads(health._path().read_text())
+        self.assertIsNone(written["alarm"])
+        self.assertEqual([r["ref"] for r in written["pending_recovery"]], [alarm["ref"]])
+        sidecar = json.loads(health._pending_sidecar_path().read_text())
+        self.assertEqual([r["ref"] for r in sidecar["model"]], [alarm["ref"]])
+        self.assertEqual([r["ref"] for r in health.load()["pending_recovery"]], [alarm["ref"]])
+
+    def test_the_act_recovery_transition_is_saved_before_the_close(self):
+        # A stop during the recovery close must find
+        # the transition already saved: the incident
+        # in its retained recovery record, the alarm
+        # slot free — never a predecessor stranded in
+        # the slot with its close half-sent.
+        self.act_runs("moltbook-general", (-300, self.ANSWERED))
+        state = {"act_alarm": {"ref": "act:100", "opened_at": T0 - 3600,
+                               "since": T0 - 3600, "issue": 41}}
+        seen = {}
+
+        def close(record, note, checkpoint=None):
+            seen.update(json.loads(health._path().read_text()))
+            return {"issue_error": "the close was not confirmed; the next check tries again"}
+
+        with mock.patch.object(health, "_close_issue", side_effect=close):
+            out, _ = health._watch_act(state, T0)
+        self.assertIsNone(seen["act_alarm"])
+        self.assertEqual(seen["act_recovery"]["act:100"]["issue"], 41)
+        self.assertTrue(seen["act_recovery"]["act:100"]["recovered"])
+        self.assertEqual(out["act_alarm"], "closing")
+        recovered = [s for s in self.inbox() if s.get("kind") == "recovered"]
+        self.assertEqual([s["ref"] for s in recovered].count("act:100"), 1)
+
+    def test_the_playbook_recovery_transition_is_saved_before_the_close(self):
+        # As the act lane: the playbook's recovery
+        # record and freed alarm slot are in the
+        # saved state before its close is sent.
+        state = {"playbook_alarm": {"book": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                             "since": T0 - 3600, "issue": 41}}}
+        seen = {}
+
+        def close(record, note, checkpoint=None):
+            seen.update(json.loads(health._path().read_text()))
+            return {"issue_error": "the close was not confirmed; the next check tries again"}
+
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": True,
+                          "since": T0 - 3600, "error": "boom"}}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", side_effect=close):
+            out = health._watch_playbooks(state, T0)
+        self.assertEqual(seen["playbook_alarm"], {})
+        self.assertEqual(seen["playbook_recovery"]["book"]["playbook:book:1"]["issue"], 41)
+        self.assertEqual(out["playbook_alarm"], {"book": "closing"})
+
+    def test_a_successor_alarm_keeps_its_status_beside_a_settled_recovery(self):
+        # One retained recovery settles, another
+        # still stands, and a successor outage raises
+        # in the same check: the lane reports the
+        # successor's raised status, with the settled
+        # recovery riding separately — the recovery's
+        # closing status never overwrites the
+        # successor the output names.
+        self.act_runs("moltbook-general", (-1800, self.LOST), (-1200, self.LOST), (-300, self.LOST))
+        state = {"act_recovery": {
+            "act:100": {"ref": "act:100", "issue": 41, "close_note": "Closing."},
+            "act:200": {"ref": "act:200", "issue": 42, "close_note": "Closing."}}}
+
+        def settle(recovery, note, checkpoint=None):
+            if recovery["issue"] == 41:
+                return {}
+            return {"issue_error": "the close was not confirmed; the next check tries again"}
+
+        def opens(alarm, issue, checkpoint=None):
+            alarm["issue"] = 43
+
+        with mock.patch.object(health, "_close_issue", side_effect=settle), \
+                mock.patch.object(health, "_open_issue", side_effect=opens):
+            out, _ = health._watch_act(state, T0)
+        self.assertEqual(out["act_alarm"], "raised")
+        self.assertEqual(out["act_recovery_closed"], {"closed": True})
+        self.assertEqual(out["act_issue"], 43)
+
     def test_one_settled_recovery_beside_a_pending_one_reports_closing(self):
         # Two retained recoveries: one close settles,
         # the other still fails. The lane is closing,

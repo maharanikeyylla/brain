@@ -1460,7 +1460,7 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                                          "close_not_before", "close_not_after", "recovery_owner",
-                                         "recovery_nonce")),
+                                         "recovery_nonce", "witness_title", "witness_closed_at")),
 }
 #: The survivor-close grants: which boxed job may
 #: initiate a conditional-reopen close, and for which
@@ -1531,7 +1531,10 @@ GH_EXAMPLES = {
                     '"reopen_owed": recover a checkpointed close whose answer was lost, with '
                     '"close_not_before"/"close_not_after" naming the checkpoint window that close was sent in; '
                     'the same window on an original close is its execution deadline — past it, the close is '
-                    'refused unsent)'),
+                    'refused unsent; '
+                    '"witness_title"/"witness_closed_at": the close PATCH reply\'s own title and closure stamp, '
+                    'together — recovery attributes a retitled target\'s closure to that close only while the '
+                    'standing closure still matches both exactly)'),
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -1948,6 +1951,31 @@ def gh(body: Json, entry: Json) -> Json:
         if "recovery_nonce" in args and "recovery_owner" not in args:
             raise _gh_shape(verb, '"recovery_nonce" needs "recovery_owner", '
                                   'the job that checkpointed the close')
+        # The close PATCH's witness (its reply's title
+        # and the closure's stamp) passes through to
+        # the hand, which binds a witness recovery to
+        # that exact closure beside its closer, window,
+        # intent and nonce checks; the broker checks
+        # only the shape. The two fields are one
+        # witness from one reply: either alone names
+        # nothing the hand can attribute, so an
+        # unpaired field is refused here.
+        if ("witness_title" in args) != ("witness_closed_at" in args):
+            raise _gh_shape(verb, '"witness_title" and "witness_closed_at" are one witness: '
+                                  'the close PATCH reply\'s title and its closure stamp, together')
+        if "witness_title" in args and not (isinstance(args["witness_title"], str)
+                                            and args["witness_title"].strip()):
+            raise _gh_shape(verb, '"witness_title" is the title the close PATCH reply carried')
+        if "witness_closed_at" in args:
+            value = args["witness_closed_at"]
+            stamp = None
+            if isinstance(value, str):
+                try:
+                    stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    stamp = None
+            if stamp is None or stamp.tzinfo is None:
+                raise _gh_shape(verb, '"witness_closed_at" is a UTC time like 2026-12-16T12:00:00Z')
         # A survivor close carries a conditional
         # reopen, so it is admitted only as a
         # checkpointed, classification-bound close:

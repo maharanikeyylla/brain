@@ -217,6 +217,31 @@ class GhVerbsTest(GhCase):
         code, out = self.gh("close-issue", recovery, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
 
+    def test_a_witness_recovery_reaches_the_hand_and_an_unpaired_witness_is_refused(self):
+        # The close PATCH's witness (title + stamp)
+        # rides a recovery through the broker to the
+        # hand untouched, or the hand could never
+        # attribute a retitled target's closure to
+        # the pair's close. Either field alone names
+        # nothing attributable and is refused here.
+        self.start()
+        recovery = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                    "reopen_owed": True, "expect_title_prefix": "Needs a person: top up the X API credits",
+                    "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
+                    "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                    "close_not_before": "2026-12-16T12:00:00Z",
+                    "close_not_after": "2026-12-16T12:15:00Z",
+                    "witness_title": "repurposed by an operator",
+                    "witness_closed_at": "2026-12-16T12:01:00Z"}
+        code, out = self.gh("close-issue", recovery, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(self.hand_calls()[-1]["body"], recovery)
+        unpaired = {k: v for k, v in recovery.items() if k != "witness_closed_at"}
+        code, out = self.gh("close-issue", unpaired, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("witness_title", out["reason"])
+        self.assertEqual(len(self.hand_calls()), 1)
+
     def test_a_survivor_close_needs_its_jobs_grant_not_just_its_principal(self):
         # Authentication is not authorization: a
         # live job proving it is itself could still

@@ -1113,6 +1113,16 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                    if isinstance(result.get(key), str) and result[key]}
         if witness:
             record["dup_witness"] = {"target": number, **witness}
+            # Persist the witness now, not at the run's
+            # final save: a stop before that save would
+            # lose it, and the next run's recovery would
+            # present the older checkpoint without the
+            # witness that attributes this close.
+            if checkpoint is not None:
+                try:
+                    checkpoint()
+                except OSError:
+                    pass  # the run's final save still carries it
 
     # One re-list and at most one close per round, bounded so a
     # listing that keeps changing cannot spin this run forever;
@@ -1514,10 +1524,17 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 # The close PATCH's witness, so the hand
                 # can attribute a retitled target's
                 # closure to this pair's close instead
-                # of retiring it unconfirmed.
-                for key in ("witness_title", "witness_closed_at"):
-                    if isinstance(witness.get(key), str) and witness[key]:
-                        body[key] = witness[key]
+                # of retiring it unconfirmed. Title and
+                # stamp are one witness from one reply:
+                # an incomplete pair (a checkpoint from
+                # before the pair rule) names nothing
+                # the hand can attribute, so it is not
+                # presented and the pair settles on the
+                # ordinary attribution checks.
+                if all(isinstance(witness.get(key), str) and witness[key]
+                       for key in ("witness_title", "witness_closed_at")):
+                    body["witness_title"] = witness["witness_title"]
+                    body["witness_closed_at"] = witness["witness_closed_at"]
             if record.get("dup_nonce"):
                 # The checkpoint's nonce proves this
                 # recovery holds the checkpoint the

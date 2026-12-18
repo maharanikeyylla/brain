@@ -2305,9 +2305,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # loss, and the target stands as selected when
             # it still carries the witness title exactly.
             def _stands_as_selected(issue: Json) -> bool:
-                if _classified(issue):
-                    return True
-                return witness_title is not None and issue.get("title") == witness_title
+                if witness_title is not None:
+                    # A witness undo stands on the exact
+                    # repurposed title alone: a target an
+                    # operator restored to the ask's title
+                    # is no longer the closure the witness
+                    # names, and reopening it beside its
+                    # standing survivor would restore a
+                    # pair the witness never authorized.
+                    # The pair is reassessed without the
+                    # witness instead.
+                    return issue.get("title") == witness_title
+                return _classified(issue)
 
             if witness_title is not None:
                 base: Json = {"number": number, "survivor": survivor,
@@ -2528,6 +2537,20 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         return True
                 return False
 
+            if witness_title is not None:
+                # A witness undo reopened the repurposed
+                # issue under the title the witness
+                # authorized: the PATCH reply (or the
+                # readback that confirmed it) carrying
+                # that title is the expected outcome,
+                # never evidence the reopen was invalid,
+                # so no compensating close follows — the
+                # issue stands open as what it now is and
+                # the pair hands off to an operator.
+                seen = patched if patched.get("title") == witness_title else confirmed_by_read
+                if seen is not None and seen.get("title") == witness_title:
+                    return {**base, "reopened": True, "undo_unconfirmed": True,
+                            "operator_handoff": True}
             witness = None
             if _out_of_family(patched):
                 witness = patched
@@ -2648,18 +2671,20 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         "number": number, "survivor": survivor}
             def _witness_matches(issue: Json | None) -> bool:
                 # The standing closure is the one the close
-                # PATCH's own reply witnessed: same title,
-                # and the same closure stamp when the
-                # witness carries one. A title alone never
-                # attributes — the closer, window, intent,
-                # and nonce checks below still decide.
+                # PATCH's own reply witnessed: the same
+                # title and the same closure stamp, both
+                # from that one reply. A title alone
+                # never attributes — without the stamp
+                # there is no witness to match — and the
+                # closer, window, intent, and nonce
+                # checks below still decide.
                 if not isinstance(issue, dict) or witness_title is None:
+                    return False
+                if witness_closed_at is None:
                     return False
                 if issue.get("title") != witness_title:
                     return False
-                if witness_closed_at is not None and issue.get("closed_at") != witness_closed_at:
-                    return False
-                return True
+                return issue.get("closed_at") == witness_closed_at
 
             def _witness_title_matches(issue: Json | None) -> bool:
                 return (isinstance(issue, dict) and witness_title is not None
@@ -2805,9 +2830,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                              "undo_unconfirmed": True,
                              "number": number, "survivor": survivor,
                              **({"classification_changed": True} if standing is True else {})}
-                if standing:
+                if standing and classified:
                     out["survivor_stands"] = True
                 else:
+                    # Open but retitled out of the ask
+                    # family is not a survivor standing
+                    # as selected: the refusal names it
+                    # closed beside the classification
+                    # change, never standing.
                     out["survivor_closed"] = True
                 if reason is not None:
                     out["recovery_terminal"] = True
@@ -3422,14 +3452,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # The PATCH witness the caller persists beside
             # its checkpoint, so recovery can attribute
             # this closure later: the reply's own title
-            # and the closure's stamp.
-            fields: Json = {}
-            if isinstance(patch_closed.get("title"), str):
-                fields["witness_title"] = patch_closed["title"]
-            stamp = patch_closed.get("closed_at") or close_mark
-            if isinstance(stamp, str) and stamp:
-                fields["witness_closed_at"] = stamp
-            return fields
+            # and the closure's stamp, both from that
+            # one reply. A stamp borrowed from a later
+            # read (close_mark) could name a newer
+            # closure than the reply witnessed, so a
+            # reply missing either half witnesses
+            # nothing.
+            title = patch_closed.get("title")
+            stamp = patch_closed.get("closed_at")
+            if isinstance(title, str) and title and isinstance(stamp, str) and stamp:
+                return {"witness_title": title, "witness_closed_at": stamp}
+            return {}
 
         def _restore_repurposed() -> Json:
             base: Json = {"classification_changed": True, "number": number,
@@ -3447,9 +3480,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             if (standing_now is None or standing_now.get("state") != "closed"
                     or standing_now.get("title") != patch_closed.get("title")
-                    or (isinstance(close_mark, str) and close_mark
-                        and standing_now.get("closed_at") not in (close_mark, None)
-                        and standing_now.get("updated_at") != close_mark)):
+                    or not isinstance(patch_closed.get("closed_at"), str)
+                    or not patch_closed.get("closed_at")
+                    or standing_now.get("closed_at") != patch_closed.get("closed_at")):
                 # The closure this compensation would
                 # reverse is no longer identifiably the
                 # one the PATCH witness named (an

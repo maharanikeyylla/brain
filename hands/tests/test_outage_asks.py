@@ -1529,6 +1529,25 @@ class OutageAsksTest(unittest.TestCase):
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["dup_undo"], record["dup_witness"]), (None, None))
 
+    def test_an_incomplete_witness_is_not_presented_to_the_hand(self):
+        # A checkpoint from before the witness pair
+        # rule holds a title with no stamp: it names
+        # nothing the hand can attribute, so recovery
+        # presents no witness and the pair settles on
+        # the ordinary attribution checks instead of
+        # looping on a witness the broker refuses.
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator"})
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        self.assertNotIn("witness_title", recoveries[0]["body"])
+        self.assertNotIn("witness_closed_at", recoveries[0]["body"])
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_witness"]), (None, None))
+
     def test_a_failed_reopen_beside_a_standing_survivor_keeps_the_pair(self):
         # Two runs: the survivor stands listed both
         # times and the hand's reopen fails both

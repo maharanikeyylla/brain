@@ -4318,10 +4318,20 @@ def _beat(deadline: float) -> Json:
     # batch to the next one and answer it twice.
     stimuli.settle(tick)
     results = carry_out(intents, tick, items, deadline)
+    accounting_failed = False
     try:
-        rhythm.spent_once(_sent_keys(results), keep=_terminal_charge_keys())
+        rhythm.spent_once(_sent_keys(results) + rhythm.owed_charges(), keep=_terminal_charge_keys())
     except OSError:
-        pass  # accounting failure never aborts the beat; the keys charge on a later pass
+        # Accounting failure never aborts the beat and
+        # never resends an action — but a fresh key
+        # with no terminal record is known only to
+        # this beat, so it is owed durably for the
+        # next beat's charge instead of vanishing
+        # behind an ok:true.
+        try:
+            rhythm.owe_charges(_sent_keys(results))
+        except OSError:
+            accounting_failed = True
     if not any(r["do"] != "skip" for r in results):
         # Silence toward others is fine; silence inward is not. Without
         # asking again (a turn costs), the thought becomes the beat's act:
@@ -4330,6 +4340,7 @@ def _beat(deadline: float) -> Json:
                         "intent": {"auto": True}})
     out = {
         "ok": True,
+        **({"accounting_failed": True} if accounting_failed else {}),
         "kind": kind,
         "tick": tick,
         "stimuli": [{"surface": s["surface"], "kind": s["kind"], "ref": s["ref"]} for s in items],
