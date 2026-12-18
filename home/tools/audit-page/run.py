@@ -219,6 +219,16 @@ def _open_in_folder(folder_dir: Path, folder_fd: int, name: str) -> int:
                 if hops > 40:
                     raise OSError("too many symlinks")
                 target = os.readlink(part, dir_fd=cur)
+                # The link just read must still be the
+                # link that was checked: a component
+                # swapped between the stat and the
+                # readlink fails instead of steering the
+                # walk to a different folder.
+                again = os.stat(part, dir_fd=cur, follow_symlinks=False)
+                if not stat.S_ISLNK(again.st_mode) or \
+                        (again.st_dev, again.st_ino) != \
+                        (checked.st_dev, checked.st_ino):
+                    raise OSError("alias changed while resolving")
                 resolved, hops = _resolve_link_target(
                     folder_dir, folder_fd, lex_parts, target, hops)
                 parts = resolved + parts[1:]
@@ -522,16 +532,102 @@ def _open_root(root: Path) -> int:
     descriptor binds the descriptor to the directory
     each component named when it was checked.
     """
-    cur = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    # O_PATH, not O_RDONLY: the descriptors only anchor
+    # the next component, and anchoring needs search
+    # permission, not read. Under the box jail the
+    # ancestors of the work root carry no read grant, so
+    # an O_RDONLY open of "/" is denied there and every
+    # jailed run would fail before reading anything.
+    anchor = getattr(os, "O_PATH", os.O_RDONLY)
+    cur = os.open("/", anchor | os.O_DIRECTORY)
     try:
         for part in root.parts[1:]:
-            nxt = _open_dir_component(cur, part, os.O_RDONLY)
+            nxt = _open_dir_component(cur, part, anchor)
             os.close(cur)
             cur = nxt
         return cur
     except BaseException:
         os.close(cur)
         raise
+
+
+def _resolve_dir_alias(root: Path, root_fd: int, name: str):
+    """Components under root_fd naming the directory name resolves to.
+
+    The symlink chain is resolved component by component
+    from the bound root descriptor, the way the kernel
+    resolves it: each component is stat-checked through
+    the descriptor before it, a ".." is applied only
+    after the component before it has been confirmed to
+    exist, nested links are followed through readlink
+    under the same hop budget, and an absolute target is
+    accepted only when it sits lexically under the root
+    pathname — its remaining components are then walked
+    from the bound root, never from the pathname. No
+    pathname resolve() runs, so a root pathname swapped
+    and restored mid-resolution cannot steer the walk
+    into a replacement tree: every step names an entry
+    of the bound root. The result names a directory
+    (empty means the root itself); anything else raises
+    OSError.
+    """
+    root_parts = [p for p in root.parts if p not in ("", "/")]
+    stack = []
+    pending = [name]
+    hops = 0
+    cur = _walk_to(root_fd, stack)
+    try:
+        while pending:
+            part = pending.pop(0)
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not stack:
+                    raise OSError("alias escapes the work root")
+                stack.pop()
+                os.close(cur)
+                cur = _walk_to(root_fd, stack)
+                continue
+            checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+            if stat.S_ISLNK(checked.st_mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError("too many symlinks")
+                target = os.readlink(part, dir_fd=cur)
+                # The link just read must still be the
+                # link that was checked: a component
+                # swapped between the stat and the
+                # readlink fails instead of steering the
+                # walk to a different folder.
+                again = os.stat(part, dir_fd=cur, follow_symlinks=False)
+                if not stat.S_ISLNK(again.st_mode) or \
+                        (again.st_dev, again.st_ino) != \
+                        (checked.st_dev, checked.st_ino):
+                    raise OSError("alias changed while resolving")
+                if os.path.isabs(target):
+                    segs = target.split("/")[1:]
+                    idx = 0
+                    for root_part in root_parts:
+                        while idx < len(segs) and segs[idx] in ("", "."):
+                            idx += 1
+                        if idx >= len(segs) or segs[idx] != root_part:
+                            raise OSError("alias escapes the work root")
+                        idx += 1
+                    stack = []
+                    pending = segs[idx:] + pending
+                    os.close(cur)
+                    cur = _walk_to(root_fd, stack)
+                else:
+                    pending = target.split("/") + pending
+                continue
+            if not stat.S_ISDIR(checked.st_mode):
+                raise OSError("alias does not name a folder")
+            stack.append(part)
+            os.close(cur)
+            cur = _walk_to(root_fd, stack)
+        return tuple(stack)
+    finally:
+        os.close(cur)
 
 
 def _open_input_folder(root: Path, root_fd: int, folder: str):
@@ -544,30 +640,16 @@ def _open_input_folder(root: Path, root_fd: int, folder: str):
     directory changed during acquisition could bind a
     different directory than the one the containment
     check approved. A folder that is itself a symlink is
-    followed only when its resolved target stays inside
-    the root — checked against the bound root before and
-    after the resolution — and then by walking the
-    target's components from the root descriptor, each
+    followed only through the descriptor-bound resolution
+    in _resolve_dir_alias, and then by walking the
+    resolved components from the root descriptor, each
     identity-checked, so the descriptor names the
     directory that passed the check.
     """
     first = os.stat(folder, dir_fd=root_fd, follow_symlinks=False)
     if stat.S_ISLNK(first.st_mode):
-        target = Path(os.readlink(folder, dir_fd=root_fd))
-        if not target.is_absolute():
-            target = root / target
-        if not _root_is_bound(root, root_fd):
-            raise OSError("work root changed while opening")
-        try:
-            resolved = target.resolve()
-        except (RuntimeError, ValueError, OSError):
-            raise OSError("folder does not resolve")
-        if not _root_is_bound(root, root_fd):
-            raise OSError("work root changed while opening")
-        if not resolved.is_relative_to(root):
-            raise OSError("folder escapes the work root")
-        parts = resolved.relative_to(root).parts
-        folder_dir = resolved
+        parts = _resolve_dir_alias(root, root_fd, folder)
+        folder_dir = root.joinpath(*parts) if parts else root
     elif folder == ".":
         parts = ()
         folder_dir = root
@@ -587,16 +669,6 @@ def _open_input_folder(root: Path, root_fd: int, folder: str):
         raise
 
 
-def _root_is_bound(root: Path, root_fd: int) -> bool:
-    """Whether the root pathname still names the bound root."""
-    try:
-        named = os.stat(root)
-    except OSError:
-        return False
-    bound = os.fstat(root_fd)
-    return (named.st_dev, named.st_ino) == (bound.st_dev, bound.st_ino)
-
-
 def _open_output_dir(root: Path, root_fd: int) -> int:
     """Open the page folder by walking from the root descriptor.
 
@@ -607,34 +679,22 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
     or a folder under it — therefore fails the open instead of
     redirecting the write, which a pathname open cannot promise:
     O_NOFOLLOW on a full path guards only its last component.
-    A page folder that is itself a symlink is followed only when
-    its resolved target stays inside the root, and then by
-    walking the target's components the same way. The symlink
-    target is resolved against the root pathname, so that
-    pathname must still name the bound root before and after
-    the resolution — otherwise the walk would mix two roots.
-    Raises OSError with the refusal reason; the caller reports
-    it as exit 4.
+    A page folder that is itself a symlink is followed only
+    through the descriptor-bound resolution in
+    _resolve_dir_alias, and then by walking the resolved
+    components the same way, so no pathname swap can mix
+    two roots into the walk. Raises OSError with the
+    refusal reason; the caller reports it as exit 4.
     """
     try:
         first = os.stat("audit-page", dir_fd=root_fd, follow_symlinks=False)
     except FileNotFoundError:
         raise OSError("output folder does not resolve")
     if stat.S_ISLNK(first.st_mode):
-        target = Path(os.readlink("audit-page", dir_fd=root_fd))
-        if not target.is_absolute():
-            target = root / target
-        if not _root_is_bound(root, root_fd):
-            raise OSError("work root changed while opening")
         try:
-            resolved = target.resolve()
-        except (RuntimeError, ValueError, OSError):
+            parts = _resolve_dir_alias(root, root_fd, "audit-page")
+        except OSError:
             raise OSError("output folder does not resolve")
-        if not _root_is_bound(root, root_fd):
-            raise OSError("work root changed while opening")
-        if not resolved.is_relative_to(root):
-            raise OSError("output folder escapes the work root")
-        parts = resolved.relative_to(root).parts
         if not parts:
             return os.dup(root_fd)
     else:
@@ -691,6 +751,129 @@ def _effective_dir_path(dir_fd: int, fallback: Path) -> Path:
         if (named.st_dev, named.st_ino) == (bound.st_dev, bound.st_ino):
             return candidate
     raise OSError("output folder cannot be named")
+
+
+def _rollback_publication(dir_fd, page_name, committed_id,
+                          backup_name, backup_id) -> str:
+    """Undo a committed replace, acting only on owned state.
+
+    committed_id is the identity the destination held at
+    the first check after this run's replace. The current
+    destination entry is captured atomically under a
+    scratch name and acted on only when it is still that
+    exact entry: an entry another writer installed after
+    the replace is put back untouched, and the backup is
+    kept under its scratch name for the operator. The
+    previous page is restored from a descriptor bound to
+    the backup's verified identity — linked from the
+    descriptor, never moved by its pathname — so a
+    substitute planted under the backup name between the
+    identity check and the restore is never published.
+    Returns a note naming what the rollback did.
+    """
+    backup_fd = None
+    if backup_name is not None:
+        try:
+            candidate = os.open(
+                backup_name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd)
+            bound = os.fstat(candidate)
+            if stat.S_ISREG(bound.st_mode) and \
+                    (bound.st_dev, bound.st_ino) == backup_id:
+                backup_fd = candidate
+            else:
+                os.close(candidate)
+        except OSError:
+            backup_fd = None
+    trash_name = f".trash-{os.urandom(6).hex()}.tmp"
+    try:
+        os.replace(page_name, trash_name,
+                   src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except FileNotFoundError:
+        if backup_fd is not None:
+            os.close(backup_fd)
+        return ("the destination is already gone; "
+                f"the previous page is kept as {backup_name}")
+    except OSError:
+        if backup_fd is not None:
+            os.close(backup_fd)
+        return ("the destination could not be captured; "
+                f"the previous page is kept as {backup_name}")
+    captured = os.stat(trash_name, dir_fd=dir_fd, follow_symlinks=False)
+    if committed_id is None or \
+            (captured.st_dev, captured.st_ino) != committed_id:
+        # Another writer owns the destination now: put
+        # its entry back without overwriting anything
+        # newer, and keep the backup for the operator.
+        try:
+            os.link(trash_name, page_name,
+                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.unlink(trash_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        if backup_fd is not None:
+            os.close(backup_fd)
+        return ("the destination was changed by another writer "
+                "and left untouched; "
+                f"the previous page is kept as {backup_name}")
+    if backup_fd is None:
+        # No trustworthy previous page: the captured
+        # entry is this run's own failed commit, and no
+        # page at all is the honest state for it.
+        try:
+            os.unlink(trash_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return "the failed page was removed"
+    restored = False
+    try:
+        os.link(f"/proc/self/fd/{backup_fd}", page_name,
+                dst_dir_fd=dir_fd)
+        named = os.stat(page_name, dir_fd=dir_fd, follow_symlinks=False)
+        restored = (named.st_dev, named.st_ino) == backup_id
+    except OSError:
+        restored = False
+    if not restored:
+        # No proc link for the descriptor: copy the
+        # verified bytes through a fresh temp file and
+        # link that into place instead.
+        try:
+            os.lseek(backup_fd, 0, os.SEEK_SET)
+            data = _read_fd(backup_fd)
+            copy_name = f".tmp-{os.urandom(6).hex()}.tmp"
+            copy_fd = os.open(
+                copy_name,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                0o600, dir_fd=dir_fd)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(copy_fd, view):]
+            finally:
+                os.close(copy_fd)
+            os.link(copy_name, page_name,
+                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.unlink(copy_name, dir_fd=dir_fd)
+            restored = True
+        except OSError:
+            restored = False
+    os.close(backup_fd)
+    try:
+        os.unlink(trash_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    if not restored:
+        return ("the previous page could not be restored; "
+                f"it is kept as {backup_name}")
+    try:
+        named_backup = os.stat(backup_name, dir_fd=dir_fd,
+                               follow_symlinks=False)
+        if (named_backup.st_dev, named_backup.st_ino) == backup_id:
+            os.unlink(backup_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    return "the previous page was restored"
 
 
 def main(argv) -> int:
@@ -800,6 +983,25 @@ def main(argv) -> int:
                 pass
             dir_fd = _open_output_dir(root, root_fd)
             try:
+                # Reconcile an interrupted earlier run:
+                # scratch entries (.tmp-/.bak-/.trash-)
+                # only ever belong to a publication that
+                # did not finish, and the box lock keeps
+                # two runs of this tool from overlapping,
+                # so leftovers are removed here and this
+                # run republishes a verified page over
+                # whatever state the interruption left.
+                try:
+                    for entry in os.listdir(dir_fd):
+                        if entry.startswith((".tmp-", ".bak-",
+                                              ".trash-")) and \
+                                entry.endswith(".tmp"):
+                            try:
+                                os.unlink(entry, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
                 tmp_name = None
                 for _ in range(100):
                     # The temp name carries nothing of
@@ -903,6 +1105,21 @@ def main(argv) -> int:
                         # planted under the backup name.
                         backup_id = (existing.st_dev,
                                      existing.st_ino)
+                    # Re-check the staged entry right
+                    # before committing it: the backup
+                    # step above widened the window since
+                    # the byte verification, and the entry
+                    # under the temp name must still be
+                    # the file this run wrote.
+                    staged_entry = os.stat(
+                        tmp_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+                    if not stat.S_ISREG(staged_entry.st_mode) or \
+                            (staged_entry.st_dev,
+                             staged_entry.st_ino) != \
+                            (staged.st_dev, staged.st_ino):
+                        raise OSError(
+                            "staged page was substituted")
                     try:
                         os.replace(tmp_name, page_name,
                                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -914,6 +1131,20 @@ def main(argv) -> int:
                             except OSError:
                                 pass
                         raise
+                    # The replace committed. Record the
+                    # identity the destination holds at
+                    # this first check: that entry is the
+                    # state this run owns, and a later
+                    # rollback may act only while the
+                    # destination still holds it.
+                    try:
+                        committed = os.stat(
+                            page_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+                        committed_id = (committed.st_dev,
+                                        committed.st_ino)
+                    except OSError:
+                        committed_id = None
                     # The receipt vouches for the page
                     # this run staged, so verify the
                     # published name still holds that
@@ -925,7 +1156,13 @@ def main(argv) -> int:
                     # O_NONBLOCK: an entry swapped for a
                     # FIFO after the replace must fail the
                     # identity check, not block the open
-                    # waiting for a writer.
+                    # waiting for a writer. The receipt
+                    # path is validated here too, while
+                    # the backup still exists: a receipt
+                    # that cannot name the page rolls the
+                    # publication back instead of leaving
+                    # an unreceipted draft committed with
+                    # the previous page already discarded.
                     try:
                         pub_fd = os.open(page_name,
                                          os.O_RDONLY | os.O_NOFOLLOW
@@ -944,46 +1181,15 @@ def main(argv) -> int:
                                     "published page differs from the staged page")
                         finally:
                             os.close(pub_fd)
-                    except OSError:
-                        # The replace already committed:
-                        # put the destination back the
-                        # way this run found it — the
-                        # previous page restored, or no
-                        # page where there was none — so
-                        # a failed run never leaves
-                        # substituted bytes published.
-                        restored = False
-                        if backup_name is not None:
-                            try:
-                                backup_entry = os.stat(
-                                    backup_name, dir_fd=dir_fd,
-                                    follow_symlinks=False)
-                                if (backup_entry.st_dev,
-                                        backup_entry.st_ino) == \
-                                        backup_id:
-                                    os.replace(
-                                        backup_name, page_name,
-                                        src_dir_fd=dir_fd,
-                                        dst_dir_fd=dir_fd)
-                                    restored = True
-                            except OSError:
-                                pass
-                        if not restored:
-                            # The backup is gone, is no
-                            # longer the file it was made
-                            # from, or could not be moved
-                            # back: the destination still
-                            # holds bytes this run never
-                            # vouched for, and no page at
-                            # all is the honest state for
-                            # a failed run — remove them
-                            # rather than leave substituted
-                            # bytes published.
-                            try:
-                                os.unlink(page_name, dir_fd=dir_fd)
-                            except OSError:
-                                pass
-                        raise
+                        page_receipt = str(
+                            _effective_dir_path(dir_fd,
+                                                root / "audit-page")
+                            / page_name)
+                    except OSError as exc:
+                        note = _rollback_publication(
+                            dir_fd, page_name, committed_id,
+                            backup_name, backup_id)
+                        raise OSError(f"{exc}; {note}")
                     if backup_name is not None:
                         try:
                             os.unlink(backup_name, dir_fd=dir_fd)
@@ -995,15 +1201,6 @@ def main(argv) -> int:
                     except OSError:
                         pass
                     raise
-                # Name the page where it actually
-                # landed: read the bound folder's
-                # effective path before closing it,
-                # so a rename since the open cannot
-                # leave the receipt pointing through
-                # a symlink at some other page.
-                page_receipt = str(
-                    _effective_dir_path(dir_fd, root / "audit-page")
-                    / page_name)
             finally:
                 os.close(dir_fd)
         except OSError as exc:

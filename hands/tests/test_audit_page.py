@@ -616,6 +616,244 @@ class AuditPageTest(unittest.TestCase):
         self.assertNotIn("page_sha256", out)
         self.assertFalse(self.page.exists())
 
+    def test_backup_swapped_during_rollback_is_never_restored(self):
+        # The backup entry is swapped for planted bytes
+        # after the rollback has bound the backup by
+        # descriptor but before the restore publishes
+        # it: the restore links the verified descriptor,
+        # so the previous page comes back and the
+        # planted bytes are never published.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_replace = os.replace
+        swapped_temp = []
+        swapped_backup = []
+
+        def swapping_replace(src, dst, **kwargs):
+            dir_fd = kwargs.get("src_dir_fd")
+            if dir_fd is not None and str(dst).endswith(".md") \
+                    and not swapped_temp:
+                swapped_temp.append(True)
+                os.unlink(src, dir_fd=dir_fd)
+                fd = os.open(src, os.O_CREAT | os.O_WRONLY, 0o600,
+                             dir_fd=dir_fd)
+                os.write(fd, b"someone else's page\n")
+                os.close(fd)
+            elif dir_fd is not None and not swapped_backup and (
+                    str(dst).startswith(".trash-")
+                    or (str(src).startswith(".bak-")
+                        and str(dst).endswith(".md"))):
+                swapped_backup.append(True)
+                for name in os.listdir(dir_fd):
+                    if name.startswith(".bak-"):
+                        os.unlink(name, dir_fd=dir_fd)
+                        fd = os.open(name, os.O_CREAT | os.O_WRONLY,
+                                     0o600, dir_fd=dir_fd)
+                        os.write(fd, b"planted backup\n")
+                        os.close(fd)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertEqual(self.page.read_text(), "previous page\n")
+
+    def test_foreign_update_after_publish_is_left_untouched(self):
+        # Another writer installs a legitimate update
+        # after this run's replace but before its
+        # verification reads the page: the failed run
+        # no longer owns the destination, so the
+        # rollback leaves the update in place instead
+        # of overwriting or deleting it, and keeps the
+        # previous page under its backup name.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_open = os.open
+        swapped = []
+
+        def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
+            if str(path) == "eia-audit.md" and dir_fd is not None \
+                    and not swapped:
+                swapped.append(True)
+                os.unlink(path, dir_fd=dir_fd)
+                fd = real_open(path, os.O_CREAT | os.O_WRONLY, 0o600,
+                               dir_fd=dir_fd)
+                os.write(fd, b"legitimate update\n")
+                os.close(fd)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "open", swapping_open), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertIn("changed by another writer", buf.getvalue())
+        self.assertEqual(self.page.read_text(), "legitimate update\n")
+        backups = [n for n in os.listdir(self.root / "audit-page")
+                   if n.startswith(".bak-")]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(
+            (self.root / "audit-page" / backups[0]).read_text(),
+            "previous page\n")
+
+    def test_receipt_failure_restores_the_previous_page(self):
+        # The page verifies but its receipt path
+        # cannot be validated (folder renamed, no
+        # descriptor path): the run fails and the
+        # previous page is restored, instead of the
+        # new draft staying committed unreceipted with
+        # the old draft already discarded.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        out_dir = self.root / "audit-page"
+        moved = self.root / "audit-page-moved"
+        real_replace = os.replace
+        real_readlink = os.readlink
+        swapped = []
+
+        def renaming_replace(src, dst, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                out_dir.rename(moved)
+            return real_replace(src, dst, **kwargs)
+
+        def no_proc_readlink(path, *args, **kwargs):
+            if str(path).startswith("/proc/self/fd/"):
+                raise OSError("no proc here")
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", renaming_replace), \
+                mock.patch.object(os, "readlink", no_proc_readlink), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertEqual((moved / "eia-audit.md").read_text(),
+                         "previous page\n")
+        self.assertEqual([n for n in os.listdir(moved)
+                          if n.startswith(".bak-")], [])
+
+    def test_root_is_opened_with_o_path(self):
+        # The work root is anchored from "/" with
+        # O_PATH descriptors: under the box jail the
+        # root's ancestors carry no read grant, so an
+        # O_RDONLY open of "/" would be denied and no
+        # jailed run could read its folder.
+        from unittest import mock
+        module = self._load_module()
+        real_open = os.open
+        seen = []
+
+        def recording_open(path, flags, mode=0o777, *, dir_fd=None):
+            seen.append((str(path), flags))
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "open", recording_open):
+            root_fd = module._open_root(self.root)
+        try:
+            self.assertTrue(seen)
+            self.assertEqual(seen[0][0], "/")
+            self.assertTrue(seen[0][1] & os.O_PATH)
+            # The anchored descriptor still serves as a
+            # dir_fd for the operations publication runs.
+            os.mkdir("probe", dir_fd=root_fd)
+            self.assertTrue((self.root / "probe").is_dir())
+        finally:
+            os.close(root_fd)
+
+    def test_input_alias_resolves_through_the_bound_root(self):
+        # The root pathname is swapped for a different
+        # root while the folder alias is being
+        # resolved: resolution walks the bound root
+        # descriptor, so the run renders the bound
+        # root's folder and the swapped-in root
+        # receives nothing.
+        import contextlib
+        import io
+        import shutil
+        from unittest import mock
+        (self.root / "alias").symlink_to("eia-audit",
+                                         target_is_directory=True)
+        module = self._load_module()
+        moved_root = self.root.parent / (self.root.name + "-moved")
+        real_readlink = os.readlink
+        swapped = []
+
+        def swapping_readlink(path, *args, **kwargs):
+            if str(path) == "alias" and kwargs.get("dir_fd") is not None \
+                    and not swapped:
+                swapped.append(True)
+                self.root.rename(moved_root)
+                other = self.root / "eia-audit"
+                other.mkdir(parents=True)
+                for name in ("planned.csv", "notes.txt",
+                             "files.sha256"):
+                    shutil.copy(moved_root / "eia-audit" / name,
+                                other / name)
+                (other / "summary.json").write_text(json.dumps(
+                    summary(planned_total=100,
+                            withdrawn_or_vanished=50)))
+            return real_readlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.dict(os.environ,
+                                 {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                    mock.patch.object(os, "readlink",
+                                      swapping_readlink), \
+                    contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = module.main(["run.py", "alias"])
+            bound_page = moved_root / "audit-page" / "alias.md"
+            bound_text = bound_page.read_text() \
+                if bound_page.exists() else ""
+            other_page_exists = \
+                (self.root / "audit-page" / "alias.md").exists()
+        finally:
+            if moved_root.exists():
+                shutil.rmtree(self.root, ignore_errors=True)
+                moved_root.rename(self.root)
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn("1.94%", bound_text)
+        self.assertFalse(other_page_exists)
+
+    def test_input_alias_with_dotdot_and_escape(self):
+        # An alias target walking through a nested link
+        # and a ".." resolves inside the root the way
+        # the kernel resolves it; an alias escaping the
+        # root is a bad folder.
+        (self.root / "linkdir").symlink_to("eia-audit",
+                                           target_is_directory=True)
+        (self.root / "alias").symlink_to("linkdir/../eia-audit",
+                                         target_is_directory=True)
+        result = self.run_tool("alias")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertTrue((self.root / "audit-page" / "alias.md").is_file())
+        (self.root / "escape").symlink_to("../outside",
+                                          target_is_directory=True)
+        result = self.run_tool("escape")
+        self.assertEqual(result.returncode, 2,
+                         result.stdout + result.stderr)
+
     def test_receipt_names_a_live_folder_ending_in_deleted(self):
         # The output folder is renamed mid-write to a
         # name ending in " (deleted)": it is still the
@@ -699,14 +937,16 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["page"],
                          str((pages / "eia-audit.md").resolve()))
 
-    def test_output_symlink_refuses_a_swapped_root_pathname(self):
+    def test_output_symlink_ignores_a_swapped_root_pathname(self):
         # The page folder is a symlink inside the
-        # root, but the root pathname itself is
+        # root, and the root pathname itself is
         # swapped for another root before the symlink
-        # target is resolved: resolving against the
-        # swapped pathname would mix two roots, so
-        # the write refuses (exit 4) and neither
-        # root's target folder receives a page.
+        # target is resolved: the target is resolved
+        # component by component from the bound root
+        # descriptor, never against the pathname, so
+        # the swap cannot mix two roots — the page
+        # lands in the bound root's target folder and
+        # the swapped-in root receives nothing.
         import contextlib
         import io
         import shutil
@@ -745,9 +985,9 @@ class AuditPageTest(unittest.TestCase):
             if moved_root.exists():
                 moved_root.rename(self.root)
             shutil.rmtree(outside, ignore_errors=True)
-        self.assertEqual(code, 4, buf.getvalue())
+        self.assertEqual(code, 0, buf.getvalue())
         self.assertEqual(outside_files, [])
-        self.assertEqual(bound_files, [])
+        self.assertEqual([p.name for p in bound_files], ["eia-audit.md"])
 
     def test_fifo_manifest_exits_3_without_blocking(self):
         # A named pipe matching *.sha256 is not a
@@ -1155,17 +1395,24 @@ class AuditPageTest(unittest.TestCase):
         swapped = []
 
         def swapping_stat(path, *args, **kwargs):
-            # Fire on the intermediate component: the
-            # descriptor walk stats it relative to the
-            # root descriptor; a pathname acquisition
-            # stats the resolved folder path itself.
+            # Fire on the intermediate component after
+            # the descriptor resolution has observed it
+            # once as a directory: the walk stats it
+            # again relative to the root descriptor, and
+            # the swap lands between that observation
+            # and the walk continuing through it. (A
+            # swap before any observation is what the
+            # alias names at resolution time; a swap
+            # after observation must fail the run.)
             hit = (path == "mid" and kwargs.get("dir_fd") is not None) \
                 or (kwargs.get("dir_fd") is None
                     and str(path).endswith("real-audit"))
-            if hit and not swapped:
+            if hit:
                 swapped.append(True)
-                os.rename(self.root / "mid", self.root / "mid-orig")
-                (self.root / "mid").symlink_to("other-mid")
+                if len(swapped) == 2:
+                    os.rename(self.root / "mid",
+                              self.root / "mid-orig")
+                    (self.root / "mid").symlink_to("other-mid")
             return real_stat(path, *args, **kwargs)
 
         with mock.patch.dict(os.environ,
