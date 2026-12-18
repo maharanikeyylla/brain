@@ -712,7 +712,19 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
         except OSError:
             raise OSError("output folder does not resolve")
         if not parts:
-            return os.dup(root_fd)
+            # The alias names the work root itself: open "."
+            # readably through the bound root descriptor so
+            # the fail-closed lock can be taken; a dup of
+            # the O_PATH root descriptor cannot be flocked.
+            root_st = os.fstat(root_fd)
+            fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY
+                         | os.O_NOFOLLOW, dir_fd=root_fd)
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != \
+                    (root_st.st_dev, root_st.st_ino):
+                os.close(fd)
+                raise OSError("output folder changed while opening")
+            return fd
     else:
         parts = ("audit-page",)
         ids = (None,)
@@ -829,7 +841,28 @@ def _registry_read(dir_fd, tag) -> dict:
     return entries
 
 
-def _registry_add(dir_fd, tag, name, entry_id) -> None:
+def _registry_is_evidence(dir_fd, tag, input_ids) -> bool:
+    """True when the registry name holds a verified input.
+
+    The output folder can itself be a listed evidence
+    folder holding a verified file at the registry
+    pathname; that file is evidence, never scratch,
+    so registry writes must leave it untouched.
+    """
+    if not input_ids:
+        return False
+    try:
+        st = os.stat(_registry_name(tag), dir_fd=dir_fd,
+                     follow_symlinks=False)
+    except OSError:
+        return False
+    return _stat_id(st) in input_ids
+
+
+def _registry_add(dir_fd, tag, name, entry_id,
+                  input_ids=None) -> None:
+    if _registry_is_evidence(dir_fd, tag, input_ids):
+        return
     try:
         fd = os.open(_registry_name(tag),
                      os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -844,7 +877,10 @@ def _registry_add(dir_fd, tag, name, entry_id) -> None:
         pass
 
 
-def _registry_rewrite(dir_fd, tag, entries) -> None:
+def _registry_rewrite(dir_fd, tag, entries,
+                      input_ids=None) -> None:
+    if _registry_is_evidence(dir_fd, tag, input_ids):
+        return
     if not entries:
         try:
             os.unlink(_registry_name(tag), dir_fd=dir_fd)
@@ -876,7 +912,7 @@ def _is_scratch_name(entry: str, prefix: str, tag: str) -> bool:
         char in "0123456789abcdef" for char in suffix)
 
 
-def _registry_prune(dir_fd, tag) -> None:
+def _registry_prune(dir_fd, tag, input_ids=None) -> None:
     """Drop registry entries whose scratch is gone.
 
     A run that cleaned up its own scratch leaves no
@@ -888,7 +924,8 @@ def _registry_prune(dir_fd, tag) -> None:
     _registry_rewrite(dir_fd, tag, {
         name: entry_id
         for name, entry_id in own.items()
-        if _registry_entry_live(dir_fd, name, entry_id)})
+        if _registry_entry_live(dir_fd, name, entry_id)},
+        input_ids)
 
 
 def _registry_entry_live(dir_fd, name, entry_id) -> bool:
@@ -897,6 +934,29 @@ def _registry_entry_live(dir_fd, name, entry_id) -> bool:
     except OSError:
         return False
     return _stat_id(st) == entry_id
+
+
+def _rename_noreplace(dir_fd, src_name, dst_name) -> bool:
+    """renameat2(RENAME_NOREPLACE) relative to dir_fd.
+
+    False when the destination is occupied or the
+    no-replace rename is unavailable: the caller keeps
+    the captured entry where it sits rather than
+    overwriting whatever now holds the destination.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (ImportError, AttributeError, OSError):
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(dir_fd, os.fsencode(src_name),
+                       dir_fd, os.fsencode(dst_name), 1)
+    return result == 0
 
 
 def _restore_captured(dir_fd, trash_name, page_name) -> bool:
@@ -922,12 +982,14 @@ def _restore_captured(dir_fd, trash_name, page_name) -> bool:
             os.stat(page_name, dir_fd=dir_fd, follow_symlinks=False)
             return False
         except FileNotFoundError:
-            try:
-                os.replace(trash_name, page_name,
-                           src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                return True
-            except OSError:
-                return False
+            # A directory cannot be hard-linked back, and
+            # a plain rename would replace an empty
+            # directory a competing writer created after
+            # the absence check. Rename without replacing:
+            # an occupied destination keeps the captured
+            # entry under its captured name.
+            return _rename_noreplace(dir_fd, trash_name,
+                                     page_name)
         except OSError:
             return False
     try:
@@ -997,6 +1059,8 @@ def _remove_if_id(dir_fd, name, expected_id, tag) -> bool:
                            follow_symlinks=False)
     except OSError:
         return False
+    _registry_add(dir_fd, tag, capture_name,
+                  _stat_id(captured))
     if _stat_id(captured) == expected_id:
         try:
             os.unlink(capture_name, dir_fd=dir_fd)
@@ -1063,6 +1127,9 @@ def _capture_owned(dir_fd, page_name, expected_id, tag):
                 return "failed", None
     finally:
         os.close(page_fd)
+    # Record the capture scratch at creation so a later
+    # sweep can prove ownership before reconciling it.
+    _registry_add(dir_fd, tag, trash_name, expected_id)
     capture_name = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
     try:
         os.replace(page_name, capture_name,
@@ -1131,10 +1198,10 @@ def _restore_from_copy(dir_fd, page_name, backup_fd, tag) -> bool:
     descriptor, then published from that descriptor:
     the entry installed at page_name is the copy this
     rollback wrote, never whatever a substituted
-    scratch name holds. The name-based fallback checks
-    the copy entry's identity on both sides of the
-    link and removes only the entry it linked when
-    that check fails.
+    scratch name holds. There is no name-based
+    fallback: when the descriptor link is
+    unavailable, recovery fails without touching
+    the destination.
     """
     copy_name = f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
     copy_id = None
@@ -1146,37 +1213,27 @@ def _restore_from_copy(dir_fd, page_name, backup_fd, tag) -> bool:
             os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
             0o600, dir_fd=dir_fd)
         try:
+            # Track the scratch inode from creation: a
+            # failed write still cleans up exactly this
+            # partial copy, never a substitute.
+            copy_id = _stat_id(os.fstat(copy_fd))
+            _registry_add(dir_fd, tag, copy_name, copy_id)
             view = memoryview(data)
             while view:
                 view = view[os.write(copy_fd, view):]
             os.lseek(copy_fd, 0, os.SEEK_SET)
             if _hash_fd(copy_fd) != hashlib.sha256(data).hexdigest():
                 return False
-            copy_id = _stat_id(os.fstat(copy_fd))
-            _registry_add(dir_fd, tag, copy_name, copy_id)
-            if _link_fd_into(copy_fd, page_name, dir_fd, copy_id):
-                return True
-            entry = os.stat(copy_name, dir_fd=dir_fd,
-                            follow_symlinks=False)
-            if _stat_id(entry) != copy_id:
-                return False
-            os.link(copy_name, page_name,
-                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            named = os.stat(page_name, dir_fd=dir_fd,
-                            follow_symlinks=False)
-            if _stat_id(named) == copy_id:
-                return True
-            # The copy name was substituted between the
-            # identity check and the link, so the entry
-            # just installed is not this rollback's
-            # copy. Remove it by capture-and-verify:
-            # the removal acts only while the
-            # destination still holds that substituted
-            # entry, even when the copy name itself has
-            # since been removed, and an entry swapped
-            # in afterwards is restored, not deleted.
-            _remove_if_id(dir_fd, page_name, _stat_id(named), tag)
-            return False
+            # Publish only from the descriptor: the
+            # installed entry is then the verified copy
+            # itself. A name-based link cannot prove
+            # that — a writer replacing page_name before
+            # the post-link stat would hand the removal
+            # the writer's inode — so when the
+            # descriptor link is unavailable, recovery
+            # fails without touching the destination.
+            return _link_fd_into(copy_fd, page_name, dir_fd,
+                                 copy_id)
         finally:
             os.close(copy_fd)
     except OSError:
@@ -1497,6 +1554,7 @@ def main(argv) -> int:
                                 pass
                         elif _is_scratch_name(
                                 entry, ".trash-", tag) \
+                                and own.get(entry) == _stat_id(st) \
                                 and st.st_nlink > 1:
                             # A captured entry whose inode
                             # survives under another name
@@ -1515,7 +1573,8 @@ def main(argv) -> int:
                         name: entry_id
                         for name, entry_id in own.items()
                         if _registry_entry_live(
-                            dir_fd, name, entry_id)})
+                            dir_fd, name, entry_id)},
+                        input_ids)
                 except OSError:
                     pass
                 tmp_name = None
@@ -1537,18 +1596,25 @@ def main(argv) -> int:
                 if tmp_name is None:
                     return fail(4, {"error": "cannot write page: no free temp name"})
                 staged_fd = None
+                tmp_id = None
                 backup_name = None
                 backup_id = None
                 backup_fd = None
                 committed = False
                 try:
+                    # Record the temp identity before
+                    # writing: a write that fails on
+                    # close must still clean up the
+                    # partial file and exit 4, not raise
+                    # UnboundLocalError in the cleanup.
+                    tmp_id = _stat_id(os.fstat(fd))
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(page_bytes)
                         staged = os.fstat(fh.fileno())
                     staged_id = _stat_id(staged)
-                    tmp_id = staged_id
                     scratch_ids = {staged_id}
-                    _registry_add(dir_fd, tag, tmp_name, staged_id)
+                    _registry_add(dir_fd, tag, tmp_name, staged_id,
+                                  input_ids)
                     # Refuse to publish over a verified
                     # input: when the input folder is the
                     # output folder and lists the page
@@ -1648,6 +1714,20 @@ def main(argv) -> int:
                         status, captured_name = _capture_owned(
                             dir_fd, page_name, backup_id, tag)
                         if status != "captured":
+                            if status == "foreign_moved":
+                                # The capture displaced a
+                                # competing entry and kept
+                                # it under captured_name:
+                                # name that location too —
+                                # it can hold a different
+                                # file than the backup.
+                                raise OSError(
+                                    "destination changed "
+                                    "before publication; the "
+                                    "competing entry is kept "
+                                    f"as {captured_name} and "
+                                    "the previous page as "
+                                    f"{backup_name}")
                             captured_name = None
                             raise OSError(
                                 "destination changed before "
@@ -1677,34 +1757,16 @@ def main(argv) -> int:
                             # memory under a fresh name. A
                             # substituted entry is never
                             # linked into place unverified.
-                            try:
-                                entry = os.stat(
-                                    staged_name, dir_fd=dir_fd,
-                                    follow_symlinks=False)
-                                entry_id = _stat_id(entry)
-                            except OSError:
-                                entry_id = None
-                            if entry_id == staged_id:
-                                os.link(staged_name, page_name,
-                                        src_dir_fd=dir_fd,
-                                        dst_dir_fd=dir_fd)
-                                named = os.stat(
-                                    page_name, dir_fd=dir_fd,
-                                    follow_symlinks=False)
-                                if _stat_id(named) == staged_id:
-                                    linked = True
-                                    break
-                                # The staged name and the
-                                # destination were both
-                                # replaced around the link,
-                                # so the destination's
-                                # ownership is uncertain:
-                                # preserve it exactly as it
-                                # sits and fail the
-                                # publication instead of
-                                # removing a competing
-                                # update to restore over it.
-                                break
+                            # No name-based link: linking
+                            # the staged name after an
+                            # identity check still lets a
+                            # substitution in that window
+                            # put unverified bytes at the
+                            # canonical path. Restage the
+                            # verified bytes under a fresh
+                            # name and retry the descriptor
+                            # link, so installation stays
+                            # bound to the staged object.
                             restage_name = \
                                 f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
                             restage_fd = os.open(
@@ -1712,22 +1774,50 @@ def main(argv) -> int:
                                 os.O_CREAT | os.O_EXCL | os.O_RDWR
                                 | os.O_NOFOLLOW,
                                 0o600, dir_fd=dir_fd)
-                            view = memoryview(page_bytes)
-                            while view:
-                                view = view[os.write(restage_fd, view):]
-                            os.lseek(restage_fd, 0, os.SEEK_SET)
-                            if _hash_fd(restage_fd) != hashlib.sha256(
-                                    page_bytes).hexdigest():
+                            try:
+                                # Track the new scratch
+                                # inode from creation, so a
+                                # failed write removes only
+                                # this partial file.
+                                restage_id = _stat_id(
+                                    os.fstat(restage_fd))
+                                scratch_ids.add(restage_id)
+                                _registry_add(dir_fd, tag,
+                                              restage_name,
+                                              restage_id,
+                                              input_ids)
+                                view = memoryview(page_bytes)
+                                while view:
+                                    view = view[os.write(
+                                        restage_fd, view):]
+                                os.lseek(restage_fd, 0,
+                                         os.SEEK_SET)
+                                if _hash_fd(restage_fd) != \
+                                        hashlib.sha256(
+                                            page_bytes
+                                        ).hexdigest():
+                                    raise OSError(
+                                        "staged page was "
+                                        "substituted")
+                            except BaseException:
                                 os.close(restage_fd)
-                                raise OSError(
-                                    "staged page was substituted")
+                                try:
+                                    entry = os.stat(
+                                        restage_name,
+                                        dir_fd=dir_fd,
+                                        follow_symlinks=False)
+                                    if _stat_id(entry) == \
+                                            restage_id:
+                                        os.unlink(
+                                            restage_name,
+                                            dir_fd=dir_fd)
+                                except OSError:
+                                    pass
+                                raise
                             os.close(staged_fd)
                             staged_fd = restage_fd
-                            staged_id = _stat_id(os.fstat(restage_fd))
+                            staged_id = restage_id
                             staged_name = restage_name
-                            scratch_ids.add(staged_id)
-                            _registry_add(dir_fd, tag,
-                                          restage_name, staged_id)
                         if not linked:
                             raise OSError(
                                 "published page is not "
@@ -1833,17 +1923,28 @@ def main(argv) -> int:
                         backup_fd = None
                         raise OSError(f"{exc}; {note}")
                     if backup_name is not None:
+                        # Retire the backup only while the
+                        # name still holds this run's
+                        # backup inode: an unrelated
+                        # replacement at that name is not
+                        # ours to delete.
                         try:
-                            os.unlink(backup_name, dir_fd=dir_fd)
+                            named = os.stat(
+                                backup_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                            if _stat_id(named) == backup_id:
+                                os.unlink(backup_name,
+                                          dir_fd=dir_fd)
                         except OSError:
                             pass
-                    _registry_prune(dir_fd, tag)
+                    _registry_prune(dir_fd, tag, input_ids)
                 except OSError:
                     try:
                         entry = os.stat(
                             tmp_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-                        if _stat_id(entry) == tmp_id:
+                        if tmp_id is not None and \
+                                _stat_id(entry) == tmp_id:
                             os.unlink(tmp_name, dir_fd=dir_fd)
                     except OSError:
                         pass
@@ -1862,7 +1963,7 @@ def main(argv) -> int:
                                           dir_fd=dir_fd)
                         except OSError:
                             pass
-                    _registry_prune(dir_fd, tag)
+                    _registry_prune(dir_fd, tag, input_ids)
                     raise
                 finally:
                     if staged_fd is not None:
