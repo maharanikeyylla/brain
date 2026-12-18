@@ -1460,7 +1460,8 @@ GH_EXAMPLES = {
     "repo": 'teeny gh repo \'{"repo": "owner/name"}\'',
     "issues": ('teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100, "creator", '
                '"compact" and "all" true/false: "max" caps the count; "all" pages through every open '
-               'issue only together with "creator" and "compact": true, and "compact" keeps only '
+               'issue only together with "creator", "compact": true and a "title_prefix" naming the '
+               'ask family the absence proof is for, and "compact" keeps only '
                'number/title/user/created_at so a whole listing fits the answer budget; '
                '"title_prefix" with that exhaustive shape returns only the titles starting with it, '
                'whole, instead of the budget clipping rows the search would discard)'),
@@ -1574,14 +1575,20 @@ def _gh_argv(verb: str, args: Json) -> list[str]:
                 raise _gh_shape(verb, f'"{key}" is true or false')
             if args[key]:
                 argv.append(f"--{key}")
-    if verb == "issues" and args.get("all") is True and not (args.get("creator") and args.get("compact") is True):
+    if verb == "issues" and args.get("all") is True and not (args.get("creator")
+            and args.get("compact") is True and isinstance(args.get("title_prefix"), str)
+            and args["title_prefix"]):
         # An exhaustive read is an absence proof, and it is priced
         # like one: paging a whole repository fresh under the
         # shared request lock is only spent on one author's compact
-        # index, the shape a title search needs and the answer
-        # budget can hold. A whole-repo exhaustive read in full
-        # bodies would burn upstream pages only to be clipped here.
-        raise _gh_shape(verb, '"all" pages through every open issue only with "creator" and "compact": true')
+        # index, bound to the title family the proof is for — the
+        # shape outage-asks' find_ask names its lane with. A
+        # whole-repo exhaustive read in full bodies, or a generic
+        # creator scan naming no family, would burn upstream pages
+        # only to be clipped here, so it is refused before paging.
+        raise _gh_shape(verb, '"all" pages through every open issue only with "creator", '
+                              '"compact": true and a "title_prefix" naming the ask family '
+                              'the absence proof is for')
     if "title_prefix" in args:
         prefix = args["title_prefix"]
         if not isinstance(prefix, str) or not 0 < len(prefix) <= 200 or "\n" in prefix:
@@ -2090,10 +2097,17 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             stat = Path(f"/proc/{owner[0]}/stat").read_text()
-            live = stat.rsplit(")", 1)[1].split()[19]
+            fields = stat.rsplit(")", 1)[1].split()
+            state, live = fields[0], fields[19]
         except (OSError, IndexError):
             return None
-        return name if live == owner[1] else None
+        # An exited box its parent has not reaped
+        # yet keeps its stat entry, start time
+        # included: state Z (or X) is a run that
+        # already ended, however fresh the entry
+        # looks. bin/box's own descendant walk
+        # refuses Z for the same reason.
+        return name if state not in ("Z", "X") and live == owner[1] else None
 
     def _body(self) -> Json:
         if self.headers.get("Transfer-Encoding"):
@@ -2142,6 +2156,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             with self.server.lock:
+                # The principal is re-proved at
+                # dispatch, under the lock the verb
+                # runs with: the first read above
+                # only names the ledger entry. A
+                # run that ended — its entry
+                # revoked, its box gone — while
+                # this body was read or queued
+                # behind another request no longer
+                # speaks for its job, so a queued
+                # recovery cannot outlive the run
+                # that entitled it.
+                entry["principal"] = self._principal()
                 answer = verb(body, entry)
         except Refused as exc:
             answer = {"status": "refused", "reason": str(exc)}

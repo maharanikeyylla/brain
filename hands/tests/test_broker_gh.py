@@ -127,7 +127,8 @@ class GhVerbsTest(GhCase):
         ("issues", {"repo": "a/b"}, ["issues", "a/b"]),
         ("issues", {"repo": "a/b", "label": "good first issue", "max": 5},
          ["issues", "a/b", "--label=good first issue", "--max=5"]),
-        ("issues", {"repo": "a/b", "creator": "tiny-terminal", "compact": True, "all": True, "max": 100},
+        ("issues", {"repo": "a/b", "creator": "tiny-terminal", "compact": True, "all": True, "max": 100,
+                    "title_prefix": "Needs a person:"},
          ["issues", "a/b", "--creator=tiny-terminal", "--compact", "--all", "--max=100"]),
         ("issues", {"repo": "a/b", "compact": False, "all": False},
          ["issues", "a/b"]),
@@ -216,6 +217,52 @@ class GhVerbsTest(GhCase):
         code, out = self.gh("close-issue", recovery, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
 
+    def test_a_principal_is_reproved_at_dispatch_not_at_the_headers(self):
+        # The principal is re-proved under the
+        # request lock, after the body is read: a
+        # run that ends while its recovery request
+        # is still arriving — registry entry
+        # revoked before the body completes — no
+        # longer speaks for its job, so the queued
+        # recovery is refused before the hand.
+        import socket
+        import time
+        import urllib.parse
+
+        self.start()
+        recovery = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                    "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                    "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
+                    "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                    "close_not_before": "2026-12-16T12:00:00Z",
+                    "close_not_after": "2026-12-16T12:15:00Z"}
+        tool = self.as_tool("outage-asks")
+        body = json.dumps({"verb": "close-issue", "args": recovery}).encode()
+        port = urllib.parse.urlparse(self.url).port
+        head = (f"POST /gh HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"Authorization: Bearer {self.token}\r\nX-Teeny-Tool: {tool}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n").encode()
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+            sock.sendall(head + body[:20])
+            # The handler has the headers (and, in a
+            # headers-only binding, the principal)
+            # and is blocked reading the rest of the
+            # body. The run ends now.
+            time.sleep(0.5)
+            (self.root / "state" / "box" / "tool-tokens" / "outage-asks").unlink()
+            sock.sendall(body[20:])
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        answer = json.loads(b"".join(chunks).split(b"\r\n\r\n", 1)[1])
+        self.assertEqual(answer["status"], "refused", answer)
+        self.assertIn("authenticates as", answer.get("reason", ""), answer)
+        self.assertEqual(self.hand_calls(), [])
+
     def test_a_verb_without_args_is_an_empty_object(self):
         self.start()
         code, out = self.gh("whoami")
@@ -255,6 +302,11 @@ class GhVerbsTest(GhCase):
             ("issues", {"repo": "a/b", "all": True, "compact": True}, "teeny gh issues"),
             ("issues", {"repo": "a/b", "all": True, "creator": "tiny-terminal"}, "teeny gh issues"),
             ("issues", {"repo": "a/b", "all": True, "creator": "tiny-terminal", "compact": False},
+             "teeny gh issues"),
+            # The exhaustive shape names the ask family its
+            # absence proof is for: a generic creator scan
+            # with no title prefix is refused before paging.
+            ("issues", {"repo": "a/b", "all": True, "creator": "tiny-terminal", "compact": True},
              "teeny gh issues"),
             ("open-pr", {"repo": "a/b", "title": "t", "body": "b"}, "teeny gh open-pr '{\"repo\": \"owner/name\""),
             ("fork", {}, "teeny gh fork '{\"repo\": \"owner/name\"}'"),

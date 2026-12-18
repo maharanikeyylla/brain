@@ -809,6 +809,56 @@ class RealBrokerTest(Scratch):
             self.assertIn("authenticates as", answer.get("reason", ""), answer)
 
 
+    def test_a_zombie_box_authenticates_no_one_at_the_real_broker(self):
+        # An exited box its parent has not reaped
+        # keeps its /proc stat entry, start time
+        # included: the broker refuses state Z
+        # (and X) even when pid and start time
+        # match the registry, while a live
+        # registered process is still accepted.
+        import time
+        import urllib.error
+        import urllib.request
+
+        def answer_for(token):
+            body = {"verb": "close-issue",
+                    "args": {"repo": "tiny-terminal/brain", "number": 3,
+                             "recovery_owner": "asks", "recovery_nonce": "0123456789abcdef"}}
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}",
+                       "X-Teeny-Tool": f"asks:{token}"}
+            req = urllib.request.Request(self.url + "/gh", data=json.dumps(body).encode(),
+                                         method="POST", headers=headers)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    return json.loads(exc.read() or b"{}")
+
+        registry = self.root / "state" / "box" / "tool-tokens" / "asks"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        live = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()
+        registry.write_text(f"live-token\n{os.getpid()} {live[19]}\n")
+        self.assertEqual(answer_for("live-token")["status"], "ok")
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        try:
+            deadline = time.monotonic() + 20
+            while True:
+                fields = Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                if fields[0] == "Z":
+                    break
+                if time.monotonic() > deadline:
+                    self.fail("child never became a zombie")
+                time.sleep(0.02)
+            registry.write_text(f"zombie-token\n{child.pid} {fields[19]}\n")
+            answer = answer_for("zombie-token")
+            self.assertEqual(answer["status"], "refused", answer)
+            self.assertIn("authenticates as", answer.get("reason", ""), answer)
+        finally:
+            child.wait(timeout=10)
+
+
 class RefusalTest(Scratch):
     def test_off_is_quiet_and_runs_nothing(self):
         self.settings()
