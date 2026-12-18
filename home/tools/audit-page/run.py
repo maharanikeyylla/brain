@@ -499,7 +499,8 @@ def render(summary: dict, hashes: dict) -> str:
     return "\n".join(lines)
 
 
-def _open_dir_component(cur: int, part: str, flags: int) -> int:
+def _open_dir_component(cur: int, part: str, flags: int,
+                        expected=None) -> int:
     """Descriptor for one directory component under cur.
 
     The component is stat-checked without following links
@@ -516,6 +517,10 @@ def _open_dir_component(cur: int, part: str, flags: int) -> int:
     opened = os.fstat(nxt)
     if (opened.st_dev, opened.st_ino) != \
             (checked.st_dev, checked.st_ino):
+        os.close(nxt)
+        raise OSError("folder changed while opening")
+    if expected is not None and \
+            (opened.st_dev, opened.st_ino) != expected:
         os.close(nxt)
         raise OSError("folder changed while opening")
     return nxt
@@ -573,6 +578,7 @@ def _resolve_dir_alias(root: Path, root_fd: int, name: str):
     """
     root_parts = [p for p in root.parts if p not in ("", "/")]
     stack = []
+    ids = []
     pending = [name]
     hops = 0
     cur = _walk_to(root_fd, stack)
@@ -585,6 +591,7 @@ def _resolve_dir_alias(root: Path, root_fd: int, name: str):
                 if not stack:
                     raise OSError("alias escapes the work root")
                 stack.pop()
+                ids.pop()
                 os.close(cur)
                 cur = _walk_to(root_fd, stack)
                 continue
@@ -614,6 +621,7 @@ def _resolve_dir_alias(root: Path, root_fd: int, name: str):
                             raise OSError("alias escapes the work root")
                         idx += 1
                     stack = []
+                    ids = []
                     pending = segs[idx:] + pending
                     os.close(cur)
                     cur = _walk_to(root_fd, stack)
@@ -623,9 +631,14 @@ def _resolve_dir_alias(root: Path, root_fd: int, name: str):
             if not stat.S_ISDIR(checked.st_mode):
                 raise OSError("alias does not name a folder")
             stack.append(part)
+            ids.append((checked.st_dev, checked.st_ino))
             os.close(cur)
             cur = _walk_to(root_fd, stack)
-        return tuple(stack)
+        # The identities ride along with the names: a
+        # caller walking the names again must land on
+        # the directories this resolution observed, not
+        # on replacements installed since.
+        return tuple(stack), tuple(ids)
     finally:
         os.close(cur)
 
@@ -648,19 +661,22 @@ def _open_input_folder(root: Path, root_fd: int, folder: str):
     """
     first = os.stat(folder, dir_fd=root_fd, follow_symlinks=False)
     if stat.S_ISLNK(first.st_mode):
-        parts = _resolve_dir_alias(root, root_fd, folder)
+        parts, ids = _resolve_dir_alias(root, root_fd, folder)
         folder_dir = root.joinpath(*parts) if parts else root
     elif folder == ".":
         parts = ()
+        ids = ()
         folder_dir = root
     else:
         parts = (folder,)
+        ids = (None,)
         folder_dir = root / folder
     cur = os.dup(root_fd)
     try:
-        for part in parts:
+        for part, expected in zip(parts, ids):
             nxt = _open_dir_component(
-                cur, part, getattr(os, "O_PATH", os.O_RDONLY))
+                cur, part, getattr(os, "O_PATH", os.O_RDONLY),
+                expected)
             os.close(cur)
             cur = nxt
         return cur, folder_dir
@@ -692,16 +708,17 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
         raise OSError("output folder does not resolve")
     if stat.S_ISLNK(first.st_mode):
         try:
-            parts = _resolve_dir_alias(root, root_fd, "audit-page")
+            parts, ids = _resolve_dir_alias(root, root_fd, "audit-page")
         except OSError:
             raise OSError("output folder does not resolve")
         if not parts:
             return os.dup(root_fd)
     else:
         parts = ("audit-page",)
+        ids = (None,)
     cur = os.dup(root_fd)
     try:
-        for part in parts:
+        for part, expected in zip(parts, ids):
             checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
             if stat.S_ISLNK(checked.st_mode) or not stat.S_ISDIR(checked.st_mode):
                 raise OSError("output folder changed while opening")
@@ -710,6 +727,10 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
                           dir_fd=cur)
             opened = os.fstat(nxt)
             if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+                os.close(nxt)
+                raise OSError("output folder changed while opening")
+            if expected is not None and \
+                    (opened.st_dev, opened.st_ino) != expected:
                 os.close(nxt)
                 raise OSError("output folder changed while opening")
             os.close(cur)
@@ -753,26 +774,177 @@ def _effective_dir_path(dir_fd: int, fallback: Path) -> Path:
     raise OSError("output folder cannot be named")
 
 
-def _rollback_publication(dir_fd, page_name, committed_id,
-                          backup_name, backup_id) -> str:
-    """Undo a committed replace, acting only on owned state.
+def _scratch_tag(page_name: str) -> str:
+    """Stable per-page tag scoping scratch names to one publication.
 
-    committed_id is the identity the destination held at
-    the first check after this run's replace. The current
-    destination entry is captured atomically under a
-    scratch name and acted on only when it is still that
-    exact entry: an entry another writer installed after
-    the replace is put back untouched, and the backup is
-    kept under its scratch name for the operator. The
-    previous page is restored from a descriptor bound to
-    the backup's verified identity — linked from the
-    descriptor, never moved by its pathname — so a
-    substitute planted under the backup name between the
-    identity check and the restore is never published.
-    Returns a note naming what the rollback did.
+    Scratch entries carry the tag of the page they belong
+    to, so a retry reconciles only its own abandoned
+    scratch: a file some other audit listed as evidence,
+    or a backup kept for the operator, never matches the
+    sweep by name alone.
     """
-    backup_fd = None
-    if backup_name is not None:
+    return hashlib.sha256(page_name.encode("utf-8")).hexdigest()[:8]
+
+
+def _stat_id(st) -> tuple:
+    return (st.st_dev, st.st_ino)
+
+
+def _restore_captured(dir_fd, trash_name, page_name) -> bool:
+    """Put a captured entry back at page_name, if the name is free.
+
+    A hard link restores regular files without
+    overwriting anything newer; entries that cannot be
+    linked (a directory) go back by rename, but only
+    while the destination name is still absent. False
+    means the entry could not go back and still sits
+    under its captured name.
+    """
+    try:
+        os.link(trash_name, page_name,
+                src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError:
+        try:
+            os.stat(page_name, dir_fd=dir_fd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            try:
+                os.replace(trash_name, page_name,
+                           src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                return True
+            except OSError:
+                return False
+        except OSError:
+            return False
+    try:
+        os.unlink(trash_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    return True
+
+
+def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
+    """Publish the file behind fd at page_name, verified.
+
+    The entry is created from the descriptor itself, so
+    the name can only ever name the bound inode; the
+    result is then checked against the expected
+    identity. False covers a name already taken, a
+    descriptor with no linkable name, and an entry
+    swapped after the link.
+    """
+    try:
+        os.link(f"/proc/self/fd/{fd}", page_name, dst_dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        named = os.stat(page_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+    except OSError:
+        return False
+    return _stat_id(named) == expected_id
+
+
+def _restore_from_copy(dir_fd, page_name, backup_fd, tag) -> bool:
+    """Restore the backup's bytes through a verified copy.
+
+    The copy is written and re-read through its own
+    descriptor, then published from that descriptor:
+    the entry installed at page_name is the copy this
+    rollback wrote, never whatever a substituted
+    scratch name holds. The name-based fallback checks
+    the copy entry's identity on both sides of the
+    link and removes only the entry it linked when
+    that check fails.
+    """
+    copy_name = f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
+    copy_id = None
+    try:
+        os.lseek(backup_fd, 0, os.SEEK_SET)
+        data = _read_fd(backup_fd)
+        copy_fd = os.open(
+            copy_name,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,
+            0o600, dir_fd=dir_fd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(copy_fd, view):]
+            os.lseek(copy_fd, 0, os.SEEK_SET)
+            if _hash_fd(copy_fd) != hashlib.sha256(data).hexdigest():
+                return False
+            copy_id = _stat_id(os.fstat(copy_fd))
+            if _link_fd_into(copy_fd, page_name, dir_fd, copy_id):
+                return True
+            entry = os.stat(copy_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if _stat_id(entry) != copy_id:
+                return False
+            os.link(copy_name, page_name,
+                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            named = os.stat(page_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if _stat_id(named) == copy_id:
+                return True
+            entry = os.stat(copy_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if _stat_id(named) == _stat_id(entry):
+                os.unlink(page_name, dir_fd=dir_fd)
+            return False
+        finally:
+            os.close(copy_fd)
+    except OSError:
+        return False
+    finally:
+        if copy_id is not None:
+            try:
+                entry = os.stat(copy_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(entry) == copy_id:
+                    os.unlink(copy_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _rollback_publication(dir_fd, page_name, owned_id,
+                          backup_name, backup_id,
+                          backup_fd=None) -> str:
+    """Undo a committed publication, acting only on owned state.
+
+    owned_id is the staged file's identity, bound
+    before the commit: this run owns the destination
+    only while it still holds that exact entry, so
+    ownership is decided from the destination's
+    current identity before anything is moved. A
+    foreign entry — another writer's update, a
+    directory, a FIFO — is left exactly where it
+    sits, and the backup is kept for the operator.
+    An owned entry is captured under a scratch name
+    and re-verified; a capture that turns out foreign
+    goes back, and when it cannot go back the note
+    says it was moved and names where it is kept.
+    The previous page is restored from the recovery
+    descriptor bound before the commit (opened and
+    verified readable then), linked from the
+    descriptor, never moved by its pathname, so a
+    substitute planted under the backup name is never
+    published. Returns a note naming what the
+    rollback did. A backup_fd passed in is closed
+    here.
+    """
+    tag = _scratch_tag(page_name)
+    if backup_fd is not None:
+        try:
+            bound = os.fstat(backup_fd)
+            usable = stat.S_ISREG(bound.st_mode) and \
+                _stat_id(bound) == backup_id
+        except OSError:
+            usable = False
+        if not usable:
+            os.close(backup_fd)
+            backup_fd = None
+    if backup_fd is None and backup_name is not None and \
+            backup_id is not None:
         try:
             candidate = os.open(
                 backup_name,
@@ -780,101 +952,118 @@ def _rollback_publication(dir_fd, page_name, committed_id,
                 dir_fd=dir_fd)
             bound = os.fstat(candidate)
             if stat.S_ISREG(bound.st_mode) and \
-                    (bound.st_dev, bound.st_ino) == backup_id:
+                    _stat_id(bound) == backup_id:
                 backup_fd = candidate
             else:
                 os.close(candidate)
         except OSError:
             backup_fd = None
-    trash_name = f".trash-{os.urandom(6).hex()}.tmp"
+
+    def kept_note() -> str:
+        if backup_name is not None:
+            return f"the previous page is kept as {backup_name}"
+        return "no previous page was backed up"
+
+    def close_backup():
+        if backup_fd is not None:
+            os.close(backup_fd)
+
+    def drop_backup_name():
+        if backup_name is not None:
+            try:
+                named = os.stat(backup_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) == backup_id:
+                    os.unlink(backup_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+    try:
+        current = os.stat(page_name, dir_fd=dir_fd,
+                          follow_symlinks=False)
+    except FileNotFoundError:
+        if backup_fd is not None and _link_fd_into(
+                backup_fd, page_name, dir_fd, backup_id):
+            close_backup()
+            drop_backup_name()
+            return ("the destination was already gone; "
+                    "the previous page was restored")
+        close_backup()
+        return ("the destination is already gone; "
+                f"{kept_note()}")
+    except OSError:
+        close_backup()
+        return ("the destination could not be examined; "
+                f"{kept_note()}")
+    if owned_id is None or _stat_id(current) != owned_id:
+        close_backup()
+        return ("the destination was changed by another writer "
+                "and left untouched; "
+                f"{kept_note()}")
+    trash_name = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
     try:
         os.replace(page_name, trash_name,
                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except FileNotFoundError:
-        if backup_fd is not None:
-            os.close(backup_fd)
+        close_backup()
         return ("the destination is already gone; "
-                f"the previous page is kept as {backup_name}")
+                f"{kept_note()}")
     except OSError:
-        if backup_fd is not None:
-            os.close(backup_fd)
+        close_backup()
         return ("the destination could not be captured; "
-                f"the previous page is kept as {backup_name}")
-    captured = os.stat(trash_name, dir_fd=dir_fd, follow_symlinks=False)
-    if committed_id is None or \
-            (captured.st_dev, captured.st_ino) != committed_id:
-        # Another writer owns the destination now: put
-        # its entry back without overwriting anything
-        # newer, and keep the backup for the operator.
+                f"{kept_note()}")
+    captured = os.stat(trash_name, dir_fd=dir_fd,
+                       follow_symlinks=False)
+    if _stat_id(captured) != owned_id:
+        # The entry moved between the ownership check
+        # and the capture: put it back, and say so
+        # honestly when it cannot go back.
+        if _restore_captured(dir_fd, trash_name, page_name):
+            close_backup()
+            return ("the destination was changed by another writer "
+                    "and left untouched; "
+                    f"{kept_note()}")
+        retained = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
         try:
-            os.link(trash_name, page_name,
-                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            os.unlink(trash_name, dir_fd=dir_fd)
+            os.replace(trash_name, retained,
+                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            where = retained
         except OSError:
-            pass
-        if backup_fd is not None:
-            os.close(backup_fd)
+            where = trash_name
+        close_backup()
         return ("the destination was changed by another writer "
-                "and left untouched; "
-                f"the previous page is kept as {backup_name}")
+                f"and its entry was moved; it is kept as {where}; "
+                f"{kept_note()}")
     if backup_fd is None:
-        # No trustworthy previous page: the captured
-        # entry is this run's own failed commit, and no
-        # page at all is the honest state for it.
         try:
             os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
+        if backup_name is not None:
+            return f"the failed page was removed; {kept_note()}"
         return "the failed page was removed"
-    restored = False
-    try:
-        os.link(f"/proc/self/fd/{backup_fd}", page_name,
-                dst_dir_fd=dir_fd)
-        named = os.stat(page_name, dir_fd=dir_fd, follow_symlinks=False)
-        restored = (named.st_dev, named.st_ino) == backup_id
-    except OSError:
-        restored = False
+    restored = _link_fd_into(backup_fd, page_name, dir_fd, backup_id)
     if not restored:
-        # No proc link for the descriptor: copy the
-        # verified bytes through a fresh temp file and
-        # link that into place instead.
         try:
-            os.lseek(backup_fd, 0, os.SEEK_SET)
-            data = _read_fd(backup_fd)
-            copy_name = f".tmp-{os.urandom(6).hex()}.tmp"
-            copy_fd = os.open(
-                copy_name,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                0o600, dir_fd=dir_fd)
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(copy_fd, view):]
-            finally:
-                os.close(copy_fd)
-            os.link(copy_name, page_name,
-                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            os.unlink(copy_name, dir_fd=dir_fd)
-            restored = True
+            os.stat(page_name, dir_fd=dir_fd, follow_symlinks=False)
+            page_present = True
+        except FileNotFoundError:
+            page_present = False
         except OSError:
-            restored = False
-    os.close(backup_fd)
+            page_present = True
+        if not page_present:
+            restored = _restore_from_copy(
+                dir_fd, page_name, backup_fd, tag)
+    close_backup()
     try:
         os.unlink(trash_name, dir_fd=dir_fd)
     except OSError:
         pass
     if not restored:
         return ("the previous page could not be restored; "
-                f"it is kept as {backup_name}")
-    try:
-        named_backup = os.stat(backup_name, dir_fd=dir_fd,
-                               follow_symlinks=False)
-        if (named_backup.st_dev, named_backup.st_ino) == backup_id:
-            os.unlink(backup_name, dir_fd=dir_fd)
-    except OSError:
-        pass
+                f"{kept_note()}")
+    drop_backup_name()
     return "the previous page was restored"
-
 
 def main(argv) -> int:
     if len(argv) != 2 or not argv[1] or "/" in argv[1] or ".." in argv[1]:
@@ -983,23 +1172,43 @@ def main(argv) -> int:
                 pass
             dir_fd = _open_output_dir(root, root_fd)
             try:
-                # Reconcile an interrupted earlier run:
-                # scratch entries (.tmp-/.bak-/.trash-)
-                # only ever belong to a publication that
-                # did not finish, and the box lock keeps
-                # two runs of this tool from overlapping,
-                # so leftovers are removed here and this
-                # run republishes a verified page over
-                # whatever state the interruption left.
+                # Serialize cooperating writers of this
+                # destination for the publication: the
+                # descriptor binding below decides
+                # ownership even against writers that do
+                # not take the lock, but runs of this
+                # tool never interleave a commit.
+                try:
+                    import fcntl
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                except (ImportError, OSError):
+                    pass
+                tag = _scratch_tag(page_name)
+                # Reconcile an interrupted earlier run of
+                # this same page: scratch names carry
+                # this page's tag, and only regular
+                # files the hash gate did not verify are
+                # removed. A listed evidence file, a
+                # backup kept for the operator, and any
+                # other audit's scratch are never
+                # deleted by pattern.
                 try:
                     for entry in os.listdir(dir_fd):
-                        if entry.startswith((".tmp-", ".bak-",
-                                              ".trash-")) and \
+                        if entry.startswith(
+                                (f".tmp-{tag}-", f".trash-{tag}-")) and \
                                 entry.endswith(".tmp"):
                             try:
-                                os.unlink(entry, dir_fd=dir_fd)
+                                st = os.stat(
+                                    entry, dir_fd=dir_fd,
+                                    follow_symlinks=False)
                             except OSError:
-                                pass
+                                continue
+                            if stat.S_ISREG(st.st_mode) and \
+                                    _stat_id(st) not in input_ids:
+                                try:
+                                    os.unlink(entry, dir_fd=dir_fd)
+                                except OSError:
+                                    pass
                 except OSError:
                     pass
                 tmp_name = None
@@ -1009,7 +1218,7 @@ def main(argv) -> int:
                     # the 255-byte component limit must
                     # still render, and a temp name
                     # built from it would not fit.
-                    candidate = f".tmp-{os.urandom(6).hex()}.tmp"
+                    candidate = f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
                     try:
                         fd = os.open(candidate,
                                      os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
@@ -1020,14 +1229,20 @@ def main(argv) -> int:
                     break
                 if tmp_name is None:
                     return fail(4, {"error": "cannot write page: no free temp name"})
+                staged_fd = None
+                backup_name = None
+                backup_id = None
+                backup_fd = None
+                committed = False
                 try:
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(page_bytes)
                         staged = os.fstat(fh.fileno())
+                    staged_id = _stat_id(staged)
                     # Refuse to publish over a verified
                     # input: when the input folder is the
                     # output folder and lists the page
-                    # name itself, the replace would
+                    # name itself, the commit would
                     # destroy the file the gate just
                     # vouched for and the next run would
                     # reject the page's own bytes.
@@ -1039,7 +1254,7 @@ def main(argv) -> int:
                     if existing is not None and (
                             stat.S_ISLNK(existing.st_mode)
                             or (stat.S_ISREG(existing.st_mode)
-                                and (existing.st_dev, existing.st_ino)
+                                and _stat_id(existing)
                                 in input_ids)):
                         # A symlink at the page name is a
                         # verified input's entry whenever
@@ -1047,122 +1262,234 @@ def main(argv) -> int:
                         # target's identity is in
                         # input_ids, never the link's, so
                         # the regular-file check alone
-                        # would let the replace remove the
+                        # would let the commit remove the
                         # link the gate just vouched for.
                         raise OSError(
                             "page would overwrite a verified input")
-                    # Verify the staged entry before
-                    # committing it: the entry under the
-                    # temp name must still be the file
-                    # this run wrote, byte for byte. A
-                    # substituted staging entry fails
-                    # here, while the destination still
-                    # holds the previous page untouched.
+                    # Bind the staged page by descriptor
+                    # and verify its bytes: the commit
+                    # below publishes this descriptor,
+                    # never the temp name, so a
+                    # substituted staging entry cannot
+                    # become the page.
                     staged_entry = os.stat(
                         tmp_name, dir_fd=dir_fd,
                         follow_symlinks=False)
                     if not stat.S_ISREG(staged_entry.st_mode) or \
-                            (staged_entry.st_dev,
-                             staged_entry.st_ino) != \
-                            (staged.st_dev, staged.st_ino):
+                            _stat_id(staged_entry) != staged_id:
                         raise OSError(
                             "staged page was substituted")
                     staged_fd = os.open(
                         tmp_name,
                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                         dir_fd=dir_fd)
-                    try:
-                        staged_open = os.fstat(staged_fd)
-                        if (staged_open.st_dev,
-                                staged_open.st_ino) != \
-                                (staged.st_dev, staged.st_ino) or \
-                                _hash_fd(staged_fd) != \
-                                hashlib.sha256(
-                                    page_bytes).hexdigest():
-                            raise OSError(
-                                "staged page was substituted")
-                    finally:
-                        os.close(staged_fd)
-                    # Keep the previous page reachable
-                    # until the new one verifies: a hard
-                    # link under a scratch name lets a
-                    # failed publication restore the
-                    # destination instead of leaving
-                    # substituted bytes at it.
-                    backup_name = None
-                    backup_id = None
+                    staged_open = os.fstat(staged_fd)
+                    if _stat_id(staged_open) != staged_id or \
+                            _hash_fd(staged_fd) != \
+                            hashlib.sha256(
+                                page_bytes).hexdigest():
+                        raise OSError(
+                            "staged page was substituted")
+                    # Bind a usable recovery handle
+                    # before committing: the previous
+                    # page is hard-linked under a backup
+                    # name and opened and verified
+                    # readable as that exact file. A
+                    # previous page that cannot be read
+                    # back (write-only, a FIFO, a
+                    # directory) refuses publication
+                    # here, while it still sits
+                    # untouched at the destination.
                     if existing is not None:
                         backup_name = \
-                            f".bak-{os.urandom(6).hex()}.tmp"
+                            f".bak-{tag}-{os.urandom(6).hex()}.tmp"
                         os.link(page_name, backup_name,
                                 src_dir_fd=dir_fd,
                                 dst_dir_fd=dir_fd)
-                        # The link names the same file the
-                        # destination held, so record that
-                        # identity: the rollback may only
-                        # restore an entry that is still
-                        # that file, never a substitute
-                        # planted under the backup name.
-                        backup_id = (existing.st_dev,
-                                     existing.st_ino)
-                    # Re-check the staged entry right
-                    # before committing it: the backup
-                    # step above widened the window since
-                    # the byte verification, and the entry
-                    # under the temp name must still be
-                    # the file this run wrote.
-                    staged_entry = os.stat(
-                        tmp_name, dir_fd=dir_fd,
-                        follow_symlinks=False)
-                    if not stat.S_ISREG(staged_entry.st_mode) or \
-                            (staged_entry.st_dev,
-                             staged_entry.st_ino) != \
-                            (staged.st_dev, staged.st_ino):
-                        raise OSError(
-                            "staged page was substituted")
-                    try:
-                        os.replace(tmp_name, page_name,
-                                   src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    except OSError:
-                        if backup_name is not None:
-                            try:
-                                os.unlink(backup_name,
-                                          dir_fd=dir_fd)
-                            except OSError:
-                                pass
-                        raise
-                    # The replace committed. Record the
-                    # identity the destination holds at
-                    # this first check: that entry is the
-                    # state this run owns, and a later
-                    # rollback may act only while the
-                    # destination still holds it.
-                    try:
-                        committed = os.stat(
+                        backup_id = _stat_id(existing)
+                        backup_entry = os.stat(
+                            backup_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+                        if _stat_id(backup_entry) != backup_id:
+                            raise OSError(
+                                "previous page backup is not "
+                                "the previous page")
+                        backup_fd = os.open(
+                            backup_name,
+                            os.O_RDONLY | os.O_NOFOLLOW
+                            | os.O_NONBLOCK,
+                            dir_fd=dir_fd)
+                        bound = os.fstat(backup_fd)
+                        if not stat.S_ISREG(bound.st_mode) or \
+                                _stat_id(bound) != backup_id:
+                            raise OSError(
+                                "previous page cannot be "
+                                "backed up for rollback")
+                    # Commit: capture the previous entry
+                    # only while the destination still
+                    # holds it, then publish the staged
+                    # descriptor at the freed name.
+                    # Ownership is the staged identity
+                    # itself, established by the link —
+                    # never inferred from a later stat
+                    # of the destination.
+                    captured_name = None
+                    if existing is not None:
+                        current = os.stat(
                             page_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-                        committed_id = (committed.st_dev,
-                                        committed.st_ino)
+                        if _stat_id(current) != backup_id:
+                            raise OSError(
+                                "destination changed before "
+                                "publication; the previous "
+                                f"page is kept as {backup_name}")
+                        captured_name = \
+                            f".trash-{tag}-{os.urandom(6).hex()}.tmp"
+                        os.replace(page_name, captured_name,
+                                   src_dir_fd=dir_fd,
+                                   dst_dir_fd=dir_fd)
+                        captured = os.stat(
+                            captured_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+                        if _stat_id(captured) != backup_id:
+                            _restore_captured(
+                                dir_fd, captured_name, page_name)
+                            captured_name = None
+                            raise OSError(
+                                "destination changed before "
+                                "publication; the previous "
+                                f"page is kept as {backup_name}")
+                    try:
+                        staged_name = tmp_name
+                        linked = False
+                        for _attempt in range(3):
+                            if _link_fd_into(
+                                    staged_fd, page_name, dir_fd,
+                                    staged_id):
+                                linked = True
+                                break
+                            try:
+                                os.stat(page_name, dir_fd=dir_fd,
+                                        follow_symlinks=False)
+                                break
+                            except FileNotFoundError:
+                                pass
+                            # The staged inode lost its name
+                            # (or descriptor links are
+                            # unavailable): link by the
+                            # staged name while it still
+                            # names the staged file, else
+                            # restage the verified bytes from
+                            # memory under a fresh name. A
+                            # substituted entry is never
+                            # linked into place unverified.
+                            try:
+                                entry = os.stat(
+                                    staged_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                entry_id = _stat_id(entry)
+                            except OSError:
+                                entry_id = None
+                            if entry_id == staged_id:
+                                os.link(staged_name, page_name,
+                                        src_dir_fd=dir_fd,
+                                        dst_dir_fd=dir_fd)
+                                named = os.stat(
+                                    page_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                if _stat_id(named) == staged_id:
+                                    linked = True
+                                    break
+                                entry = os.stat(
+                                    staged_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                if _stat_id(named) == _stat_id(entry):
+                                    os.unlink(page_name,
+                                              dir_fd=dir_fd)
+                                break
+                            restage_name = \
+                                f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
+                            restage_fd = os.open(
+                                restage_name,
+                                os.O_CREAT | os.O_EXCL | os.O_RDWR
+                                | os.O_NOFOLLOW,
+                                0o600, dir_fd=dir_fd)
+                            view = memoryview(page_bytes)
+                            while view:
+                                view = view[os.write(restage_fd, view):]
+                            os.lseek(restage_fd, 0, os.SEEK_SET)
+                            if _hash_fd(restage_fd) != hashlib.sha256(
+                                    page_bytes).hexdigest():
+                                os.close(restage_fd)
+                                raise OSError(
+                                    "staged page was substituted")
+                            os.close(staged_fd)
+                            staged_fd = restage_fd
+                            staged_id = _stat_id(os.fstat(restage_fd))
+                            staged_name = restage_name
+                        if not linked:
+                            raise OSError(
+                                "published page is not "
+                                "the staged page")
                     except OSError:
-                        committed_id = None
+                        if captured_name is not None:
+                            if _restore_captured(
+                                    dir_fd, captured_name,
+                                    page_name):
+                                captured_name = None
+                                if backup_name is not None:
+                                    try:
+                                        os.unlink(
+                                            backup_name,
+                                            dir_fd=dir_fd)
+                                    except OSError:
+                                        pass
+                                    backup_name = None
+                            else:
+                                # The captured entry is the
+                                # backup's own inode; the
+                                # backup name retains it.
+                                try:
+                                    os.unlink(captured_name,
+                                              dir_fd=dir_fd)
+                                except OSError:
+                                    pass
+                                captured_name = None
+                        raise
+                    committed = True
+                    for scratch_name in {tmp_name, staged_name}:
+                        try:
+                            entry = os.stat(
+                                scratch_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                            if _stat_id(entry) == staged_id or \
+                                    _stat_id(entry) not in input_ids:
+                                os.unlink(scratch_name,
+                                          dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                    if captured_name is not None:
+                        try:
+                            os.unlink(captured_name,
+                                      dir_fd=dir_fd)
+                        except OSError:
+                            pass
                     # The receipt vouches for the page
                     # this run staged, so verify the
                     # published name still holds that
                     # exact file: same identity, same
-                    # bytes. A temp file swapped before
-                    # the replace publishes someone
-                    # else's page under this name, and
-                    # no success receipt may name it.
-                    # O_NONBLOCK: an entry swapped for a
-                    # FIFO after the replace must fail the
-                    # identity check, not block the open
-                    # waiting for a writer. The receipt
-                    # path is validated here too, while
-                    # the backup still exists: a receipt
-                    # that cannot name the page rolls the
-                    # publication back instead of leaving
-                    # an unreceipted draft committed with
-                    # the previous page already discarded.
+                    # bytes. O_NONBLOCK: an entry
+                    # swapped for a FIFO after the
+                    # commit must fail the identity
+                    # check, not block the open waiting
+                    # for a writer. The receipt path is
+                    # validated here too, while the
+                    # backup still exists: a receipt
+                    # that cannot name the page rolls
+                    # the publication back instead of
+                    # leaving an unreceipted draft
+                    # committed with the previous page
+                    # already discarded.
                     try:
                         pub_fd = os.open(page_name,
                                          os.O_RDONLY | os.O_NOFOLLOW
@@ -1171,8 +1498,7 @@ def main(argv) -> int:
                         try:
                             published = os.fstat(pub_fd)
                             if not stat.S_ISREG(published.st_mode) or \
-                                    (published.st_dev, published.st_ino) != \
-                                    (staged.st_dev, staged.st_ino):
+                                    _stat_id(published) != staged_id:
                                 raise OSError(
                                     "published page is not the staged page")
                             if _hash_fd(pub_fd) != \
@@ -1187,8 +1513,9 @@ def main(argv) -> int:
                             / page_name)
                     except OSError as exc:
                         note = _rollback_publication(
-                            dir_fd, page_name, committed_id,
-                            backup_name, backup_id)
+                            dir_fd, page_name, staged_id,
+                            backup_name, backup_id, backup_fd)
+                        backup_fd = None
                         raise OSError(f"{exc}; {note}")
                     if backup_name is not None:
                         try:
@@ -1200,7 +1527,27 @@ def main(argv) -> int:
                         os.unlink(tmp_name, dir_fd=dir_fd)
                     except OSError:
                         pass
+                    if not committed and backup_name is not None:
+                        # The backup link is redundant
+                        # only while the previous page
+                        # still sits at the destination;
+                        # otherwise it is the previous
+                        # page's last name and stays.
+                        try:
+                            named = os.stat(
+                                page_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                            if _stat_id(named) == backup_id:
+                                os.unlink(backup_name,
+                                          dir_fd=dir_fd)
+                        except OSError:
+                            pass
                     raise
+                finally:
+                    if staged_fd is not None:
+                        os.close(staged_fd)
+                    if backup_fd is not None:
+                        os.close(backup_fd)
             finally:
                 os.close(dir_fd)
         except OSError as exc:
