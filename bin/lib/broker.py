@@ -2070,10 +2070,30 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or not given:
             return None
         try:
-            registered = (hand.state_dir() / "box" / "tool-tokens" / name).read_text().strip()
+            lines = (hand.state_dir() / "box" / "tool-tokens" / name).read_text().splitlines()
         except OSError:
             return None
-        return name if hmac.compare_digest(given.strip().encode(), registered.encode()) else None
+        if not lines or not hmac.compare_digest(given.strip().encode(), lines[0].strip().encode()):
+            return None
+        # The token names a run, not a tool
+        # forever: the entry carries the box
+        # process that minted it (pid and its
+        # /proc start time, so a reused pid
+        # never passes), and bin/box revokes
+        # the entry when the run ends. An
+        # entry whose box is gone belongs to
+        # a run that already ended — including
+        # one whose box was killed before its
+        # cleanup could revoke it.
+        owner = lines[1].split() if len(lines) > 1 else []
+        if len(owner) != 2 or not owner[0].isdigit() or not owner[1]:
+            return None
+        try:
+            stat = Path(f"/proc/{owner[0]}/stat").read_text()
+            live = stat.rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+        return name if live == owner[1] else None
 
     def _body(self) -> Json:
         if self.headers.get("Transfer-Encoding"):

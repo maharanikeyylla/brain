@@ -253,6 +253,34 @@ def _descendants() -> list[int]:
     return out
 
 
+def _starttime(pid: int) -> str:
+    """A process's start time from /proc, so a
+    pid alone never proves the same process."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def _revoke_tool_token(tokens: Path, name: str, tool_token: str) -> None:
+    """End this run's broker principal: remove
+    the registry entry only while it still
+    holds this run's token, so a successor's
+    entry is never taken away under it. The
+    broker also refuses an entry whose box
+    process is gone, so a box killed before
+    this cleanup cannot leave a live principal
+    behind either."""
+    if not tool_token:
+        return
+    try:
+        if (tokens / name).read_text().splitlines()[:1] == [tool_token]:
+            (tokens / name).unlink()
+    except OSError:
+        pass
+
+
 def _reap_all(proc: subprocess.Popen) -> None:
     """Kills the tool and whatever it started, wherever that went, and waits
     for all of it. Nothing of a run outlives the run."""
@@ -377,7 +405,11 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
             fd = os.open(registered, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.fchmod(fd, 0o600)
-                os.write(fd, (tool_token + "\n").encode())
+                # The entry names this box process
+                # beside the token, so the broker
+                # can tell a live run from an entry
+                # a killed box never revoked.
+                os.write(fd, f"{tool_token}\n{os.getpid()} {_starttime(os.getpid())}\n".encode())
             finally:
                 os.close(fd)
             registered.replace(tokens / name)
@@ -405,6 +437,11 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                 os.close(fd)
             staged.replace(client)
         except OSError as exc:
+            # A launch that never ran must not leave
+            # its principal behind: the registry
+            # entry dies with the run it was minted
+            # for, here and after the child exits.
+            _revoke_tool_token(tokens, name, tool_token)
             return 1, {"ok": False, "error": f"broker client: {type(exc).__name__}: nothing was run"}
         env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
                "TEENY_BOX": name, "TEENY_CLI": str(client), "TEENY_TOOL_DIR": str(path.parent),
@@ -444,6 +481,12 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                 os.close(write_end)
             if proc is not None:
                 _reap_all(proc)
+            # Nothing of the run is left: its
+            # principal ends here, while the lock
+            # is still held, so no caller can
+            # authenticate as this tool on a
+            # token the run no longer owns.
+            _revoke_tool_token(tokens, name, tool_token)
             if tail.is_alive():
                 tail.join(timeout=5)
             elif proc is None:

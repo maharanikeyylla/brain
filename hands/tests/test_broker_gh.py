@@ -103,7 +103,11 @@ class GhCase(BrokerCase):
         token = f"test-token-{name}"
         registry = self.root / "state" / "box" / "tool-tokens"
         registry.mkdir(parents=True, exist_ok=True)
-        (registry / name).write_text(token + "\n")
+        # bin/box registers the token with the
+        # box process that minted it; this test
+        # process stands in for that live box.
+        starttime = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        (registry / name).write_text(f"{token}\n{os.getpid()} {starttime}\n")
         return f"{name}:{token}"
 
     def folder(self, rel="work/tool", files=None):

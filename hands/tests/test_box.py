@@ -152,6 +152,22 @@ class JailTest(Scratch):
         self.assertIn("already running", out.get("skipped", ""))
         self.assertEqual((registry / "probe").read_text(), "the-active-runs-token\n")
 
+    def test_a_failed_launch_revokes_the_principal_it_registered(self):
+        # The token is registered before the
+        # trusted client is installed; a launch
+        # that fails there must not leave a
+        # principal behind for a run that never
+        # ran.
+        self.tool("probe", "print('ran')\n")
+        blocked = self.root / "state" / "box" / "tools" / "probe" / "bin"
+        blocked.parent.mkdir(parents=True)
+        blocked.write_text("not a folder\n")
+        code, out = self.box("run", "probe")
+        self.assertEqual(code, 1, out)
+        self.assertIn("broker client", out.get("error", ""))
+        registry = self.root / "state" / "box" / "tool-tokens" / "probe"
+        self.assertFalse(registry.exists())
+
     def test_an_unwritable_registry_costs_the_principal_not_the_run(self):
         # A tool that never calls a recovery verb
         # does not depend on registration: with the
@@ -743,6 +759,43 @@ class RealBrokerTest(Scratch):
             headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"}
             if tool is not None:
                 headers["X-Teeny-Tool"] = tool
+            req = urllib.request.Request(self.url + "/gh", data=json.dumps(body).encode(),
+                                         method="POST", headers=headers)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    answer = json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    answer = json.loads(exc.read() or b"{}")
+            self.assertEqual(answer["status"], "refused", answer)
+            self.assertIn("authenticates as", answer.get("reason", ""), answer)
+
+    def test_the_tool_token_dies_with_the_run(self):
+        # The principal is the run's, not the
+        # tool's forever: when the child exits
+        # the registry entry is revoked, and
+        # even an entry a killed box left
+        # behind — naming a box process that
+        # no longer lives — authenticates no
+        # one at the real broker.
+        import urllib.request
+
+        self.tool("asks", "import os\nprint(os.environ['TEENY_BOX_TOKEN'])\n")
+        code, out = self.box("run", "asks")
+        self.assertEqual(code, 0, out)
+        token = out["output"].strip().splitlines()[-1]
+        registry = self.root / "state" / "box" / "tool-tokens" / "asks"
+        self.assertFalse(registry.exists())
+        body = {"verb": "close-issue",
+                "args": {"repo": "tiny-terminal/brain", "number": 3,
+                         "recovery_owner": "asks", "recovery_nonce": "0123456789abcdef"}}
+        for entry in (None, f"{token}\n{os.getpid()} 1\n"):
+            if entry is not None:
+                registry.parent.mkdir(parents=True, exist_ok=True)
+                registry.write_text(entry)
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}",
+                       "X-Teeny-Tool": f"asks:{token}"}
             req = urllib.request.Request(self.url + "/gh", data=json.dumps(body).encode(),
                                          method="POST", headers=headers)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
