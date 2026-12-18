@@ -1092,12 +1092,27 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_since"] = None
         record["dup_until"] = None
         record["dup_nonce"] = None
+        record["dup_witness"] = None
+        record["dup_handoff"] = None
         record["dup_refusals"] = 0
         if checkpoint is not None:
             try:
                 checkpoint()
             except OSError:
                 pass  # the run's final save still carries it; a stale intent only re-reconciles
+
+    def keep_witness(result, number):
+        # The close PATCH's witness rides beside the
+        # checkpointed pair, so recovery can attribute
+        # a retitled target's closure to this close —
+        # title and stamp together, never the title
+        # alone.
+        if record is None or result is None:
+            return
+        witness = {key: result[key] for key in ("witness_title", "witness_closed_at")
+                   if isinstance(result.get(key), str) and result[key]}
+        if witness:
+            record["dup_witness"] = {"target": number, **witness}
 
     # One re-list and at most one close per round, bounded so a
     # listing that keeps changing cannot spin this run forever;
@@ -1216,6 +1231,18 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             # refusal.
             errors.append(f"{lane}: ask #{number} was retitled during its duplicate close "
                           f"and restoring it is unconfirmed; recovery pending")
+            keep_witness(result, number)
+            remaining = max(1, len(matches) - 1)
+            break
+        if result is not None and result.get("target_unverified") and result.get("close_unconfirmed"):
+            # A post-close result the close reply could
+            # not verify against its classification: the
+            # PATCH was sent, so the checkpointed intent
+            # (and the PATCH witness) stays for recovery
+            # instead of clearing as a pre-close refusal.
+            errors.append(f"{lane}: duplicate ask #{number} close could not be "
+                          f"verified against its classification; recovery pending")
+            keep_witness(result, number)
             remaining = max(1, len(matches) - 1)
             break
         if result is not None and result.get("classification_changed") and not result.get("reopened") and not result.get("survivor_closed"):
@@ -1240,6 +1267,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 # confirmed cleanup.
                 errors.append(f"{lane}: duplicate ask #{number} close could not be "
                               f"verified against its classification; recovery pending")
+                keep_witness(result, number)
                 remaining = max(1, len(matches) - 1)
                 break
             if not result.get("survivor_closed"):
@@ -1466,19 +1494,14 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             record["dup_since"] = None
             record["dup_until"] = None
             record["dup_nonce"] = None
+            record["dup_witness"] = None
+            record["dup_handoff"] = None
             record["dup_refusals"] = 0
 
         if found == "found" and any(match[0] == owed for match in matches):
-            clear_pair()
-        elif found == "found" and survivor is not None and any(match[0] == survivor for match in matches):
-            # The recorded survivor stands and the owed
-            # target is closed: the close stands,
-            # whoever's it was. Any other matching ask
-            # standing proves nothing about this pair —
-            # the survivor may have disappeared while a
-            # different ask opened — so that case falls
-            # through to the hand's named-survivor check
-            # below instead of discarding the obligation.
+            # The owed target itself stands listed as a
+            # matching ask: the close never landed or
+            # was undone, and nothing is owed.
             clear_pair()
         elif survivor is None:
             record["dup_undo"] = None
@@ -1486,6 +1509,15 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
         else:
             body = {"repo": REPO, "number": owed, "survivor": survivor, "reopen_owed": True,
                     "recovery_owner": "outage-asks"}
+            witness = record.get("dup_witness")
+            if isinstance(witness, dict) and witness.get("target") == owed:
+                # The close PATCH's witness, so the hand
+                # can attribute a retitled target's
+                # closure to this pair's close instead
+                # of retiring it unconfirmed.
+                for key in ("witness_title", "witness_closed_at"):
+                    if isinstance(witness.get(key), str) and witness[key]:
+                        body[key] = witness[key]
             if record.get("dup_nonce"):
                 # The checkpoint's nonce proves this
                 # recovery holds the checkpoint the
@@ -1517,6 +1549,19 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 body["expect_title_prefix"] = PREFIXES[lane]
                 body["expect_creator"] = login
             result, _, close_refused, _, _ = gh_call("close-issue", body)
+            if result is not None and result.get("operator_handoff"):
+                # The pair's close hit a repurposed issue
+                # that stands open again under the witness
+                # title: it is not this lane's ask
+                # restored, and no retry settles what it
+                # is now. The pair stays owed for an
+                # operator, recorded as handed off, and
+                # never counts toward retirement.
+                record["dup_refusals"] = 0
+                record["dup_handoff"] = True
+                errors.append(f"{lane}: ask #{owed} was retitled as its duplicate close "
+                              f"landed and stands open under its new title; handed to an operator")
+                return
             if result is not None and result.get("undo_unconfirmed") \
                     and not result.get("recovery_terminal") and not result.get("restore_owed"):
                 # The reopen stands but its undo could
@@ -2173,7 +2218,15 @@ def run(dry_run=False):
                             checkpoint=lambda: save_state(directory / "state.json", state))
                         if not settled:
                             errors.append(f"{lane}: the pending refund could not be saved; cleanup still pending")
-                        record["dup_pending"] = not settled
+                        # One standing ask settles the
+                        # duplicate debt only when no pair
+                        # is still owed recovery: a pair
+                        # the hand has not settled (its
+                        # reopen unconfirmed beside the
+                        # standing survivor) keeps cleanup
+                        # owed, or the obligation would
+                        # strand behind a cleared mark.
+                        record["dup_pending"] = not settled or record.get("dup_undo") is not None
                         if settled and record.get("pending_open"):
                             # The standing ask is another
                             # writer's, but the pending attempt

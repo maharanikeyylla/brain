@@ -162,6 +162,16 @@ if sys.argv[1] == "gh":
                                                              "classification_changed": True,
                                                              "number": body["number"],
                                                              "survivor": survivor}})); sys.exit(0)
+            if os.environ.get("FAKE_CLOSE") == "handoff":
+                # The repurposed target stands open under
+                # the witness title: an explicit operator
+                # handoff, nonterminal.
+                print(json.dumps({"status": "ok", "result": {"survivor_closed": True,
+                                                             "undo_unconfirmed": True,
+                                                             "operator_handoff": True,
+                                                             "classification_changed": True,
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
             if os.environ.get("FAKE_CLOSE") == "reopen_fail":
                 print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopen_failed": True,
                                                              "number": body["number"],
@@ -177,6 +187,20 @@ if sys.argv[1] == "gh":
                                "created_at": os.environ.get("OUTAGE_ASKS_NOW", "2026-12-16T12:00:00Z")})
                 Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
             print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopened": True,
+                                                         "number": body["number"],
+                                                         "survivor": survivor}})); sys.exit(0)
+        if os.environ.get("FAKE_CLOSE") == "target_unverified" and survivor is not None:
+            # The close PATCH lands but its reply cannot
+            # verify the target against its classification:
+            # classification_changed + close_unconfirmed +
+            # target_unverified, with the PATCH witness.
+            issues = [i for i in issues if i.get("number") != body["number"]]
+            Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+            print(json.dumps({"status": "ok", "result": {"close_unconfirmed": True,
+                                                         "classification_changed": True,
+                                                         "target_unverified": True,
+                                                         "witness_title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+                                                         "witness_closed_at": "2026-12-16T12:01:00Z",
                                                          "number": body["number"],
                                                          "survivor": survivor}})); sys.exit(0)
         if os.environ.get("FAKE_CLOSE") == "close_unconfirmed_both" and survivor is not None:
@@ -1443,6 +1467,101 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([i["number"] for i in json.loads(self.issues_file.read_text())], [4244])
         self.assertFalse(self.state()["lanes"]["x"]["dup_pending"])
+
+    def _seed_pair(self, **extra):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lane = {"phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
+                "pending_open": False, "pending_since": None, "dup_pending": True,
+                "dup_undo": 4243, "dup_survivor": 4242,
+                "dup_since": "2026-12-16T11:55:00Z", "dup_until": "2026-12-16T12:10:00Z",
+                "dup_nonce": "0123456789abcdef0123456789abcdef",
+                "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+                "silent_since": "2026-12-14"}
+        lane.update(extra)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": lane}}))
+
+    def _ask(self, number, created="2026-12-16T11:59:00Z"):
+        return {"number": number,
+                "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+                "user": "tiny-terminal", "created_at": created}
+
+    def test_an_unverified_post_close_result_keeps_the_checkpoint_and_witness(self):
+        # The close PATCH lands but its reply cannot
+        # verify the target: classification_changed +
+        # close_unconfirmed + target_unverified is a
+        # post-close result, so the checkpointed pair
+        # (and the PATCH witness) stays for recovery
+        # instead of clearing as a pre-close refusal.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 0, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps(
+            [self._ask(4242), self._ask(4243, "2026-12-16T12:00:00Z")]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="target_unverified")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_pending"], record["dup_undo"]), (True, 4243))
+        self.assertEqual(record["dup_witness"],
+                         {"target": 4243,
+                          "witness_title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+                          "witness_closed_at": "2026-12-16T12:01:00Z"})
+
+    def test_a_standing_survivor_is_confirmed_through_the_hand(self):
+        # The survivor stands listed and the owed
+        # target is closed: the pair clears only on
+        # the hand's read of the target (already_closed),
+        # with the checkpointed witness presented —
+        # never on the survivor's listing alone.
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator",
+                                     "witness_closed_at": "2026-12-16T12:01:00Z"})
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual((recoveries[0]["body"]["witness_title"],
+                          recoveries[0]["body"]["witness_closed_at"]),
+                         ("repurposed by an operator", "2026-12-16T12:01:00Z"))
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_witness"]), (None, None))
+
+    def test_a_failed_reopen_beside_a_standing_survivor_keeps_the_pair(self):
+        # Two runs: the survivor stands listed both
+        # times and the hand's reopen fails both
+        # times. The pair stays owed and the hand is
+        # consulted on every run — the survivor's
+        # listing never clears it locally.
+        self._seed_pair()
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        for _ in range(2):
+            code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="reopen_fail")
+            self.assertEqual(code, 0)
+            record = self.state()["lanes"]["x"]
+            self.assertEqual((record["dup_pending"], record["dup_undo"]), (True, 4243))
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 2)
+
+    def test_an_operator_handoff_keeps_the_pair_without_retiring(self):
+        # The hand hands the pair to an operator (the
+        # repurposed target stands open under the
+        # witness title): the pair stays owed, the
+        # handoff is recorded, and no refusal counts
+        # toward retirement.
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator",
+                                     "witness_closed_at": "2026-12-16T12:01:00Z"},
+                        dup_refusals=1)
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="handoff")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_handoff"], record["dup_refusals"]),
+                         (4243, True, 0))
+        self.assertTrue(any("handed to an operator" in e for e in out["errors"]), out)
 
     def test_a_failed_recovery_keeps_the_obligation_and_spends_nothing(self):
         # Recovery itself fails this run: the obligation

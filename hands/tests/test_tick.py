@@ -2999,6 +2999,150 @@ class TickTest(unittest.TestCase):
         self.assertEqual(len(outcomes), 1)
         self.assertNotIn("refused", outcomes[0]["text"])
 
+    def _two_held_issues(self):
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=2\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module = tick
+        first = {"tick": "t", "n": 0, "do": "open_issue",
+                 "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
+                            "title": "first", "text": "words"},
+                 "deferred_at": T0, "rule": "open_uncertain", "counted": True,
+                 "op": "aaaaaaaaaaaaaaaa", "may_have_published": True}
+        second = {"tick": "t", "n": 1, "do": "open_issue",
+                  "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
+                             "title": "second", "text": "words"},
+                  "deferred_at": T0, "rule": "open_not_sent", "counted": True,
+                  "op": "bbbbbbbbbbbbbbbb"}
+        tick._save_deferred([first, second])
+        return tick
+
+    def _save_committing_then_failing_on_terminal(self, tick):
+        real_save = tick._save_deferred
+
+        def save(items):
+            wrote = real_save(items)
+            if any(isinstance(i.get("terminal"), dict) for i in items):
+                # The fenced replacement committed, then
+                # the save failed: the decision may
+                # already stand on disk.
+                raise tick.QueueUnreadable("the queue cannot be read")
+            return wrote
+
+        return save
+
+    def test_a_landed_replay_stops_the_pass_when_its_terminal_save_fails(self):
+        # Ledger-hit branch: A reconciles as landed,
+        # its terminal save commits then fails, and
+        # the pass stops — B is neither dispatched
+        # nor saved over A's committed decision. The
+        # next pass finalizes A from its terminal
+        # record without reconciling or dispatching
+        # it again, then carries B.
+        tick = self._two_held_issues()
+        self.at(600)
+        reconciled = []
+
+        def fake_run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                reconciled.append(body.get("nonce") or body.get("op"))
+                if (body.get("nonce") or body.get("op")) == "aaaaaaaaaaaaaaaa":
+                    return 0, {"status": "ok", "result": {"repo": body["repo"],
+                                                          "outcome": "opened",
+                                                          "number": 7, "html_url": "u7"}}
+                return 0, {"status": "ok", "result": {"repo": body["repo"],
+                                                      "outcome": "no_record"}}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(tick, "_save_deferred",
+                                  side_effect=self._save_committing_then_failing_on_terminal(tick)):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertEqual(reconciled, ["aaaaaaaaaaaaaaaa"])
+        kept = tick._load_deferred()
+        self.assertEqual([i["n"] for i in kept], [0, 1])
+        self.assertEqual(kept[0]["terminal"]["status"], "done")
+        reconciled.clear()
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done", "done"])
+        self.assertEqual(reconciled, ["bbbbbbbbbbbbbbbb"])
+        self.assertEqual(tick._load_deferred(), [])
+
+    def test_a_completed_replay_stops_the_pass_when_its_terminal_save_fails(self):
+        # Ordinary-completion branch: A dispatches and
+        # completes, its terminal save commits then
+        # fails, and the pass stops before B. The
+        # next pass finalizes A without dispatching
+        # it a second time.
+        tick = self._two_held_issues()
+        tick._save_deferred([{**{k: v for k, v in i.items() if k != "may_have_published"},
+                              "rule": "open_not_sent"} if i["n"] == 0 else i
+                             for i in tick._load_deferred()])
+        self.at(600)
+        dispatched = []
+
+        def fake_run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, {"status": "ok", "result": {"repo": body["repo"],
+                                                      "outcome": "no_record"}}
+            dispatched.append(body.get("op"))
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(tick, "_save_deferred",
+                                  side_effect=self._save_committing_then_failing_on_terminal(tick)):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertEqual(dispatched, ["aaaaaaaaaaaaaaaa"])
+        kept = tick._load_deferred()
+        self.assertEqual([i["n"] for i in kept], [0, 1])
+        self.assertEqual(kept[0]["terminal"]["status"], "done")
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done", "done"])
+        self.assertEqual(dispatched, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"])
+        self.assertEqual(tick._load_deferred(), [])
+
+    def test_a_charge_failure_keeps_the_terminal_record_across_a_later_save(self):
+        # A's terminal record finalizes but its
+        # charge fails (accounting): the record rides
+        # in `kept`, so B's later save cannot drop
+        # the only record the charge can retry from.
+        # The next pass charges A once and removes it.
+        tick = self._two_held_issues()
+        tick._save_deferred([{**i, "terminal": {"status": "done",
+                                                "result": {"number": 7}}}
+                             if i["n"] == 0 else i
+                             for i in tick._load_deferred()])
+        self.at(600)
+
+        def fake_run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, {"status": "ok", "result": {"repo": body["repo"],
+                                                      "outcome": "no_record"}}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(tick.rhythm, "spent_once", side_effect=OSError("disk full")):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done", "done"])
+        kept = tick._load_deferred()
+        # B's charge failed too, so its terminal
+        # record rides beside A's: neither decided
+        # outcome is dropped by the other's save.
+        self.assertEqual([i["n"] for i in kept], [0, 1])
+        self.assertEqual([i["terminal"]["status"] for i in kept], ["done", "done"])
+        with mock.patch.object(tick, "_run_hand",
+                               side_effect=AssertionError("a finalized record was dispatched again")):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done", "done"])
+        self.assertEqual(tick._load_deferred(), [])
+
     def test_a_rehearsal_timeout_reports_not_sent(self):
         # DRY_RUN=1: the hand cannot POST, so a
         # timeout of the first dispatch published
@@ -3054,15 +3198,24 @@ class TickTest(unittest.TestCase):
 
     def test_no_unprotected_key_survives_a_zero_remaining_capacity(self):
         # With 2,000 protected keys the remaining
-        # capacity is zero: the unprotected tail is
-        # empty (a `rest[-0:]` slice would keep it
-        # all), while every protected key stays.
+        # capacity is zero: older unprotected keys
+        # are evicted (a `rest[-0:]` slice would
+        # keep them all), while every protected key
+        # stays — and this call's own fresh keys
+        # survive too, since evicting the charge
+        # being recorded would let the beat-level
+        # charge spend them a second time.
         tick = _tick_module()
+        tick.rhythm.spent_once(["old:1"])
         keep = [f"p:{i}" for i in range(2000)]
         tick.rhythm.spent_once(keep + ["u:1"], keep=keep)
         charged = tick.rhythm.load()["charged_beats"]
-        self.assertNotIn("u:1", charged)
-        self.assertEqual(len(charged), 2000)
+        self.assertNotIn("old:1", charged)
+        self.assertIn("u:1", charged)
+        self.assertEqual(len(charged), 2001)
+        before = tick.rhythm.load()["actions_today"]
+        tick.rhythm.spent_once(["u:1"], keep=keep)
+        self.assertEqual(tick.rhythm.load()["actions_today"], before)
 
     def test_an_accounting_failure_does_not_abort_the_remaining_intents(self):
         # The rhythm charge raises after the first

@@ -2067,7 +2067,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     read a rehearsal skips."""
     body = _body(body, ("repo", "number"),
                  ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
-                  "close_not_before", "close_not_after", "recovery_owner", "recovery_nonce"))
+                  "close_not_before", "close_not_after", "recovery_owner", "recovery_nonce",
+                  "witness_title", "witness_closed_at"))
     owner, name, repo = _own_repo(body["repo"], "closes issues")
     number = _number(body, "number")
     survivor = _number(body, "survivor") if "survivor" in body else None
@@ -2080,6 +2081,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     reopen_owed = body.get("reopen_owed") is True
     close_not_before = _string(body, "close_not_before") if "close_not_before" in body else None
     close_not_after = _string(body, "close_not_after") if "close_not_after" in body else None
+    # The close PATCH's own witness (its reply's title and
+    # the closure's stamp), persisted by the caller beside
+    # its checkpoint: recovery may attribute a retitled
+    # target's closure to this send only when the standing
+    # closure still matches it exactly, beside the closer,
+    # window, and intent checks below.
+    witness_title = _string(body, "witness_title") if "witness_title" in body else None
+    witness_closed_at = _string(body, "witness_closed_at") if "witness_closed_at" in body else None
 
     def _stamp(value: str, key: str) -> datetime:
         try:
@@ -2269,7 +2278,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
 
         def undo_close(unconfirmed: bool = False, close_mark: str | None = None,
                        prior_comment_failed: bool = False,
-                       classification_changed: bool = False) -> Json:
+                       classification_changed: bool = False,
+                       witness_title: str | None = None) -> Json:
             # The survivor closed (or could not be confirmed
             # open, or no longer reads as the same ask) after a
             # read said it stood: this issue is the ask that
@@ -2288,14 +2298,31 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # form, so one call of race remains between that
             # read and the reopen; the timestamps narrow it to
             # that call and catch every slower interleaving.
-            base: Json = {"survivor_closed": True, "number": number, "survivor": survivor}
+            # A witness undo reverses this verb's own close
+            # of a repurposed issue: the survivor's standing
+            # is not its ground, so the base names the
+            # classification change instead of a survivor
+            # loss, and the target stands as selected when
+            # it still carries the witness title exactly.
+            def _stands_as_selected(issue: Json) -> bool:
+                if _classified(issue):
+                    return True
+                return witness_title is not None and issue.get("title") == witness_title
+
+            if witness_title is not None:
+                base: Json = {"number": number, "survivor": survivor,
+                              "classification_changed": True}
+            else:
+                base = {"survivor_closed": True, "number": number, "survivor": survivor}
             if unconfirmed:
                 base["survivor_unconfirmed"] = True
             if classification_changed:
                 base["classification_changed"] = True
             if prior_comment_failed:
                 base["duplicate_comment_failed"] = True
-            if classification_changed:
+            if witness_title is not None:
+                why = "it was retitled before this duplicate close landed"
+            elif classification_changed:
                 why = f"#{survivor} no longer reads as the same ask"
             elif unconfirmed:
                 why = f"could not confirm that #{survivor} was still open"
@@ -2330,13 +2357,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if standing_now is not None:
                     authorizing_closed_at = standing_now.get("closed_at")
                 if standing_now is not None and standing_now.get("state") == "open":
-                    if not _classified(standing_now):
+                    if not _stands_as_selected(standing_now):
                         # Open again, but retitled out of the
                         # classification this close was made
                         # under: it is not the ask standing
                         # again, and claiming a reopen would
                         # name a different issue as the ask.
                         return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                    if witness_title is not None and not _classified(standing_now):
+                        # Open again under the witness title:
+                        # the repurposed issue stands open, but
+                        # it is not this lane's ask restored —
+                        # an operator settles what it is now,
+                        # so the pair hands off instead of
+                        # retiring as recovered.
+                        return {**base, "undo_unconfirmed": True, "operator_handoff": True}
                     _forget_issues()
                     # Standing again, but not by this verb's
                     # hand: `already_open` says so without
@@ -2350,14 +2385,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if (standing_now is None or standing_now.get("state") != "closed"
                         or (mark_now != close_mark and closed_now != close_mark)):
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
-                if not _classified(standing_now):
+                if not _stands_as_selected(standing_now):
                     # The close timestamps still name this verb's
                     # close, but the issue no longer reads as the
                     # ask that close was made under (a retitle
                     # since): reopening would restore a different
                     # ask than the one selected, so the undo is
                     # unconfirmed. Unrelated updates that keep the
-                    # classification do not block recovery.
+                    # classification do not block recovery. A
+                    # witness undo stands on the exact witness
+                    # title instead: that title is the repurposed
+                    # issue this close hit, and reopening it is
+                    # the compensation, not a restoration of the
+                    # selected ask.
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             # Bind the reopen to the closure it reverses
             # at the last moment before the PATCH: the
@@ -2379,11 +2419,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             if pre is None:
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             if pre.get("state") == "open":
-                if not _classified(pre):
+                if not _stands_as_selected(pre):
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                if witness_title is not None and not _classified(pre):
+                    return {**base, "undo_unconfirmed": True, "operator_handoff": True}
                 _forget_issues()
                 return finish({**base, "already_open": True, "target_open": True})
-            if pre.get("state") != "closed" or not _classified(pre):
+            if pre.get("state") != "closed" or not _stands_as_selected(pre):
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             if (authorizing_closed_at is not None
                     and pre.get("closed_at") != authorizing_closed_at):
@@ -2604,6 +2646,34 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             except Exception:  # noqa: BLE001 - recovery cannot tell; nothing written
                 return {"survivor_closed": True, "reopen_failed": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
+            def _witness_matches(issue: Json | None) -> bool:
+                # The standing closure is the one the close
+                # PATCH's own reply witnessed: same title,
+                # and the same closure stamp when the
+                # witness carries one. A title alone never
+                # attributes — the closer, window, intent,
+                # and nonce checks below still decide.
+                if not isinstance(issue, dict) or witness_title is None:
+                    return False
+                if issue.get("title") != witness_title:
+                    return False
+                if witness_closed_at is not None and issue.get("closed_at") != witness_closed_at:
+                    return False
+                return True
+
+            def _witness_title_matches(issue: Json | None) -> bool:
+                return (isinstance(issue, dict) and witness_title is not None
+                        and issue.get("title") == witness_title)
+
+            # A closed, retitled target whose closure the
+            # PATCH witness names is this pair's own wrong
+            # close standing beside its survivor: it falls
+            # through to the attribution checks below
+            # instead of retiring as a cleanup success or
+            # waiting unconfirmed forever.
+            witness_recovery = (target_now is not None and target_now.get("state") == "closed"
+                                and not _classified(target_now) and _witness_matches(target_now))
+
             def _repo_accessible() -> bool:
                 # A 404 for the target reads as "gone" only
                 # when the repository itself answers: GitHub
@@ -2614,7 +2684,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 except Exception:  # noqa: BLE001 - unverified access stays retryable, below
                     return False
 
-            if standing and classified:
+            if standing and classified and not witness_recovery:
                 # The survivor stands, so nothing reopens — but
                 # `already_closed` is a claim about the target,
                 # and only a read of the target earns it: a
@@ -2647,10 +2717,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         and _classified(target_now):
                     return {"survivor_stands": True, "target_open": True,
                             "number": number, "survivor": survivor}
+                if target_now is not None and target_now.get("state") == "open" \
+                        and _witness_title_matches(target_now):
+                    # Open under the PATCH witness's title
+                    # beside its standing survivor: the
+                    # repurposed issue stands open, but it
+                    # is not this lane's ask restored — an
+                    # explicit operator handoff, never a
+                    # cleanup success.
+                    return {"survivor_stands": True, "undo_unconfirmed": True,
+                            "operator_handoff": True, "classification_changed": True,
+                            "number": number, "survivor": survivor}
                 return {"survivor_stands": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
             if target_now is not None and target_now.get("state") == "open":
                 if not _classified(target_now):
+                    if _witness_title_matches(target_now):
+                        # Open under the PATCH witness's title:
+                        # this pair's close hit a repurposed
+                        # issue and it stands open again, but
+                        # it is not the selected ask restored.
+                        # The pair hands off to an operator
+                        # explicitly — nonterminal, never
+                        # counted toward retirement — instead
+                        # of retiring as a lost ask.
+                        return {"survivor_closed": True, "undo_unconfirmed": True,
+                                "operator_handoff": True, "classification_changed": True,
+                                "number": number, "survivor": survivor}
                     # Open, but retitled out of the selected
                     # classification: not the ask standing
                     # again, and never this recovery's reopen.
@@ -2708,10 +2801,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             closed_at = (target_now or {}).get("closed_at")
 
             def _refuse(reason: str | None) -> Json:
-                out: Json = {"survivor_closed": True, "reopen_failed": True,
+                out: Json = {"reopen_failed": True,
                              "undo_unconfirmed": True,
                              "number": number, "survivor": survivor,
                              **({"classification_changed": True} if standing is True else {})}
+                if standing:
+                    out["survivor_stands"] = True
+                else:
+                    out["survivor_closed"] = True
                 if reason is not None:
                     out["recovery_terminal"] = True
                     out["terminal_reason"] = reason
@@ -2746,7 +2843,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 return _refuse("target_missing" if _repo_accessible() else None)
             if target_now.get("state") != "closed":
                 return _refuse(None)
-            if not _classified(target_now):
+            if not _classified(target_now) and not _witness_matches(target_now):
                 return _refuse("target_retitled")
             if close_floor is None:
                 # No checkpoint window identifies this close,
@@ -3054,7 +3151,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                    for j in range(last_closure + 1, len(sequence))):
                 return _refuse(None)
             return undo_close(unconfirmed=False, classification_changed=standing is True,
-                              close_mark=closed_at)
+                              close_mark=closed_at,
+                              witness_title=witness_title if not _classified(target_now) else None)
 
         standing, classified = survivor_read()
         if standing is None:
@@ -3223,9 +3321,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         close_not_standing = False
         patch_answered = False
         patch_witness = False
+        patch_closed: Json = {}
         try:
             closed = gh.close_issue(owner, name, number)
             patch_answered = True
+            # The raw PATCH reply, kept apart from any
+            # confirmation GET that replaces `closed`
+            # below: only the reply itself can witness
+            # that a retitle preceded the PATCH. A GET
+            # read after the close proves the issue
+            # stands closed, never when it was retitled,
+            # so a GET-only retitle authorizes no reopen.
+            patch_closed = closed
             patch_witness = closed.get("state") == "closed"
             if closed.get("state") != "closed":
                 standing_target = gh.issue(owner, name, number)
@@ -3311,9 +3418,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     return True
             return False
 
+        def _witness_fields() -> Json:
+            # The PATCH witness the caller persists beside
+            # its checkpoint, so recovery can attribute
+            # this closure later: the reply's own title
+            # and the closure's stamp.
+            fields: Json = {}
+            if isinstance(patch_closed.get("title"), str):
+                fields["witness_title"] = patch_closed["title"]
+            stamp = patch_closed.get("closed_at") or close_mark
+            if isinstance(stamp, str) and stamp:
+                fields["witness_closed_at"] = stamp
+            return fields
+
         def _restore_repurposed() -> Json:
             base: Json = {"classification_changed": True, "number": number,
-                          "survivor": survivor}
+                          "survivor": survivor, **_witness_fields()}
             try:
                 note = guarded({"body": ("Reopening this issue: it was closed as a duplicate "
                                          "after its title had already changed, so the close "
@@ -3326,7 +3446,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             if (standing_now is None or standing_now.get("state") != "closed"
-                    or standing_now.get("title") != closed.get("title")
+                    or standing_now.get("title") != patch_closed.get("title")
                     or (isinstance(close_mark, str) and close_mark
                         and standing_now.get("closed_at") not in (close_mark, None)
                         and standing_now.get("updated_at") != close_mark)):
@@ -3367,14 +3487,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return out
 
         if _target_out_of_family(closed):
-            if not patch_witness:
+            if not (patch_witness and _target_out_of_family(patch_closed)):
                 # Only a confirmation GET showed the
                 # new title: it proves the issue stands
                 # closed, never that the retitle
                 # preceded this PATCH, so it cannot
-                # authorize a reopen.
+                # authorize a reopen. The raw PATCH
+                # reply must itself read out of family
+                # before compensation is sent.
                 return {"close_unconfirmed": True, "classification_changed": True,
-                        "number": number, "survivor": survivor, "target_unverified": True}
+                        "number": number, "survivor": survivor, "target_unverified": True,
+                        **_witness_fields()}
             return _restore_repurposed()
         if not _classified(closed):
             # The reply itself carried no readable
@@ -3396,10 +3519,11 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 target_after = None
             if target_after is not None and _target_out_of_family(target_after):
                 return {"close_unconfirmed": True, "classification_changed": True,
-                        "number": number, "survivor": survivor, "target_unverified": True}
+                        "number": number, "survivor": survivor, "target_unverified": True,
+                        **_witness_fields()}
             if target_after is None or not _classified(target_after):
                 return {"close_unconfirmed": True, "number": number, "survivor": survivor,
-                        "target_unverified": True}
+                        "target_unverified": True, **_witness_fields()}
         standing, classified = survivor_read()
         if standing is not True or not classified:
             return undo_close(unconfirmed=standing is None, close_mark=close_mark,

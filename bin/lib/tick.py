@@ -2823,6 +2823,12 @@ def resume(deadline: float) -> list[Json]:
                 results.append(entry)
                 _report(str(item.get("tick")), item.get("n", 0), entry)
                 if not _charge_entry(entry):
+                    # The charge failed: keep the terminal
+                    # record in `kept`, or a later item's
+                    # save overwrites the queue without it
+                    # and the charge retries against a
+                    # record that no longer stands.
+                    kept.append(item)
                     continue  # the terminal record stands; the next beat charges it
                 try:
                     _save_deferred([*items[index + 1:], *kept])
@@ -2950,6 +2956,11 @@ def resume(deadline: float) -> list[Json]:
                         break
                     _report(str(item.get("tick")), item.get("n", 0), entry)
                     if not _charge_entry(entry):
+                        # As above: the just-saved terminal
+                        # record rides in `kept`, so a later
+                        # item's save cannot drop it before
+                        # the charge retries.
+                        kept.append({**item, "terminal": _terminal_record(entry)})
                         continue  # the terminal record stands; the next beat charges it
                     try:
                         _save_deferred([*items[index + 1:], *kept])
@@ -4230,7 +4241,10 @@ def _beat(deadline: float) -> Json:
         resumed = [{"do": "deferred_queue", "status": "error", "intent": {},
                     "result": {"error": f"the deferred queue cannot be read ({exc}); "
                                          "nothing deferred was sent and the queue was left unchanged"}}]
-    rhythm.spent_once(_sent_keys(resumed), keep=_terminal_charge_keys())
+    try:
+        rhythm.spent_once(_sent_keys(resumed), keep=_terminal_charge_keys())
+    except OSError:
+        pass  # accounting failure never aborts the beat; the keys charge on a later pass
     more: Json = {"resumed": resumed} if resumed else {}
     dispatched = dispatch()
     if dispatched:
@@ -4304,7 +4318,10 @@ def _beat(deadline: float) -> Json:
     # batch to the next one and answer it twice.
     stimuli.settle(tick)
     results = carry_out(intents, tick, items, deadline)
-    rhythm.spent_once(_sent_keys(results), keep=_terminal_charge_keys())
+    try:
+        rhythm.spent_once(_sent_keys(results), keep=_terminal_charge_keys())
+    except OSError:
+        pass  # accounting failure never aborts the beat; the keys charge on a later pass
     if not any(r["do"] != "skip" for r in results):
         # Silence toward others is fine; silence inward is not. Without
         # asking again (a turn costs), the thought becomes the beat's act:

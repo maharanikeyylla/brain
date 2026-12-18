@@ -646,7 +646,12 @@ queue before that tick's first beat: the current reader's load runs once
 over `deferred.json` and `deferred-fenced.json` (the fenced terminal
 records merge their plain twins away by admission identity, and the
 merged queue is saved), or, where that reader cannot run, every held
-`post_x` older than its hold is refused by hand. The older reader
+`post_x` whose admission identity carries a terminal record in
+`deferred-fenced.json` is refused by hand, whatever its age — a refused
+plain twin still inside its hold is already decided, and refusing only
+posts older than their hold would leave it dispatchable. If the fenced
+file cannot be read, every held `post_x` is refused, or the older
+dispatcher stays stopped until the repair can run. The older reader
 dispatches plain items without the terminal-record merge and checks a
 held post's age only after a held outcome, so a post the current tick
 already refused — its terminal record fenced, its plain copy left by a

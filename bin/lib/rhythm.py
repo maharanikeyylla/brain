@@ -195,7 +195,14 @@ def spent_once(keys: list[str], keep: Any = ()) -> None:
     protected = [k for k in combined if k in keep_keys]
     rest = [k for k in combined if k not in keep_keys]
     room = max(0, 2000 - len(protected))
-    state["charged_beats"] = protected + (rest[-room:] if room else [])
+    # This call's fresh keys are the charge being
+    # recorded: evicting them at a full protected cap
+    # would let the beat-level charge spend them
+    # again. Only older unprotected keys make room;
+    # the fresh keys always survive their own call.
+    fresh_set = set(fresh)
+    older = [k for k in rest if k not in fresh_set]
+    state["charged_beats"] = protected + (older[-room:] if room else []) + [k for k in rest if k in fresh_set]
     actions = len(fresh)
     state["actions_today"] = int(state.get("actions_today", 0)) + actions
     state["last_action_at"] = hand.now()

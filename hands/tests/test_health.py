@@ -3783,6 +3783,90 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(sorted(c.args[0]["issue"] for c in close.call_args_list), [41, 42])
         self.assertIn("answered again", close.call_args.args[1])
 
+    def _undo_alarm(self, **overrides):
+        alarm = {"issue": 41, "ref": f"outage:{T0}", "first_failed_at": T0,
+                 "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
+                 "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                               "closed_at": "2026-11-11T12:15:00Z",
+                               "title": "Another incident entirely"}}
+        alarm.update(overrides)
+        return alarm
+
+    def _fake_api(self, standing, reopen_reply=None):
+        from teeny_hands.gh.client import GitHubApi
+        api = mock.Mock()
+        api.issue.return_value = standing
+        api.reopen_issue.return_value = reopen_reply or {"state": "open"}
+        patcher = mock.patch.object(GitHubApi, "from_settings", return_value=api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return api
+
+    def test_a_saved_undo_is_settled_before_the_already_closed_success(self):
+        # A witnessed wrong close whose reopen failed:
+        # the retry reads the issue still closed under
+        # the retitle. The generic already-closed
+        # success must not retire the saved undo while
+        # that closure stands — the undo settles first
+        # and the issue is reopened.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_called_once()
+        self.assertNotIn("undo_owed", alarm)
+        self.assertTrue(out.get("retitled"))
+        self.assertNotIn("undo_owed", out)
+
+    def test_an_undo_without_a_matching_stamp_stays_owed(self):
+        # No exact stamp ties the standing closure to
+        # the close that owes the undo: nothing is
+        # reopened on a guess, and the obligation
+        # stays explicit — the issue may still be
+        # closed by that close.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": None})
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_not_called()
+        self.assertIn("undo_owed", alarm)
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("may still be closed", out["issue_error"])
+
+    def test_an_unconfirmed_reopen_keeps_the_undo_owed(self):
+        # The reopen's reply does not read open and
+        # the readback still shows the closure: the
+        # undo is not settled by sending it.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"},
+                             reopen_reply={"state": "closed"})
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_called_once()
+        self.assertIn("undo_owed", alarm)
+        self.assertTrue(out.get("undo_owed"))
+
+    def test_one_settled_recovery_beside_a_pending_one_reports_closing(self):
+        # Two retained recoveries: one close settles,
+        # the other still fails. The lane is closing,
+        # never cleared, and the settled disposition
+        # rides in act_recovery_closed.
+        self.act_runs("moltbook-general", (-300, self.ANSWERED))
+        state = {"act_recovery": {
+            "act:100": {"ref": "act:100", "issue": 41, "close_note": "Closing."},
+            "act:200": {"ref": "act:200", "issue": 42, "close_note": "Closing."}}}
+
+        def settle(recovery, note, checkpoint=None):
+            if recovery["issue"] == 41:
+                return {}
+            return {"issue_error": "the close was not confirmed; the next check tries again"}
+
+        with mock.patch.object(health, "_close_issue", side_effect=settle):
+            out, _ = health._watch_act(state, T0)
+        self.assertEqual(out["act_alarm"], "closing")
+        self.assertEqual(out["act_recovery_closed"], {"closed": True})
+        self.assertEqual(sorted(state["act_recovery"]), ["act:200"])
+
     def test_a_playbooks_own_failures_are_no_provider_outage(self):
         own = {"ok": False, "error": "input feed failed", "failure": "playbook"}
         self.act_runs("moltbook-general", (-2400, own), (-1200, own), (-300, own))
