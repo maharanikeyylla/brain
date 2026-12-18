@@ -289,6 +289,40 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(list((self.root / "audit-page").glob("*.tmp"))
                          if (self.root / "audit-page").exists() else [], [])
 
+    def test_a_self_referential_listed_file_exits_3(self):
+        # A listed name that links to itself makes
+        # resolve() raise instead of returning a
+        # path: the gate cannot vouch for it, so it
+        # is a mismatch (exit 3), not a traceback.
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to("notes.txt")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("notes.txt", json.loads(result.stdout)["mismatch"])
+        self.assertFalse(self.page.exists())
+
+    def test_a_self_referential_folder_exits_2(self):
+        # The folder itself links to itself, so
+        # resolving it raises: a bad folder (exit 2)
+        # with structured JSON, not a traceback.
+        (self.root / "loop-audit").symlink_to("loop-audit")
+        result = self.run_tool("loop-audit")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"error": "bad folder"})
+
+    def test_a_symlinked_output_folder_outside_the_root_exits_4(self):
+        # The page folder is a symlink out of the
+        # work root: the write resolves it after
+        # creating it and refuses (exit 4) instead
+        # of publishing through the outside target.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir())
+        (self.root / "audit-page").symlink_to(outside, target_is_directory=True)
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("cannot write page", json.loads(result.stdout)["error"])
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_a_valid_unicode_title_renders(self):
         self.write_summary(summary(title="Générateurs ERCO — résumé ☀"))
         result = self.run_tool("eia-audit")

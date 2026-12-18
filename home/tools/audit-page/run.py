@@ -198,12 +198,20 @@ def main(argv) -> int:
     if len(argv) != 2 or not argv[1] or "/" in argv[1] or ".." in argv[1]:
         return fail(2, {"error": "bad folder"})
     folder = argv[1]
-    root = work_root().resolve()
-    # The folder name carries no separator, but a
-    # symlinked folder can still point outside the
-    # work root: resolve first and confine the
-    # result to the root it was named under.
-    folder_dir = (root / folder).resolve()
+    # A self-referential symlink or an unencodable
+    # name makes resolve() raise instead of
+    # returning a path: that is a bad folder, not a
+    # traceback, so resolution failure takes the
+    # same exit as a folder that fails confinement.
+    try:
+        root = work_root().resolve()
+        # The folder name carries no separator, but a
+        # symlinked folder can still point outside the
+        # work root: resolve first and confine the
+        # result to the root it was named under.
+        folder_dir = (root / folder).resolve()
+    except (RuntimeError, ValueError, OSError):
+        return fail(2, {"error": "bad folder"})
     if not folder_dir.is_relative_to(root) or not folder_dir.is_dir():
         return fail(2, {"error": "bad folder"})
     summary, problem = load_summary(folder_dir)
@@ -222,8 +230,15 @@ def main(argv) -> int:
         # hash gate vouches only for files the folder
         # itself holds, so a target outside it is a
         # mismatch, while a symlink that stays inside
-        # still verifies.
-        path = (folder_dir / name).resolve()
+        # still verifies. A name whose resolution
+        # fails outright (a link loop, an unencodable
+        # name) is likewise a file the gate cannot
+        # vouch for: a mismatch, not a traceback.
+        try:
+            path = (folder_dir / name).resolve()
+        except (RuntimeError, ValueError, OSError):
+            mismatch.append(name)
+            continue
         if not path.is_relative_to(folder_dir):
             mismatch.append(name)
             continue
@@ -254,6 +269,16 @@ def main(argv) -> int:
     page_path = root / "audit-page" / f"{folder}.md"
     try:
         page_path.parent.mkdir(parents=True, exist_ok=True)
+        # The output folder itself can be a symlink
+        # out of the work root: resolve it after
+        # creating it and refuse to write through a
+        # target the root does not hold.
+        try:
+            out_dir = page_path.parent.resolve()
+        except (RuntimeError, ValueError, OSError):
+            return fail(4, {"error": "cannot write page: output folder does not resolve"})
+        if not out_dir.is_relative_to(root):
+            return fail(4, {"error": "cannot write page: output folder escapes the work root"})
         fd, tmp = tempfile.mkstemp(dir=page_path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as fh:
