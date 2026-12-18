@@ -1898,6 +1898,11 @@ class AuditPageTest(unittest.TestCase):
                 open_flags.append(flags)
                 os.unlink(path, dir_fd=dir_fd)
                 os.mkfifo(path, dir_fd=dir_fd)
+                if not flags & os.O_NONBLOCK:
+                    # Fail fast instead of blocking in
+                    # the real open on a writerless FIFO.
+                    raise AssertionError(
+                        "verification open lost O_NONBLOCK")
             return real_open(path, flags, mode, dir_fd=dir_fd)
 
         with mock.patch.dict(os.environ,
@@ -2331,6 +2336,69 @@ class AuditPageTest(unittest.TestCase):
                          "evidence bytes\n")
         self.assertTrue((folder / "audit-page.md").exists())
 
+    def test_registry_evidence_survives_a_rerun_with_previous_page(self):
+        # Same shared input/output layout, but the
+        # second run replaces an existing page: the
+        # capture path's registry writes must honor
+        # the evidence guard too, so the verified
+        # bytes survive and a third run still passes
+        # its hash gate.
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        registry_name = f".own-{tag}.tmp"
+        folder = self.root / "audit-page"
+        folder.mkdir()
+        (folder / "planned.csv").write_text("id,status\n1,planned\n")
+        (folder / registry_name).write_text("evidence bytes\n")
+        lines = []
+        for name in ("planned.csv", registry_name):
+            digest = hashlib.sha256(
+                (folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        (folder / "summary.json").write_text(json.dumps(
+            summary(files=["planned.csv", registry_name])))
+        first = self.run_tool("audit-page")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        second = self.run_tool("audit-page")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertEqual((folder / registry_name).read_text(),
+                         "evidence bytes\n")
+        third = self.run_tool("audit-page")
+        self.assertEqual(third.returncode, 0,
+                         third.stdout + third.stderr)
+        self.assertEqual((folder / registry_name).read_text(),
+                         "evidence bytes\n")
+
+    def test_registry_symlink_to_verified_evidence_is_preserved(self):
+        # The registry pathname holds a listed
+        # symlink whose target is verified evidence:
+        # the empty-registry rewrite must not unlink
+        # the link, and the next run's hash gate
+        # still passes.
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        registry_name = f".own-{tag}.tmp"
+        folder = self.root / "audit-page"
+        folder.mkdir()
+        (folder / "planned.csv").write_text("id,status\n1,planned\n")
+        (folder / registry_name).symlink_to("planned.csv")
+        digest = hashlib.sha256(
+            (folder / "planned.csv").read_bytes()).hexdigest()
+        lines = [f"{digest}  planned.csv",
+                 f"{digest}  {registry_name}"]
+        (folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        (folder / "summary.json").write_text(json.dumps(
+            summary(files=["planned.csv", registry_name])))
+        result = self.run_tool("audit-page")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertTrue((folder / registry_name).is_symlink())
+        second = self.run_tool("audit-page")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertTrue((folder / registry_name).is_symlink())
+
     def test_output_alias_to_the_work_root_renders(self):
         # audit-page is a symlink to the work root
         # itself: the output descriptor is opened
@@ -2405,13 +2473,34 @@ class AuditPageTest(unittest.TestCase):
         module = self._load_module()
 
         def failing_fdopen(fd, *args, **kwargs):
-            raise OSError("write failed on close")
+            # Accept the write, then fail as the
+            # buffered stream closes: cleanup must
+            # still remove the partial file and exit
+            # 4, not raise from the cleanup itself.
+            class CloseFailingStream:
+                def __enter__(self):
+                    return self
 
+                def __exit__(self, *exc):
+                    closed.append(True)
+                    os.close(fd)
+                    raise OSError("write failed on close")
+
+                def write(self, data):
+                    return len(data)
+
+                def fileno(self):
+                    return fd
+
+            return CloseFailingStream()
+
+        closed = []
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
                 mock.patch.object(os, "fdopen", failing_fdopen), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(closed)
         self.assertEqual(code, 4, buf.getvalue())
         self.assertFalse(self.page.exists())
         leftovers = [n for n in os.listdir(self.root / "audit-page")
@@ -2521,6 +2610,176 @@ class AuditPageTest(unittest.TestCase):
         leftovers = [n for n in os.listdir(self.root / "audit-page")
                      if n.startswith(".tmp-")]
         self.assertEqual(leftovers, [])
+
+    def test_restore_captured_never_installs_a_substituted_capture(self):
+        # The capture name is swapped for a substitute
+        # after its identity is recorded: the restore
+        # binds the entry by descriptor, sees the
+        # identity mismatch, and installs nothing.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "out"
+        out.mkdir()
+        captured = out / ".trash-x.tmp"
+        captured.write_text("captured page\n")
+        real_stat = os.stat
+        swapped = []
+
+        def swapping_stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if str(path) == ".trash-x.tmp" and not swapped:
+                swapped.append(True)
+                captured.unlink()
+                captured.write_text("substitute\n")
+            return result
+
+        dir_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with mock.patch.object(os, "stat", swapping_stat):
+                restored = module._restore_captured(
+                    dir_fd, ".trash-x.tmp", "eia-audit.md")
+        finally:
+            os.close(dir_fd)
+        self.assertTrue(swapped)
+        self.assertFalse(restored)
+        self.assertFalse((out / "eia-audit.md").exists())
+        self.assertEqual(captured.read_text(), "substitute\n")
+
+    def test_restage_identity_failure_reaches_rollback(self):
+        # The descriptor link fails and the restage's
+        # identity read raises: the OSError reaches
+        # rollback (exit 4, previous page restored)
+        # instead of an UnboundLocalError in cleanup.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_open = os.open
+        real_fstat = os.fstat
+        restage_fds = set()
+
+        def tracking_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if str(path).startswith(".tmp-") and \
+                    flags & os.O_RDWR:
+                restage_fds.add(fd)
+            return fd
+
+        def failing_fstat(fd):
+            if fd in restage_fds:
+                raise OSError("identity read failed")
+            return real_fstat(fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  lambda *a: False), \
+                mock.patch.object(os, "open", tracking_open), \
+                mock.patch.object(os, "fstat", failing_fstat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(restage_fds)
+        self.assertEqual(code, 4, buf.getvalue())
+        survivors = []
+        for name in os.listdir(self.root / "audit-page"):
+            path = self.root / "audit-page" / name
+            if path.is_file() and \
+                    path.read_text() == "previous page\n":
+                survivors.append(name)
+        self.assertTrue(survivors, os.listdir(self.root / "audit-page"))
+
+    def test_superseded_restage_files_are_cleaned_before_return(self):
+        # The descriptor link fails twice and then
+        # succeeds: every restage file the loop
+        # minted is retired, not only the latest.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_link_fd = module._link_fd_into
+        attempts = []
+
+        def flaky_link_fd(fd, page_name, dir_fd, expected_id):
+            attempts.append(True)
+            if len(attempts) < 3:
+                return False
+            return real_link_fd(fd, page_name, dir_fd,
+                                expected_id)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  flaky_link_fd), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(code, 0, buf.getvalue())
+        leftovers = [n for n in os.listdir(self.root / "audit-page")
+                     if n.startswith(".tmp-")]
+        self.assertEqual(leftovers, [])
+
+    def test_captured_page_kept_when_backup_name_is_lost(self):
+        # Publication fails after capture and a peer
+        # replaced the backup name: the captured
+        # entry is the previous page's last name and
+        # must survive the rollback.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_open = os.open
+        replaced = []
+
+        def replacing_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if str(path).startswith(".bak-") and not replaced:
+                # The backup descriptor is bound; now a
+                # peer replaces the backup name, so the
+                # name no longer preserves the page.
+                replaced.append(True)
+                os.unlink(path, dir_fd=dir_fd)
+                peer = os.open(path, os.O_CREAT | os.O_WRONLY,
+                               0o600, dir_fd=dir_fd)
+                os.write(peer, b"peer page\n")
+                os.close(peer)
+            return fd
+
+        competed = []
+
+        def competing_link(fd, page_name, dir_fd, expected_id):
+            if not competed:
+                # A peer takes the freed destination
+                # name, so restoration must refuse to
+                # overwrite it.
+                competed.append(True)
+                peer = os.open(page_name, os.O_CREAT | os.O_WRONLY,
+                               0o600, dir_fd=dir_fd)
+                os.write(peer, b"competing page\n")
+                os.close(peer)
+            return False
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  competing_link), \
+                mock.patch.object(os, "open", replacing_open), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(replaced)
+        self.assertTrue(competed)
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertEqual(self.page.read_text(), "competing page\n")
+        survivors = []
+        for name in os.listdir(self.root / "audit-page"):
+            path = self.root / "audit-page" / name
+            if path.is_file() and \
+                    path.read_text() == "previous page\n":
+                survivors.append(name)
+        self.assertTrue(survivors, os.listdir(self.root / "audit-page"))
 
 
 if __name__ == "__main__":
