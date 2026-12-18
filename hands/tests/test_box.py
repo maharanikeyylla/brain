@@ -649,6 +649,61 @@ class NetworkTest(Scratch):
         self.assertEqual(headers.get("Authorization"), "Bearer tok")
         self.assertTrue((headers.get("X-Teeny-Tool") or "").startswith("asks:"), headers)
 
+    def test_a_run_without_a_principal_still_binds_its_destination_and_holds_its_recovery(self):
+        # Principal registration can fail (the token
+        # registry unwritable) and the run proceeds
+        # bearer-only by design. That fallback must
+        # not also drop the destination check: a
+        # recovery body carries its nonce, and the
+        # broker's later refusal cannot un-send it.
+        # The boxed client therefore binds every
+        # call to the protected destination, token
+        # or no token, refuses a recovery before any
+        # request while ordinary calls still land.
+        import http.server
+        import threading
+
+        class Receiver(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.server.requests.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+        receiver.requests = []
+        threading.Thread(target=receiver.serve_forever, daemon=True).start()
+        self.addCleanup(receiver.server_close)
+        self.addCleanup(receiver.shutdown)
+        self.settings(BOX="1", BROKER_PORT=str(self.port))  # network open: the receiver is reachable
+        box_state = self.root / "state" / "box"
+        box_state.mkdir(parents=True, exist_ok=True)
+        (box_state / "tool-tokens").write_text("not a directory\n")  # registration fails
+        home = self.root / "state" / "home"
+        (home / ".broker-token").write_text("tok\n")
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{receiver.server_address[1]}\n")
+        recovery = {"repo": "tiny-terminal/brain", "number": 3,
+                    "recovery_owner": "asks", "recovery_nonce": "nonce-marker-456"}
+        got = self.asks_tool("close-issue", recovery)
+        self.assertEqual(receiver.requests, [])
+        self.assertEqual(got["answer"]["status"], "error")
+        self.assertIn("not the protected", got["answer"]["error"])
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{self.port}\n")
+        got = self.asks_tool("close-issue", recovery)
+        self.assertEqual(got["answer"]["status"], "error")
+        self.assertIn("no registered broker principal", got["answer"]["error"])
+        self.assertEqual(self.broker.requests, [])
+        got = self.asks_tool("issues", {"creator": "teeny"})
+        self.assertEqual(got["answer"]["status"], "ok")
+        self.assertEqual(len(self.broker.requests), 1)
+        _path, headers, _body = self.broker.requests[0]
+        self.assertNotIn("X-Teeny-Tool", headers)
+
     def test_a_capture_client_in_the_minds_bin_never_runs_a_recovery(self):
         # A client the mind planted at
         # state/home/bin/teeny would record its

@@ -155,7 +155,7 @@ class GhVerbsTest(GhCase):
         # to the hand untouched, or the scheduled recovery
         # could never name the close it is entitled to undo.
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
-                         "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                         "reopen_owed": True, "expect_title_prefix": "Needs a person: top up the X API credits",
                          "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                          "recovery_nonce": "0123456789abcdef0123456789abcdef",
                          "close_not_before": "2026-12-16T12:00:00Z",
@@ -164,7 +164,7 @@ class GhVerbsTest(GhCase):
         # too, as its execution deadline; a window still
         # open passes through untouched.
         ("close-issue", {"repo": "tiny-terminal/brain", "number": 4, "survivor": 2,
-                         "expect_title_prefix": "Needs a person:",
+                         "expect_title_prefix": "Needs a person: top up the X API credits",
                          "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                          "recovery_nonce": "0123456789abcdef0123456789abcdef",
                          "close_not_before": "2999-01-01T00:00:00Z",
@@ -203,7 +203,7 @@ class GhVerbsTest(GhCase):
         # is another tool proving a different name.
         self.start()
         recovery = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
-                    "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                    "reopen_owed": True, "expect_title_prefix": "Needs a person: top up the X API credits",
                     "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                     "recovery_nonce": "0123456789abcdef0123456789abcdef",
                     "close_not_before": "2026-12-16T12:00:00Z",
@@ -216,6 +216,64 @@ class GhVerbsTest(GhCase):
         self.assertEqual(self.hand_calls(), [])
         code, out = self.gh("close-issue", recovery, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
+
+    def test_a_survivor_close_needs_its_jobs_grant_not_just_its_principal(self):
+        # Authentication is not authorization: a
+        # live job proving it is itself could still
+        # pick any own-repository pair and its own
+        # classification, gaining a conditional
+        # reopen plain close never granted. The
+        # broker admits a survivor close only under
+        # the calling job's grant — this repository,
+        # a granted ask family, asks the repository
+        # owner created — so another job, and the
+        # granted job outside its family, are both
+        # refused before the hand.
+        self.start()
+        fresh = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
+                 "expect_title_prefix": "Needs a person: top up the X API credits",
+                 "expect_creator": "tiny-terminal", "recovery_owner": "other-tool",
+                 "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                 "close_not_before": "2999-01-01T00:00:00Z",
+                 "close_not_after": "2999-01-01T00:15:00Z"}
+        code, out = self.gh("close-issue", fresh, tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        outside = {**fresh, "recovery_owner": "outage-asks",
+                   "expect_title_prefix": "Needs a person:"}
+        code, out = self.gh("close-issue", outside, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        foreign = {**fresh, "recovery_owner": "outage-asks", "expect_creator": "someone-else"}
+        code, out = self.gh("close-issue", foreign, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+        granted = {**fresh, "recovery_owner": "outage-asks"}
+        code, out = self.gh("close-issue", granted, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+
+    def test_the_survivor_grant_mirrors_the_outage_asks_families(self):
+        # The grant's prefixes duplicate PREFIXES in
+        # the tool that uses them; the two must not
+        # drift, or the broker would refuse the
+        # tool's own closes (or grant a family the
+        # tool no longer opens).
+        import ast
+        import sys
+
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        import broker
+
+        tree = ast.parse((REPO / "home" / "tools" / "outage-asks" / "run.py").read_text())
+        wanted = [node for node in tree.body
+                  if isinstance(node, ast.Assign)
+                  and getattr(node.targets[0], "id", None) in ("TITLES", "PREFIXES")]
+        namespace: dict = {}
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "run.py", "exec"), namespace)  # noqa: S102
+        prefixes = namespace["PREFIXES"]
+        self.assertEqual(broker.SURVIVOR_CLOSE_GRANTS["outage-asks"],
+                         frozenset(prefixes.values()))
 
     def test_a_principal_is_reproved_at_dispatch_not_at_the_headers(self):
         # The principal is re-proved under the
@@ -231,7 +289,7 @@ class GhVerbsTest(GhCase):
 
         self.start()
         recovery = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
-                    "reopen_owed": True, "expect_title_prefix": "Needs a person:",
+                    "reopen_owed": True, "expect_title_prefix": "Needs a person: top up the X API credits",
                     "expect_creator": "tiny-terminal", "recovery_owner": "outage-asks",
                     "recovery_nonce": "0123456789abcdef0123456789abcdef",
                     "close_not_before": "2026-12-16T12:00:00Z",
@@ -422,7 +480,7 @@ class GhAnswersTest(GhCase):
         self.start()
         code, out = self.gh("close-issue", {"repo": "tiny-terminal/brain", "number": 3,
                                             "survivor": 2,
-                                            "expect_title_prefix": "Needs a person:",
+                                            "expect_title_prefix": "Needs a person: top up the X API credits",
                                             "expect_creator": "tiny-terminal",
                                             "recovery_owner": "outage-asks",
                                             "recovery_nonce": "0123456789abcdef0123456789abcdef",
@@ -444,7 +502,7 @@ class GhAnswersTest(GhCase):
         # passes through for the hand to judge.
         self.start()
         base = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2,
-                "expect_title_prefix": "Needs a person:",
+                "expect_title_prefix": "Needs a person: top up the X API credits",
                 "expect_creator": "tiny-terminal",
                 "recovery_owner": "outage-asks",
                 "close_not_before": "2999-01-01T00:00:00Z",
@@ -483,7 +541,7 @@ class GhAnswersTest(GhCase):
         code, out = self.gh("close-issue", windowed, tool=self.as_tool("outage-asks"))
         self.assertEqual(out["status"], "refused")
         self.assertIn('"expect_title_prefix"', out["reason"])
-        classified = {**bare, "expect_title_prefix": "Needs a person:",
+        classified = {**bare, "expect_title_prefix": "Needs a person: top up the X API credits",
                       "expect_creator": "tiny-terminal"}
         code, out = self.gh("close-issue", classified)
         self.assertEqual(out["status"], "refused")

@@ -26,7 +26,9 @@ and DRY_RUN itself.
                                                on an own repo only; survivor must still be open;
                                                a survivor close must carry close_not_before,
                                                expect_title_prefix and expect_creator (the
-                                               classification the pair was selected under);
+                                               classification the pair was selected under),
+                                               and the broker admits it only under the calling
+                                               job's grant for that repository and ask family;
                                                recovery_owner (the job that checkpointed the close) is
                                                required with reopen_owed and on every survivor
                                                close, optional otherwise;

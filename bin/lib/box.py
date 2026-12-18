@@ -392,10 +392,13 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         # run its principal, never the run itself:
         # the tool proceeds without a token, its
         # ordinary bearer-authorized calls work as
-        # before, and a recovery-bearing call is
-        # refused by the broker for want of the
-        # principal it must name — fail-closed where
-        # the authority matters, independent where
+        # before — still to the protected broker
+        # destination the client checks for every
+        # boxed call — and a recovery-bearing call
+        # is refused by the client before anything
+        # is sent, for want of the principal it
+        # must name: fail-closed where the
+        # authority matters, independent where
         # it does not.
         tool_token = secrets.token_urlsafe(32)
         tokens = hand.state_dir() / "box" / "tool-tokens"

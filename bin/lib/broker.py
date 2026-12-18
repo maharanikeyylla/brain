@@ -1450,6 +1450,26 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
                                          "close_not_before", "close_not_after", "recovery_owner",
                                          "recovery_nonce")),
 }
+#: The survivor-close grants: which boxed job may
+#: initiate a conditional-reopen close, and for which
+#: ask family (title prefixes, mirroring PREFIXES in
+#: home/tools/outage-asks/run.py — a test keeps the
+#: two in step). Proving who a job is (the principal
+#: check) is not permission to close: without a grant
+#: naming its repository and family, a live job could
+#: pick any own-repository pair, name its own
+#: classification, and gain a conditional reopen the
+#: plain close verb never granted. The grant binds
+#: initiation to the one job whose workflow the
+#: survivor close exists for, on my own repository,
+#: for asks my own login created.
+SURVIVOR_CLOSE_GRANTS: dict[str, frozenset[str]] = {
+    "outage-asks": frozenset({
+        "Needs a person: top up the X API credits",
+        "Needs a person: find the secrets/ key my receipts match (see #1046)",
+        "Needs a person: run hands/moltbook unlock",
+    }),
+}
 #: Verbs of hands/gh the mind does not get, and why, naming what it calls instead.
 GH_WITHHELD = {
     "ingest": ("ingest is the gh-inbound job's: it reads GitHub's notifications into your inbox already "
@@ -1955,6 +1975,35 @@ def gh(body: Json, entry: Json) -> Json:
                               "authenticates as: recovery is bound to the "
                               "checkpointing job, not to a name a caller "
                               "asserts — run it as that job")
+        if "survivor" in args:
+            # Authentication is not authorization: the
+            # principal check above proves which job is
+            # calling, and the classification fields are
+            # still that caller's own choice, so any
+            # live job could initiate a survivor close
+            # over any own-repository pair it names.
+            # Initiation needs the job's grant — this
+            # repository, this ask family, asks my own
+            # login created — held separately from
+            # proving who owns a recovery, so the
+            # conditional reopen stays inside the one
+            # workflow it was built for. A recovery
+            # rides the same grant: its family is the
+            # one its checkpointed close was granted.
+            own_repo = mindclone.selfclone.repo().lower()
+            granted = SURVIVOR_CLOSE_GRANTS.get(entry.get("principal") or "")
+            repo_arg = args.get("repo")
+            creator_arg = args.get("expect_creator")
+            if (granted is None
+                    or not isinstance(repo_arg, str) or repo_arg.lower() != own_repo
+                    or args.get("expect_title_prefix") not in granted
+                    or not isinstance(creator_arg, str)
+                    or creator_arg.lower() != own_repo.split("/", 1)[0]):
+                raise Refused("a survivor close needs a grant for this job, "
+                              "repository and ask family: conditional reopen "
+                              "is granted to the job whose workflow it serves, "
+                              "not to every authenticated caller — close "
+                              "without \"survivor\", or run the granted job")
         if args.get("reopen_owed") is not True and "close_not_after" in window \
                 and dt.datetime.now(dt.timezone.utc) > window["close_not_after"]:
             # This call runs under the shared request lock, so
