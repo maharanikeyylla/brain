@@ -379,6 +379,97 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(code, 0, buf.getvalue())
         self.assertEqual(list(outside.iterdir()), [])
         self.assertTrue((moved / "eia-audit.md").is_file())
+        # The receipt names the page that was actually
+        # written — under the folder's new pathname, not
+        # through the symlink now standing at the old one —
+        # and its hash is that page's hash.
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["page"], str((moved / "eia-audit.md").resolve()))
+        self.assertEqual(
+            out["page_sha256"],
+            hashlib.sha256(Path(out["page"]).read_bytes()).hexdigest())
+
+    def test_output_folder_swap_before_open_cannot_redirect_page(self):
+        # The page folder is opened by walking from a
+        # descriptor on the work root, never by pathname,
+        # so swapping an intermediate component — the
+        # root itself — for a symlink before the folder
+        # is opened cannot redirect the page: it lands
+        # in the checked root under its new pathname,
+        # and the symlink target stays empty. A pathname
+        # open follows the swapped root out and writes
+        # there, because O_NOFOLLOW guards only the last
+        # component.
+        import contextlib
+        import importlib.util
+        import io
+        import shutil
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("audit_page_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        outside = Path(tempfile.mkdtemp())
+        (outside / "audit-page").mkdir()
+        moved_root = self.root.parent / (self.root.name + "-moved")
+        real_mkdir = os.mkdir
+        swapped = []
+
+        def swapping_mkdir(path, mode=0o777, *, dir_fd=None):
+            result = real_mkdir(path, mode, dir_fd=dir_fd)
+            if not swapped:
+                swapped.append(True)
+                self.root.rename(moved_root)
+                self.root.symlink_to(outside, target_is_directory=True)
+            return result
+
+        try:
+            with mock.patch.dict(os.environ, {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                    mock.patch.object(os, "mkdir", swapping_mkdir), \
+                    contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = module.main(["run.py", "eia-audit"])
+            outside_files = list((outside / "audit-page").iterdir())
+            written = moved_root / "audit-page" / "eia-audit.md"
+            receipt = json.loads(buf.getvalue())
+            receipt_page = receipt.get("page")
+            expected_page = str(written.resolve())
+            digest_ok = written.is_file() and \
+                hashlib.sha256(written.read_bytes()).hexdigest() == \
+                receipt.get("page_sha256")
+        finally:
+            if self.root.is_symlink():
+                self.root.unlink()
+            if moved_root.exists():
+                moved_root.rename(self.root)
+            shutil.rmtree(outside, ignore_errors=True)
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(outside_files, [])
+        self.assertEqual(receipt_page, expected_page)
+        self.assertTrue(digest_ok)
+
+    def test_long_folder_name_renders_page(self):
+        # A folder name near the 255-byte component
+        # limit still renders: the page name fits, and
+        # the temp name no longer borrows the folder
+        # name, so it fits too. A temp name built from
+        # the folder name overflows the limit and the
+        # write fails with exit 4.
+        long_name = "a" * 250
+        folder = self.root / long_name
+        folder.mkdir()
+        (folder / "planned.csv").write_text("id,status\n1,planned\n")
+        (folder / "notes.txt").write_text("counts\n")
+        lines = []
+        for name in ("planned.csv", "notes.txt"):
+            digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        (folder / "summary.json").write_text(json.dumps(summary()))
+        result = self.run_tool(long_name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        page = self.root / "audit-page" / f"{long_name}.md"
+        self.assertTrue(page.is_file())
+        self.assertEqual(json.loads(result.stdout)["page"],
+                         str(page.resolve()))
 
 if __name__ == "__main__":
     unittest.main()

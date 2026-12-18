@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -193,6 +194,80 @@ def render(summary: dict, hashes: dict) -> str:
     return "\n".join(lines)
 
 
+def _open_output_dir(root: Path, root_fd: int) -> int:
+    """Open the page folder by walking from the root descriptor.
+
+    Every component is opened relative to the descriptor before
+    it, with O_NOFOLLOW, and its identity is checked against the
+    stat taken just before the open. A pathname component swapped
+    for a symlink after the containment check — the root itself,
+    or a folder under it — therefore fails the open instead of
+    redirecting the write, which a pathname open cannot promise:
+    O_NOFOLLOW on a full path guards only its last component.
+    A page folder that is itself a symlink is followed only when
+    its resolved target stays inside the root, and then by
+    walking the target's components the same way. Raises OSError
+    with the refusal reason; the caller reports it as exit 4.
+    """
+    try:
+        first = os.stat("audit-page", dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise OSError("output folder does not resolve")
+    if stat.S_ISLNK(first.st_mode):
+        target = Path(os.readlink("audit-page", dir_fd=root_fd))
+        if not target.is_absolute():
+            target = root / target
+        try:
+            resolved = target.resolve()
+        except (RuntimeError, ValueError, OSError):
+            raise OSError("output folder does not resolve")
+        if not resolved.is_relative_to(root):
+            raise OSError("output folder escapes the work root")
+        parts = resolved.relative_to(root).parts
+        if not parts:
+            return os.dup(root_fd)
+    else:
+        parts = ("audit-page",)
+    cur = os.dup(root_fd)
+    try:
+        for part in parts:
+            checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+            if stat.S_ISLNK(checked.st_mode) or not stat.S_ISDIR(checked.st_mode):
+                raise OSError("output folder changed while opening")
+            nxt = os.open(part,
+                          os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=cur)
+            opened = os.fstat(nxt)
+            if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+                os.close(nxt)
+                raise OSError("output folder changed while opening")
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _effective_dir_path(dir_fd: int, fallback: Path) -> Path:
+    """The pathname the bound folder has now, for the receipt.
+
+    The folder may have been renamed after the descriptor was
+    opened, and the old pathname may by then be a symlink
+    elsewhere: the receipt must name the page this run wrote,
+    so it reads the descriptor's own path where the system
+    offers one (Linux /proc) and falls back to the checked
+    pathname only when it does not.
+    """
+    try:
+        effective = os.readlink(f"/proc/self/fd/{dir_fd}")
+    except OSError:
+        return fallback
+    if effective.endswith(" (deleted)"):
+        return fallback
+    return Path(effective)
+
+
 def main(argv) -> int:
     if len(argv) != 2 or not argv[1] or "/" in argv[1] or ".." in argv[1]:
         return fail(2, {"error": "bad folder"})
@@ -265,64 +340,68 @@ def main(argv) -> int:
     except UnicodeEncodeError:
         return fail(2, {"error": "summary text is not UTF-8 encodable"})
     page_name = f"{folder}.md"
-    page_path = root / "audit-page" / page_name
+    page_receipt = str(root / "audit-page" / page_name)
     try:
-        page_path.parent.mkdir(parents=True, exist_ok=True)
-        # The output folder itself can be a symlink
-        # out of the work root: resolve it after
-        # creating it and refuse to write through a
-        # target the root does not hold.
+        # Anchor the work root itself in a descriptor
+        # first, then create and open the page folder
+        # relative to it: from here on no pathname is
+        # trusted again, so swapping a component for
+        # a symlink — before the open or after it —
+        # cannot move the page out of the root. The
+        # temp file is created, replaced and cleaned
+        # up relative to the folder descriptor.
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            out_dir = page_path.parent.resolve()
-        except (RuntimeError, ValueError, OSError):
-            return fail(4, {"error": "cannot write page: output folder does not resolve"})
-        if not out_dir.is_relative_to(root):
-            return fail(4, {"error": "cannot write page: output folder escapes the work root"})
-        # Bind the checked folder to a descriptor and
-        # write through it, so swapping the pathname
-        # for a symlink after the check cannot move
-        # the page: the temp file is created, replaced
-        # and cleaned up relative to the descriptor,
-        # never through the pathname again.
-        dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            # The descriptor must name the folder the
-            # check approved: compare its identity with
-            # the resolved path, so a swap between the
-            # resolve and the open is caught here.
-            opened = os.fstat(dir_fd)
-            checked = out_dir.stat()
-            if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
-                return fail(4, {"error": "cannot write page: output folder changed while opening"})
-            tmp_name = None
-            for _ in range(100):
-                candidate = f".{folder}.{os.urandom(4).hex()}.tmp"
-                try:
-                    fd = os.open(candidate,
-                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                 0o600, dir_fd=dir_fd)
-                except FileExistsError:
-                    continue
-                tmp_name = candidate
-                break
-            if tmp_name is None:
-                return fail(4, {"error": "cannot write page: no free temp name"})
             try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(page_bytes)
-                os.replace(tmp_name, page_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            except OSError:
+                os.mkdir("audit-page", 0o777, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            dir_fd = _open_output_dir(root, root_fd)
+            try:
+                tmp_name = None
+                for _ in range(100):
+                    # The temp name carries nothing of
+                    # the folder name: a folder near
+                    # the 255-byte component limit must
+                    # still render, and a temp name
+                    # built from it would not fit.
+                    candidate = f".tmp-{os.urandom(6).hex()}.tmp"
+                    try:
+                        fd = os.open(candidate,
+                                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                     0o600, dir_fd=dir_fd)
+                    except FileExistsError:
+                        continue
+                    tmp_name = candidate
+                    break
+                if tmp_name is None:
+                    return fail(4, {"error": "cannot write page: no free temp name"})
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(page_bytes)
+                    os.replace(tmp_name, page_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except OSError:
-                    pass
-                raise
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                # Name the page where it actually
+                # landed: read the bound folder's
+                # effective path before closing it,
+                # so a rename since the open cannot
+                # leave the receipt pointing through
+                # a symlink at some other page.
+                page_receipt = str(
+                    _effective_dir_path(dir_fd, root / "audit-page") / page_name)
+            finally:
+                os.close(dir_fd)
         finally:
-            os.close(dir_fd)
+            os.close(root_fd)
     except OSError as exc:
         return fail(4, {"error": f"cannot write page: {exc}"})
     share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
-    print(json.dumps({"folder": folder, "page": str(out_dir / page_name),
+    print(json.dumps({"folder": folder, "page": page_receipt,
                       "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
                       "files_checked": len(summary["files"]),
                       "share_pct": f"{share:.2f}"}))
