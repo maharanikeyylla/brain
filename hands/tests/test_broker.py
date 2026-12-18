@@ -413,6 +413,21 @@ class DoTest(BrokerCase):
         self.assertEqual(self.caps(), {"open_issue": 1})
         self.assertEqual([c["hand"] for c in self.hand_calls()], ["gh"])
 
+    def test_a_present_invalid_op_is_refused_before_its_hand(self):
+        # An explicit null (or any non-hex) op names no
+        # create the broker can reconcile: it must be
+        # refused before dispatch, not sent identity-less
+        # to fail later as a retry under "None".
+        self.start(MIND_ISSUES_PER_DAY="2")
+        for bad in (None, 7, "not hex!"):
+            intent = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                      "title": "t", "text": "b", "op": bad}
+            code, out = self.post("/do", intent)
+            self.assertEqual((code, out["status"]), (403, "refused"), out)
+            self.assertIn('"op" is the hex identity', out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+        self.assertEqual(self.caps(), {})
+
     def test_a_hands_refusal_and_error_keep_their_exit_codes(self):
         self.start(env={"FAKE_EXIT_X": "2", "FAKE_EXIT_TELEGRAM": "1"})
         code, out = self.post("/do", {"do": "like_x", "id": "9"})

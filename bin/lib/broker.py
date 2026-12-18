@@ -637,7 +637,19 @@ def do(body: Json, entry: Json) -> Json:
                     # dispatch the hand still deduplicates
                     # by this identity.
                     reconcile_only = True
-        elif "op" not in body:
+        elif "op" in body:
+            # A present op that is not a hex identity
+            # (null, a number, a word) names no create
+            # this broker can reconcile: dispatching it
+            # identity-less would leave the uncertain
+            # answers below advising a retry under
+            # "None", which the hand refuses. Refuse it
+            # here, before anything is sent or counted;
+            # only an omitted op earns a fresh identity.
+            raise Refused('"op" is the hex identity of one create operation: '
+                          "retry a lost create under the op its first answer named, "
+                          "or omit it for a new create")
+        else:
             create_op = secrets.token_hex(16)
     # An uncertain retry passes the route's cap check
     # so its read-only reconciliation can run at a
