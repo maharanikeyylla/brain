@@ -1487,8 +1487,24 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 # classification: the pair stays owed
                 # until a later run settles it, instead
                 # of adopting an issue that may no
-                # longer read as this lane's ask.
-                errors.append(f"{lane}: ask #{owed} reopen is unconfirmed; its duplicate recovery stays pending")
+                # longer read as this lane's ask. This
+                # is a transient, nonterminal answer,
+                # so the refusal count resets as on
+                # the ambiguous path below: retirement
+                # needs consecutive terminal
+                # confirmations, and a transient
+                # failure between two of them must not
+                # let the pair retire on two
+                # nonconsecutive ones. The message
+                # names the confirmed reopen apart
+                # from the unconfirmed undo when the
+                # hand confirmed the reopen itself.
+                record["dup_refusals"] = 0
+                if result.get("reopened"):
+                    errors.append(f"{lane}: ask #{owed} reopened, but its undo is unconfirmed; "
+                                  "its duplicate recovery stays pending")
+                else:
+                    errors.append(f"{lane}: ask #{owed} reopen is unconfirmed; its duplicate recovery stays pending")
                 return
             if result is not None and (result.get("reopened") or result.get("target_open")):
                 clear_pair()

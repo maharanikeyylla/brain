@@ -3722,6 +3722,52 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
         self.assertIn("answered again", self.inbox()[-1]["text"])
 
+    def test_a_failed_recovery_close_is_retained_apart_from_a_new_outage(self):
+        # The recovery close cannot be verified: the
+        # retained work moves to its own record —
+        # recovery moment and closing words persisted
+        # — and the alarm slot clears. A new outage
+        # then raises its own alarm (its own ref and
+        # issue) while the record keeps retrying,
+        # and the retry settles from the saved
+        # recovery even after the answered draft has
+        # left the rolling log window: it never
+        # depends on that draft still being readable,
+        # and the new outage's recovery stimulus is
+        # not suppressed by the old alarm's flag.
+        self.act_runs("moltbook-general", (-300, self.ANSWERED))
+        state = {"act_alarm": {"ref": "act:100", "opened_at": T0 - 3600,
+                               "since": T0 - 3600, "issue": 41}}
+        failing = {"issue_error": "the close was not confirmed; the next check tries again"}
+        with mock.patch.object(health, "_close_issue", return_value=failing):
+            out, _ = health._watch_act(state, T0)
+        self.assertEqual(out["act_alarm"], "closing")
+        self.assertIsNone(state["act_alarm"])
+        recovery = state["act_recovery"]
+        self.assertEqual((recovery["issue"], recovery["recovered_at"]), (41, T0 - 300))
+        # A new outage raises its own alarm beside
+        # the retained recovery.
+        self.act_runs("moltbook-general", (60, self.LOST), (660, self.LOST), (1260, self.LOST))
+
+        def opens(alarm, issue, checkpoint=None):
+            alarm["issue"] = 42
+
+        with mock.patch.object(health, "_close_issue", return_value=failing), \
+                mock.patch.object(health, "_open_issue", side_effect=opens):
+            out, _ = health._watch_act(state, T0 + 1320)
+        self.assertEqual(out["act_alarm"], "raised")
+        self.assertEqual(state["act_alarm"]["issue"], 42)
+        self.assertNotEqual(state["act_alarm"]["ref"], "act:100")
+        self.assertEqual(state["act_recovery"]["issue"], 41)
+        # Two days on, the answered draft has left
+        # the log window; the saved recovery still
+        # retries and settles.
+        with mock.patch.object(health, "_close_issue", return_value={}) as close:
+            out, _ = health._watch_act(state, T0 + 2 * 86400)
+        self.assertIsNone(state["act_recovery"])
+        self.assertEqual(close.call_args.args[0]["issue"], 41)
+        self.assertIn("answered again", close.call_args.args[1])
+
     def test_a_playbooks_own_failures_are_no_provider_outage(self):
         own = {"ok": False, "error": "input feed failed", "failure": "playbook"}
         self.act_runs("moltbook-general", (-2400, own), (-1200, own), (-300, own))

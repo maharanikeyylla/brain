@@ -1468,12 +1468,18 @@ class OutageAsksTest(unittest.TestCase):
         # unconfirmed against the ask's
         # classification: the pair stays owed and
         # the unconfirmed issue is not adopted as
-        # the lane's ask.
+        # the lane's ask. The answer is transient,
+        # so the refusal count resets — retirement
+        # needs consecutive terminal confirmations,
+        # and a transient failure between two must
+        # not retire the pair on nonconsecutive
+        # ones. The report names the confirmed
+        # reopen apart from the unconfirmed undo.
         self.state_dir.mkdir(parents=True)
         (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
             "phase": "asked", "issue": 4242, "attempts": 1, "clean_runs": 0, "reopens": 0,
             "pending_open": False, "pending_since": None, "dup_pending": True,
-            "dup_undo": 4243, "dup_survivor": 4242,
+            "dup_undo": 4243, "dup_survivor": 4242, "dup_refusals": 1,
             "since": "2026-12-16T10:00:00Z", "recovered_at": None,
             "silent_since": "2026-12-14"}}}))
         self.issues_file.write_text(json.dumps([]))
@@ -1482,6 +1488,9 @@ class OutageAsksTest(unittest.TestCase):
         record = self.state()["lanes"]["x"]
         self.assertEqual((record["issue"], record["dup_undo"], record["dup_survivor"]),
                          (4242, 4243, 4242))
+        self.assertEqual(record["dup_refusals"], 0)
+        self.assertTrue(any("reopened, but its undo is unconfirmed" in e
+                            for e in out["errors"]), out)
 
     def test_recovery_names_the_checkpoint_window_to_the_hand(self):
         # Both asks closed after a checkpointed duplicate

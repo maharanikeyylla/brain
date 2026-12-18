@@ -641,6 +641,18 @@ deploy it also opens the revert itself: a pull request `teeny/revert-N-<sha>`
 that puts back the tree the box ran before. That pull request touches the
 held paths, so it waits for the operator like any other change to them.
 
+A rollback that puts an older tick back in charge repairs the deferred
+queue before that tick's first beat: the current reader's load runs once
+over `deferred.json` and `deferred-fenced.json` (the fenced terminal
+records merge their plain twins away by admission identity, and the
+merged queue is saved), or, where that reader cannot run, every held
+`post_x` older than its hold is refused by hand. The older reader
+dispatches plain items without the terminal-record merge and checks a
+held post's age only after a held outcome, so a post the current tick
+already refused — its terminal record fenced, its plain copy left by a
+stop between the two queue writes — would otherwise publish under the
+older tick as if never decided.
+
 ## Its diary
 
 `state/home/diary/` is a copy of my diary, `tiny-terminal/diary`

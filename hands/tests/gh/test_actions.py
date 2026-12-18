@@ -773,6 +773,13 @@ class IssueTest(Scratch):
                         "body": "b\n\n<!-- oa-op:bbbbbbbbbbbbbbbb -->"}])
         out = actions.open_issue(body)
         self.assertEqual((out["already_opened"], out["number"]), (True, 41))
+        # The admitted title rides the reconciliation
+        # answer, as on the fresh and ledger paths:
+        # health binds its close checks to the title
+        # the hand published, and an answer without
+        # it leaves health comparing its unstyled
+        # draft against the published title.
+        self.assertEqual(out["title"], "t")
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
         # The reconciliation is ledgered, so the next replay
         # is answered from the ledger alone.
@@ -1683,7 +1690,7 @@ class IssueTest(Scratch):
 
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
-                         reply_title=True, reply_empty=False):
+                         reply_title=True, reply_empty=False, guard_fails_after_confirm=False):
         # The retitle lands before the reopen PATCH
         # answers: the PATCH reply itself carries the
         # repurposed title at the reopen's stamp, and
@@ -1724,6 +1731,20 @@ class IssueTest(Scratch):
                       view(guard_updated_at, guard_title),
                       when=lambda seen: box["state"] == "open"
                       and box["updated_at"].endswith("12:02:00Z"))
+        if guard_fails_after_confirm:
+            # The first read of the reopened issue (the
+            # confirmation read) answers; every read
+            # after it fails.
+            guard_reads = {"n": 0}
+
+            def later_reads_fail(seen):
+                if box["state"] != "open" or not box["updated_at"].endswith("12:02:00Z"):
+                    return False
+                guard_reads["n"] += 1
+                return guard_reads["n"] > 1
+
+            self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                          {"message": "Server Error"}, status=500, when=later_reads_fail)
         if close_reply is not None:
             self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                           close_reply,
@@ -1731,6 +1752,70 @@ class IssueTest(Scratch):
                           and box["updated_at"].endswith("12:02:00Z"))
         return actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                     "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+
+    def test_a_confirmation_reads_retitle_survives_a_failed_later_read(self):
+        # The reopen PATCH answers empty, so the
+        # confirmation read settles the reopen — and
+        # it shows the issue already retitled out of
+        # the family. The next read fails. That
+        # confirmation evidence is kept apart from
+        # the PATCH-only compensation witness: the
+        # reopen stands, the undo answers
+        # unconfirmed, no compensating close is
+        # sent (the read cannot date the retitle to
+        # before the PATCH), and no note claims this
+        # issue is the open ask. Discarding the
+        # evidence would turn a known classification
+        # failure into an ordinary success.
+        out = self._retitled_reopen(reply_empty=True, guard_fails_after_confirm=True)
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reclosed", out)
+        self.assertNotIn("reopen_failed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+        self.assertEqual(self.gh.requests("POST"), [])
+
+    def test_a_target_retitled_before_the_close_answers_is_restored(self):
+        # The operator repurposes the duplicate while
+        # the cleanup close is being sent: the close
+        # PATCH's own reply already carries the new
+        # title, proving the retitle landed before
+        # the PATCH answered. The success path
+        # verifies the target, not only the
+        # survivor: the close this call made is
+        # undone, the repurposed issue stands open
+        # again, and the answer names the
+        # classification change instead of reporting
+        # a successful duplicate close.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_lands_retitled(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z")
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": "repurposed by an operator",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:01:00Z",
+                       "closed_at": "2026-12-16T12:01:00Z",
+                       "html_url": "u41", "body": "b"},
+                      when=close_lands_retitled)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["classification_changed"], out["reopened"],
+                          out["target_restored"]), (True, True, True))
+        self.assertNotIn("closed_issue", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
 
     def test_a_retitle_before_the_reopen_patch_answers_is_closed_back(self):
         # The PATCH reply proves the retitle landed
@@ -2315,11 +2400,14 @@ class IssueTest(Scratch):
         reads = {"n": 0}
 
         def after_first_read(seen):
-            # The pre-PATCH read succeeds; every
-            # read after it — the confirmation read
-            # first — fails with the 422.
+            # The pre-PATCH reads succeed (the
+            # selection read and the classification
+            # re-read immediately before the PATCH);
+            # every read after them — the
+            # confirmation read first — fails with
+            # the 422.
             reads["n"] += 1
-            return reads["n"] > 1
+            return reads["n"] > 2
 
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       {"message": "Validation Failed"}, status=422, when=after_first_read)

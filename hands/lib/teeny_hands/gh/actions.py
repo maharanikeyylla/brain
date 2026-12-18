@@ -1449,7 +1449,18 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
             return uncertain
         _record("open-issue", repo, external, number, url=issue.get("html_url"),
                 title=title, op=identity, reconciled=True)
-        return {"opened_issue": repo, "number": number,
+        # The admitted title rides the answer, as on
+        # the fresh and ledger paths: health binds
+        # its close checks to the title the hand
+        # published, and a recovery answer without
+        # it leaves health comparing against its
+        # own unstyled draft — a guard-styled
+        # published title then reads as an operator
+        # retitle. The helper's title argument is
+        # that admitted title; the listing's
+        # current title is not, since an operator
+        # may have changed it since.
+        return {"opened_issue": repo, "number": number, "title": title,
                 "html_url": issue.get("html_url"), "already_opened": True,
                 **({"external": True} if external else {})}
     # No issue carries the mark. That alone is not proof
@@ -1736,7 +1747,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             except Exception:  # noqa: BLE001 - an unreadable ledger is not an empty one
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if state == "opened":
-                return {"opened_issue": repo, "number": recorded.get("number"),
+                return {"opened_issue": repo, "number": recorded.get("number"), "title": fields["title"],
                         "html_url": recorded.get("html_url"), "already_opened": True, "external": True}
             proven_unsent = False
             if state == "uncertain":
@@ -1760,7 +1771,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 if state == "uncertain" and proven_unsent:
                     retired, rinfo = _retire_unsent_intent(repo, True, fields["title"], identity)
                     if retired == "opened":
-                        return {"opened_issue": repo, "number": rinfo.get("number"),
+                        return {"opened_issue": repo, "number": rinfo.get("number"), "title": fields["title"],
                                 "html_url": rinfo.get("html_url"), "already_opened": True,
                                 "external": True}
                     if retired != "retired":
@@ -1821,7 +1832,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             claim, claimed = _claim_create_send(repo, True, fields["title"], identity,
                                                 intent_rowid=intent_rowid)
             if claim == "opened":
-                return {"opened_issue": repo, "number": claimed.get("number"),
+                return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
                         **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
             if claim == "uncertain":
@@ -1869,7 +1880,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                     **({"op": identity} if identity else {})}
         _record("open-issue", repo, True, number, url=opened.get("html_url"), title=fields["title"],
                 **({"op": identity} if identity else {}))
-        return {"opened_issue": repo, "number": number, "html_url": opened.get("html_url"), "external": True}
+        return {"opened_issue": repo, "number": number, "title": fields["title"],
+                "html_url": opened.get("html_url"), "external": True}
 
 
 def create_outcome(body: Any) -> Json:
@@ -2390,15 +2402,26 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # the witness empty, and the fresh-read
             # branch below answers unconfirmed.
             patched = reply if isinstance(reply, dict) and reply.get("state") == "open" else {}
+            confirmed_by_read: Json | None = None
             if not patched:
                 # The reply does not confirm the reopen:
                 # read the issue back before claiming it.
+                # That confirmation read is evidence of
+                # its own, kept apart from the PATCH
+                # witness below: it cannot date a
+                # retitle to before the PATCH, so it
+                # never authorizes a compensating close
+                # — but what it showed about the
+                # classification stands even when a
+                # later read fails, and must not be
+                # discarded into an ordinary success.
                 try:
                     standing = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                     return {**base, "reopen_failed": True}
                 if standing is None or standing.get("state") != "open":
                     return {**base, "reopen_failed": True}
+                confirmed_by_read = standing
             # The reopen stands confirmed by the reply
             # or the readback above: ordinary listings
             # cached while the issue stood closed are
@@ -2474,6 +2497,20 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     return {**base, "reopened": True, "undo_unconfirmed": True,
                             "classification_changed": True}
             else:
+                if confirmed_by_read is not None and _out_of_family(confirmed_by_read):
+                    # The confirmation read already
+                    # showed the issue out of the
+                    # family: the reopen stands, the
+                    # undo stays unconfirmed, and no
+                    # compensating close is sent — the
+                    # read cannot date the retitle to
+                    # before the PATCH. A later read
+                    # failing (or never running) must
+                    # not turn that known evidence back
+                    # into an ordinary success claiming
+                    # this issue is the open ask.
+                    return {**base, "reopened": True, "undo_unconfirmed": True,
+                            "classification_changed": True}
                 try:
                     fresh = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - the confirmed reply still speaks
@@ -2584,6 +2621,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # both issues open.
                 _forget_issues()
                 if target_now is not None and target_now.get("state") == "closed":
+                    if not _classified(target_now):
+                        # Closed, but no longer reading
+                        # as the selected ask: a
+                        # repurposed issue this pair's
+                        # close may have hit, or an
+                        # operator's retitle of the
+                        # closed duplicate — either
+                        # way `already_closed` would
+                        # report a cleanup success
+                        # this read cannot earn. The
+                        # pair stays owed, unconfirmed,
+                        # with the change named.
+                        return {"survivor_stands": True, "undo_unconfirmed": True,
+                                "classification_changed": True,
+                                "number": number, "survivor": survivor}
                     return {"closed_issue": repo, "number": number, "already_closed": True}
                 if target_now is None and _repo_accessible():
                     # The duplicate is gone and the survivor
@@ -3119,6 +3171,38 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # was timely when it published.
             return {"close_not_sent": True, "ledger_unwritable": True,
                     "number": number, "survivor": survivor}
+        # The target's classification is read again
+        # immediately before the PATCH: the reads
+        # above predate the intent and sending
+        # writes, and an operator who repurposed
+        # the target during that work must not meet
+        # a number-only close. A target no longer
+        # reading as the selected ask cancels the
+        # send by name; one that cannot be read
+        # sends nothing either — the close's
+        # family-scoped guarantee is only as good
+        # as this last read, and the close reply's
+        # own title (checked after the PATCH)
+        # witnesses the one call that remains.
+        try:
+            target_last = gh.issue(owner, name, number)
+        except Exception:  # noqa: BLE001 - unverifiable target: send nothing
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            raise hand.HandError(f"could not verify target #{number} before closing; nothing closed")
+        if target_last is not None and target_last.get("state") == "open" \
+                and not _classified(target_last):
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"classification_changed": True, "number": number, "survivor": survivor}
+        if target_last is None or target_last.get("state") != "open":
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            _forget_issues()
+            standing, classified = survivor_read()
+            if standing is True and classified:
+                return {"closed_issue": repo, "number": number, "already_closed": True,
+                        "html_url": (target_last or {}).get("html_url")}
+            return {"survivor_closed": True, "already_closed": True,
+                    "number": number, "survivor": survivor,
+                    **({"classification_changed": True} if standing is True else {})}
         close_not_standing = False
         patch_answered = False
         try:
@@ -3180,6 +3264,97 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             return _reconcile_ambiguous_close(intent_at)
         _record_close_dispatched(repo, number, survivor, intent_at, "confirmed",
                                  close_mark if isinstance(close_mark, str) else None)
+        # The success path verifies the target, not
+        # only the survivor: the close reply is the
+        # witness for the one call between the
+        # pre-PATCH read and the PATCH itself. A
+        # reply whose own readable title (or
+        # creator) is already out of the family
+        # proves the retitle landed before the
+        # PATCH answered — this close hit a
+        # repurposed issue, so it is restored open
+        # and reported as a classification change,
+        # never as a successful duplicate close. A
+        # reply with no readable classification is
+        # settled by one fresh read; a target that
+        # read cannot classify leaves the close
+        # unconfirmed rather than successful.
+        def _target_out_of_family(issue: Json) -> bool:
+            title = issue.get("title")
+            if not isinstance(title, str):
+                return False
+            if expect_prefix is not None and not title.startswith(expect_prefix):
+                return True
+            if expect_creator is not None:
+                user = issue.get("user")
+                if isinstance(user, str) and user.lower() != expect_creator.lower():
+                    return True
+            return False
+
+        def _restore_repurposed() -> Json:
+            base: Json = {"classification_changed": True, "number": number,
+                          "survivor": survivor}
+            try:
+                note = guarded({"body": ("Reopening this issue: it was closed as a duplicate "
+                                         "after its title had already changed, so the close "
+                                         "did not belong to it. Sorry for the noise.")},
+                               "comment", {"repo": repo, "number": number}, judge)["body"]
+            except Exception:  # noqa: BLE001 - the reopen still runs; the note goes unsaid
+                note = None
+            try:
+                reply = gh.reopen_issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            confirmed = isinstance(reply, dict) and reply.get("state") == "open"
+            if not confirmed:
+                try:
+                    back = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - unconfirmed is an answer the caller acts on
+                    back = None
+                confirmed = back is not None and back.get("state") == "open"
+            if not confirmed:
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            _record("reopen-issue", repo, False, number,
+                    url=(reply or {}).get("html_url") if isinstance(reply, dict) else None)
+            _forget_issues()
+            out: Json = {**base, "reopened": True, "target_restored": True}
+            if note is None:
+                out["comment_failed"] = True
+                return out
+            try:
+                made = gh.comment(owner, name, number, note)
+            except Exception:  # noqa: BLE001 - the reopen is confirmed either way
+                out["comment_failed"] = True
+                return out
+            _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))
+            return out
+
+        if _target_out_of_family(closed):
+            return _restore_repurposed()
+        if not _classified(closed):
+            # The reply itself carried no readable
+            # classification: one fresh read settles
+            # what it can. A read still showing the
+            # selected ask confirms the close. A
+            # read showing the issue out of the
+            # family cannot date the retitle to
+            # before the PATCH — an operator may
+            # have retitled the closed issue after
+            # a valid close — so it restores
+            # nothing and reports no success either:
+            # the close stands unconfirmed, with
+            # the classification change named, for
+            # recovery to settle.
+            try:
+                target_after = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - unclassified target: never report success on a guess
+                target_after = None
+            if target_after is not None and _target_out_of_family(target_after):
+                return {"close_unconfirmed": True, "classification_changed": True,
+                        "number": number, "survivor": survivor, "target_unverified": True}
+            if target_after is None or not _classified(target_after):
+                return {"close_unconfirmed": True, "number": number, "survivor": survivor,
+                        "target_unverified": True}
         standing, classified = survivor_read()
         if standing is not True or not classified:
             return undo_close(unconfirmed=standing is None, close_mark=close_mark,

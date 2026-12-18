@@ -2447,6 +2447,7 @@ def _load_deferred() -> list[Json]:
     fenced_ops: set[str] = set()
     fenced_create_keys: set[str] = set()
     fenced_admitting_keys: set[str] = set()
+    fenced_terminal_admissions: set[str] = set()
     seen: set[str] = set()
     for raw in _read_queue(_fenced_path()):
         item = {**raw, "do": "open_issue", "fenced": True} \
@@ -2462,6 +2463,17 @@ def _load_deferred() -> list[Json]:
         if item.get("do") == "open_issue":
             fenced_create_keys.add(_create_key(item))
             fenced_admitting_keys.add(_admitting_key(item))
+        if isinstance(item.get("terminal"), dict):
+            # A decided record's admission identity:
+            # the beat and slot that admitted the
+            # intent. Its plain twin in the shared
+            # file — left by a stop between the
+            # fenced write and the shared rewrite —
+            # carries the same identity and no
+            # terminal, and merges into this record
+            # below instead of dispatching beside it.
+            fenced_terminal_admissions.add(
+                f"{item.get('tick')}:{item.get('n', 0)}")
         fenced.append(item)
     queued: list[Json] = []
     for item in _read_queue(_deferred_path()):
@@ -2502,6 +2514,22 @@ def _load_deferred() -> list[Json]:
             # fenced write and the shared rewrite):
             # the shared copy is stale and must not
             # replay beside it.
+            continue
+        if f"{item.get('tick')}:{item.get('n', 0)}" in fenced_terminal_admissions:
+            # The plain twin of a fenced terminal
+            # record: the stop landed after the
+            # terminal copy was written and before
+            # the shared file was replaced, so this
+            # copy still carries neither an operation
+            # key nor a terminal result. The copies
+            # merge by their admission identity —
+            # the original beat and slot — and the
+            # terminal record stands: recovery
+            # finalizes its decision instead of
+            # dispatching the same intent again
+            # under a later guard decision (an
+            # expired or refused post must never
+            # publish beside its own refusal).
             continue
         if item.get("do") == "open_issue_fenced":
             # A fenced record an older build of this
@@ -2794,6 +2822,7 @@ def resume(deadline: float) -> list[Json]:
                 entry["intent"] = dict(intent)
                 results.append(entry)
                 _report(str(item.get("tick")), item.get("n", 0), entry)
+                _charge_entry(entry)
                 try:
                     _save_deferred([*items[index + 1:], *kept])
                 except (OSError, QueueUnreadable):
@@ -2906,9 +2935,22 @@ def resume(deadline: float) -> list[Json]:
                                      result={"error": f"the deferred queue cannot be read ({exc}); "
                                                       "the confirmed opening was not reported and its "
                                                       "checkpoint stands for the next beat"})
-                        _report(str(item.get("tick")), item.get("n", 0), entry)
+                        _report(str(item.get("tick")), item.get("n", 0), entry,
+                                identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                        # The failed save wrote nothing
+                        # durable for this item, so it
+                        # rides in `kept`: a later item's
+                        # successful save writes the
+                        # remaining items and `kept`, and
+                        # omitting this one here would
+                        # drop its checkpoint from that
+                        # write — the next beat would
+                        # have no queue entry left to
+                        # reconcile it with.
+                        kept.append(item)
                         continue
                     _report(str(item.get("tick")), item.get("n", 0), entry)
+                    _charge_entry(entry)
                     try:
                         _save_deferred([*items[index + 1:], *kept])
                     except (OSError, QueueUnreadable):
@@ -3297,14 +3339,24 @@ def resume(deadline: float) -> list[Json]:
                 # could let a later beat dispatch
                 # over an outcome the mind already
                 # heard. The queue error is reported
-                # instead and the checkpoint stands.
+                # instead — under its own identity,
+                # never the intent's `tick:n` — and
+                # the checkpoint stands.
                 entry.update(status="error",
                              result={"error": f"the deferred queue cannot be read ({exc}); "
                                               "the outcome was not reported and its checkpoint "
                                               "stands for the next beat"})
-                _report(str(item.get("tick")), item.get("n", 0), entry)
+                _report(str(item.get("tick")), item.get("n", 0), entry,
+                        identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                # As in the reconciled branch above:
+                # the item rides in `kept` so a
+                # later item's save cannot omit the
+                # checkpoint this failed save left
+                # standing.
+                kept.append(item)
                 continue
             _report(str(item.get("tick")), item.get("n", 0), entry)
+            _charge_entry(entry)
         try:
             _save_deferred([*items[index + 1:], *kept])
         except (OSError, QueueUnreadable):
@@ -3577,9 +3629,16 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                  result={"error": f"the deferred queue cannot be read ({exc}); "
                                                   "the outcome was not reported and its checkpoint "
                                                   "stands for the next beat"})
-                    _report(tick, n, entry)
+                    _report(tick, n, entry, identity=f"{tick}:{n}:queue")
                     continue
             _report(tick, n, entry)
+            # The rhythm charge lands now, durably,
+            # while whatever record this outcome has
+            # still stands: a stop between here and
+            # the beat-level charge would otherwise
+            # leave a published intent nobody charged
+            # and no record left to charge it from.
+            _charge_entry(entry)
             if checkpoint_op:
                 # The outcome is reported; only now does
                 # the dispatch checkpoint leave the
@@ -3591,11 +3650,16 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                     _save_deferred([i for i in _load_deferred()
                                     if not (i.get("tick") == tick and i.get("n") == n
                                             and i.get("op") == checkpoint_op)])
-                except QueueUnreadable as exc:
+                except (OSError, QueueUnreadable) as exc:
                     # The checkpoint stands, carrying the
                     # persisted decision: the next beat
                     # finalizes that outcome instead of
-                    # dispatching the create again.
+                    # dispatching the create again. A
+                    # write failure here is the same
+                    # standing checkpoint as an
+                    # unreadable queue — the decided
+                    # result is unchanged and the
+                    # remaining intents still run.
                     print(f"[tick] deferred queue unreadable ({exc}); checkpoint kept",
                           file=sys.stderr)
     return results
@@ -3640,8 +3704,20 @@ QUEUED = {
 }
 
 
-def _report(tick: str, n: int, entry: Mapping[str, Any]) -> None:
-    """What a hand did with an intent, back into the inbox for the next beat."""
+def _report(tick: str, n: int, entry: Mapping[str, Any], *, identity: str | None = None) -> None:
+    """What a hand did with an intent, back into the inbox for the next beat.
+
+    The outcome's inbox identity is `tick:n` by
+    default: the inbox keeps the first insert under
+    it, so a persisted terminal result replayed on
+    recovery reaches the mind exactly once. A queue
+    diagnostic (a checkpoint write that failed) is
+    not the intent's outcome and must never occupy
+    that identity — a later beat confirming the
+    outcome would report under the same identity
+    and the inbox would keep only the diagnostic —
+    so those callers pass their own identity and
+    reserve `tick:n` for the persisted result."""
     do = entry["do"]
     if do in ("remember", "follow_up", "drop_follow_up", "feel", "journal", "hand_to_mind") and entry["status"] == "done":
         return  # Teeny's own bookkeeping: nothing to learn from it landing.
@@ -3747,7 +3823,7 @@ def _report(tick: str, n: int, entry: Mapping[str, Any]) -> None:
     refs = _refs(do, entry["intent"])
     if refs:
         payload["ref"] = refs[0]
-    stimuli.add("hand", "outcome", f"{tick}:{n}", text, payload=payload)
+    stimuli.add("hand", "outcome", identity or f"{tick}:{n}", text, payload=payload)
 
 
 # --- one beat ------------------------------------------------------------------------------
@@ -4062,11 +4138,45 @@ def _sent_keys(results: list[Mapping[str, Any]]) -> list[str]:
     finalized again after its checkpoint outlived the beat
     that charged it carries its original identity and is
     not charged a second time, while one whose beat stopped
-    before charging still charges on recovery."""
+    before charging still charges on recovery. A reconciled
+    create charges here too: the beat that published it
+    may have stopped before its charge landed, and
+    `spent_once`'s per-key dedupe — not an exclusion — is
+    what keeps a create whose charge did land from
+    spending twice."""
     return [str(r["charge_key"]) for r in results
             if r["do"] in ROUTES and r["status"] == "done"
-            and not (r.get("paced") or {}).get("reconciled")
             and isinstance(r.get("charge_key"), str) and r["charge_key"]]
+
+
+def _terminal_charge_keys() -> list[str]:
+    """The charge keys of the terminal records still
+    standing in the queue: their keys stay protected
+    from the rhythm history's cap until the records
+    are durably retired, so a record replayed after
+    2,000 newer charges still spends nothing twice.
+    An unreadable queue protects nothing new — the
+    records stand either way, and the next readable
+    beat names them again."""
+    try:
+        items = _load_deferred()
+    except QueueUnreadable:
+        return []
+    return [f"{i.get('tick')}:{i.get('n', 0)}" for i in items
+            if isinstance(i.get("terminal"), dict)]
+
+
+def _charge_entry(entry: Mapping[str, Any]) -> None:
+    """Records one decided outcome's rhythm charge
+    durably, while its terminal record still stands:
+    the checkpoint is removed only after this, so a
+    beat that stops between the report and the
+    beat-level charge leaves recovery a record whose
+    charge is already recorded — never a published
+    intent nobody charged, and never a second charge
+    (`spent_once` dedupes by key, and the beat-level
+    call that follows is then a no-op for it)."""
+    rhythm.spent_once(_sent_keys([entry]), keep=_terminal_charge_keys())
 
 
 def _failed_beat(tick: str, text: str) -> None:
@@ -4103,7 +4213,7 @@ def _beat(deadline: float) -> Json:
         resumed = [{"do": "deferred_queue", "status": "error", "intent": {},
                     "result": {"error": f"the deferred queue cannot be read ({exc}); "
                                          "nothing deferred was sent and the queue was left unchanged"}}]
-    rhythm.spent_once(_sent_keys(resumed))
+    rhythm.spent_once(_sent_keys(resumed), keep=_terminal_charge_keys())
     more: Json = {"resumed": resumed} if resumed else {}
     dispatched = dispatch()
     if dispatched:
@@ -4177,7 +4287,7 @@ def _beat(deadline: float) -> Json:
     # batch to the next one and answer it twice.
     stimuli.settle(tick)
     results = carry_out(intents, tick, items, deadline)
-    rhythm.spent_once(_sent_keys(results))
+    rhythm.spent_once(_sent_keys(results), keep=_terminal_charge_keys())
     if not any(r["do"] != "skip" for r in results):
         # Silence toward others is fine; silence inward is not. Without
         # asking again (a turn costs), the thought becomes the beat's act:

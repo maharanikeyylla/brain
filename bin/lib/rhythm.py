@@ -168,23 +168,33 @@ def spent(actions: int) -> None:
     save(state)
 
 
-def spent_once(keys: list[str]) -> None:
+def spent_once(keys: list[str], keep: Any = ()) -> None:
     """spent(), once per beat identity: a published intent
     whose outcome is finalized again on recovery (its
     checkpoint outlived the beat that charged it) spends
     no second energy, and one whose beat stopped before
-    charging still charges when recovery reports it."""
+    charging still charges when recovery reports it.
+    `keep` names the charge keys whose terminal records
+    still stand in the queue: those keys are never
+    evicted by the history cap while their record can
+    still replay, so a replay after 2,000 newer charges
+    cannot spend the same action twice. A key leaves
+    the protected set only once its record is durably
+    retired, and the cap prunes it from then on."""
     keys = [k for k in keys if isinstance(k, str) and k]
-    if not keys:
+    keep_keys = {k for k in keep if isinstance(k, str) and k} if keep else set()
+    if not keys and not keep_keys:
         return
     state = load()
     charged = state.get("charged_beats")
     charged = [k for k in charged if isinstance(k, str)] if isinstance(charged, list) else []
-    fresh = [k for k in keys if k not in charged]
+    fresh = list(dict.fromkeys(k for k in keys if k not in charged))
     if not fresh:
         return
-    charged.extend(fresh)
-    state["charged_beats"] = charged[-2000:]
+    combined = charged + fresh
+    protected = [k for k in combined if k in keep_keys]
+    rest = [k for k in combined if k not in keep_keys]
+    state["charged_beats"] = protected + rest[-max(0, 2000 - len(protected)):]
     actions = len(fresh)
     state["actions_today"] = int(state.get("actions_today", 0)) + actions
     state["last_action_at"] = hand.now()

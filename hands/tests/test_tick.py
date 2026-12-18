@@ -3033,6 +3033,54 @@ class TickTest(unittest.TestCase):
         tick.rhythm.spent_once(["t9:1"])
         self.assertEqual(tick.rhythm.load()["actions_today"], 2)
 
+    def test_a_charge_key_repeated_in_one_call_charges_once_and_kept_keys_survive_the_cap(self):
+        # Two copies of one key in a single call are
+        # one action, not two: the fresh set is
+        # deduplicated before counting. And a key
+        # named in `keep` — its terminal record
+        # still stands in the queue — is never
+        # evicted by the history cap, so the record
+        # replaying after 2,000 newer charges spends
+        # nothing a second time.
+        tick = _tick_module()
+        tick.rhythm.spent_once(["t9:0", "t9:0"])
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+        tick.rhythm.spent_once([f"t9:{i}" for i in range(1, 2100)], keep=["t9:0"])
+        state = tick.rhythm.load()
+        self.assertIn("t9:0", state["charged_beats"])
+        before = state["actions_today"]
+        tick.rhythm.spent_once(["t9:0"], keep=["t9:0"])
+        self.assertEqual(tick.rhythm.load()["actions_today"], before)
+
+    def test_a_plain_twin_of_a_terminal_record_does_not_dispatch_beside_it(self):
+        # A post_x refusal is decided and its terminal
+        # record lands in the fenced file; the beat
+        # stops before the shared queue is replaced,
+        # leaving the plain copy — no operation key,
+        # no terminal — in deferred.json. The loader
+        # merges the copies by their admission
+        # identity (the original beat and slot) and
+        # keeps only the terminal record: recovery
+        # finalizes the refusal instead of
+        # dispatching the same post under a later
+        # guard decision.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        plain = {"tick": "t", "n": 0, "do": "post_x",
+                 "intent": {"do": "post_x", "text": "words"},
+                 "deferred_at": T0, "rule": "paced"}
+        decided = {**plain, "terminal": {"status": "refused",
+                                          "result": {"refused": "held too long"},
+                                          "charge_key": "t:0"}}
+        tick._fenced_path().parent.mkdir(parents=True, exist_ok=True)
+        tick._fenced_path().write_text(json.dumps([{**decided, "fenced": True}]) + "\n")
+        tick._deferred_path().write_text(json.dumps([plain]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["terminal"]["status"], "refused")
+
     def test_a_rehearsal_preview_keeps_an_unresolved_live_create_queued(self):
         # A DRY_RUN preview answers would_open_issue
         # and sends nothing live: it must not mark the

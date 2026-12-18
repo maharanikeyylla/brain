@@ -571,8 +571,15 @@ class GitHubApi:
             "PATCH", self._path("repos", owner, name, "issues", str(number)),
             body={"state": "closed", "state_reason": "completed"},
         )
-        return {"number": got.get("number"), "state": got.get("state"), "html_url": got.get("html_url"),
-                "updated_at": got.get("updated_at"), "closed_at": got.get("closed_at")}
+        # The whole issue, as `reopen_issue` returns
+        # it: the caller verifies the closed issue
+        # still reads as the ask it was authorized
+        # to close, and the PATCH reply is the
+        # freshest witness of its title — a retitle
+        # a later read shows cannot be dated to
+        # before the PATCH the way the reply's own
+        # title can.
+        return to_issue(got)
 
 
 # --- shapes ----------------------------------------------------------------------------------
