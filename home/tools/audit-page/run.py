@@ -11,6 +11,13 @@ file; only when every hash matches the manifest does it write
 state/home/work/audit-page/<folder>.md. A mismatched number is never
 published: exit 3 renders nothing.
 
+The hash gate proves the listed files match the manifest; it does not
+prove the summary's figures derive from those files. The caller who
+produces summary.json and the reviewer who publishes the page
+establish that relationship, and the rendered page says so. A
+successful run prints the page's sha256 so the mind can confirm the
+file it picks up is the page this run wrote.
+
 Exit codes: 0 rendered; 2 bad folder or summary.json missing/invalid;
 3 hash mismatch or a listed file/manifest missing; 4 page unwritable.
 """
@@ -33,7 +40,7 @@ def work_root() -> Path:
     if configured:
         return Path(configured)
     # cwd is state/box/tools/audit-page/ -> state/home/work/
-    return (Path.cwd() / ".." / ".." / "home" / "work").resolve()
+    return (Path.cwd() / ".." / ".." / ".." / "home" / "work").resolve()
 
 
 def fail(code: int, payload: dict) -> int:
@@ -70,7 +77,11 @@ def load_summary(folder_dir: Path):
     if "files" in data and not (
             isinstance(data["files"], list)
             and all(isinstance(f, str) and f and "/" not in f and ".." not in f
-                    for f in data["files"])):
+                    for f in data["files"])
+            # An empty list would pass the hash gate vacuously, and a
+            # duplicate would overstate how many files were checked.
+            and len(data["files"]) >= 1
+            and len(set(data["files"])) == len(data["files"])):
         bad.append("files")
     if bad:
         return None, {"missing": sorted(set(bad))}
@@ -81,20 +92,52 @@ def load_summary(folder_dir: Path):
     return data, None
 
 
+def _manifest_entry(line: str):
+    """One "<hash>  <name>" or "<hash> *<name>" line -> (name, hash).
+
+    The separator is a single space plus a one-character mode marker
+    (a second space for text, "*" for binary). Consume exactly that
+    marker so a filename's own leading space or "*" survives intact.
+    """
+    i = 0
+    while i < len(line) and not line[i].isspace():
+        i += 1
+    if i == 0 or i >= len(line):
+        return None
+    name = line[i + 1:]
+    if name[:1] in (" ", "*"):
+        name = name[1:]
+    if not name:
+        return None
+    return name, line[:i].lower()
+
+
 def read_manifest(folder_dir: Path):
+    """(entries, unreadable): entries maps name -> hash (None when two
+    manifests disagree on that name, so it can never match); unreadable
+    is the name of a manifest that could not be read, else None. With
+    no manifest at all, entries is None."""
     manifests = sorted(folder_dir.glob("*.sha256"))
     if not manifests:
-        return None
+        return None, None
     entries = {}
     for manifest in manifests:
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
+        try:
+            text = manifest.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None, manifest.name
+        for line in text.splitlines():
+            if not line.strip():
                 continue
-            parts = line.split(None, 1)
-            if len(parts) == 2:
-                entries[parts[1].strip().lstrip("*")] = parts[0].strip().lower()
-    return entries
+            entry = _manifest_entry(line)
+            if entry is None:
+                continue
+            name, digest = entry
+            if name in entries and entries[name] != digest:
+                entries[name] = None
+            else:
+                entries[name] = digest
+    return entries, None
 
 
 def render(summary: dict, hashes: dict) -> str:
@@ -121,7 +164,15 @@ def render(summary: dict, hashes: dict) -> str:
     ]
     for name in summary["files"]:
         lines.append(f"| {name} | `{hashes[name]}` |")
-    lines.append("")
+    lines += [
+        "",
+        "The figures above come from the audit summary supplied by its "
+        "producer. The hashes verify that the files listed here match "
+        "the manifest; they do not by themselves prove the figures "
+        "derive from those files. Whoever publishes this page checks "
+        "the figures against the source data.",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -136,7 +187,9 @@ def main(argv) -> int:
     summary, problem = load_summary(folder_dir)
     if problem is not None:
         return fail(2, problem)
-    manifest = read_manifest(folder_dir)
+    manifest, unreadable = read_manifest(folder_dir)
+    if unreadable is not None:
+        return fail(3, {"mismatch": [f"<unreadable manifest: {unreadable}>"]})
     if manifest is None:
         return fail(3, {"mismatch": ["<no manifest>"]})
     hashes = {}
@@ -146,12 +199,17 @@ def main(argv) -> int:
         if not path.is_file() or name not in manifest:
             mismatch.append(name)
             continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            mismatch.append(name)
+            continue
         hashes[name] = digest
         if digest != manifest[name]:
             mismatch.append(name)
     if mismatch:
         return fail(3, {"mismatch": mismatch})
+    page_text = render(summary, hashes)
     page_rel = f"state/home/work/audit-page/{folder}.md"
     page_path = root / "audit-page" / f"{folder}.md"
     try:
@@ -159,7 +217,7 @@ def main(argv) -> int:
         fd, tmp = tempfile.mkstemp(dir=page_path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(render(summary, hashes))
+                fh.write(page_text)
             os.replace(tmp, page_path)
         except OSError:
             try:
@@ -171,6 +229,8 @@ def main(argv) -> int:
         return fail(4, {"error": f"cannot write page: {exc}"})
     share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
     print(json.dumps({"folder": folder, "page": page_rel,
+                      "page_sha256": hashlib.sha256(
+                          page_text.encode("utf-8")).hexdigest(),
                       "files_checked": len(summary["files"]),
                       "share_pct": f"{share:.2f}"}))
     return 0

@@ -72,6 +72,12 @@ class AuditPageTest(unittest.TestCase):
             digest = hashlib.sha256((self.folder / name).read_bytes()).hexdigest()
             self.assertIn(name, page)
             self.assertIn(digest, page)
+        # The receipt names the exact page version this run committed.
+        self.assertEqual(
+            out["page_sha256"],
+            hashlib.sha256(self.page.read_bytes()).hexdigest())
+        # The page states who vouches for the figures: not the hash gate.
+        self.assertIn("do not by themselves prove the figures", page)
 
     def test_one_changed_byte_exits_3_and_writes_no_page(self):
         (self.folder / "notes.txt").write_text("countz\n")
@@ -128,6 +134,101 @@ class AuditPageTest(unittest.TestCase):
             result = self.run_tool("eia-audit")
             self.assertEqual(result.returncode, 2, over)
             self.assertEqual(json.loads(result.stdout), {"error": "counts"})
+
+    def test_empty_files_list_exits_2_and_writes_no_page(self):
+        self.write_summary(summary(files=[]))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("files", json.loads(result.stdout)["missing"])
+        self.assertFalse(self.page.exists())
+
+    def test_duplicate_files_exit_2_and_write_no_page(self):
+        self.write_summary(summary(files=["planned.csv", "planned.csv"]))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("files", json.loads(result.stdout)["missing"])
+        self.assertFalse(self.page.exists())
+
+    def test_non_utf8_manifest_exits_3_and_writes_no_page(self):
+        (self.folder / "files.sha256").write_bytes(b"\xff\xfe not utf-8\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse(self.page.exists())
+
+    def test_manifest_directory_exits_3_and_writes_no_page(self):
+        (self.folder / "dir.sha256").mkdir()
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("dir.sha256", json.loads(result.stdout)["mismatch"][0])
+        self.assertFalse(self.page.exists())
+
+    def test_conflicting_manifest_hashes_exit_3(self):
+        digest = hashlib.sha256(
+            (self.folder / "planned.csv").read_bytes()).hexdigest()
+        # A second manifest agreeing with the first still renders.
+        (self.folder / "more.sha256").write_text(f"{digest}  planned.csv\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # A conflicting hash for the same file is a mismatch, whichever
+        # manifest sorts last.
+        wrong = "0" * 64
+        (self.folder / "more.sha256").write_text(f"{wrong}  planned.csv\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("planned.csv", json.loads(result.stdout)["mismatch"])
+
+    def test_asterisk_and_leading_space_filenames_verify(self):
+        (self.folder / "*star.txt").write_text("star\n")
+        (self.folder / " lead.txt").write_text("lead\n")
+        names = ["planned.csv", "*star.txt", " lead.txt"]
+        lines = []
+        for name in names:
+            digest = hashlib.sha256((self.folder / name).read_bytes()).hexdigest()
+            # planned.csv in binary-marker form, the rest in text form.
+            marker = "*" if name == "planned.csv" else " "
+            lines.append(f"{digest} {marker}{name}")
+        (self.folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        self.write_summary(summary(files=names))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["files_checked"], 3)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads through chmod 000")
+    def test_unreadable_listed_file_exits_3(self):
+        target = self.folder / "notes.txt"
+        target.chmod(0o000)
+        try:
+            result = self.run_tool("eia-audit")
+        finally:
+            target.chmod(0o644)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("notes.txt", json.loads(result.stdout)["mismatch"])
+        self.assertFalse(self.page.exists())
+
+    def test_default_work_root_resolves_from_box_tool_folder(self):
+        # bin/box runs tools with cwd state/box/tools/<name>/ and no
+        # AUDIT_PAGE_WORK_ROOT; the default must reach state/home/work/.
+        state = self.root / "state"
+        tool_cwd = state / "box" / "tools" / "audit-page"
+        tool_cwd.mkdir(parents=True)
+        folder = state / "home" / "work" / "eia-audit"
+        folder.mkdir(parents=True)
+        (folder / "planned.csv").write_text("id,status\n1,planned\n")
+        (folder / "notes.txt").write_text("counts\n")
+        lines = []
+        for name in ("planned.csv", "notes.txt"):
+            digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        (folder / "summary.json").write_text(json.dumps(summary()))
+        env = {k: v for k, v in os.environ.items()
+               if k != "AUDIT_PAGE_WORK_ROOT"}
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "eia-audit"],
+            capture_output=True, text=True, env=env, cwd=tool_cwd)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(
+            (state / "home" / "work" / "audit-page" / "eia-audit.md").is_file())
 
     def test_unwritable_page_exits_4_and_leaves_no_partial_page(self):
         blocker = self.root / "audit-page"
