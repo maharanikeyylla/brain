@@ -331,5 +331,54 @@ class AuditPageTest(unittest.TestCase):
                       self.page.read_text(encoding="utf-8"))
 
 
+
+    def test_receipt_names_the_effective_page_path(self):
+        # With a custom work root the receipt must
+        # name the page this run actually wrote,
+        # not the default state/home/work location.
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["page"], str(self.page.resolve()))
+        self.assertTrue(Path(out["page"]).is_file())
+
+    def test_output_folder_swap_mid_write_cannot_redirect_page(self):
+        # The write binds the output folder to a
+        # descriptor before creating the page, so
+        # swapping the folder pathname for a symlink
+        # mid-write cannot move the page outside the
+        # work root: the page lands in the folder
+        # that was checked, and the symlink target
+        # stays empty. Against pathname-based writes
+        # this swap redirects the page outside.
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("audit_page_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir())
+        out_dir = self.root / "audit-page"
+        moved = self.root / "audit-page-checked"
+        real_replace = os.replace
+        swapped = []
+
+        def swapping_replace(src, dst, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                out_dir.rename(moved)
+                out_dir.symlink_to(outside, target_is_directory=True)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertTrue((moved / "eia-audit.md").is_file())
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 FIELDS = ("title", "region", "editions", "planned_total",
@@ -265,8 +264,8 @@ def main(argv) -> int:
         page_bytes = page_text.encode("utf-8")
     except UnicodeEncodeError:
         return fail(2, {"error": "summary text is not UTF-8 encodable"})
-    page_rel = f"state/home/work/audit-page/{folder}.md"
-    page_path = root / "audit-page" / f"{folder}.md"
+    page_name = f"{folder}.md"
+    page_path = root / "audit-page" / page_name
     try:
         page_path.parent.mkdir(parents=True, exist_ok=True)
         # The output folder itself can be a symlink
@@ -279,21 +278,51 @@ def main(argv) -> int:
             return fail(4, {"error": "cannot write page: output folder does not resolve"})
         if not out_dir.is_relative_to(root):
             return fail(4, {"error": "cannot write page: output folder escapes the work root"})
-        fd, tmp = tempfile.mkstemp(dir=page_path.parent, suffix=".tmp")
+        # Bind the checked folder to a descriptor and
+        # write through it, so swapping the pathname
+        # for a symlink after the check cannot move
+        # the page: the temp file is created, replaced
+        # and cleaned up relative to the descriptor,
+        # never through the pathname again.
+        dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(page_bytes)
-            os.replace(tmp, page_path)
-        except OSError:
+            # The descriptor must name the folder the
+            # check approved: compare its identity with
+            # the resolved path, so a swap between the
+            # resolve and the open is caught here.
+            opened = os.fstat(dir_fd)
+            checked = out_dir.stat()
+            if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+                return fail(4, {"error": "cannot write page: output folder changed while opening"})
+            tmp_name = None
+            for _ in range(100):
+                candidate = f".{folder}.{os.urandom(4).hex()}.tmp"
+                try:
+                    fd = os.open(candidate,
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                 0o600, dir_fd=dir_fd)
+                except FileExistsError:
+                    continue
+                tmp_name = candidate
+                break
+            if tmp_name is None:
+                return fail(4, {"error": "cannot write page: no free temp name"})
             try:
-                os.unlink(tmp)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(page_bytes)
+                os.replace(tmp_name, page_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except OSError:
-                pass
-            raise
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(dir_fd)
     except OSError as exc:
         return fail(4, {"error": f"cannot write page: {exc}"})
     share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
-    print(json.dumps({"folder": folder, "page": page_rel,
+    print(json.dumps({"folder": folder, "page": str(out_dir / page_name),
                       "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
                       "files_checked": len(summary["files"]),
                       "share_pct": f"{share:.2f}"}))
