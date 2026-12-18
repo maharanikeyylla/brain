@@ -48,6 +48,21 @@ def fail(code: int, payload: dict) -> int:
     return code
 
 
+def _encodable(value) -> bool:
+    """Whether a summary string can be written as UTF-8.
+
+    JSON accepts lone surrogates ("\\ud800") as strings, and
+    rendering one would only fail at the page write — an
+    unhandled UnicodeEncodeError, exit 1, temp file left
+    behind. A string that cannot be encoded is invalid
+    input, rejected with the other bad fields."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def load_summary(folder_dir: Path):
     path = folder_dir / "summary.json"
     if not path.is_file():
@@ -63,11 +78,13 @@ def load_summary(folder_dir: Path):
         if field not in data:
             bad.append(field)
     for field in ("title", "region", "method"):
-        if field in data and not isinstance(data[field], str):
+        if field in data and not (isinstance(data[field], str)
+                                  and _encodable(data[field])):
             bad.append(field)
     if "editions" in data and not (
             isinstance(data["editions"], list) and len(data["editions"]) == 2
-            and all(isinstance(e, str) for e in data["editions"])):
+            and all(isinstance(e, str) and _encodable(e)
+                    for e in data["editions"])):
         bad.append("editions")
     for field in COUNTS:
         # bool is an int subclass; a JSON true is not a count.
@@ -76,7 +93,8 @@ def load_summary(folder_dir: Path):
             bad.append(field)
     if "files" in data and not (
             isinstance(data["files"], list)
-            and all(isinstance(f, str) and f and "/" not in f and ".." not in f
+            and all(isinstance(f, str) and f and _encodable(f)
+                    and "/" not in f and ".." not in f
                     for f in data["files"])
             # An empty list would pass the hash gate vacuously, and a
             # duplicate would overstate how many files were checked.
@@ -180,9 +198,13 @@ def main(argv) -> int:
     if len(argv) != 2 or not argv[1] or "/" in argv[1] or ".." in argv[1]:
         return fail(2, {"error": "bad folder"})
     folder = argv[1]
-    root = work_root()
-    folder_dir = root / folder
-    if not folder_dir.is_dir():
+    root = work_root().resolve()
+    # The folder name carries no separator, but a
+    # symlinked folder can still point outside the
+    # work root: resolve first and confine the
+    # result to the root it was named under.
+    folder_dir = (root / folder).resolve()
+    if not folder_dir.is_relative_to(root) or not folder_dir.is_dir():
         return fail(2, {"error": "bad folder"})
     summary, problem = load_summary(folder_dir)
     if problem is not None:
@@ -195,7 +217,16 @@ def main(argv) -> int:
     hashes = {}
     mismatch = []
     for name in summary["files"]:
-        path = folder_dir / name
+        # A listed name is plain, but the file behind
+        # it can be a symlink out of the folder: the
+        # hash gate vouches only for files the folder
+        # itself holds, so a target outside it is a
+        # mismatch, while a symlink that stays inside
+        # still verifies.
+        path = (folder_dir / name).resolve()
+        if not path.is_relative_to(folder_dir):
+            mismatch.append(name)
+            continue
         if not path.is_file() or name not in manifest:
             mismatch.append(name)
             continue
@@ -210,14 +241,23 @@ def main(argv) -> int:
     if mismatch:
         return fail(3, {"mismatch": mismatch})
     page_text = render(summary, hashes)
+    # Encode before any temp file exists: summary
+    # validation already rejects unencodable strings,
+    # and this guard keeps rejected input from ever
+    # reaching the write path if a rendered string
+    # slips past it.
+    try:
+        page_bytes = page_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return fail(2, {"error": "summary text is not UTF-8 encodable"})
     page_rel = f"state/home/work/audit-page/{folder}.md"
     page_path = root / "audit-page" / f"{folder}.md"
     try:
         page_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=page_path.parent, suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(page_text)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(page_bytes)
             os.replace(tmp, page_path)
         except OSError:
             try:
@@ -229,8 +269,7 @@ def main(argv) -> int:
         return fail(4, {"error": f"cannot write page: {exc}"})
     share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
     print(json.dumps({"folder": folder, "page": page_rel,
-                      "page_sha256": hashlib.sha256(
-                          page_text.encode("utf-8")).hexdigest(),
+                      "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
                       "files_checked": len(summary["files"]),
                       "share_pct": f"{share:.2f}"}))
     return 0

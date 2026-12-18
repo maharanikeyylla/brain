@@ -238,6 +238,64 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(blocker.read_text(),
                          "a file where the page directory must go")
 
+    def test_a_symlinked_folder_outside_the_root_exits_2(self):
+        # The folder name is plain, but the folder
+        # itself is a symlink out of the work root:
+        # confinement resolves it and refuses.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: outside.rmdir())
+        (self.root / "linked-audit").symlink_to(outside, target_is_directory=True)
+        result = self.run_tool("linked-audit")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout), {"error": "bad folder"})
+
+    def test_a_symlinked_listed_file_outside_the_folder_exits_3(self):
+        # The listed name is plain, but the file
+        # behind it links outside the audit folder:
+        # the gate vouches only for files the folder
+        # holds, so the outside target is a mismatch
+        # even though its bytes hash to the manifest.
+        outside = self.root / "outside-notes.txt"
+        outside.write_text("counts\n")
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to(outside)
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("notes.txt", json.loads(result.stdout)["mismatch"])
+        self.assertFalse(self.page.exists())
+
+    def test_a_symlink_staying_inside_the_folder_still_verifies(self):
+        (self.folder / "real-notes.txt").write_text("counts\n")
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to("real-notes.txt")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.page.is_file())
+
+    def test_a_lone_surrogate_title_exits_2_and_writes_nothing(self):
+        # JSON accepts "\ud800" as a string, but it
+        # cannot be encoded as UTF-8: validation
+        # rejects it with structured JSON instead of
+        # dying at the page write, and no page or
+        # temp file is left behind.
+        (self.folder / "summary.json").write_text(
+            json.dumps(summary()).replace(
+                "ERCO planned generators, September to October",
+                "broken \\ud800 title"))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("title", json.loads(result.stdout)["missing"])
+        self.assertFalse(self.page.exists())
+        self.assertEqual(list((self.root / "audit-page").glob("*.tmp"))
+                         if (self.root / "audit-page").exists() else [], [])
+
+    def test_a_valid_unicode_title_renders(self):
+        self.write_summary(summary(title="Générateurs ERCO — résumé ☀"))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Générateurs ERCO — résumé ☀",
+                      self.page.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
