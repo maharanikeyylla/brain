@@ -549,6 +549,73 @@ class AuditPageTest(unittest.TestCase):
         self.assertNotIn("page_sha256", buf.getvalue())
         self.assertEqual(self.page.read_text(), "previous page\n")
 
+    def _swap_temp_and_backup(self, backup_action):
+        # Run the tool with a previous page in place
+        # while another writer swaps the staged temp
+        # file just before publication and also
+        # interferes with the rollback backup entry
+        # (backup_action: "remove" or "substitute").
+        # Returns (exit code, captured stdout).
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_replace = os.replace
+        swapped = []
+
+        def swapping_replace(src, dst, **kwargs):
+            if not swapped and kwargs.get("src_dir_fd") is not None \
+                    and str(dst).endswith(".md"):
+                swapped.append(True)
+                dir_fd = kwargs["src_dir_fd"]
+                os.unlink(src, dir_fd=dir_fd)
+                fd = os.open(src, os.O_CREAT | os.O_WRONLY, 0o600,
+                             dir_fd=dir_fd)
+                os.write(fd, b"someone else's page\n")
+                os.close(fd)
+                for name in os.listdir(dir_fd):
+                    if name.startswith(".bak-"):
+                        os.unlink(name, dir_fd=dir_fd)
+                        if backup_action == "substitute":
+                            fd = os.open(
+                                name, os.O_CREAT | os.O_WRONLY,
+                                0o600, dir_fd=dir_fd)
+                            os.write(fd, b"planted backup\n")
+                            os.close(fd)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        return code, buf.getvalue()
+
+    def test_failed_rollback_removes_the_substituted_page(self):
+        # The backup entry is deleted before the
+        # rollback runs, so the previous page cannot
+        # be restored: the failed run must still not
+        # leave the substituted bytes published — it
+        # removes the page instead of swallowing the
+        # rollback failure.
+        code, out = self._swap_temp_and_backup("remove")
+        self.assertEqual(code, 4, out)
+        self.assertNotIn("page_sha256", out)
+        self.assertFalse(self.page.exists())
+
+    def test_substituted_backup_is_never_restored(self):
+        # The backup entry is replaced by a different
+        # file before the rollback: restoring it would
+        # publish planted bytes as the "previous
+        # page", so the run removes the destination
+        # instead of replacing it from the backup.
+        code, out = self._swap_temp_and_backup("substitute")
+        self.assertEqual(code, 4, out)
+        self.assertNotIn("page_sha256", out)
+        self.assertFalse(self.page.exists())
+
     def test_receipt_names_a_live_folder_ending_in_deleted(self):
         # The output folder is renamed mid-write to a
         # name ending in " (deleted)": it is still the

@@ -888,12 +888,21 @@ def main(argv) -> int:
                     # destination instead of leaving
                     # substituted bytes at it.
                     backup_name = None
+                    backup_id = None
                     if existing is not None:
                         backup_name = \
                             f".bak-{os.urandom(6).hex()}.tmp"
                         os.link(page_name, backup_name,
                                 src_dir_fd=dir_fd,
                                 dst_dir_fd=dir_fd)
+                        # The link names the same file the
+                        # destination held, so record that
+                        # identity: the rollback may only
+                        # restore an entry that is still
+                        # that file, never a substitute
+                        # planted under the backup name.
+                        backup_id = (existing.st_dev,
+                                     existing.st_ino)
                     try:
                         os.replace(tmp_name, page_name,
                                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -943,15 +952,37 @@ def main(argv) -> int:
                         # page where there was none — so
                         # a failed run never leaves
                         # substituted bytes published.
-                        try:
-                            if backup_name is not None:
-                                os.replace(backup_name, page_name,
-                                           src_dir_fd=dir_fd,
-                                           dst_dir_fd=dir_fd)
-                            else:
+                        restored = False
+                        if backup_name is not None:
+                            try:
+                                backup_entry = os.stat(
+                                    backup_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                if (backup_entry.st_dev,
+                                        backup_entry.st_ino) == \
+                                        backup_id:
+                                    os.replace(
+                                        backup_name, page_name,
+                                        src_dir_fd=dir_fd,
+                                        dst_dir_fd=dir_fd)
+                                    restored = True
+                            except OSError:
+                                pass
+                        if not restored:
+                            # The backup is gone, is no
+                            # longer the file it was made
+                            # from, or could not be moved
+                            # back: the destination still
+                            # holds bytes this run never
+                            # vouched for, and no page at
+                            # all is the honest state for
+                            # a failed run — remove them
+                            # rather than leave substituted
+                            # bytes published.
+                            try:
                                 os.unlink(page_name, dir_fd=dir_fd)
-                        except OSError:
-                            pass
+                            except OSError:
+                                pass
                         raise
                     if backup_name is not None:
                         try:
