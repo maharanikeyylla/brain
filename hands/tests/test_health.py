@@ -601,6 +601,32 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(alarm["close_superseded_by_retitle"])
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
 
+    def test_a_first_close_stops_when_the_issue_was_repurposed(self):
+        # A lost create's number was reconciled after
+        # an operator retitled the issue for another
+        # incident: no close was ever attempted, so no
+        # retry guard stands — the first close binds
+        # to the incident's published title all the
+        # same and leaves the repurposed issue open
+        # instead of commenting on and closing it by
+        # number.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "a different incident",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "verified_issue_title": "Teeny's model is not answering (since x)",
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "title": "Teeny's model is not answering (since x)",
+                            "body": "b"}}
+        got = health._close_issue(alarm, "closing")
+        self.assertTrue(got.get("reopened"))
+        self.assertTrue(got.get("retitled"))
+        self.assertIn("before its recovery close was sent", got["issue_error"])
+        self.assertTrue(alarm["close_superseded_by_retitle"])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+
     def test_a_close_attempt_is_checkpointed_before_dispatch(self):
         # The attempt stamp stands on the record
         # before the PATCH is sent, so a reopen that
@@ -2509,6 +2535,26 @@ class HealthTest(unittest.TestCase):
         self.assertIn("could not be checkpointed", alarm["issue_error"])
         self.assertEqual(alarm["notice"], notice)
 
+    def test_a_failed_checkpoint_preserves_an_uncertain_create(self):
+        # An earlier create's reply was lost and the
+        # record stands `uncertain`; the retry's
+        # checkpoint fails, so this attempt sent
+        # nothing — but that proves nothing about the
+        # earlier POST. The uncertainty stands, so
+        # recovery reconciles the saved operation
+        # instead of taking the adoption path.
+        alarm = {"ref": "cron:1", "opened_at": T0, "issue": None,
+                 "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it",
+                 "notice": {"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                            "op": "ab" * 16}}
+        sent = []
+        with mock.patch.object(health.gh, "open_issue",
+                               side_effect=lambda *a, **k: sent.append(a) or {"number": 41}):
+            health._open_issue(alarm, alarm["notice"],
+                               checkpoint=lambda: (_ for _ in ()).throw(OSError("full")))
+        self.assertEqual(sent, [])
+        self.assertTrue(alarm["issue_error"].startswith("uncertain"))
+
     def test_a_recovered_record_never_occupies_the_published_active_slot(self):
         state = health.load()
         state["alarm"] = {"ref": f"outage:{T0}", "opened_at": T0, "recovered_at": T0 + 60,
@@ -2753,6 +2799,40 @@ class HealthTest(unittest.TestCase):
         (comment,) = self.gh.requests("POST", f"{ISSUES}/41/comments")
         self.assertIn("answers again", comment.json()["body"])
         self.assertEqual(self.gh.requests("PATCH", f"{ISSUES}/41")[0].json()["state"], "closed")
+
+    def test_a_provisional_issue_number_is_omitted_from_the_recovery_result(self):
+        # The adopted number cannot be verified as
+        # this incident's issue, so settlement leaves
+        # it provisional and sends no GitHub writes;
+        # the result beside the pending error carries
+        # no number either — it may name a different
+        # issue — while the state keeps the
+        # provisional number for the next attempt.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's model is not answering (since 2026-11-12 09:00 UTC)",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        state = health.load()
+        state["failures"] = 2
+        state["first_failed_at"] = T0
+        state["alarm"] = {"ref": f"outage:{int(T0)}", "opened_at": T0,
+                          "first_failed_at": T0, "failures": 2,
+                          "last_error": "HTTP 401", "issue": 41,
+                          "issue_repo_unverified": True, "alarm_noted": True,
+                          "notice": {"repo": "tiny-terminal/brain",
+                                     "op": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                     "title": "Teeny's model is not answering (since x)",
+                                     "body": "down."}}
+        health.save(state)
+        self.model(ALIVE)
+        self.at(QUARTER)
+        out = health.check()
+        self.assertEqual((out["alarm"], out["issue"]), ("clear_pending", None))
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+        self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 0)
+        records = self.state()["pending_recovery"]
+        self.assertEqual(records[0]["issue"], 41)
+        self.assertTrue(records[0]["issue_repo_unverified"])
 
     def test_a_failed_close_at_recovery_is_retried_by_the_next_check(self):
         # The recovery close fails: the alarm keeps its

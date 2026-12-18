@@ -1672,10 +1672,10 @@ class IssueTest(Scratch):
         # listing cached while the issue stood
         # closed is invalidated on this path too.
         forget.assert_called_with("issues", "tiny-terminal/brain")
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))
-        self.assertNotIn("reopened", out)
+        self.assertNotIn("reopen_failed", out)
         self.assertNotIn("reclosed", out)
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
@@ -1739,10 +1739,10 @@ class IssueTest(Scratch):
         # close lands and is confirmed, and only then
         # is the restore recorded.
         out = self._retitled_reopen()
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"], out["reclosed"]),
                          (True, True, True, True))
-        self.assertNotIn("reopened", out)
+        self.assertNotIn("reopen_failed", out)
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
                                    {"state": "open"},
@@ -1757,7 +1757,7 @@ class IssueTest(Scratch):
         # not close an issue that reads as the ask
         # again.
         out = self._retitled_reopen(guard_title="the standing ask")
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))
         self.assertNotIn("reclosed", out)
@@ -1765,16 +1765,42 @@ class IssueTest(Scratch):
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
                                    {"state": "open"}])
 
-    def test_a_title_less_reply_dated_to_the_reopen_still_compensates(self):
-        # The reopen reply carries no title but its
-        # own update stamp dates the fresh read to
-        # the reopen the PATCH made: the read is
-        # the witness, and the compensation closes
-        # the retitle that landed before the PATCH.
+    def test_a_title_less_reply_cannot_date_a_retitle_to_the_reopen(self):
+        # The reopen reply carries no title, and the
+        # fresh read shows the retitle at the very
+        # stamp the reply carries: an operator's
+        # retitle after the PATCH leaves that same
+        # stamp, so the read cannot order the
+        # retitle before the reopen and is no
+        # witness. The undo answers unconfirmed and
+        # sends no compensating close.
         out = self._retitled_reopen(reply_title=False)
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
-                          out["classification_changed"], out["reclosed"]),
-                         (True, True, True, True))
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reopen_failed", out)
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+
+    def test_a_swapped_out_of_family_title_at_the_witness_stamp_keeps_the_issue(self):
+        # The witness proves the retitle, but the
+        # guard read shows a different out-of-family
+        # title at the witness's own stamp: an
+        # operator edited the issue since the
+        # witness, and closing over that edit would
+        # overwrite it, so the compensation must
+        # not close.
+        out = self._retitled_reopen(guard_title="independent request")
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reopen_failed", out)
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
 
     def test_a_retitle_after_a_title_less_reply_is_not_reversed(self):
         # The reopen reply carries no title, and the
@@ -1785,7 +1811,7 @@ class IssueTest(Scratch):
         # and the undo closes nothing.
         out = self._retitled_reopen(reply_title=False,
                                     guard_updated_at="2026-12-16T12:03:00Z")
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))
         self.assertNotIn("reclosed", out)
@@ -1801,7 +1827,7 @@ class IssueTest(Scratch):
         # so the open state is theirs now and the
         # compensation must not close it.
         out = self._retitled_reopen(guard_updated_at="2026-12-16T12:03:00Z")
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))
         self.assertNotIn("reclosed", out)
@@ -1820,7 +1846,7 @@ class IssueTest(Scratch):
             close_reply={"number": 41, "state": "open",
                          "updated_at": "2026-12-16T12:02:00Z",
                          "closed_at": None, "html_url": "u41"})
-        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"], out["restore_failed"]),
                          (True, True, True, True))
         self.assertNotIn("reclosed", out)

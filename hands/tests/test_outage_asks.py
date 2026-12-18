@@ -185,6 +185,18 @@ if sys.argv[1] == "gh":
             print(json.dumps({"status": "ok", "result": {"survivor_closed": True,
                                                          "number": body["number"],
                                                          "survivor": survivor}})); sys.exit(0)
+        if os.environ.get("FAKE_CLOSE") == "reopened_unconfirmed" and survivor is not None:
+            # The survivor closes and the hand reopens the
+            # duplicate, but the reopened issue no longer
+            # reads as the selected ask: the reopen is
+            # confirmed, the undo unconfirmed.
+            issues = [i for i in issues if i.get("number") != survivor]
+            Path(os.environ["FAKE_ISSUES"]).write_text(json.dumps(issues))
+            print(json.dumps({"status": "ok", "result": {"survivor_closed": True, "reopened": True,
+                                                         "undo_unconfirmed": True,
+                                                         "classification_changed": True,
+                                                         "number": body["number"],
+                                                         "survivor": survivor}})); sys.exit(0)
         if survivor is not None:
             if os.environ.get("FAKE_CLOSE") == "survivor_race":
                 # A person closes the survivor after the tool
@@ -626,6 +638,37 @@ class OutageAsksTest(unittest.TestCase):
                          ("asked", 4243, False))
         self.assertTrue(any("stands" in e for e in out["errors"]))
         self.assertEqual(self.gh_calls("open-issue"), [])
+
+    def test_a_reopened_duplicate_that_no_longer_reads_as_the_ask_keeps_recovery_pending(self):
+        # The survivor closes mid-cleanup and the hand
+        # reopens the duplicate, but the reopened issue
+        # no longer reads as the selected ask: the
+        # report says the reopen happened and recovery
+        # is pending — never that the ask could not be
+        # reopened — and the checkpointed intent stays
+        # for recovery's fresh read.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps({"lanes": {"x": {
+            "phase": "asked", "issue": 4242, "attempts": 0, "clean_runs": 0, "reopens": 0,
+            "pending_open": False, "pending_since": None, "dup_pending": True,
+            "since": "2026-12-16T10:00:00Z", "recovered_at": None,
+            "silent_since": "2026-12-14"}}}))
+        self.issues_file.write_text(json.dumps([
+            {"number": 4242, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:59:00Z"},
+            {"number": 4243, "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T12:00:00Z"}]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="reopened_unconfirmed")
+        self.assertEqual(code, 0)
+        self.assertTrue(any("was reopened" in e and "recovery pending" in e for e in out["errors"]))
+        self.assertFalse(any("could not be reopened" in e for e in out["errors"]))
+        record = self.state()["lanes"]["x"]
+        # The reopened duplicate is the ask the lane
+        # now tracks, and the checkpointed undo
+        # obligation survives for recovery's fresh
+        # read instead of being cleared as settled.
+        self.assertEqual(record["issue"], 4243)
+        self.assertEqual(record["dup_undo"], 4243)
 
     def test_a_definitive_refusal_clears_the_pending_mark_at_once(self):
         # The broker's `refused` answer is given before any

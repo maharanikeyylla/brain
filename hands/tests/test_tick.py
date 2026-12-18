@@ -2065,6 +2065,10 @@ class TickTest(unittest.TestCase):
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=timing_out):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["deferred"])
+        # The returned result agrees with the queue:
+        # known unsent, never uncertain.
+        self.assertTrue(got[0]["result"]["open_not_sent"])
+        self.assertNotIn("open_uncertain", got[0]["result"])
         kept = self.tick_module._load_deferred()
         self.assertEqual(len(kept), 1)
         self.assertNotIn("may_have_published", kept[0])
@@ -2878,6 +2882,86 @@ class TickTest(unittest.TestCase):
         self.assertEqual(got[0]["result"]["result"].get("uncertain"), True)
         self.assertEqual(got[0]["result"]["result"].get("open_uncertain"), True)
         self.assertIn("guard refused", got[0]["result"]["result"]["refused"])
+
+    def test_a_dispatch_failure_keeps_an_uncertain_create_queued(self):
+        # The retry cannot even spawn the hand: that
+        # proves nothing about the earlier POST that
+        # may have landed, so the uncertain operation
+        # stays queued for reconciliation and the
+        # result carries the uncertainty instead of
+        # dropping as a plain error.
+        item = self.held_issue(T0)
+        self.tick_module._save_deferred([{**item, "rule": "open_uncertain", "op": "0123456789abcdef",
+                                          "may_have_published": True}])
+        self.at(600)
+
+        def fake_run_hand(name, argv, body):
+            self.assertEqual(argv, ["create-outcome"])
+            return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
+
+        def failing_send(do, name, argv, body, deadline, charge=True):
+            raise OSError("cannot spawn the hand")
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_send", side_effect=failing_send):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        self.assertTrue(got[0]["result"]["open_uncertain"])
+        self.assertTrue(got[0]["result"]["uncertain"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("may_have_published"))
+        self.assertEqual(kept[0].get("rule"), "open_uncertain")
+
+    def test_a_reported_refusal_is_finalized_not_redispatched(self):
+        # A live create meets a transient guard
+        # refusal; the beat reports it, then stops
+        # before the dispatch checkpoint leaves the
+        # queue (here the removal save cannot be
+        # read). The checkpoint carries the decided
+        # outcome, so the next beat finalizes the
+        # refusal instead of dispatching the create
+        # again — the guard recovering must not
+        # publish an issue the inbox already refused.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_save = tick._save_deferred
+
+        def save_stopping_at_removal(items):
+            if not items:
+                raise tick.QueueUnreadable("the queue cannot be read")
+            return real_save(items)
+
+        def guard_refuses(do, name, argv, body, deadline, charge=True):
+            return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
+
+        with mock.patch.object(tick, "_send", side_effect=guard_refuses), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_stopping_at_removal):
+            got = tick.carry_out([{"do": "open_issue", "repo": "tiny-terminal/brain",
+                                   "title": "a thing", "text": "words"}], "t")
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        kept = tick._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["terminal"]["status"], "refused")
+        # The next beat finalizes the persisted
+        # decision: nothing is dispatched again, the
+        # item leaves the queue, and the inbox keeps
+        # the one refusal report.
+        with mock.patch.object(tick, "_send",
+                               side_effect=AssertionError("a decided create was dispatched again")), \
+                mock.patch.object(tick, "_run_hand",
+                                  side_effect=AssertionError("a decided create was reconciled again")):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(tick._load_deferred(), [])
+        outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
+        self.assertEqual(len(outcomes), 1)
+        self.assertIn("refused", outcomes[0]["text"])
+        self.assertIn("not sent", outcomes[0]["text"])
 
     def test_a_rehearsal_preview_keeps_an_unresolved_live_create_queued(self):
         # A DRY_RUN preview answers would_open_issue

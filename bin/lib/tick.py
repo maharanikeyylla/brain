@@ -2571,6 +2571,23 @@ def _defer(item: Json) -> None:
     _save_deferred([*_load_deferred(), item])
 
 
+def _terminal_record(entry: Mapping[str, Any]) -> Json:
+    """The decided outcome of one intent, as the queue
+    carries it: persisted on the item before the
+    outcome is reported, so a beat that stops between
+    the report and the item leaving the queue leaves
+    recovery a decision to finalize — never a dispatch
+    to repeat. A retained dispatch checkpoint alone
+    does not reproduce the reported outcome: a guard
+    refusal reported one beat could, dispatched again
+    the next, publish the issue while the inbox still
+    holds the refusal under the same `tick:n`
+    identity (`stimuli.add` keeps the first)."""
+    return {k: entry[k] for k in
+            ("status", "result", "paced", "rewrite", "rewritten", "resolved", "pitched", "note", "learned")
+            if k in entry}
+
+
 def _issue_op(tick: Any, n: Any, intent: Mapping[str, Any]) -> str:
     """One admitted issue create's stable operation identity,
     derived from the beat and slot that admitted it and the
@@ -2745,6 +2762,23 @@ def resume(deadline: float) -> list[Json]:
         create_rejected = False
         settled_unsent = False
         try:
+            terminal = item.get("terminal")
+            if isinstance(terminal, dict) and terminal.get("status") in ("done", "refused", "error"):
+                # The outcome was decided and persisted
+                # before it was reported: finalize it
+                # without dispatching anything again.
+                # Reporting it again is safe — the inbox
+                # keeps the first report under this
+                # `tick:n` identity — so whether or not
+                # the earlier report landed, the mind
+                # hears this outcome exactly once and
+                # the create is never sent twice.
+                entry.update(terminal)
+                entry["intent"] = dict(intent)
+                results.append(entry)
+                _report(str(item.get("tick")), item.get("n", 0), entry)
+                _save_deferred([*items[index + 1:], *kept])
+                continue
             if time.monotonic() >= deadline:
                 # Out of time (a judge that times out takes up to two minutes an
                 # ask): nothing more is sent this beat; the next one sends it.
@@ -3137,8 +3171,18 @@ def resume(deadline: float) -> list[Json]:
                 # stays queued under the same identity
                 # for reconciliation instead of dropping
                 # as an ordinary error.
+                # The returned result carries the same
+                # live-or-already-uncertain condition as
+                # the queued item below: a rehearsal's
+                # timeout of a create the ledger proved
+                # unsent published nothing, and calling
+                # it uncertain would tell the mind the
+                # opposite of what the queue recorded.
                 entry.update(status="deferred",
-                             result={"open_uncertain": True, "error": str(exc)[:300]})
+                             result={**({"open_uncertain": True}
+                                        if not hand.dry_run() or create_uncertain
+                                        else {"open_not_sent": True}),
+                                     "error": str(exc)[:300]})
                 kept.append({**item, "op": item.get("op") or _issue_op(item.get("tick"), item.get("n", 0), intent),
                              # A rehearsal sends nothing:
                              # the hand answers a preview
@@ -3159,16 +3203,41 @@ def resume(deadline: float) -> list[Json]:
             else:
                 entry.update(status="error", result={"error": str(exc)[:300]})
         except (OSError, subprocess.SubprocessError, hand.HandError) as exc:
-            entry.update(status="error", result={"error": str(exc)[:300]})
+            if do == "open_issue" and create_uncertain:
+                # The dispatch itself failed (the hand
+                # could not even be spawned): that proves
+                # nothing about the earlier POST that may
+                # have landed, so the uncertain operation
+                # stays queued for reconciliation and the
+                # result carries the uncertainty, exactly
+                # as the exit-code failure path above
+                # preserves it. Dropping it as a plain
+                # error would remove the operation and
+                # leave the inbox no warning that the
+                # issue may already be published.
+                entry.update(status="deferred",
+                             result={"open_uncertain": True, "uncertain": True,
+                                     "error": str(exc)[:300]})
+                kept.append({**item, "op": item.get("op") or _issue_op(item.get("tick"), item.get("n", 0), intent),
+                             **({"rule": "dispatching"} if item.get("preview_only") else
+                                {"rule": "open_uncertain", "may_have_published": True}),
+                             **({"counted": True} if do in MIND_CAPS and not item.get("preview_only") else {})})
+            else:
+                entry.update(status="error", result={"error": str(exc)[:300]})
         entry["intent"] = dict(intent)
         results.append(entry)
-        # This item's outcome is decided. Report it
-        # before it leaves the durable queue (kept items
-        # ride along): a beat that stops between the two
-        # replays the item, the ledger shows what landed,
-        # and the outcome is reported again — a duplicate
-        # report, never a lost one.
+        # This item's outcome is decided. Persist it on
+        # the item, report it, and only then let the
+        # item leave the durable queue (kept items ride
+        # along): a beat that stops between the report
+        # and the save leaves recovery the persisted
+        # decision to finalize — reported again under
+        # the same identity, a duplicate the inbox
+        # absorbs — never a dispatch repeated over an
+        # outcome the mind already heard.
         if entry["status"] != "deferred":
+            _save_deferred([{**item, "terminal": _terminal_record(entry)},
+                            *items[index + 1:], *kept])
             _report(str(item.get("tick")), item.get("n", 0), entry)
         _save_deferred([*items[index + 1:], *kept])
     return results
@@ -3394,6 +3463,30 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
             parked += _refs(do, intent)[:1]
         results.append(entry)
         if entry["status"] in ("done", "refused", "error") and do not in ("skip",):
+            if checkpoint_op:
+                # Persist the decided outcome on the
+                # dispatch checkpoint before reporting
+                # it: a beat stopped between the report
+                # and the checkpoint leaving the queue
+                # must leave recovery this decision to
+                # finalize, not a create to dispatch
+                # again — a guard refusal reported now
+                # could otherwise publish next beat
+                # while the inbox still holds the
+                # refusal under this `tick:n` identity.
+                try:
+                    _save_deferred([{**i, "terminal": _terminal_record(entry)}
+                                    if i.get("tick") == tick and i.get("n") == n
+                                    and i.get("op") == checkpoint_op else i
+                                    for i in _load_deferred()])
+                except QueueUnreadable as exc:
+                    # The checkpoint stands without the
+                    # decision: the report below still
+                    # goes out, and the removal after it
+                    # will fail the same way, leaving the
+                    # create to reconcile next beat.
+                    print(f"[tick] deferred queue unreadable ({exc}); terminal outcome not persisted",
+                          file=sys.stderr)
             _report(tick, n, entry)
             if checkpoint_op:
                 # The outcome is reported; only now does
@@ -3407,9 +3500,10 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                     if not (i.get("tick") == tick and i.get("n") == n
                                             and i.get("op") == checkpoint_op)])
                 except QueueUnreadable as exc:
-                    # The checkpoint stands: the next beat
-                    # reconciles the create and reports
-                    # the same outcome again.
+                    # The checkpoint stands, carrying the
+                    # persisted decision: the next beat
+                    # finalizes that outcome instead of
+                    # dispatching the create again.
                     print(f"[tick] deferred queue unreadable ({exc}); checkpoint kept",
                           file=sys.stderr)
     return results

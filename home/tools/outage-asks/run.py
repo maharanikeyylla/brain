@@ -1233,13 +1233,21 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             # The survivor closed between the listing and the
             # hand's check: this duplicate is the ask that
             # stands now. Re-listing promotes it; nothing was
-            # closed or commented on. A reopen that failed
-            # keeps the checkpointed intent: the undo is
-            # still owed and recovery retries it.
+            # closed or commented on. A reopen that failed —
+            # or a confirmed reopen whose undo stands
+            # unconfirmed because the issue no longer reads
+            # as the selected ask — keeps the checkpointed
+            # intent: the undo is still owed and recovery
+            # retries it with a fresh read.
             if result.get("duplicate_comment_failed"):
                 errors.append(f"{lane}: the duplicate comment for #{number} failed before its close was undone")
             if result.get("reopen_failed"):
                 errors.append(f"{lane}: ask #{number} could not be reopened after #{survivor} closed; recovery pending")
+                remaining = max(1, len(matches) - 1)
+                break
+            if result.get("undo_unconfirmed"):
+                errors.append(f"{lane}: ask #{number} was reopened after #{survivor} closed "
+                              f"but no longer reads as the selected ask; recovery pending")
                 remaining = max(1, len(matches) - 1)
                 break
             errors.append(f"{lane}: ask #{survivor} closed before duplicate #{number} "

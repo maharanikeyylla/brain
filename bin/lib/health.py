@@ -1157,8 +1157,21 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
         try:
             checkpoint()
         except OSError:
-            alarm["issue_error"] = ("not sent: the notice could not be checkpointed, "
-                                    "so its create was not sent")
+            # A failed checkpoint proves only that this
+            # attempt sent nothing; an earlier create the
+            # record still calls uncertain (or checkpointed
+            # and owed) keeps that standing, exactly as
+            # the ledger-unavailable answer below does —
+            # replacing it with this attempt's `not sent`
+            # would send recovery down the adoption path,
+            # which never asks the hand to reconcile the
+            # saved operation.
+            prior = str(prior_error or "")
+            if prior.startswith("uncertain") or prior.startswith("not sent yet"):
+                alarm["issue_error"] = prior_error
+            else:
+                alarm["issue_error"] = ("not sent: the notice could not be checkpointed, "
+                                        "so its create was not sent")
             alarm["issue_dry_run"] = False
             return
     try:
@@ -3037,26 +3050,79 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         return {}
     repo, number = _alarm_repo(alarm), alarm["issue"]
     attempted = alarm.get("close_attempted_at")
-    if _usable_stamp(attempted) or alarm.get("rollback_close_completed"):
-        # A retry of a close whose answer was lost:
-        # the close is bound to the recovery
-        # transition it first authorized, never sent
-        # blind by repository and number. Read the
-        # issue first — already closed means the
-        # lost close landed and nothing is owed. For
-        # an issue still open, the reopen events —
-        # never `updated_at`, which an edit also
-        # moves — decide whether an operator acted
-        # since our attempt: a reopen at or after
-        # the attempt (checkpointed immediately
+    retry = _usable_stamp(attempted) or bool(alarm.get("rollback_close_completed"))
+    # The exact title this incident published, when one
+    # can be bound: the verified title bound when the
+    # number was bound (an adopted rollback filing
+    # carries its own slot's words, and adoption
+    # verified that filing before its number reached
+    # this record), else the stored notice's title,
+    # else — for the lanes whose filed title is a
+    # function of a moment this record still carries —
+    # this incident's own expected title rebuilt from
+    # that moment. A cron filing's title names its
+    # earliest missed slot, which no stamp on a legacy
+    # record reproduces (`opened_at` is the check
+    # time), so a cron record with neither binding
+    # binds nothing here. A family match would also
+    # accept another incident's issue filed under the
+    # same lane, so the binding is one exact title.
+    notice = _stored_notice(alarm)
+    verified = alarm.get("verified_issue_title")
+    expected: list[str] = []
+    if isinstance(verified, str) and verified:
+        expected.append(verified)
+    elif notice is not None:
+        expected.append(str(notice["title"]))
+    else:
+        ref = str(alarm.get("ref") or "")
+        if ref.startswith("outage:"):
+            first = alarm.get("first_failed_at")
+            if not _usable_stamp(first):
+                try:
+                    first = float(ref.split(":", 1)[1])
+                except (ValueError, IndexError):
+                    first = None
+            if not _usable_stamp(first):
+                first = alarm.get("opened_at")
+            if _usable_stamp(first):
+                expected.append(
+                    f"Teeny's model is not answering (since {_when(first)})")
+        elif ref.startswith("act:") and _usable_stamp(alarm.get("since")):
+            expected.append(
+                "Teeny's playbook drafts fail on the model provider"
+                f" (since {_when(alarm['since'])})")
+        elif ref.startswith("memory:") and _usable_stamp(alarm.get("since")):
+            expected.append(
+                f"Teeny's memory has no embeddings (since {_when(alarm['since'])})")
+    if retry or expected:
+        # A close bound to the recovery transition it
+        # authorizes, never sent blind by repository
+        # and number — on a retry of a close whose
+        # answer was lost, and on the first close too
+        # whenever the incident's title is bound: a
+        # number learned from a lost-create
+        # reconciliation can name an issue an operator
+        # already repurposed, and only the binding
+        # tells this incident's issue from theirs.
+        # A first close with no binding to enforce
+        # (a legacy record) proceeds as before; its
+        # retry, once an attempt stands, waits below.
+        # Read the issue first — already closed means
+        # the close landed (or an operator closed it)
+        # and nothing is owed. On a retry, the reopen
+        # events — never `updated_at`, which an edit
+        # also moves — decide whether an operator
+        # acted since our attempt: a reopen at or
+        # after the attempt (checkpointed immediately
         # before dispatch, so a reopen that followed
-        # a landed PATCH still reads after it) is
-        # the decision that matters, and the retry
-        # stops instead of overriding them. An
-        # unreadable state or history proves
-        # nothing, so the retry waits; a missing
-        # issue falls through to the hand, whose
-        # answer surfaces the failure as before.
+        # a landed PATCH still reads after it) is the
+        # decision that matters, and the retry stops
+        # instead of overriding them. An unreadable
+        # state or history proves nothing, so the
+        # close waits; a missing issue falls through
+        # to the hand, whose answer surfaces the
+        # failure as before.
         from teeny_hands.gh.client import GitHubApi, split_repo
         try:
             owner, name = split_repo(repo)
@@ -3064,73 +3130,29 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             found = api.issue(owner, name, int(number))
         except Exception:  # noqa: BLE001 - unverifiable state: do not close blind
             return {"issue_error": "the alarm issue's state could not be verified before"
-                                   " retrying its close; the next check tries again"}
+                                   + (" retrying its close" if retry else " its recovery close")
+                                   + "; the next check tries again"}
         if isinstance(found, Mapping):
             if found.get("state") == "closed":
                 return {}
-            # The retry is bound to the alarm's identity,
-            # not only to its number: an issue still open
-            # but retitled since the first attempt is a
+            # The close is bound to the alarm's
+            # identity, not only to its number: an
+            # issue still open but retitled is a
             # different incident now — an operator
-            # repurposed it — and no reopen event marks
-            # that change, because it was never closed.
-            # The identity is an exact title, never a
-            # family: the verified title bound when the
-            # number was bound (an adopted rollback
-            # filing carries its own slot's words, and
-            # adoption verified that filing before its
-            # number reached this record), else the
-            # stored notice's title, else — for the
-            # lanes whose filed title is a function of
-            # a moment this record still carries — this
-            # incident's own expected title rebuilt from
-            # that moment. A cron filing's title names
-            # its earliest missed slot, which no stamp
-            # on a legacy record reproduces (`opened_at`
-            # is the check time), so a cron record with
-            # neither binding waits below instead of
-            # misreading its own filing as a retitle. A
-            # family match would also accept another
-            # incident's issue filed under the same
-            # lane. A title that cannot be read, or an
-            # alarm no exact title can be bound for,
-            # proves nothing, so the retry waits; a
-            # readable title that is not this
-            # incident's ends the obligation instead of
-            # closing another incident's issue by
-            # number.
+            # repurposed it — and no reopen event
+            # marks that change, because it was never
+            # closed. A title that cannot be read, or
+            # an alarm no exact title can be bound
+            # for on a retry, proves nothing, so the
+            # close waits; a readable title that is
+            # not this incident's ends the obligation
+            # instead of closing another incident's
+            # issue by number.
             title = found.get("title")
             if not isinstance(title, str):
                 return {"issue_error": "the alarm issue's title could not be verified before"
-                                       " retrying its close; the next check tries again"}
-            notice = _stored_notice(alarm)
-            verified = alarm.get("verified_issue_title")
-            expected: list[str] = []
-            if isinstance(verified, str) and verified:
-                expected.append(verified)
-            elif notice is not None:
-                expected.append(str(notice["title"]))
-            else:
-                ref = str(alarm.get("ref") or "")
-                if ref.startswith("outage:"):
-                    first = alarm.get("first_failed_at")
-                    if not _usable_stamp(first):
-                        try:
-                            first = float(ref.split(":", 1)[1])
-                        except (ValueError, IndexError):
-                            first = None
-                    if not _usable_stamp(first):
-                        first = alarm.get("opened_at")
-                    if _usable_stamp(first):
-                        expected.append(
-                            f"Teeny's model is not answering (since {_when(first)})")
-                elif ref.startswith("act:") and _usable_stamp(alarm.get("since")):
-                    expected.append(
-                        "Teeny's playbook drafts fail on the model provider"
-                        f" (since {_when(alarm['since'])})")
-                elif ref.startswith("memory:") and _usable_stamp(alarm.get("since")):
-                    expected.append(
-                        f"Teeny's memory has no embeddings (since {_when(alarm['since'])})")
+                                       + (" retrying its close" if retry else " its recovery close")
+                                       + "; the next check tries again"}
             if not expected:
                 return {"issue_error": "the alarm issue's identity could not be verified before"
                                        " retrying its close; the next check tries again"}
@@ -3138,8 +3160,10 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             if not same_alarm:
                 alarm["close_superseded_by_retitle"] = True
                 return {"reopened": True, "retitled": True,
-                        "issue_error": "the alarm issue was retitled for another incident after"
-                                       " the recovery close was sent, so it is left open"}
+                        "issue_error": "the alarm issue was retitled for another incident "
+                                       + ("after the recovery close was sent" if retry
+                                          else "before its recovery close was sent")
+                                       + ", so it is left open"}
             if alarm.get("rollback_close_completed"):
                 # The rollback slot already closed this
                 # issue once and settled: open again
@@ -3150,19 +3174,20 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 return {"reopened": True,
                         "issue_error": "the alarm issue was reopened after the recovery close"
                                        " was sent, so it is left open"}
-            history = _issue_reopen_history(api, owner, name, int(number))
-            if history is None:
-                return {"issue_error": "the alarm issue's reopen history could not be verified"
-                                       " before retrying its close; the next check tries again"}
-            reopened, _last_closed, _close_actor, reopened_at = history
-            if reopened and reopened_at is None:
-                return {"issue_error": "the alarm issue's reopen history could not be verified"
-                                       " before retrying its close; the next check tries again"}
-            if reopened and reopened_at is not None and reopened_at >= float(attempted) - 1:
-                alarm["close_superseded_by_reopen"] = True
-                return {"reopened": True,
-                        "issue_error": "the alarm issue was reopened after the recovery close"
-                                       " was sent, so it is left open"}
+            if _usable_stamp(attempted):
+                history = _issue_reopen_history(api, owner, name, int(number))
+                if history is None:
+                    return {"issue_error": "the alarm issue's reopen history could not be verified"
+                                           " before retrying its close; the next check tries again"}
+                reopened, _last_closed, _close_actor, reopened_at = history
+                if reopened and reopened_at is None:
+                    return {"issue_error": "the alarm issue's reopen history could not be verified"
+                                           " before retrying its close; the next check tries again"}
+                if reopened and reopened_at is not None and reopened_at >= float(attempted) - 1:
+                    alarm["close_superseded_by_reopen"] = True
+                    return {"reopened": True,
+                            "issue_error": "the alarm issue was reopened after the recovery close"
+                                           " was sent, so it is left open"}
     if comment and not alarm.get("recovery_commented"):
         if not hand.dry_run():
             attempted_at = alarm.get("recovery_comment_attempted_at")
@@ -4164,9 +4189,9 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         out["cron_pending_recovery"] = len(pending)
     state["cron_alarm"] = alarm
     if alarm:
-        out.update(cron_issue=alarm.get("issue"), cron_issue_error=alarm.get("issue_error"))
+        out.update(cron_issue=_confirmed_issue(alarm), cron_issue_error=alarm.get("issue_error"))
     elif pending:
-        out.update(cron_issue=pending[0].get("issue"), cron_issue_error=pending[0].get("issue_error"))
+        out.update(cron_issue=_confirmed_issue(pending[0]), cron_issue_error=pending[0].get("issue_error"))
     return out
 
 
@@ -4283,7 +4308,7 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         out["act_alarm"] = "raised"
     state["act_alarm"] = alarm
     if alarm:
-        out.update(act_issue=alarm.get("issue"), act_issue_error=alarm.get("issue_error"))
+        out.update(act_issue=_confirmed_issue(alarm), act_issue_error=alarm.get("issue_error"))
     return out, outage
 
 
@@ -4416,7 +4441,7 @@ def _watch_memory(state: Json, now: float) -> Json:
         out["memory_alarm"] = "raised"
     state["memory_alarm"] = alarm
     if alarm:
-        out.update(memory_issue=alarm.get("issue"), memory_issue_error=alarm.get("issue_error"))
+        out.update(memory_issue=_confirmed_issue(alarm), memory_issue_error=alarm.get("issue_error"))
     return out
 
 
@@ -4843,14 +4868,14 @@ def check() -> Json:
                     # alarm stays, so the next check
                     # retries it instead of the incident
                     # ending unrecorded.
-                    out.update(alarm="clear_pending", issue=alarm.get("issue"),
+                    out.update(alarm="clear_pending", issue=_confirmed_issue(alarm),
                                issue_error=alarm.get("issue_error"))
             state["alarm"] = alarm
             _, pending, settled = _drive_model_pendings(state, now, holds, errors, include_slot=False)
             if pending:
                 out["pending_recovery"] = len(pending)
                 if not alarm:
-                    out.update(alarm="clear_pending", issue=pending[0].get("issue"),
+                    out.update(alarm="clear_pending", issue=_confirmed_issue(pending[0]),
                                issue_error=pending[0].get("issue_error"))
             elif slot_settled:
                 out.update(alarm="cleared", issue=settled_issue)
@@ -4911,7 +4936,7 @@ def check() -> Json:
                     alarm = _raise(state, now, holds, errors)
                     out["alarm"] = "raised"
                 state["alarm"] = alarm
-                out.update(issue=alarm.get("issue"), issue_error=alarm.get("issue_error"),
+                out.update(issue=_confirmed_issue(alarm), issue_error=alarm.get("issue_error"),
                            issue_dry_run=alarm.get("issue_dry_run"))
             # Recovered incidents' GitHub work retries
             # on failing checks too: a successor outage
