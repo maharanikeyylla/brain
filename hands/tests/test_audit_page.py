@@ -509,6 +509,45 @@ class AuditPageTest(unittest.TestCase):
             code = module.main(["run.py", "eia-audit"])
         self.assertEqual(code, 4, buf.getvalue())
         self.assertNotIn("page_sha256", buf.getvalue())
+        # The substituted bytes must not stay published:
+        # there was no page before this run, and the
+        # failed run leaves none behind.
+        self.assertFalse(self.page.exists())
+
+    def test_swapped_temp_preserves_the_previous_page(self):
+        # Same substitution, but a page from an earlier
+        # run already sits at the destination: the
+        # failed publication restores it instead of
+        # leaving the substituted bytes in its place.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_replace = os.replace
+        swapped = []
+
+        def swapping_replace(src, dst, **kwargs):
+            if not swapped and kwargs.get("src_dir_fd") is not None \
+                    and str(dst).endswith(".md"):
+                swapped.append(True)
+                dir_fd = kwargs["src_dir_fd"]
+                os.unlink(src, dir_fd=dir_fd)
+                fd = os.open(src, os.O_CREAT | os.O_WRONLY, 0o600,
+                             dir_fd=dir_fd)
+                os.write(fd, b"someone else's page\n")
+                os.close(fd)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertEqual(self.page.read_text(), "previous page\n")
 
     def test_receipt_names_a_live_folder_ending_in_deleted(self):
         # The output folder is renamed mid-write to a
@@ -937,6 +976,186 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0,
                          result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["files_checked"], 3)
+
+
+    def test_absolute_link_with_trailing_dot_exits_3(self):
+        # An absolute target ending in "/." carries a
+        # directory requirement: the kernel refuses to
+        # open the regular file through it (ENOTDIR),
+        # so the gate must not verify the file the
+        # dropped "." would have named.
+        (self.folder / "real.txt").write_text("counts\n")
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to(
+            str(self.folder / "real.txt") + "/.")
+        lines = []
+        for name in ("planned.csv", "notes.txt"):
+            digest = hashlib.sha256(
+                (self.folder / name).read_bytes()
+                if name == "planned.csv"
+                else b"counts\n").hexdigest()
+            lines.append(f"{digest}  {name}")
+        (self.folder / "files.sha256").write_text(
+            "\n".join(lines) + "\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3,
+                         result.stdout + result.stderr)
+        self.assertFalse(self.page.exists())
+
+    def test_plain_absolute_link_verifies(self):
+        # The same absolute target without the trailing
+        # directory requirement is an ordinary
+        # in-folder link and verifies.
+        (self.folder / "real.txt").write_text("counts\n")
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to(
+            str(self.folder / "real.txt"))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+
+    def test_link_through_dot_alias_verifies(self):
+        # "alias" points at the bound folder itself
+        # ("."): traversal continuing from the folder
+        # through the alias is valid, and the file it
+        # names verifies.
+        (self.folder / "real.txt").write_text("counts\n")
+        (self.folder / "alias").symlink_to(".")
+        (self.folder / "notes.txt").unlink()
+        (self.folder / "notes.txt").symlink_to("alias/real.txt")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+
+    def test_page_refuses_to_replace_a_listed_symlink(self):
+        # The listed page name is a symlink inside the
+        # output folder: replacing it would remove the
+        # verified input's entry (its target's identity
+        # is what the gate recorded, never the link's),
+        # so publication refuses and the link survives.
+        folder = self.root / "audit-page"
+        folder.mkdir()
+        (folder / "target.txt").write_text("source data\n")
+        (folder / "audit-page.md").symlink_to("target.txt")
+        digest = hashlib.sha256(b"source data\n").hexdigest()
+        (folder / "files.sha256").write_text(
+            f"{digest}  audit-page.md\n")
+        (folder / "summary.json").write_text(
+            json.dumps(summary(files=["audit-page.md"])))
+        result = self.run_tool("audit-page")
+        self.assertEqual(result.returncode, 4,
+                         result.stdout + result.stderr)
+        self.assertTrue((folder / "audit-page.md").is_symlink())
+        self.assertEqual((folder / "target.txt").read_text(),
+                         "source data\n")
+
+    def test_folder_component_swap_during_acquisition_exits_2(self):
+        # The selected folder is an alias resolving
+        # through an intermediate directory, and that
+        # intermediate component is swapped for a
+        # symlink to a different, internally consistent
+        # audit while the folder is being acquired:
+        # acquisition binds the directory that passed
+        # the containment check, so the swap fails the
+        # run (exit 2) instead of rendering the wrong
+        # audit through the swapped intermediate.
+        import contextlib
+        import io
+        from unittest import mock
+
+        def make_audit(folder, title, notes):
+            folder.mkdir(parents=True)
+            (folder / "planned.csv").write_text(
+                "id,status\n1,planned\n")
+            (folder / "notes.txt").write_text(notes)
+            lines = []
+            for name in ("planned.csv", "notes.txt"):
+                digest = hashlib.sha256(
+                    (folder / name).read_bytes()).hexdigest()
+                lines.append(f"{digest}  {name}")
+            (folder / "files.sha256").write_text(
+                "\n".join(lines) + "\n")
+            (folder / "summary.json").write_text(
+                json.dumps(summary(title=title)))
+
+        make_audit(self.root / "mid" / "real-audit",
+                   "Real audit", "counts\n")
+        make_audit(self.root / "other-mid" / "real-audit",
+                   "Other audit", "other counts\n")
+        (self.root / "alias-audit").symlink_to("mid/real-audit")
+        module = self._load_module()
+        real_stat = os.stat
+        swapped = []
+
+        def swapping_stat(path, *args, **kwargs):
+            # Fire on the intermediate component: the
+            # descriptor walk stats it relative to the
+            # root descriptor; a pathname acquisition
+            # stats the resolved folder path itself.
+            hit = (path == "mid" and kwargs.get("dir_fd") is not None) \
+                or (kwargs.get("dir_fd") is None
+                    and str(path).endswith("real-audit"))
+            if hit and not swapped:
+                swapped.append(True)
+                os.rename(self.root / "mid", self.root / "mid-orig")
+                (self.root / "mid").symlink_to("other-mid")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "stat", swapping_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "alias-audit"])
+        self.assertTrue(swapped)
+        self.assertEqual(code, 2, buf.getvalue())
+        self.assertFalse(
+            (self.root / "audit-page" / "alias-audit.md").exists())
+
+    def test_manifest_enumeration_uses_the_bound_folder(self):
+        # The folder pathname is swapped for a symlink
+        # to a consistent folder after the input folder
+        # is bound: manifest names still come from the
+        # bound folder, whose two manifests conflict,
+        # so the gate fails (exit 3) and writes no page
+        # instead of verifying against the swapped-in
+        # folder's manifest.
+        import contextlib
+        import io
+        from unittest import mock
+        good = hashlib.sha256(b"counts\n").hexdigest()
+        bad = hashlib.sha256(b"forged\n").hexdigest()
+        (self.folder / "second.sha256").write_text(
+            f"{bad}  notes.txt\n")
+        other = self.root / "other-audit"
+        other.mkdir()
+        (other / "planned.csv").write_text("id,status\n1,planned\n")
+        (other / "notes.txt").write_text("counts\n")
+        lines = []
+        for name in ("planned.csv", "notes.txt"):
+            digest = hashlib.sha256(
+                (other / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (other / "files.sha256").write_text("\n".join(lines) + "\n")
+        (other / "summary.json").write_text(json.dumps(summary()))
+        module = self._load_module()
+        real_listdir = os.listdir
+        swapped = []
+
+        def swapping_listdir(path=None):
+            if not swapped:
+                swapped.append(True)
+                os.rename(self.folder, self.root / "eia-audit-orig")
+                (self.root / "eia-audit").symlink_to("other-audit")
+            return real_listdir(path)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "listdir", swapping_listdir), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(swapped)
+        self.assertEqual(code, 3, buf.getvalue())
+        self.assertFalse(self.page.exists())
 
 
 if __name__ == "__main__":

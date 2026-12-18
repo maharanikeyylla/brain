@@ -106,12 +106,27 @@ def _resolve_link_target(folder_dir: Path, folder_fd: int,
     resolved the same way, under the same hop budget.
     """
     if os.path.isabs(target):
-        tparts = [q for q in Path(target).parts if q not in ("", "/")]
+        # Split by hand, not Path.parts: parts drops a
+        # trailing "." and a trailing "/", and with them
+        # the directory requirement they carry — a target
+        # naming "real.txt/." would lose the "." and the
+        # resolver would accept the regular file the
+        # kernel refuses with ENOTDIR. The components
+        # after the folder prefix are kept verbatim, as
+        # the relative branch keeps them, so a regular
+        # file followed by "." or "" is not the last
+        # component and is refused below.
         fparts = [q for q in folder_dir.parts if q not in ("", "/")]
-        if tparts[:len(fparts)] != fparts:
-            raise OSError("name escapes the folder")
+        segs = target.split("/")[1:]
+        idx = 0
+        for fpart in fparts:
+            while idx < len(segs) and segs[idx] in ("", "."):
+                idx += 1
+            if idx >= len(segs) or segs[idx] != fpart:
+                raise OSError("name escapes the folder")
+            idx += 1
         stack = []
-        rest = tparts[len(fparts):]
+        rest = segs[idx:]
     else:
         stack = list(lex_parts)
         rest = target.split("/")
@@ -142,10 +157,14 @@ def _resolve_link_target(folder_dir: Path, folder_fd: int,
                     folder_dir, folder_fd, stack, nested, hops)
                 if last:
                     return sub, hops
-                if not sub:
-                    raise OSError("not a directory")
                 # The nested link named a directory the
-                # remaining components continue from.
+                # remaining components continue from. An
+                # empty sub is the bound folder itself (a
+                # link to "."), a directory traversal can
+                # continue from; _walk_to with no
+                # components returns its descriptor. A
+                # directory where a regular file is
+                # required is still refused by the caller.
                 os.close(cur)
                 cur = _walk_to(folder_fd, sub)
                 stack = sub
@@ -470,6 +489,104 @@ def render(summary: dict, hashes: dict) -> str:
     return "\n".join(lines)
 
 
+def _open_dir_component(cur: int, part: str, flags: int) -> int:
+    """Descriptor for one directory component under cur.
+
+    The component is stat-checked without following links
+    and opened relative to cur with O_NOFOLLOW, and the
+    opened identity must match the checked one: a
+    component swapped between the check and the open
+    fails instead of redirecting the walk.
+    """
+    checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+    if not stat.S_ISDIR(checked.st_mode):
+        raise OSError("not a directory")
+    nxt = os.open(part, flags | os.O_DIRECTORY | os.O_NOFOLLOW,
+                  dir_fd=cur)
+    opened = os.fstat(nxt)
+    if (opened.st_dev, opened.st_ino) != \
+            (checked.st_dev, checked.st_ino):
+        os.close(nxt)
+        raise OSError("folder changed while opening")
+    return nxt
+
+
+def _open_root(root: Path) -> int:
+    """Descriptor for the work root, walked from "/".
+
+    Opening the resolved pathname directly would trust
+    every intermediate component at open time: a
+    component swapped for a symlink after the resolve
+    redirects the open to a different tree. Walking
+    component by component from the filesystem root
+    descriptor binds the descriptor to the directory
+    each component named when it was checked.
+    """
+    cur = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in root.parts[1:]:
+            nxt = _open_dir_component(cur, part, os.O_RDONLY)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _open_input_folder(root: Path, root_fd: int, folder: str):
+    """(folder_fd, folder_dir): the selected folder, bound.
+
+    The folder is acquired from the bound root descriptor,
+    never by opening its resolved pathname: a pathname
+    open with O_NOFOLLOW rejects only a final-component
+    symlink, so an alias resolving through an intermediate
+    directory changed during acquisition could bind a
+    different directory than the one the containment
+    check approved. A folder that is itself a symlink is
+    followed only when its resolved target stays inside
+    the root — checked against the bound root before and
+    after the resolution — and then by walking the
+    target's components from the root descriptor, each
+    identity-checked, so the descriptor names the
+    directory that passed the check.
+    """
+    first = os.stat(folder, dir_fd=root_fd, follow_symlinks=False)
+    if stat.S_ISLNK(first.st_mode):
+        target = Path(os.readlink(folder, dir_fd=root_fd))
+        if not target.is_absolute():
+            target = root / target
+        if not _root_is_bound(root, root_fd):
+            raise OSError("work root changed while opening")
+        try:
+            resolved = target.resolve()
+        except (RuntimeError, ValueError, OSError):
+            raise OSError("folder does not resolve")
+        if not _root_is_bound(root, root_fd):
+            raise OSError("work root changed while opening")
+        if not resolved.is_relative_to(root):
+            raise OSError("folder escapes the work root")
+        parts = resolved.relative_to(root).parts
+        folder_dir = resolved
+    elif folder == ".":
+        parts = ()
+        folder_dir = root
+    else:
+        parts = (folder,)
+        folder_dir = root / folder
+    cur = os.dup(root_fd)
+    try:
+        for part in parts:
+            nxt = _open_dir_component(
+                cur, part, getattr(os, "O_PATH", os.O_RDONLY))
+            os.close(cur)
+            cur = nxt
+        return cur, folder_dir
+    except BaseException:
+        os.close(cur)
+        raise
+
+
 def _root_is_bound(root: Path, root_fd: int) -> bool:
     """Whether the root pathname still names the bound root."""
     try:
@@ -587,24 +704,27 @@ def main(argv) -> int:
     # same exit as a folder that fails confinement.
     try:
         root = work_root().resolve()
-        # The folder name carries no separator, but a
-        # symlinked folder can still point outside the
-        # work root: resolve first and confine the
-        # result to the root it was named under.
-        folder_dir = (root / folder).resolve()
     except (RuntimeError, ValueError, OSError):
         return fail(2, {"error": "bad folder"})
-    if not folder_dir.is_relative_to(root) or not folder_dir.is_dir():
-        return fail(2, {"error": "bad folder"})
-    # Anchor the folder in a descriptor: from here the
-    # summary, the manifests and the listed files are all
-    # opened through it, so no pathname swap can move a
-    # read outside the folder the gate vouches for.
+    # Anchor the work root and the selected folder in
+    # descriptors acquired component by component: the
+    # folder name carries no separator, but a symlinked
+    # folder can still point outside the root, and a
+    # pathname open would bind whatever directory the
+    # pathname names at open time rather than the one
+    # the containment check approved. From here the
+    # summary, the manifests and the listed files are
+    # all opened through the folder descriptor, so no
+    # pathname swap can move a read outside the folder
+    # the gate vouches for.
     try:
-        folder_fd = os.open(folder_dir,
-                            getattr(os, "O_PATH", os.O_RDONLY)
-                            | os.O_DIRECTORY | os.O_NOFOLLOW)
+        root_fd = _open_root(root)
     except OSError:
+        return fail(2, {"error": "bad folder"})
+    try:
+        folder_fd, folder_dir = _open_input_folder(root, root_fd, folder)
+    except OSError:
+        os.close(root_fd)
         return fail(2, {"error": "bad folder"})
     try:
         # Identities of every input the gate verifies, so
@@ -670,68 +790,134 @@ def main(argv) -> int:
             # cannot move the page out of the root. The
             # temp file is created, replaced and cleaned
             # up relative to the folder descriptor.
-            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            # The root descriptor bound at acquisition
+            # is reused: the page folder is created and
+            # opened relative to the same root the input
+            # folder was checked against.
             try:
-                try:
-                    os.mkdir("audit-page", 0o777, dir_fd=root_fd)
-                except FileExistsError:
-                    pass
-                dir_fd = _open_output_dir(root, root_fd)
-                try:
-                    tmp_name = None
-                    for _ in range(100):
-                        # The temp name carries nothing of
-                        # the folder name: a folder near
-                        # the 255-byte component limit must
-                        # still render, and a temp name
-                        # built from it would not fit.
-                        candidate = f".tmp-{os.urandom(6).hex()}.tmp"
-                        try:
-                            fd = os.open(candidate,
-                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                         0o600, dir_fd=dir_fd)
-                        except FileExistsError:
-                            continue
-                        tmp_name = candidate
-                        break
-                    if tmp_name is None:
-                        return fail(4, {"error": "cannot write page: no free temp name"})
+                os.mkdir("audit-page", 0o777, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            dir_fd = _open_output_dir(root, root_fd)
+            try:
+                tmp_name = None
+                for _ in range(100):
+                    # The temp name carries nothing of
+                    # the folder name: a folder near
+                    # the 255-byte component limit must
+                    # still render, and a temp name
+                    # built from it would not fit.
+                    candidate = f".tmp-{os.urandom(6).hex()}.tmp"
                     try:
-                        with os.fdopen(fd, "wb") as fh:
-                            fh.write(page_bytes)
-                            staged = os.fstat(fh.fileno())
-                        # Refuse to publish over a verified
-                        # input: when the input folder is the
-                        # output folder and lists the page
-                        # name itself, the replace would
-                        # destroy the file the gate just
-                        # vouched for and the next run would
-                        # reject the page's own bytes.
-                        try:
-                            existing = os.stat(page_name, dir_fd=dir_fd,
-                                               follow_symlinks=False)
-                        except FileNotFoundError:
-                            existing = None
-                        if existing is not None and \
-                                stat.S_ISREG(existing.st_mode) and \
-                                (existing.st_dev, existing.st_ino) \
-                                in input_ids:
+                        fd = os.open(candidate,
+                                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                     0o600, dir_fd=dir_fd)
+                    except FileExistsError:
+                        continue
+                    tmp_name = candidate
+                    break
+                if tmp_name is None:
+                    return fail(4, {"error": "cannot write page: no free temp name"})
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(page_bytes)
+                        staged = os.fstat(fh.fileno())
+                    # Refuse to publish over a verified
+                    # input: when the input folder is the
+                    # output folder and lists the page
+                    # name itself, the replace would
+                    # destroy the file the gate just
+                    # vouched for and the next run would
+                    # reject the page's own bytes.
+                    try:
+                        existing = os.stat(page_name, dir_fd=dir_fd,
+                                           follow_symlinks=False)
+                    except FileNotFoundError:
+                        existing = None
+                    if existing is not None and (
+                            stat.S_ISLNK(existing.st_mode)
+                            or (stat.S_ISREG(existing.st_mode)
+                                and (existing.st_dev, existing.st_ino)
+                                in input_ids)):
+                        # A symlink at the page name is a
+                        # verified input's entry whenever
+                        # the summary lists that name: its
+                        # target's identity is in
+                        # input_ids, never the link's, so
+                        # the regular-file check alone
+                        # would let the replace remove the
+                        # link the gate just vouched for.
+                        raise OSError(
+                            "page would overwrite a verified input")
+                    # Verify the staged entry before
+                    # committing it: the entry under the
+                    # temp name must still be the file
+                    # this run wrote, byte for byte. A
+                    # substituted staging entry fails
+                    # here, while the destination still
+                    # holds the previous page untouched.
+                    staged_entry = os.stat(
+                        tmp_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+                    if not stat.S_ISREG(staged_entry.st_mode) or \
+                            (staged_entry.st_dev,
+                             staged_entry.st_ino) != \
+                            (staged.st_dev, staged.st_ino):
+                        raise OSError(
+                            "staged page was substituted")
+                    staged_fd = os.open(
+                        tmp_name,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=dir_fd)
+                    try:
+                        staged_open = os.fstat(staged_fd)
+                        if (staged_open.st_dev,
+                                staged_open.st_ino) != \
+                                (staged.st_dev, staged.st_ino) or \
+                                _hash_fd(staged_fd) != \
+                                hashlib.sha256(
+                                    page_bytes).hexdigest():
                             raise OSError(
-                                "page would overwrite a verified input")
+                                "staged page was substituted")
+                    finally:
+                        os.close(staged_fd)
+                    # Keep the previous page reachable
+                    # until the new one verifies: a hard
+                    # link under a scratch name lets a
+                    # failed publication restore the
+                    # destination instead of leaving
+                    # substituted bytes at it.
+                    backup_name = None
+                    if existing is not None:
+                        backup_name = \
+                            f".bak-{os.urandom(6).hex()}.tmp"
+                        os.link(page_name, backup_name,
+                                src_dir_fd=dir_fd,
+                                dst_dir_fd=dir_fd)
+                    try:
                         os.replace(tmp_name, page_name,
                                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                        # The receipt vouches for the page
-                        # this run staged, so verify the
-                        # published name still holds that
-                        # exact file: same identity, same
-                        # bytes. A temp file swapped before
-                        # the replace publishes someone
-                        # else's page under this name, and
-                        # no success receipt may name it.
-                        # O_NONBLOCK: an entry swapped for a
-                        # FIFO after the replace must fail the
-                        # identity check, not block the open
-                        # waiting for a writer.
+                    except OSError:
+                        if backup_name is not None:
+                            try:
+                                os.unlink(backup_name,
+                                          dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                        raise
+                    # The receipt vouches for the page
+                    # this run staged, so verify the
+                    # published name still holds that
+                    # exact file: same identity, same
+                    # bytes. A temp file swapped before
+                    # the replace publishes someone
+                    # else's page under this name, and
+                    # no success receipt may name it.
+                    # O_NONBLOCK: an entry swapped for a
+                    # FIFO after the replace must fail the
+                    # identity check, not block the open
+                    # waiting for a writer.
+                    try:
                         pub_fd = os.open(page_name,
                                          os.O_RDONLY | os.O_NOFOLLOW
                                          | os.O_NONBLOCK,
@@ -750,24 +936,45 @@ def main(argv) -> int:
                         finally:
                             os.close(pub_fd)
                     except OSError:
+                        # The replace already committed:
+                        # put the destination back the
+                        # way this run found it — the
+                        # previous page restored, or no
+                        # page where there was none — so
+                        # a failed run never leaves
+                        # substituted bytes published.
                         try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
+                            if backup_name is not None:
+                                os.replace(backup_name, page_name,
+                                           src_dir_fd=dir_fd,
+                                           dst_dir_fd=dir_fd)
+                            else:
+                                os.unlink(page_name, dir_fd=dir_fd)
                         except OSError:
                             pass
                         raise
-                    # Name the page where it actually
-                    # landed: read the bound folder's
-                    # effective path before closing it,
-                    # so a rename since the open cannot
-                    # leave the receipt pointing through
-                    # a symlink at some other page.
-                    page_receipt = str(
-                        _effective_dir_path(dir_fd, root / "audit-page")
-                        / page_name)
-                finally:
-                    os.close(dir_fd)
+                    if backup_name is not None:
+                        try:
+                            os.unlink(backup_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                except OSError:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                # Name the page where it actually
+                # landed: read the bound folder's
+                # effective path before closing it,
+                # so a rename since the open cannot
+                # leave the receipt pointing through
+                # a symlink at some other page.
+                page_receipt = str(
+                    _effective_dir_path(dir_fd, root / "audit-page")
+                    / page_name)
             finally:
-                os.close(root_fd)
+                os.close(dir_fd)
         except OSError as exc:
             return fail(4, {"error": f"cannot write page: {exc}"})
         share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
@@ -778,6 +985,7 @@ def main(argv) -> int:
         return 0
     finally:
         os.close(folder_fd)
+        os.close(root_fd)
 
 
 if __name__ == "__main__":
