@@ -385,6 +385,13 @@ class HealthTest(unittest.TestCase):
                  "alarm_noted": True, "recovered_at": T0 + 900}
         self.assertTrue(health._settle_cron_record(alarm, T0 + 1800, still_stale=[]))
         self.assertNotIn("issue_repo_unverified", alarm)
+        # The marker-bound verification also binds
+        # the close retry's exact title, so a failed
+        # first close retries against the filing's
+        # own words instead of a title rebuilt from
+        # `opened_at`.
+        self.assertEqual(alarm["verified_issue_title"],
+                         "Teeny's cron jobs stopped running (since 2026-11-12 09:00 UTC)")
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
 
     def test_an_unverified_issue_is_not_announced_as_opened(self):
@@ -476,6 +483,55 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(got.get("reopened"))
         self.assertTrue(got.get("retitled"))
         self.assertTrue(alarm["close_superseded_by_retitle"])
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+
+    def test_a_retitle_before_reconciliation_does_not_become_the_binding(self):
+        # GitHub accepted the create, health lost the
+        # reply, and an operator retitled the issue
+        # before the hand reconciled the saved
+        # operation by its marker. The binding is
+        # the title this incident published — the
+        # stored notice's — so the close retry reads
+        # the replacement title as a retitle and
+        # leaves the repurposed issue open, instead
+        # of authorizing itself against the title
+        # the lookup happened to find.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open", "title": "repurposed by an operator",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        self.gh.route("GET", f"{ISSUES}/41/events", [])
+        published = f"Teeny's model is not answering (since {health._when(T0)})"
+        alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
+                 "notice": {"repo": "tiny-terminal/brain",
+                            "op": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "title": published, "body": "b"}}
+        health._bind_verified_issue_title(alarm, published)
+        self.assertEqual(alarm["verified_issue_title"], published)
+        alarm.update(recovery_commented=True, close_attempted_at=T0)
+        got = health._close_issue(alarm, "closing")
+        self.assertTrue(got.get("retitled"))
+        self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
+
+    def test_a_legacy_cron_close_without_a_verified_title_waits(self):
+        # A cron alarm opened before upgrade carries
+        # no stored notice and no verified title.
+        # Its filed title names the earliest missed
+        # slot, which `opened_at` (the check time)
+        # cannot rebuild, so the retry waits as
+        # unverified instead of misreading its own
+        # filing as a retitle and retiring the close.
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": "Teeny's cron jobs stopped running (since 2026-11-12 09:00 UTC)",
+                       "updated_at": "2026-11-11T12:40:00Z",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41"})
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0 + 3600, "issue": 41,
+                 "repo": "tiny-terminal/brain", "recovery_commented": True,
+                 "close_attempted_at": T0 + 3600}
+        got = health._close_issue(alarm, "closing")
+        self.assertIn("identity could not be verified", got.get("issue_error", ""))
+        self.assertNotIn("close_superseded_by_retitle", alarm)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 0)
 
     def test_a_close_retry_binds_to_the_verified_title(self):

@@ -2425,10 +2425,28 @@ def _create_key(item: Mapping[str, Any]) -> str:
     return _queue_key({k: v for k, v in item.items() if k not in ("do", "fenced")})
 
 
+def _admitting_key(item: Mapping[str, Any]) -> str:
+    """A create's admitting identity apart from every
+    stamp a checkpoint adds after admission: the
+    operation identity itself and the outcome stamps
+    (`may_have_published`, `rule`, `counted`) a
+    pre-send or timeout checkpoint writes beside it.
+    Two admissions differ in the beat, slot or words
+    they carry, so those stay in the key; one
+    admission's copies — the op-bearing fenced
+    checkpoint and the op-less shared copy a stop
+    between the queue replacements leaves behind —
+    name the same key."""
+    return _queue_key({k: v for k, v in item.items()
+                       if k not in ("do", "fenced", "op", "may_have_published",
+                                    "rule", "counted")})
+
+
 def _load_deferred() -> list[Json]:
     fenced: list[Json] = []
     fenced_ops: set[str] = set()
     fenced_create_keys: set[str] = set()
+    fenced_admitting_keys: set[str] = set()
     seen: set[str] = set()
     for raw in _read_queue(_fenced_path()):
         item = {**raw, "do": "open_issue", "fenced": True} \
@@ -2443,20 +2461,31 @@ def _load_deferred() -> list[Json]:
         seen.add(_queue_key(item))
         if item.get("do") == "open_issue":
             fenced_create_keys.add(_create_key(item))
+            fenced_admitting_keys.add(_admitting_key(item))
         fenced.append(item)
     queued: list[Json] = []
     for item in _read_queue(_deferred_path()):
         op = _op_key(item)
         if op is None and item.get("do") == "open_issue" \
-                and _create_key(item) in fenced_create_keys:
+                and (_create_key(item) in fenced_create_keys
+                     or _admitting_key(item) in fenced_admitting_keys
+                     or _issue_op(item.get("tick"), item.get("n", 0),
+                                  item.get("intent") or {}) in fenced_ops):
             # A create with no operation identity whose
             # fenced copy already stands: the shared
             # copy is the stale half of a stop between
             # the fenced write and the shared rewrite.
-            # Without an `op` the copies cannot merge
-            # by identity, so they merge by the create
-            # itself — the fenced checkpoint wins and
-            # the create is never dispatched twice.
+            # The copies merge by the create's admitting
+            # identity — the operation its beat, slot
+            # and words derive, or those same fields
+            # apart from the stamps the checkpoint
+            # added — because the checkpoint that
+            # assigned the identity is exactly what the
+            # stop interrupted: keyed on the identity
+            # itself, the op-bearing fenced copy and
+            # this op-less one would both reload and
+            # replay the create in the same beat. The
+            # fenced checkpoint wins.
             continue
         if op is not None and op in fenced_ops:
             # The fenced copy of this operation is the
@@ -3111,8 +3140,21 @@ def resume(deadline: float) -> list[Json]:
                 entry.update(status="deferred",
                              result={"open_uncertain": True, "error": str(exc)[:300]})
                 kept.append({**item, "op": item.get("op") or _issue_op(item.get("tick"), item.get("n", 0), intent),
+                             # A rehearsal sends nothing:
+                             # the hand answers a preview
+                             # before any POST, so a
+                             # DRY_RUN timeout of a create
+                             # the ledger proved unsent
+                             # published nothing and must
+                             # not acquire the uncertainty
+                             # that makes expiry refuse it
+                             # as possibly published. An
+                             # uncertainty that already
+                             # stands from a live attempt
+                             # is kept exactly as it stood.
                              **({"rule": "dispatching"} if item.get("preview_only") else
-                                {"rule": "open_uncertain", "may_have_published": True}),
+                                {"rule": "open_uncertain", "may_have_published": True}
+                                if not hand.dry_run() or create_uncertain else {}),
                              **({"counted": True} if do in MIND_CAPS and not item.get("preview_only") else {})})
             else:
                 entry.update(status="error", result={"error": str(exc)[:300]})

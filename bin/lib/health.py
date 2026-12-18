@@ -1056,24 +1056,31 @@ def _pending_list(state: Json, key: str) -> list[Json]:
 
 
 def _bind_verified_issue_title(alarm: Json, fallback: Any) -> None:
-    """Bind the alarm to the exact title GitHub holds for
-    its issue, read back at the moment the number is
-    bound: the identity a later close retry must match
-    exactly. A title family would also match another
-    incident's issue filed under the same lane, so the
-    binding is the verified title itself — the readback
-    when GitHub answers, else the title this incident
-    filed under, which the hand's reconciliation already
-    binds its creates by."""
+    """Bind the alarm to the exact title this incident
+    published, the identity a later close retry must
+    match exactly. A title family would also match
+    another incident's issue filed under the same
+    lane, so the binding is one exact title — the
+    title admitted by the hand for this create (the
+    stored notice's, which the hand's reconciliation
+    already binds its creates by), never the title
+    GitHub happens to hold when the number is
+    recovered: an operator who retitled the issue
+    before a lost create reply was reconciled must
+    not have that replacement title become the
+    binding a close retry then authorizes itself
+    against. The readback speaks only when no
+    published title is carried."""
     title = fallback if isinstance(fallback, str) and fallback else None
-    try:
-        from teeny_hands.gh.client import GitHubApi, split_repo
-        owner, name = split_repo(_alarm_repo(alarm))
-        found = GitHubApi.from_settings().issue(owner, name, int(alarm["issue"]))
-        if isinstance(found, Mapping) and isinstance(found.get("title"), str):
-            title = found["title"]
-    except Exception:  # noqa: BLE001 - the fallback binding stands
-        pass
+    if title is None:
+        try:
+            from teeny_hands.gh.client import GitHubApi, split_repo
+            owner, name = split_repo(_alarm_repo(alarm))
+            found = GitHubApi.from_settings().issue(owner, name, int(alarm["issue"]))
+            if isinstance(found, Mapping) and isinstance(found.get("title"), str):
+                title = found["title"]
+        except Exception:  # noqa: BLE001 - no binding stands; the retry waits
+            pass
     if title:
         alarm["verified_issue_title"] = title
 
@@ -2901,6 +2908,22 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
         alarm.pop("issue_repo_unverified", None)
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
+        # The binding verified above also binds the
+        # close retry's exact title: the stored
+        # notice's published title when one stands,
+        # else the title this verification read (the
+        # binding evidence — an exact incident title
+        # or the create marker — is what makes that
+        # read this incident's own). Without it the
+        # retry falls back to a title rebuilt from
+        # `opened_at` or the ref, which a
+        # marker-bound filing's own words need not
+        # match, and a failed first close would
+        # strand the issue open as a false retitle.
+        notice = _stored_notice(alarm)
+        bound_title = str(notice["title"]) if notice is not None else title
+        if isinstance(bound_title, str) and bound_title:
+            alarm["verified_issue_title"] = bound_title
         return
     lane_prefix = "Teeny's model is not answering" if lane == "model" else "Teeny's cron jobs stopped running"
     if isinstance(title, str) and title.startswith(lane_prefix):
@@ -3057,9 +3080,16 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             # filing carries its own slot's words, and
             # adoption verified that filing before its
             # number reached this record), else the
-            # stored notice's title, else this
+            # stored notice's title, else — for the
+            # lanes whose filed title is a function of
+            # a moment this record still carries — this
             # incident's own expected title rebuilt from
-            # its first-failure or opening moment. A
+            # that moment. A cron filing's title names
+            # its earliest missed slot, which no stamp
+            # on a legacy record reproduces (`opened_at`
+            # is the check time), so a cron record with
+            # neither binding waits below instead of
+            # misreading its own filing as a retitle. A
             # family match would also accept another
             # incident's issue filed under the same
             # lane. A title that cannot be read, or an
@@ -3094,9 +3124,6 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                     if _usable_stamp(first):
                         expected.append(
                             f"Teeny's model is not answering (since {_when(first)})")
-                elif ref.startswith("cron:") and _usable_stamp(alarm.get("opened_at")):
-                    expected.append(
-                        f"Teeny's cron jobs stopped running (since {_when(alarm['opened_at'])})")
                 elif ref.startswith("act:") and _usable_stamp(alarm.get("since")):
                     expected.append(
                         "Teeny's playbook drafts fail on the model provider"

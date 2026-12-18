@@ -2390,6 +2390,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if standing is None or standing.get("state") != "open":
                     return {**base, "reopen_failed": True}
                 patched = standing
+            # The reopen stands confirmed by the reply
+            # or the readback above: ordinary listings
+            # cached while the issue stood closed are
+            # stale from this moment, whatever the
+            # classification checks below decide, so
+            # they are invalidated now rather than on
+            # only the paths that return success. A
+            # compensating close confirmed below
+            # invalidates again for its own change.
+            _forget_issues()
             # GitHub's PATCH is unconditional, so the
             # binding read above cannot serialize an
             # independent edit: a retitle out of the
@@ -2410,12 +2420,20 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # would overwrite that decision, so the
             # undo answers unconfirmed and closes
             # nothing. A reply with no readable title
-            # proves neither, so a fresh read that
-            # itself shows the reopened issue speaks,
-            # as before; a fresh read still showing
-            # the closure is a stale view of the moment
-            # before the PATCH, never evidence against
-            # the confirmed reply.
+            # proves neither. A fresh read can speak
+            # for the reply only when the reply's own
+            # update stamp dates it to the reopen the
+            # PATCH made: a retitle an operator lands
+            # between the reply and that read is their
+            # decision after a valid reopen, exactly
+            # as in the titled branch, and a read the
+            # reply cannot date proves neither
+            # interleaving, so the undo answers
+            # unconfirmed and closes nothing. A fresh
+            # read still showing the closure is a
+            # stale view of the moment before the
+            # PATCH, never evidence against the
+            # confirmed reply.
             def _out_of_family(issue: Json) -> bool:
                 # Proven out of the classification, as
                 # opposed to merely unproven in it: a
@@ -2453,12 +2471,26 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     fresh = None
                 if (fresh is not None and fresh.get("state") == "open"
                         and _out_of_family(fresh)):
-                    witness = fresh
+                    stamp = patched.get("updated_at")
+                    if isinstance(stamp, str) and stamp \
+                            and fresh.get("updated_at") == stamp:
+                        witness = fresh
+                    else:
+                        return {**base, "reopen_failed": True, "undo_unconfirmed": True,
+                                "classification_changed": True}
             if witness is not None:
                 # The compensation closes only the open
                 # state this reopen made: the issue is
-                # read again and must still stand open
-                # at the witness's own update stamp. An
+                # read again and must still stand open,
+                # at the witness's own update stamp and
+                # under the witness's own out-of-family
+                # classification. The stamp alone does
+                # not carry the classification — an
+                # operator who restored the ask's title
+                # can leave the stamp unchanged — and a
+                # missing stamp on either side matches
+                # nothing, since two absent stamps are
+                # not evidence of one moment. An
                 # operator who closed and reopened the
                 # repurposed issue since the witness
                 # owns the open state now, and closing
@@ -2469,8 +2501,11 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True,
                             "classification_changed": True}
+                stamp = witness.get("updated_at")
                 if (current is None or current.get("state") != "open"
-                        or current.get("updated_at") != witness.get("updated_at")):
+                        or not isinstance(stamp, str) or not stamp
+                        or current.get("updated_at") != stamp
+                        or not _out_of_family(current)):
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True,
                             "classification_changed": True}
                 try:

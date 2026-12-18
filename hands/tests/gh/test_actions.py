@@ -1663,8 +1663,15 @@ class IssueTest(Scratch):
                        "html_url": "u41", "body": "b"},
                       when=lambda seen: box["state"] == "open"
                       and box["updated_at"].endswith("12:02:00Z"))
-        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+        with mock.patch.object(actions.cache, "forget",
+                               wraps=actions.cache.forget) as forget:
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        # The reopen was confirmed even though the
+        # undo answers unconfirmed: the ordinary
+        # listing cached while the issue stood
+        # closed is invalidated on this path too.
+        forget.assert_called_with("issues", "tiny-terminal/brain")
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
                           out["classification_changed"]),
                          (True, True, True))
@@ -1675,7 +1682,8 @@ class IssueTest(Scratch):
                                    {"state": "open"}])
 
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
-                         close_reply=None):
+                         close_reply=None, guard_title="repurposed by an operator",
+                         reply_title=True):
         # The retitle lands before the reopen PATCH
         # answers: the PATCH reply itself carries the
         # repurposed title at the reopen's stamp, and
@@ -1692,8 +1700,8 @@ class IssueTest(Scratch):
                       dict(survivor, state="closed"),
                       when=lambda seen: box["state"] == "closed")
 
-        def view(updated_at):
-            return {"number": 41, "state": "open", "title": "repurposed by an operator",
+        def view(updated_at, title="repurposed by an operator"):
+            return {"number": 41, "state": "open", "title": title,
                     "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                     "created_at": "2026-12-16T11:59:00Z",
                     "updated_at": updated_at, "closed_at": None,
@@ -1705,10 +1713,13 @@ class IssueTest(Scratch):
             box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
             return True
 
+        reply = view("2026-12-16T12:02:00Z")
+        if not reply_title:
+            reply.pop("title")
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      view("2026-12-16T12:02:00Z"), when=open_lands_retitled)
+                      reply, when=open_lands_retitled)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
-                      view(guard_updated_at),
+                      view(guard_updated_at, guard_title),
                       when=lambda seen: box["state"] == "open"
                       and box["updated_at"].endswith("12:02:00Z"))
         if close_reply is not None:
@@ -1737,6 +1748,50 @@ class IssueTest(Scratch):
                                    {"state": "open"},
                                    {"state": "closed", "state_reason": "completed"}])
         self.assertIn("close-issue", [r["verb"] for r in ledger()])
+
+    def test_a_title_restored_before_the_compensation_keeps_the_issue(self):
+        # The guard read reports the witness's own
+        # stamp but the ask's title restored: the
+        # stamp alone does not carry the witness's
+        # classification, so the compensation must
+        # not close an issue that reads as the ask
+        # again.
+        out = self._retitled_reopen(guard_title="the standing ask")
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+
+    def test_a_title_less_reply_dated_to_the_reopen_still_compensates(self):
+        # The reopen reply carries no title but its
+        # own update stamp dates the fresh read to
+        # the reopen the PATCH made: the read is
+        # the witness, and the compensation closes
+        # the retitle that landed before the PATCH.
+        out = self._retitled_reopen(reply_title=False)
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+                          out["classification_changed"], out["reclosed"]),
+                         (True, True, True, True))
+
+    def test_a_retitle_after_a_title_less_reply_is_not_reversed(self):
+        # The reopen reply carries no title, and the
+        # fresh read's stamp moved past the reply's:
+        # the retitle it shows landed after the
+        # reply, an operator's decision after a
+        # valid reopen, so the read is no witness
+        # and the undo closes nothing.
+        out = self._retitled_reopen(reply_title=False,
+                                    guard_updated_at="2026-12-16T12:03:00Z")
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"],
+                          out["classification_changed"]),
+                         (True, True, True))
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
 
     def test_an_operator_reopen_between_the_witness_and_the_compensation_keeps_the_issue(self):
         # The witness proves the retitle, but the

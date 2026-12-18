@@ -2015,6 +2015,61 @@ class TickTest(unittest.TestCase):
         self.assertEqual(loaded[0]["n"], 1)
         self.assertEqual(loaded[1]["n"], 2)
 
+    def test_an_op_bearing_fenced_copy_merges_with_its_op_less_predecessor(self):
+        # resume() assigns an old op-less create its
+        # operation identity and checkpoints it
+        # fenced; a stop between the queue
+        # replacements leaves that op-bearing copy
+        # beside the op-less shared one. The copies
+        # merge by the admitting identity the
+        # checkpoint derived the operation from —
+        # one create loads, the fenced checkpoint —
+        # while a distinct slot's op-less create
+        # still loads on its own.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        create = {"do": "open_issue", "intent": {"repo": "tiny-terminal/brain",
+                                                  "title": "t", "text": "b"},
+                  "tick": "2026-12-16T12:00:00Z", "n": 1, "deferred_at": 0.0}
+        op = tick._issue_op(create["tick"], create["n"], create["intent"])
+        tick._fenced_path().parent.mkdir(parents=True, exist_ok=True)
+        tick._fenced_path().write_text(json.dumps(
+            [{**create, "do": "open_issue_fenced", "op": op,
+              "rule": "open_uncertain", "may_have_published": True}]) + "\n")
+        other = {**create, "n": 2}
+        tick._deferred_path().write_text(json.dumps([create, other]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual(len(loaded), 2)
+        self.assertTrue(loaded[0]["fenced"])
+        self.assertEqual(loaded[0]["op"], op)
+        self.assertEqual(loaded[1]["n"], 2)
+
+    def test_a_rehearsal_timeout_marks_no_publication_uncertainty(self):
+        # A previously live create the ledger proved
+        # unsent times out under DRY_RUN: the hand
+        # answers a preview before any POST, so the
+        # timeout published nothing and the kept
+        # item acquires no may_have_published for
+        # expiry to refuse it by.
+        self.held_issue(T0)
+        os.environ["DRY_RUN"] = "1"
+        self.at(600)
+
+        def timing_out(name, argv, body):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=timing_out):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("may_have_published", kept[0])
+        self.assertNotEqual(kept[0].get("rule"), "open_uncertain")
+
     def test_a_fenced_create_proved_unsent_stays_fenced_until_it_settles(self):
         # Reconciliation settles the outcome, not
         # the residence: a fenced create proved
