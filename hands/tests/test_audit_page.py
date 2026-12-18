@@ -471,5 +471,332 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["page"],
                          str(page.resolve()))
 
+    def _load_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("audit_page_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_swapped_temp_file_exits_4_without_a_success_receipt(self):
+        # The staged temp file is replaced by another
+        # file before the rename publishes it: the page
+        # under the published name is not the page this
+        # run staged, so the run fails (exit 4) and
+        # prints no success receipt vouching for it.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_replace = os.replace
+        swapped = []
+
+        def swapping_replace(src, dst, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                dir_fd = kwargs["src_dir_fd"]
+                os.unlink(src, dir_fd=dir_fd)
+                fd = os.open(src, os.O_CREAT | os.O_WRONLY, 0o600,
+                             dir_fd=dir_fd)
+                os.write(fd, b"someone else's page\n")
+                os.close(fd)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+
+    def test_receipt_names_a_live_folder_ending_in_deleted(self):
+        # The output folder is renamed mid-write to a
+        # name ending in " (deleted)": it is still the
+        # live folder this run wrote into, so the
+        # receipt names the page under that name
+        # instead of falling back to the old pathname.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out_dir = self.root / "audit-page"
+        renamed = self.root / "published (deleted)"
+        real_replace = os.replace
+        swapped = []
+
+        def renaming_replace(src, dst, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                out_dir.rename(renamed)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", renaming_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["page"],
+                         str((renamed / "eia-audit.md").resolve()))
+        self.assertTrue(Path(out["page"]).is_file())
+
+    def test_receipt_refuses_a_fallback_that_names_another_folder(self):
+        # No descriptor path is available and the
+        # output folder was renamed mid-write, so the
+        # fallback pathname no longer names the folder
+        # that received the page: the run fails
+        # (exit 4) rather than printing a receipt for
+        # a page at a pathname it cannot verify.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out_dir = self.root / "audit-page"
+        moved = self.root / "audit-page-moved"
+        real_replace = os.replace
+        real_readlink = os.readlink
+        swapped = []
+
+        def renaming_replace(src, dst, **kwargs):
+            if not swapped:
+                swapped.append(True)
+                out_dir.rename(moved)
+            return real_replace(src, dst, **kwargs)
+
+        def no_proc_readlink(path, *args, **kwargs):
+            if str(path).startswith("/proc/self/fd/"):
+                raise OSError("no proc here")
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "replace", renaming_replace), \
+                mock.patch.object(os, "readlink", no_proc_readlink), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+
+    def test_output_symlink_inside_the_root_writes_there(self):
+        # A page folder that is a symlink to another
+        # folder inside the work root is followed by
+        # walking the target from the root descriptor:
+        # the page lands in the target folder.
+        pages = self.root / "pages"
+        pages.mkdir()
+        (self.root / "audit-page").symlink_to("pages", target_is_directory=True)
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((pages / "eia-audit.md").is_file())
+        self.assertEqual(json.loads(result.stdout)["page"],
+                         str((pages / "eia-audit.md").resolve()))
+
+    def test_output_symlink_refuses_a_swapped_root_pathname(self):
+        # The page folder is a symlink inside the
+        # root, but the root pathname itself is
+        # swapped for another root before the symlink
+        # target is resolved: resolving against the
+        # swapped pathname would mix two roots, so
+        # the write refuses (exit 4) and neither
+        # root's target folder receives a page.
+        import contextlib
+        import io
+        import shutil
+        from unittest import mock
+        module = self._load_module()
+        (self.root / "pages").mkdir()
+        (self.root / "audit-page").symlink_to("pages", target_is_directory=True)
+        outside = Path(tempfile.mkdtemp())
+        (outside / "pages").mkdir()
+        moved_root = self.root.parent / (self.root.name + "-moved")
+        real_mkdir = os.mkdir
+        swapped = []
+
+        def swapping_mkdir(path, mode=0o777, *, dir_fd=None):
+            try:
+                return real_mkdir(path, mode, dir_fd=dir_fd)
+            except FileExistsError:
+                if not swapped:
+                    swapped.append(True)
+                    self.root.rename(moved_root)
+                    self.root.symlink_to(outside, target_is_directory=True)
+                raise
+
+        try:
+            with mock.patch.dict(os.environ,
+                                 {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                    mock.patch.object(os, "mkdir", swapping_mkdir), \
+                    contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = module.main(["run.py", "eia-audit"])
+            outside_files = list((outside / "pages").iterdir())
+            bound_files = list((moved_root / "pages").iterdir()) \
+                if moved_root.exists() else []
+        finally:
+            if self.root.is_symlink():
+                self.root.unlink()
+            if moved_root.exists():
+                moved_root.rename(self.root)
+            shutil.rmtree(outside, ignore_errors=True)
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertEqual(outside_files, [])
+        self.assertEqual(bound_files, [])
+
+    def test_fifo_manifest_exits_3_without_blocking(self):
+        # A named pipe matching *.sha256 is not a
+        # regular file: it is unreadable (exit 3)
+        # promptly, instead of blocking forever
+        # waiting for a writer.
+        os.mkfifo(self.folder / "fifo.sha256")
+        env = dict(os.environ, AUDIT_PAGE_WORK_ROOT=str(self.root))
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "eia-audit"],
+            capture_output=True, text=True, env=env, timeout=15)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("fifo.sha256", json.loads(result.stdout)["mismatch"][0])
+        self.assertFalse(self.page.exists())
+
+    def test_listed_file_swapped_for_outside_symlink_mid_open_exits_3(self):
+        # The listed file is swapped for a symlink to
+        # an outside file with identical bytes at the
+        # moment it is opened: the descriptor walk
+        # refuses the swapped component, so the gate
+        # reports a mismatch instead of vouching for
+        # bytes the folder does not hold.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        outside = self.root / "outside-notes.txt"
+        outside.write_text("counts\n")
+        real_open = os.open
+        swapped = []
+
+        def swapping_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == "notes.txt" and dir_fd is not None and not swapped:
+                swapped.append(True)
+                (self.folder / "notes.txt").unlink()
+                (self.folder / "notes.txt").symlink_to(outside)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(os, "open", swapping_open), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 3, buf.getvalue())
+        self.assertIn("notes.txt", json.loads(buf.getvalue())["mismatch"])
+        self.assertFalse(self.page.exists())
+
+    def test_summary_symlink_outside_the_folder_exits_2(self):
+        # summary.json is a symlink to a valid
+        # summary in a sibling folder: the figures
+        # would come from a file this folder does not
+        # hold, so the summary is bad (exit 2). A
+        # symlink staying inside the folder still
+        # reads.
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        (sibling / "summary.json").write_text(json.dumps(summary()))
+        (self.folder / "summary.json").unlink()
+        (self.folder / "summary.json").symlink_to(sibling / "summary.json")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertFalse(self.page.exists())
+        (self.folder / "summary.json").unlink()
+        (self.folder / "real-summary.json").write_text(json.dumps(summary()))
+        (self.folder / "summary.json").symlink_to("real-summary.json")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_manifest_symlink_outside_the_folder_exits_3(self):
+        # The manifest is a symlink to a manifest in
+        # a sibling folder whose hashes are correct:
+        # the gate vouches only for manifests the
+        # folder holds, so it is unreadable (exit 3).
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        (sibling / "files.sha256").write_text(
+            (self.folder / "files.sha256").read_text())
+        (self.folder / "files.sha256").unlink()
+        (self.folder / "files.sha256").symlink_to(sibling / "files.sha256")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse(self.page.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads through chmod")
+    def test_unreadable_folder_metadata_exits_3_not_a_traceback(self):
+        # The folder can be entered but not listed:
+        # the summary still reads, but enumerating
+        # the manifests fails. That is an unreadable
+        # manifest (exit 3) with structured JSON, not
+        # an unhandled PermissionError.
+        self.folder.chmod(0o111)
+        try:
+            result = self.run_tool("eia-audit")
+        finally:
+            self.folder.chmod(0o755)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("mismatch", json.loads(result.stdout))
+        self.assertFalse(self.page.exists())
+
+    def test_pipe_in_filename_is_escaped_in_the_page_table(self):
+        # "a|b.txt" is a legal filename; rendered
+        # raw it would split its table row into an
+        # extra cell. The page escapes the pipe in
+        # the filename cell while the hash gate
+        # still verifies the real name.
+        (self.folder / "a|b.txt").write_text("pipe\n")
+        names = ["planned.csv", "notes.txt", "a|b.txt"]
+        lines = []
+        for name in names:
+            digest = hashlib.sha256(
+                (self.folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (self.folder / "files.sha256").write_text("\n".join(lines) + "\n")
+        self.write_summary(summary(files=names))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        page = self.page.read_text()
+        self.assertIn("| a\\|b.txt |", page)
+        self.assertNotIn("| a|b.txt |", page)
+
+    def test_a_count_with_thousands_of_digits_exits_2(self):
+        # A JSON integer past Python's digit limit
+        # makes the decoder raise ValueError: that is
+        # invalid input (exit 2) with structured
+        # JSON, not a traceback.
+        text = json.dumps(summary()).replace(
+            '"planned_total": 516',
+            '"planned_total": 1' + "0" * 4300)
+        (self.folder / "summary.json").write_text(text)
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("error", json.loads(result.stdout))
+        self.assertFalse(self.page.exists())
+
+    def test_manifest_filename_with_vertical_tab_verifies(self):
+        # A vertical tab is legal inside a filename
+        # but str.splitlines() treats it as a line
+        # break, which would truncate the manifest
+        # entry's name. Splitting on newline only
+        # keeps the name whole; a CRLF manifest
+        # still parses.
+        (self.folder / "a\x0bb.txt").write_text("vtab\n")
+        names = ["planned.csv", "notes.txt", "a\x0bb.txt"]
+        lines = []
+        for name in names:
+            digest = hashlib.sha256(
+                (self.folder / name).read_bytes()).hexdigest()
+            lines.append(f"{digest}  {name}")
+        (self.folder / "files.sha256").write_text(
+            "\r\n".join(lines) + "\r\n")
+        self.write_summary(summary(files=names))
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["files_checked"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

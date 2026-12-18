@@ -63,13 +63,126 @@ def _encodable(value) -> bool:
     return True
 
 
-def load_summary(folder_dir: Path):
-    path = folder_dir / "summary.json"
-    if not path.is_file():
-        return None, {"missing": list(FIELDS)}
+def _open_in_folder(folder_dir: Path, folder_fd: int, name: str) -> int:
+    """Open a regular file the folder itself holds, by descriptor.
+
+    Every component is opened relative to the descriptor before
+    it with O_NOFOLLOW, and its identity is checked against the
+    stat taken just before the open, so a component swapped
+    mid-walk fails instead of redirecting the read. A symlink
+    is followed only when its target, resolved lexically from
+    the folder component it sits in, stays inside the folder;
+    the walk then restarts from the folder descriptor on the
+    target's components. A symlink out of the folder, a name
+    that is not a regular file, and a link loop all raise
+    OSError. The returned descriptor is open O_NONBLOCK and
+    already known regular, so reading it cannot block on a
+    FIFO that raced the stat.
+    """
+    if Path(name).is_absolute():
+        raise OSError("name escapes the folder")
+    parts = [p for p in Path(name).parts if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise OSError("name escapes the folder")
+    lex_parts = []
+    hops = 0
+    cur = os.dup(folder_fd)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        while parts:
+            part = parts[0]
+            checked = os.stat(part, dir_fd=cur, follow_symlinks=False)
+            if stat.S_ISLNK(checked.st_mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError("too many symlinks")
+                target = os.readlink(part, dir_fd=cur)
+                lex_dir = folder_dir.joinpath(*lex_parts)
+                raw = target if os.path.isabs(target) \
+                    else os.path.join(str(lex_dir), target)
+                candidate = Path(os.path.normpath(raw))
+                if not candidate.is_relative_to(folder_dir):
+                    raise OSError("name escapes the folder")
+                parts = list(candidate.relative_to(folder_dir).parts) \
+                    + parts[1:]
+                if not parts:
+                    raise OSError("not a regular file")
+                os.close(cur)
+                cur = os.dup(folder_fd)
+                lex_parts = []
+            elif stat.S_ISDIR(checked.st_mode):
+                if len(parts) == 1:
+                    raise OSError("not a regular file")
+                # O_PATH where available: the descriptor is
+                # only an anchor for the next component, and
+                # anchoring needs search permission, not
+                # read — a folder that can be entered but
+                # not listed still reads its named files.
+                nxt = os.open(part,
+                              getattr(os, "O_PATH", os.O_RDONLY)
+                              | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=cur)
+                opened = os.fstat(nxt)
+                if (opened.st_dev, opened.st_ino) != \
+                        (checked.st_dev, checked.st_ino):
+                    os.close(nxt)
+                    raise OSError("folder changed while opening")
+                os.close(cur)
+                cur = nxt
+                lex_parts.append(part)
+                parts = parts[1:]
+            elif stat.S_ISREG(checked.st_mode):
+                if len(parts) > 1:
+                    raise OSError("not a directory")
+                fd = os.open(part,
+                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=cur)
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode) or \
+                        (opened.st_dev, opened.st_ino) != \
+                        (checked.st_dev, checked.st_ino):
+                    os.close(fd)
+                    raise OSError("file changed while opening")
+                return fd
+            else:
+                raise OSError("not a regular file")
+        raise OSError("not a regular file")
+    finally:
+        os.close(cur)
+
+
+def _read_fd(fd: int) -> bytes:
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def load_summary(folder_dir: Path, folder_fd: int):
+    # The summary is read through the folder descriptor, so a
+    # summary.json swapped for a symlink out of the folder —
+    # or metadata that cannot be read at all — is a bad
+    # summary (exit 2), never a traceback and never figures
+    # from a file the folder does not hold.
+    try:
+        fd = _open_in_folder(folder_dir, folder_fd, "summary.json")
+    except FileNotFoundError:
+        return None, {"missing": list(FIELDS)}
+    except OSError as exc:
+        return None, {"error": f"summary.json: {exc}"}
+    try:
+        raw = _read_fd(fd)
+    except OSError as exc:
+        return None, {"error": f"summary.json: {exc}"}
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        # ValueError covers JSONDecodeError and the integer
+        # digit limit: a count with thousands of digits is
+        # invalid input (exit 2), not a traceback.
         return None, {"error": f"summary.json: {exc}"}
     if not isinstance(data, dict):
         return None, {"error": "summary.json is not an object"}
@@ -130,21 +243,38 @@ def _manifest_entry(line: str):
     return name, line[:i].lower()
 
 
-def read_manifest(folder_dir: Path):
+def read_manifest(folder_dir: Path, folder_fd: int):
     """(entries, unreadable): entries maps name -> hash (None when two
     manifests disagree on that name, so it can never match); unreadable
     is the name of a manifest that could not be read, else None. With
     no manifest at all, entries is None."""
-    manifests = sorted(folder_dir.glob("*.sha256"))
+    try:
+        manifests = sorted(folder_dir.glob("*.sha256"))
+    except OSError:
+        return None, "manifests"
     if not manifests:
         return None, None
     entries = {}
     for manifest in manifests:
+        # Read through the folder descriptor: a manifest that
+        # is a FIFO, a directory, or a symlink out of the
+        # folder is unreadable (exit 3) — and the descriptor
+        # open never blocks waiting for a FIFO writer.
         try:
-            text = manifest.read_text(encoding="utf-8")
+            fd = _open_in_folder(folder_dir, folder_fd, manifest.name)
+            try:
+                text = _read_fd(fd).decode("utf-8")
+            finally:
+                os.close(fd)
         except (OSError, UnicodeDecodeError):
             return None, manifest.name
-        for line in text.splitlines():
+        # Split on newline only: str.splitlines() also breaks
+        # on \x0b, \x0c, \x85 and the Unicode line separators,
+        # all legal inside a filename. One trailing \r per
+        # line is the CRLF case and comes off.
+        for line in text.split("\n"):
+            if line.endswith("\r"):
+                line = line[:-1]
             if not line.strip():
                 continue
             entry = _manifest_entry(line)
@@ -181,7 +311,11 @@ def render(summary: dict, hashes: dict) -> str:
         "|---|---|",
     ]
     for name in summary["files"]:
-        lines.append(f"| {name} | `{hashes[name]}` |")
+        # A "|" in a filename is legal and would split the
+        # table cell; escape it in the rendered cell only —
+        # the hash lookup keeps the real name.
+        lines.append(f"| {name.replace('|', chr(92) + '|')} "
+                     f"| `{hashes[name]}` |")
     lines += [
         "",
         "The figures above come from the audit summary supplied by its "
@@ -192,6 +326,16 @@ def render(summary: dict, hashes: dict) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _root_is_bound(root: Path, root_fd: int) -> bool:
+    """Whether the root pathname still names the bound root."""
+    try:
+        named = os.stat(root)
+    except OSError:
+        return False
+    bound = os.fstat(root_fd)
+    return (named.st_dev, named.st_ino) == (bound.st_dev, bound.st_ino)
 
 
 def _open_output_dir(root: Path, root_fd: int) -> int:
@@ -206,8 +350,12 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
     O_NOFOLLOW on a full path guards only its last component.
     A page folder that is itself a symlink is followed only when
     its resolved target stays inside the root, and then by
-    walking the target's components the same way. Raises OSError
-    with the refusal reason; the caller reports it as exit 4.
+    walking the target's components the same way. The symlink
+    target is resolved against the root pathname, so that
+    pathname must still name the bound root before and after
+    the resolution — otherwise the walk would mix two roots.
+    Raises OSError with the refusal reason; the caller reports
+    it as exit 4.
     """
     try:
         first = os.stat("audit-page", dir_fd=root_fd, follow_symlinks=False)
@@ -217,10 +365,14 @@ def _open_output_dir(root: Path, root_fd: int) -> int:
         target = Path(os.readlink("audit-page", dir_fd=root_fd))
         if not target.is_absolute():
             target = root / target
+        if not _root_is_bound(root, root_fd):
+            raise OSError("work root changed while opening")
         try:
             resolved = target.resolve()
         except (RuntimeError, ValueError, OSError):
             raise OSError("output folder does not resolve")
+        if not _root_is_bound(root, root_fd):
+            raise OSError("work root changed while opening")
         if not resolved.is_relative_to(root):
             raise OSError("output folder escapes the work root")
         parts = resolved.relative_to(root).parts
@@ -256,16 +408,30 @@ def _effective_dir_path(dir_fd: int, fallback: Path) -> Path:
     opened, and the old pathname may by then be a symlink
     elsewhere: the receipt must name the page this run wrote,
     so it reads the descriptor's own path where the system
-    offers one (Linux /proc) and falls back to the checked
-    pathname only when it does not.
+    offers one (Linux /proc). A candidate pathname is trusted
+    only when stat() shows it still names the bound folder —
+    a live folder whose name ends in " (deleted)" passes that
+    check, and a fallback pathname that no longer names the
+    folder fails it. When neither candidate verifies, the
+    receipt cannot name the page truthfully: raise OSError
+    and the caller reports exit 4 instead of printing a
+    receipt for some other page.
     """
+    bound = os.fstat(dir_fd)
+    candidates = []
     try:
-        effective = os.readlink(f"/proc/self/fd/{dir_fd}")
+        candidates.append(Path(os.readlink(f"/proc/self/fd/{dir_fd}")))
     except OSError:
-        return fallback
-    if effective.endswith(" (deleted)"):
-        return fallback
-    return Path(effective)
+        pass
+    candidates.append(fallback)
+    for candidate in candidates:
+        try:
+            named = os.stat(candidate)
+        except OSError:
+            continue
+        if (named.st_dev, named.st_ino) == (bound.st_dev, bound.st_ino):
+            return candidate
+    raise OSError("output folder cannot be named")
 
 
 def main(argv) -> int:
@@ -288,124 +454,158 @@ def main(argv) -> int:
         return fail(2, {"error": "bad folder"})
     if not folder_dir.is_relative_to(root) or not folder_dir.is_dir():
         return fail(2, {"error": "bad folder"})
-    summary, problem = load_summary(folder_dir)
-    if problem is not None:
-        return fail(2, problem)
-    manifest, unreadable = read_manifest(folder_dir)
-    if unreadable is not None:
-        return fail(3, {"mismatch": [f"<unreadable manifest: {unreadable}>"]})
-    if manifest is None:
-        return fail(3, {"mismatch": ["<no manifest>"]})
-    hashes = {}
-    mismatch = []
-    for name in summary["files"]:
-        # A listed name is plain, but the file behind
-        # it can be a symlink out of the folder: the
-        # hash gate vouches only for files the folder
-        # itself holds, so a target outside it is a
-        # mismatch, while a symlink that stays inside
-        # still verifies. A name whose resolution
-        # fails outright (a link loop, an unencodable
-        # name) is likewise a file the gate cannot
-        # vouch for: a mismatch, not a traceback.
-        try:
-            path = (folder_dir / name).resolve()
-        except (RuntimeError, ValueError, OSError):
-            mismatch.append(name)
-            continue
-        if not path.is_relative_to(folder_dir):
-            mismatch.append(name)
-            continue
-        if not path.is_file() or name not in manifest:
-            mismatch.append(name)
-            continue
-        try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            mismatch.append(name)
-            continue
-        hashes[name] = digest
-        if digest != manifest[name]:
-            mismatch.append(name)
-    if mismatch:
-        return fail(3, {"mismatch": mismatch})
-    page_text = render(summary, hashes)
-    # Encode before any temp file exists: summary
-    # validation already rejects unencodable strings,
-    # and this guard keeps rejected input from ever
-    # reaching the write path if a rendered string
-    # slips past it.
+    # Anchor the folder in a descriptor: from here the
+    # summary, the manifests and the listed files are all
+    # opened through it, so no pathname swap can move a
+    # read outside the folder the gate vouches for.
     try:
-        page_bytes = page_text.encode("utf-8")
-    except UnicodeEncodeError:
-        return fail(2, {"error": "summary text is not UTF-8 encodable"})
-    page_name = f"{folder}.md"
-    page_receipt = str(root / "audit-page" / page_name)
+        folder_fd = os.open(folder_dir,
+                            getattr(os, "O_PATH", os.O_RDONLY)
+                            | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return fail(2, {"error": "bad folder"})
     try:
-        # Anchor the work root itself in a descriptor
-        # first, then create and open the page folder
-        # relative to it: from here on no pathname is
-        # trusted again, so swapping a component for
-        # a symlink — before the open or after it —
-        # cannot move the page out of the root. The
-        # temp file is created, replaced and cleaned
-        # up relative to the folder descriptor.
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        summary, problem = load_summary(folder_dir, folder_fd)
+        if problem is not None:
+            return fail(2, problem)
+        manifest, unreadable = read_manifest(folder_dir, folder_fd)
+        if unreadable is not None:
+            return fail(3, {"mismatch": [f"<unreadable manifest: {unreadable}>"]})
+        if manifest is None:
+            return fail(3, {"mismatch": ["<no manifest>"]})
+        hashes = {}
+        mismatch = []
+        for name in summary["files"]:
+            # A listed name is plain, but the file behind
+            # it can be a symlink out of the folder: the
+            # hash gate vouches only for files the folder
+            # itself holds, so the file is opened through
+            # the folder descriptor and hashed from that
+            # descriptor. A target outside the folder, a
+            # swap mid-open, or a name the gate cannot
+            # vouch for is a mismatch, not a traceback.
+            if name not in manifest:
+                mismatch.append(name)
+                continue
             try:
-                os.mkdir("audit-page", 0o777, dir_fd=root_fd)
-            except FileExistsError:
-                pass
-            dir_fd = _open_output_dir(root, root_fd)
-            try:
-                tmp_name = None
-                for _ in range(100):
-                    # The temp name carries nothing of
-                    # the folder name: a folder near
-                    # the 255-byte component limit must
-                    # still render, and a temp name
-                    # built from it would not fit.
-                    candidate = f".tmp-{os.urandom(6).hex()}.tmp"
-                    try:
-                        fd = os.open(candidate,
-                                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                     0o600, dir_fd=dir_fd)
-                    except FileExistsError:
-                        continue
-                    tmp_name = candidate
-                    break
-                if tmp_name is None:
-                    return fail(4, {"error": "cannot write page: no free temp name"})
+                fd = _open_in_folder(folder_dir, folder_fd, name)
                 try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(page_bytes)
-                    os.replace(tmp_name, page_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                except OSError:
+                    digest = hashlib.sha256(_read_fd(fd)).hexdigest()
+                finally:
+                    os.close(fd)
+            except OSError:
+                mismatch.append(name)
+                continue
+            hashes[name] = digest
+            if digest != manifest[name]:
+                mismatch.append(name)
+        if mismatch:
+            return fail(3, {"mismatch": mismatch})
+        page_text = render(summary, hashes)
+        # Encode before any temp file exists: summary
+        # validation already rejects unencodable strings,
+        # and this guard keeps rejected input from ever
+        # reaching the write path if a rendered string
+        # slips past it.
+        try:
+            page_bytes = page_text.encode("utf-8")
+        except UnicodeEncodeError:
+            return fail(2, {"error": "summary text is not UTF-8 encodable"})
+        page_name = f"{folder}.md"
+        page_receipt = str(root / "audit-page" / page_name)
+        try:
+            # Anchor the work root itself in a descriptor
+            # first, then create and open the page folder
+            # relative to it: from here on no pathname is
+            # trusted again, so swapping a component for
+            # a symlink — before the open or after it —
+            # cannot move the page out of the root. The
+            # temp file is created, replaced and cleaned
+            # up relative to the folder descriptor.
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                try:
+                    os.mkdir("audit-page", 0o777, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                dir_fd = _open_output_dir(root, root_fd)
+                try:
+                    tmp_name = None
+                    for _ in range(100):
+                        # The temp name carries nothing of
+                        # the folder name: a folder near
+                        # the 255-byte component limit must
+                        # still render, and a temp name
+                        # built from it would not fit.
+                        candidate = f".tmp-{os.urandom(6).hex()}.tmp"
+                        try:
+                            fd = os.open(candidate,
+                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                         0o600, dir_fd=dir_fd)
+                        except FileExistsError:
+                            continue
+                        tmp_name = candidate
+                        break
+                    if tmp_name is None:
+                        return fail(4, {"error": "cannot write page: no free temp name"})
                     try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(page_bytes)
+                            staged = os.fstat(fh.fileno())
+                        os.replace(tmp_name, page_name,
+                                   src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        # The receipt vouches for the page
+                        # this run staged, so verify the
+                        # published name still holds that
+                        # exact file: same identity, same
+                        # bytes. A temp file swapped before
+                        # the replace publishes someone
+                        # else's page under this name, and
+                        # no success receipt may name it.
+                        pub_fd = os.open(page_name,
+                                         os.O_RDONLY | os.O_NOFOLLOW,
+                                         dir_fd=dir_fd)
+                        try:
+                            published = os.fstat(pub_fd)
+                            if (published.st_dev, published.st_ino) != \
+                                    (staged.st_dev, staged.st_ino):
+                                raise OSError(
+                                    "published page is not the staged page")
+                            if hashlib.sha256(_read_fd(pub_fd)).hexdigest() != \
+                                    hashlib.sha256(page_bytes).hexdigest():
+                                raise OSError(
+                                    "published page differs from the staged page")
+                        finally:
+                            os.close(pub_fd)
                     except OSError:
-                        pass
-                    raise
-                # Name the page where it actually
-                # landed: read the bound folder's
-                # effective path before closing it,
-                # so a rename since the open cannot
-                # leave the receipt pointing through
-                # a symlink at some other page.
-                page_receipt = str(
-                    _effective_dir_path(dir_fd, root / "audit-page") / page_name)
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                        raise
+                    # Name the page where it actually
+                    # landed: read the bound folder's
+                    # effective path before closing it,
+                    # so a rename since the open cannot
+                    # leave the receipt pointing through
+                    # a symlink at some other page.
+                    page_receipt = str(
+                        _effective_dir_path(dir_fd, root / "audit-page")
+                        / page_name)
+                finally:
+                    os.close(dir_fd)
             finally:
-                os.close(dir_fd)
-        finally:
-            os.close(root_fd)
-    except OSError as exc:
-        return fail(4, {"error": f"cannot write page: {exc}"})
-    share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
-    print(json.dumps({"folder": folder, "page": page_receipt,
-                      "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
-                      "files_checked": len(summary["files"]),
-                      "share_pct": f"{share:.2f}"}))
-    return 0
+                os.close(root_fd)
+        except OSError as exc:
+            return fail(4, {"error": f"cannot write page: {exc}"})
+        share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
+        print(json.dumps({"folder": folder, "page": page_receipt,
+                          "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
+                          "files_checked": len(summary["files"]),
+                          "share_pct": f"{share:.2f}"}))
+        return 0
+    finally:
+        os.close(folder_fd)
 
 
 if __name__ == "__main__":
