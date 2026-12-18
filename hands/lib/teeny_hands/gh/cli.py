@@ -24,11 +24,14 @@ and DRY_RUN itself.
   A  create-outcome {repo, nonce}                       ledger proof for one earlier create: opened, failed, not_sent, uncertain or no_record
   A  close-issue   {repo, number, comment?, survivor?, expect_title_prefix?, expect_creator?, reopen_owed?, close_not_before?, close_not_after?, recovery_owner?, recovery_nonce?}
                                                on an own repo only; survivor must still be open;
+                                               a survivor close must carry close_not_before,
+                                               expect_title_prefix and expect_creator (the
+                                               classification the pair was selected under);
                                                recovery_owner (the job that checkpointed the close) is
-                                               required with reopen_owed and on a checkpointed survivor
-                                               close (one carrying close_not_before), optional otherwise;
+                                               required with reopen_owed and on every survivor
+                                               close, optional otherwise;
                                                recovery_nonce (the hex mark that job checkpointed, kept
-                                               by the hand only as its hash) is required on a checkpointed
+                                               by the hand only as its hash) is required on every
                                                survivor close and presented again at its recovery
      ingest                              notifications and new stars into the mind's inbox,
                                          screened by the inbound guard (off unless GH_INBOUND=1)

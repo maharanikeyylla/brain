@@ -1591,7 +1591,7 @@ class IssueTest(Scratch):
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["closed_issue"], out["number"]), ("tiny-terminal/brain", 41))
         # Read back before the close, after it, and after the
         # comment: the comment is posted only with the survivor
@@ -1608,7 +1608,7 @@ class IssueTest(Scratch):
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["number"], out["survivor"]), (True, 41, 40))
         self.assertEqual(self.gh.requests("POST"), [])
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1630,7 +1630,7 @@ class IssueTest(Scratch):
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", closed,
                       when=lambda seen: box["state"] == "closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["number"]), (True, True, 41))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}, {"state": "open"}])
@@ -1648,7 +1648,7 @@ class IssueTest(Scratch):
         self.standing(40)
         self.standing(41, state="closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["closed_issue"], out["already_closed"]), ("tiny-terminal/brain", True))
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual(self.gh.requests("POST"), [])
@@ -1667,7 +1667,7 @@ class IssueTest(Scratch):
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
                       when=first_read)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["already_closed"]), (True, True))
         self.assertNotIn("reopened", out)
         self.assertEqual(self.gh.requests("PATCH"), [])
@@ -1684,7 +1684,7 @@ class IssueTest(Scratch):
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
                       {"message": "boom"}, status=500, when=lambda seen: box["state"] == "closed")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["survivor_unconfirmed"]),
                          (True, True, True))
         comments = [r.json()["body"] for r in self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments")]
@@ -1716,7 +1716,7 @@ class IssueTest(Scratch):
                       {"id": 6, "html_url": "c6"}, status=201,
                       when=lambda seen: "Reopening" in seen.json().get("body", ""))
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"]), (True, True))
         self.assertEqual(out["duplicate_comment_failed"], True)
         self.assertNotIn("comment_failed", out)
@@ -1730,7 +1730,7 @@ class IssueTest(Scratch):
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
                       {"message": "boom"}, status=500)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["closed_issue"], out["comment_failed"]), ("tiny-terminal/brain", True))
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "close-issue-dispatched", "close-issue"])
 
@@ -1749,7 +1749,7 @@ class IssueTest(Scratch):
         self.gh.route("POST", "/repos/tiny-terminal/brain/issues/41/comments",
                       {"message": "boom"}, status=500)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["comment_failed"]),
                          (True, True, True))
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "close-issue-dispatched", "reopen-issue"])
@@ -1772,7 +1772,7 @@ class IssueTest(Scratch):
                        "updated_at": "2026-12-16T12:01:00Z", "closed_at": "2026-12-16T12:01:00Z"},
                       when=lambda seen: seen.json().get("state") == "open")
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopen_failed"]), (True, True))
         self.assertEqual(self.gh.requests("POST"), [])
         # Only the close's write-ahead intent stands: no
@@ -1806,7 +1806,7 @@ class IssueTest(Scratch):
                        "closed_at": "2026-12-16T12:09:00Z", "html_url": "u41", "body": "b"},
                       when=lambda seen: box["updated_at"].endswith("12:09:00Z"))
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopen_failed"], out["undo_unconfirmed"]),
                          (True, True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
@@ -1832,7 +1832,7 @@ class IssueTest(Scratch):
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       {"message": "boom"}, status=500, when=close_commits_reply_lost)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["close_unconfirmed"], out["survivor_closed"]), (True, False))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
@@ -1861,7 +1861,7 @@ class IssueTest(Scratch):
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       {"message": "boom"}, status=500, when=close_commits_reply_lost)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["close_unconfirmed"], out["survivor_closed"]), (True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
@@ -1875,7 +1875,7 @@ class IssueTest(Scratch):
                       {"number": 40, "state": "open", "title": "something else entirely",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
-        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef",
                                    "comment": "duplicate of #40",
                                    "expect_title_prefix": "Needs a person: top up the X API credits",
                                    "expect_creator": "tiny-terminal"})
@@ -1893,7 +1893,7 @@ class IssueTest(Scratch):
                        "title": "Needs a person: top up the X API credits (X silent since 2026-12-14)",
                        "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                        "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"})
-        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef",
                                    "comment": "duplicate of #40",
                                    "expect_title_prefix": "Needs a person: top up the X API credits",
                                    "expect_creator": "tiny-terminal"})
@@ -2020,7 +2020,7 @@ class IssueTest(Scratch):
                       {"message": "Validation Failed"}, status=422)
         with self.assertRaises(hand.HandError):
             actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                 "survivor": 40, "comment": "duplicate of #40"})
+                                 "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         outcomes = [json.loads(r["detail"])["outcome"] for r in ledger()
                     if r["verb"] == "close-issue-dispatched"]
         self.assertEqual(outcomes, ["rejected", "observed_open"])
@@ -2055,7 +2055,7 @@ class IssueTest(Scratch):
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       {"message": "Validation Failed"}, status=422, when=after_first_read)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                   "survivor": 40, "comment": "duplicate of #40"})
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual(out["close_unconfirmed"], True)
         outcomes = [json.loads(r["detail"])["outcome"] for r in ledger()
                     if r["verb"] == "close-issue-dispatched"]
@@ -2106,6 +2106,25 @@ class IssueTest(Scratch):
                                  "recovery_owner": "outage-asks",
                                  "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_bare_survivor_close_is_refused(self):
+        # A survivor close can reopen its target when
+        # the survivor stops standing, so it is never
+        # admitted bare: without its checkpoint window
+        # (and the owner and nonce that window pulls
+        # in) or without the classification the pair
+        # was selected under, the close is refused
+        # before anything is sent.
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                 "comment": "duplicate of #40"})
+        with self.assertRaises(hand.HandError):
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                                 "recovery_owner": "outage-asks",
+                                 "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                                 "close_not_before": "2026-12-16T12:00:00Z"})
+        self.assertEqual(self.gh.requests("PATCH"), [])
+        self.assertEqual(self.gh.requests("POST"), [])
 
     def test_recovery_restores_when_a_reopen_stamp_falls_inside_the_skew(self):
         # A reopen stamped before the intent but inside
@@ -2168,7 +2187,7 @@ class IssueTest(Scratch):
         # classification it recovers under is refused before
         # any write.
         with self.assertRaises(hand.HandError):
-            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal",
                                  "reopen_owed": "true"})
         with self.assertRaises(hand.HandError):
             actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
@@ -2409,7 +2428,7 @@ class IssueTest(Scratch):
         self.standing(40)
         with mock.patch.object(actions, "_record_close_intent", return_value=None):
             out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
-                                       "survivor": 40, "comment": "duplicate of #40"})
+                                       "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["close_not_sent"], out["ledger_unwritable"]), (True, True))
         self.assertEqual(self.gh.requests("PATCH"), [])
         self.assertEqual(self.gh.requests("POST"), [])
@@ -2508,7 +2527,7 @@ class IssueTest(Scratch):
                        "created_at": "2026-12-16T11:59:00Z", "updated_at": "2026-12-16T12:01:00Z",
                        "closed_at": "2026-12-16T12:01:00Z", "html_url": "u41", "body": "b"},
                       when=lambda seen: box["state"] == "closed")
-        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef",
                                    "comment": "duplicate of #40",
                                    "expect_title_prefix": "the ",
                                    "expect_creator": "tiny-terminal"})
@@ -3047,13 +3066,13 @@ class IssueTest(Scratch):
         self.standing(41, state="closed")
         self.standing(40)
         with mock.patch.object(actions.cache, "forget", wraps=actions.cache.forget) as forget:
-            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40})
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal",})
         self.assertEqual(out["already_closed"], True)
         forget.assert_called_with("issues", "tiny-terminal/brain")
 
     def test_a_survivor_must_name_a_different_issue(self):
         with self.assertRaises(hand.HandError):
-            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 41})
+            actions.close_issue({"repo": "tiny-terminal/brain", "number": 41, "survivor": 41, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal",})
         self.assertEqual(self.gh.seen, [])
 
     def test_closes_without_a_comment(self):

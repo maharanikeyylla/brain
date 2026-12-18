@@ -463,6 +463,33 @@ class GhAnswersTest(GhCase):
         self.assertEqual(self.hand_calls()[-1]["body"]["recovery_nonce"],
                          "0123456789abcdef0123456789abcdef")
 
+    def test_a_bare_survivor_close_is_refused_before_the_hand(self):
+        # A survivor close carries a conditional
+        # reopen, so the broker admits it only
+        # checkpointed and classification-bound: a
+        # bare survivor name, a window without the
+        # classification, and a classification
+        # without the window are each refused here,
+        # before the hand is asked.
+        self.start()
+        bare = {"repo": "tiny-terminal/brain", "number": 3, "survivor": 2}
+        code, out = self.gh("close-issue", bare)
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"close_not_before"', out["reason"])
+        windowed = {**bare, "recovery_owner": "outage-asks",
+                    "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                    "close_not_before": "2999-01-01T00:00:00Z",
+                    "close_not_after": "2999-01-01T00:15:00Z"}
+        code, out = self.gh("close-issue", windowed, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"expect_title_prefix"', out["reason"])
+        classified = {**bare, "expect_title_prefix": "Needs a person:",
+                      "expect_creator": "tiny-terminal"}
+        code, out = self.gh("close-issue", classified)
+        self.assertEqual(out["status"], "refused")
+        self.assertIn('"close_not_before"', out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+
     def test_a_create_deadline_passes_through_and_a_malformed_one_is_refused(self):
         # `not_after` is the create's execution deadline:
         # the broker checks its shape and passes it to the

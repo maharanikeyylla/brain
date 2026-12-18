@@ -1123,6 +1123,16 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 remaining = max(1, len(matches) - 1)
                 break
         survivor, number = matches[0][0], matches[1][0]
+        if login is None or record is None:
+            # A survivor close must name the classification
+            # it was selected under and carry its
+            # checkpoint window, owner and nonce: without
+            # the verified login or the record that holds
+            # the checkpoint, this close cannot be bound
+            # to its ask family, so it stays pending.
+            errors.append(f"{lane}: duplicate cleanup could not bind the close to its ask; still pending")
+            remaining = max(1, len(matches) - 1)
+            break
         if not checkpoint_intent(number, survivor):
             errors.append(f"{lane}: duplicate cleanup could not be checkpointed; no duplicate closed")
             remaining = max(1, len(matches) - 1)

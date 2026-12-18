@@ -2125,6 +2125,27 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         # does not hold.
         raise hand.HandError('a checkpointed survivor close needs "recovery_nonce", '
                              'the hex mark its checkpoint recorded')
+    if survivor is not None and not reopen_owed and close_floor is None:
+        # A survivor close carries a conditional reopen:
+        # if the survivor stops standing mid-close, this
+        # verb reopens the target. That undo is a
+        # recovery-shaped effect, so the close must be
+        # checkpointed like one — a window its recovery
+        # is entitled to undo, beside the owner and
+        # nonce the checks above then require — never
+        # a bare survivor name any caller can present
+        # against any own-repository pair.
+        raise hand.HandError('a survivor close needs "close_not_before", '
+                             'the checkpoint window its undo is entitled to')
+    if survivor is not None and not reopen_owed and (expect_prefix is None or expect_creator is None):
+        # The pair must be bound to the classification
+        # it was selected under: without both fields
+        # the conditional reopen could land on any
+        # own-repository issues a caller names, with
+        # no ask-family boundary for the hand to
+        # verify at close time.
+        raise hand.HandError('a survivor close needs "expect_title_prefix" and "expect_creator", '
+                             'the classification the pair was selected under')
     text = None
     if "comment" in body:
         text = guarded({"body": _string(body, "comment")}, "comment", {"repo": repo, "number": number}, judge)["body"]

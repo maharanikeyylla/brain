@@ -1916,6 +1916,27 @@ def gh(body: Json, entry: Json) -> Json:
         if "recovery_nonce" in args and "recovery_owner" not in args:
             raise _gh_shape(verb, '"recovery_nonce" needs "recovery_owner", '
                                   'the job that checkpointed the close')
+        # A survivor close carries a conditional
+        # reopen, so it is admitted only as a
+        # checkpointed, classification-bound close:
+        # the window pulls in the owner, nonce and
+        # principal checks, and the classification
+        # binds the pair to the ask family it was
+        # selected under. A bare survivor name would
+        # give a shared-bearer caller a conditional
+        # reopen on any own-repository pair.
+        if "survivor" in args and args.get("reopen_owed") is not True:
+            if "close_not_before" not in args:
+                raise _gh_shape(verb, 'a survivor close needs "close_not_before", '
+                                      'the checkpoint window its undo is entitled to')
+            if not (isinstance(args.get("expect_title_prefix"), str)
+                    and args["expect_title_prefix"].strip()):
+                raise _gh_shape(verb, 'a survivor close needs "expect_title_prefix", '
+                                      'the classification the pair was selected under')
+            if not (isinstance(args.get("expect_creator"), str)
+                    and args["expect_creator"].strip()):
+                raise _gh_shape(verb, 'a survivor close needs "expect_creator", '
+                                      'the classification the pair was selected under')
         # The owner name is asserted by whoever
         # presents it, and the nonce proves only
         # that its presenter read the checkpoint.
