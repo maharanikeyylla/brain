@@ -188,9 +188,20 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     fenced_admitting_keys: set[str] = set()
     fenced_terminal_admissions: set[str] = set()
     seen: set[str] = set()
+    orphan_terminal_admissions = {_admission(o) for o in orphans
+                                  if isinstance(o.get("terminal"), dict)}
     for raw in fenced_raw:
         item = {**raw, "do": "open_issue", "fenced": True} \
             if raw.get("do") == "open_issue_fenced" else {**raw, "fenced": True}
+        if not isinstance(item.get("terminal"), dict) \
+                and _admission(item) in orphan_terminal_admissions:
+            # The terminal orphan outranks this
+            # undecided checkpoint: leave it out of
+            # the dedup index so the orphan itself
+            # moves in below, instead of being
+            # skipped as the checkpoint's duplicate
+            # while the checkpoint is dropped.
+            continue
         op = _op_key(item)
         if op is not None:
             if op in fenced_ops:
@@ -204,8 +215,6 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             fenced_admitting_keys.add(_admitting_key(item))
         if isinstance(item.get("terminal"), dict):
             fenced_terminal_admissions.add(_admission(item))
-    orphan_terminal_admissions = {_admission(o) for o in orphans
-                                  if isinstance(o.get("terminal"), dict)}
     queued: list[dict] = []
     moved: list[dict] = []
 

@@ -2653,11 +2653,11 @@ class TickTest(unittest.TestCase):
                 raise OSError("disk full")
             real_save(items)
 
-        def failing_load():
+        def failing_load(**kwargs):
             loads["n"] += 1
             if loads["n"] >= 2:
                 raise self.tick_module.QueueUnreadable("torn")
-            return real_load()
+            return real_load(**kwargs)
 
         held = (0, {"held": True}, {"deferred": True, "rule": "paced"})
         with mock.patch.object(self.tick_module, "_save_deferred", side_effect=failing_save), \
@@ -6257,6 +6257,46 @@ class TickAdmissionReleaseTest(unittest.TestCase):
         loaded = self.tick._load_deferred()
         self.assertEqual(len(loaded), 1)
         self.assertEqual(loaded[0].get("terminal"), {"status": "refused"})
+
+    def test_an_accounting_read_does_not_let_a_save_clear_unseen_orphans(self):
+        orphan_item = {"do": "reply_x", "tick": "t24", "n": 0, "intent": {"text": "hi"}}
+        self.assertTrue(self.tick._append_orphan(orphan_item, {"status": "refused"}))
+        other = {"do": "post_x", "tick": "t25", "n": 0, "intent": {"text": "yo"}}
+        self.tick._save_deferred([dict(other)])
+        real_read = self.tick._read_queue
+        failed = {"orphan": False}
+
+        def flaky_read(path):
+            if path == self.tick._orphan_path() and not failed["orphan"]:
+                failed["orphan"] = True
+                raise self.tick.QueueUnreadable("terminal-orphans.json: PermissionError")
+            return real_read(path)
+
+        with mock.patch.object(self.tick, "_read_queue", side_effect=flaky_read):
+            loaded = self.tick._load_deferred()
+        self.assertEqual([i["tick"] for i in loaded], ["t25"])
+        # The accounting read sees the orphan now; the
+        # saving snapshot never imported it.
+        self.tick._terminal_charge_keys()
+        self.tick._save_deferred(loaded)
+        self.assertTrue(self.tick._orphan_path().exists())
+        kept = self.tick._read_queue(self.tick._orphan_path())
+        self.assertEqual([(i["tick"], i["terminal"]) for i in kept], [("t24", {"status": "refused"})])
+
+    def test_an_unreadable_orphan_file_holds_undecided_dispatch(self):
+        item = {"do": "post_x", "tick": "t26", "n": 0, "intent": {"text": "hi"}}
+        self.tick._save_deferred([dict(item)])
+        real_read = self.tick._read_queue
+
+        def unreadable_orphan(path):
+            if path == self.tick._orphan_path():
+                raise self.tick.QueueUnreadable("terminal-orphans.json: PermissionError")
+            return real_read(path)
+
+        with mock.patch.object(self.tick, "_read_queue", side_effect=unreadable_orphan):
+            got = self.tick.resume(time.monotonic() + 300)
+        self.assertEqual(got, [])
+        self.assertEqual([i["tick"] for i in self.tick._load_deferred()], ["t26"])
 
     def _expired_post(self):
         item = {"do": "post_x", "tick": "t23", "n": 0, "rule": "pacing",

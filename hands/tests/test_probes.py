@@ -244,5 +244,26 @@ class DeferredRepair(unittest.TestCase):
             self.assertFalse((tick_dir / "terminal-orphans.json").exists())
 
 
+    def test_the_repair_keeps_a_terminal_orphan_over_its_fenced_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            tick_dir = state / "tick"
+            tick_dir.mkdir(parents=True)
+            create = {"do": "open_issue", "tick": "t9", "n": 0,
+                      "op": "abcdef0123456789",
+                      "intent": {"do": "open_issue", "title": "hi"}}
+            (tick_dir / "deferred-fenced.json").write_text(
+                json.dumps([{**create, "do": "open_issue_fenced", "fenced": True}]) + "\n")
+            (tick_dir / "terminal-orphans.json").write_text(
+                json.dumps([{**create, "terminal": {"status": "refused"}}]) + "\n")
+            ok, why = last_good._repair_deferred_queue(state)
+            self.assertTrue(ok, why)
+            fenced = json.loads((tick_dir / "deferred-fenced.json").read_text())
+            terminal = [i for i in fenced if i["tick"] == "t9"]
+            self.assertEqual(len(terminal), 1)
+            self.assertEqual(terminal[0]["terminal"], {"status": "refused"})
+            self.assertFalse((tick_dir / "terminal-orphans.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

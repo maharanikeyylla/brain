@@ -2451,6 +2451,13 @@ def _orphan_path() -> Path:
 #: them leaves the file for the next load.
 _orphan_import: set[str] | None = None
 
+#: Whether the accounting load could not read the
+#: orphan file. While it stands unreadable, a
+#: terminal record may be hiding beside an
+#: undecided queue copy, so no undecided item
+#: may dispatch on that snapshot.
+_orphan_unreadable: bool = False
+
 
 def _append_orphan(item: Mapping[str, Any], record: Json) -> bool:
     """Preserves a decided item's terminal record
@@ -2570,7 +2577,7 @@ def _admitting_key(item: Mapping[str, Any]) -> str:
                                     "rule", "counted")})
 
 
-def _load_deferred() -> list[Json]:
+def _load_deferred(account_orphans: bool = True) -> list[Json]:
     fenced: list[Json] = []
     fenced_ops: set[str] = set()
     fenced_create_keys: set[str] = set()
@@ -2682,14 +2689,23 @@ def _load_deferred() -> list[Json]:
                 fenced.append(back)
         else:
             queued.append(item)
-    global _orphan_import
+    global _orphan_import, _orphan_unreadable
     try:
         orphans = _read_queue(_orphan_path())
     except QueueUnreadable:
         orphans = []
-        _orphan_import = None
+        if account_orphans:
+            _orphan_import = None
+            _orphan_unreadable = True
     else:
-        _orphan_import = {_queue_key(o) for o in orphans}
+        if account_orphans:
+            # Only the load whose snapshot a save
+            # will write may account orphans: an
+            # accounting or readback load must not
+            # change which orphans that save may
+            # clear, nor lift the unreadable hold.
+            _orphan_import = {_queue_key(o) for o in orphans}
+            _orphan_unreadable = False
     standing = {(i.get("tick"), i.get("n", 0), i.get("do")): i for i in [*fenced, *queued]}
     for orphan in orphans:
         key = (orphan.get("tick"), orphan.get("n", 0), orphan.get("do"))
@@ -3066,10 +3082,20 @@ def resume(deadline: float) -> list[Json]:
     items = _load_deferred()
     if not items:
         return []
+    # An unreadable orphan file may hide a
+    # terminal record beside an undecided copy:
+    # dispatching that copy would send work a
+    # decision already refused. Terminal records
+    # still finalize; undecided items hold for
+    # the next readable beat.
+    orphans_unreadable = _orphan_unreadable
     results: list[Json] = []
     kept: list[Json] = []
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
+        if orphans_unreadable and not isinstance(item.get("terminal"), dict):
+            kept.append(item)
+            continue
         kept_before = len(kept)
         entry: Json = {"do": do, "charge_key": f"{item.get('tick')}:{item.get('n', 0)}"}
         # A create already queued as uncertain keeps
@@ -3900,7 +3926,7 @@ def resume(deadline: float) -> list[Json]:
             if entry.get("status") == "deferred" and len(kept) > kept_before:
                 try:
                     retained = any(i.get("tick") == item.get("tick") and i.get("n") == item.get("n")
-                                   and i.get("do") == do for i in _load_deferred())
+                                   and i.get("do") == do for i in _load_deferred(account_orphans=False))
                 except (OSError, QueueUnreadable):
                     # An unreadable readback proves
                     # neither retention nor absence: the
@@ -4111,7 +4137,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                     if paced:
                         entry["paced"] = paced
                     if paced and paced.get("deferred") and do in HELD_ONE and any(
-                            i.get("do") == do for i in _load_deferred()):
+                            i.get("do") == do for i in _load_deferred(account_orphans=False)):
                         out = {**out, "refused": f"{out.get('refused') or 'held'}; another {do} of yours is already held"
                                " for this and goes out first, so this one was not kept"}
                         _landed(entry, do, intent, code, out, parked, set_now)
@@ -4181,7 +4207,7 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                 try:
                                     retained = any(i.get("tick") == tick and i.get("n") == n
                                                    and i.get("do") == do
-                                                   for i in _load_deferred())
+                                                   for i in _load_deferred(account_orphans=False))
                                 except (OSError, QueueUnreadable):
                                     retained = False
                             if retained:
@@ -4810,7 +4836,7 @@ def _terminal_charge_keys() -> list[str]:
     records stand either way, and the next readable
     beat names them again."""
     try:
-        items = _load_deferred()
+        items = _load_deferred(account_orphans=False)
     except QueueUnreadable:
         return []
     return [f"{i.get('tick')}:{i.get('n', 0)}" for i in items
