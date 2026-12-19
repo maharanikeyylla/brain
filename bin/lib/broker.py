@@ -220,15 +220,28 @@ def install(port: int, token: str) -> None:
     # and bin/box read it (state/ is outside the mind's
     # grants): with BROKER_PORT=0 the box derives its
     # protected destination from this record, never
-    # from the mind-writable .broker-url above.
+    # from the mind-writable .broker-url above. The
+    # record names this broker instance beside the
+    # port — pid and start time as one readiness
+    # record — so the box can tell the publication
+    # of the broker holding the lock from a stale
+    # record a successor has not replaced yet. The
+    # same readiness lands in the mind's home, where
+    # a boxed tool's client re-verifies it at send
+    # time against the instance the box captured.
+    instance = _instance()
     try:
         port_path = hand.state_dir() / "broker-port"
         port_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = port_path.with_suffix(".tmp")
-        tmp.write_text(f"{port}\n", encoding="utf-8")
+        tmp.write_text(f"{port} {instance}\n", encoding="utf-8")
         tmp.replace(port_path)
     except OSError:
         pass  # a fixed configured port needs no record; an ephemeral one retries next start
+    try:
+        mind_home.write((), ".broker-ready", f"{port} {instance}\n", 0o644)
+    except OSError:
+        pass  # boxed clients then fail closed on the ephemeral path, never open
 
 
 # --- state/home/library: the skills the mind opens when it needs them ------------------
@@ -289,6 +302,20 @@ def install_library() -> None:
 
 def port() -> int:
     return hand.number("BROKER_PORT", DEFAULT_PORT, 0, 65535)
+
+
+def _instance() -> str:
+    """This broker process as `pid starttime`: the
+    pair a port record names so a reader can tell
+    this publication from a dead broker's record
+    or a successor's. The start time keeps a
+    reused pid from impersonating the instance."""
+    try:
+        stat = Path(f"/proc/{os.getpid()}/stat").read_text()
+        starttime = stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        starttime = ""
+    return f"{os.getpid()} {starttime}".strip()
 
 
 def _hold_port_lock():
@@ -2546,12 +2573,26 @@ def serve() -> int:
         pass
     finally:
         server.server_close()
-        if port_lock is not None:
-            port_lock.close()
+        # The record goes before the lock does, and
+        # only while it still names this instance: a
+        # successor that acquired the lock and
+        # published its own record in between must
+        # never have its publication removed by the
+        # process it replaced. The lock is released
+        # in cleanup even when unlinking fails.
         try:
-            (hand.state_dir() / "broker-port").unlink(missing_ok=True)
+            port_path = hand.state_dir() / "broker-port"
+            fields = port_path.read_text(encoding="utf-8").split()
+            if len(fields) >= 2 and fields[1] == str(os.getpid()):
+                port_path.unlink(missing_ok=True)
         except OSError:
             pass  # the released lock already fails the record closed
+        try:
+            mind_home.write((), ".broker-ready", "", 0o644)
+        except OSError:
+            pass  # a stale readiness names a dead instance; clients fail closed on it
+        if port_lock is not None:
+            port_lock.close()
     return 0
 
 

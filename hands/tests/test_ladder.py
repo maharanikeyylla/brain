@@ -198,6 +198,47 @@ class LadderTest(unittest.TestCase):
                 cli.propose(None, dict(PROPOSAL), FakeGitHub())
         self.assertEqual(self.pending_rows(), [])
 
+    def test_a_dry_run_never_retires_an_invalid_repository_reservation(self):
+        # A pending reservation saved under a
+        # repository the hand rejects could never
+        # have reached GitHub, so a live retry
+        # retires it — but a rehearsal changes no
+        # stored state: the preview leaves the row
+        # standing and only the live retry cleans it.
+        self.seed_pending("brain")
+        with self.assertRaises(hand.HandError):
+            cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(len(self.pending_rows()), 1)
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        gh = FakeGitHub()
+        cli.propose(None, dict(PROPOSAL), gh)
+        self.assertEqual(len(gh.opened), 1)
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_a_guard_refusal_on_replay_releases_the_reservation(self):
+        # The process stopped after reserving A;
+        # the replay meets a guard refusal and the
+        # hand's reconciliation proves no earlier
+        # create stands. No ledger row will ever
+        # confirm a rejection, so the refusal itself
+        # releases the reservation live — corrected
+        # words can go instead of replaying the
+        # refused draft forever. A rehearsal still
+        # releases nothing.
+        from teeny_hands.gh import actions
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue", side_effect=hand.Refused("held", rule="test")), \
+                mock.patch.object(cli, "_confirmed_rejection", return_value=False):
+            with self.assertRaises(hand.Refused):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(len(self.pending_rows()), 1)
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        with mock.patch.object(actions, "open_issue", side_effect=hand.Refused("held", rule="test")), \
+                mock.patch.object(cli, "_confirmed_rejection", return_value=False):
+            with self.assertRaises(hand.HandError):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+
     def test_a_different_fence_under_the_same_title_is_not_the_pending_proposals_success(self):
         # Proposal A was reserved, then the process
         # stopped. Proposal B shares A's title but

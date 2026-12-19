@@ -407,6 +407,35 @@ class ModelChangeTest(Scratch):
         self.assertEqual(autonomy.open_issue(self.root, self.secrets, gh)["why"], "nothing pending")
         self.assertEqual(gh.open_issue.call_count, 1)
 
+    def test_an_invalid_issue_repository_is_never_pinned(self):
+        # LADDER_ISSUE_REPO=brain: no create could
+        # reach GitHub under it, so the draft is
+        # never pinned to the slug — correcting the
+        # setting lets the next run file. A slug
+        # saved by an older run is replaced the
+        # same way.
+        autonomy.record_models(self.root, self.secrets, at=1795000000)
+        self.change_model("model-b")
+        self.env("teeny.env", LADDER_ISSUES="1", DRY_RUN="0", GITHUB_TOKEN="<redacted>",
+                 LADDER_ISSUE_REPO="brain")
+        hand._ENV_CACHE = None
+        gh = mock.Mock()
+        out = autonomy.open_issue(self.root, self.secrets, gh)
+        self.assertFalse(out["opened"])
+        self.assertIn("not OWNER/REPO", out["why"])
+        gh.open_issue.assert_not_called()
+        pending = json.loads((self.secrets / "autonomy" / "issue-pending.json").read_text())
+        self.assertNotIn("repo", pending)
+        pending["repo"] = "brain"
+        (self.secrets / "autonomy" / "issue-pending.json").write_text(json.dumps(pending))
+        self.env("teeny.env", LADDER_ISSUES="1", DRY_RUN="0", GITHUB_TOKEN="<redacted>",
+                 LADDER_ISSUE_REPO="tiny-terminal/brain")
+        hand._ENV_CACHE = None
+        gh.open_issue.return_value = {"number": 7, "html_url": "https://github.com/tiny-terminal/brain/issues/7"}
+        out = autonomy.open_issue(self.root, self.secrets, gh)
+        self.assertEqual((out["opened"], out["number"]), (True, 7))
+        self.assertEqual(gh.open_issue.call_args.args[:2], ("tiny-terminal", "brain"))
+
     def test_a_draft_prepared_during_the_send_survives_it(self):
         # A model change lands while the first draft's
         # send is in flight and prepares a newer draft:

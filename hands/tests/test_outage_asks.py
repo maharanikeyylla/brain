@@ -2765,6 +2765,29 @@ class RunUnitTest(unittest.TestCase):
                                              {"at": "2026-12-16T08:00:00.500Z"}]}]}
         self.assertEqual(mod.judge_receipts(pulse, at)[0], "down")
 
+    def test_pulse_jobs_output_judges_down_at_the_receipts_judge(self):
+        # Producer to judge, no hand-written stamps:
+        # pulse.jobs() serializes the receipts
+        # failures (fractional milliseconds from the
+        # cron store) and judge_receipts() reads
+        # that exact output back as down.
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        import pulse
+        from unittest import mock
+        mod = self.run_mod
+        at = mod.parse_time("2026-12-16T12:00:00Z")
+        base_ms = int(at.timestamp() * 1000)
+        core_jobs = [{"id": "r1", "name": "teeny.receipts", "job_type": "script",
+                      "expression": "0 * * * *", "enabled": True}]
+        core_runs = [
+            {"job_id": "r1", "status": "error", "finished_ms": base_ms - 2 * 3600 * 1000 + 500},
+            {"job_id": "r1", "status": "error", "finished_ms": base_ms - 4 * 3600 * 1000 + 250},
+        ]
+        with mock.patch.object(pulse.cron_store, "jobs", return_value=core_jobs), \
+                mock.patch.object(pulse.cron_store, "runs", return_value=core_runs):
+            jobs = pulse.jobs(at.timestamp() - 86400)
+        self.assertEqual(mod.judge_receipts({"jobs": jobs}, at)[0], "down")
+
     def test_a_failed_checkpoint_stops_before_cleanup(self):
         # The early checkpoint cannot replace
         # state.json: the streak reset is not on

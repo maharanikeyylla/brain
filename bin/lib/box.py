@@ -214,22 +214,75 @@ def broker_port() -> int | None:
     configured = hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535)
     if configured:
         return configured
+    record = _broker_record()
+    return record[0] if record else None
+
+
+def _lock_holder_pid(lock_path: Path) -> int | None:
+    """The pid holding LOCK_PATH's flock, from
+    /proc/locks; None when it cannot be told."""
     try:
-        recorded = int((hand.state_dir() / "broker-port").read_text(encoding="utf-8").strip())
+        st = lock_path.stat()
+        wanted = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        for line in Path("/proc/locks").read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 6 and fields[1] == "FLOCK" and fields[5] == wanted:
+                return int(fields[4])
     except (OSError, ValueError):
         return None
-    if not 1 <= recorded <= 65535:
-        return None
+    return None
+
+
+def _broker_record() -> tuple[int, str] | None:
+    """The ephemeral broker's readiness record —
+    (port, "pid:starttime") — verified as the
+    publication of the broker holding the port
+    lock right now. The lock alone never vouches
+    for a record: a successor takes the lock
+    before it replaces the record, and in that
+    interval the old port may belong to any local
+    process. The record must name the lock's
+    holder, alive with the start time it
+    recorded; anything else fails closed."""
     try:
-        with open(hand.state_dir() / "broker-port.lock", "a+") as lock:
+        fields = (hand.state_dir() / "broker-port").read_text(encoding="utf-8").split()
+        recorded = int(fields[0])
+        pid = int(fields[1])
+        starttime = fields[2]
+    except (OSError, ValueError, IndexError):
+        return None
+    if not 1 <= recorded <= 65535 or pid <= 0 or not starttime.isdigit():
+        return None
+    lock_path = hand.state_dir() / "broker-port.lock"
+    try:
+        with open(lock_path, "a+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return recorded  # a live broker holds it
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            return None  # nobody holds it: the record is stale
+                pass  # a live broker holds it; whose record stands is checked below
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return None  # nobody holds it: the record is stale
     except OSError:
         return None
+    holder = _lock_holder_pid(lock_path)
+    if holder is not None and holder != pid:
+        return None  # a successor holds the lock; this record is not its publication
+    if _starttime(pid) != starttime:
+        return None  # the recorded instance is gone (or its pid was reused)
+    return recorded, f"{pid}:{starttime}"
+
+
+def broker_instance() -> str | None:
+    """The verified broker instance ("pid:starttime")
+    behind broker_port()'s ephemeral record, for
+    the tool's client to re-verify at send time;
+    None on the fixed-port path, which needs no
+    record."""
+    if hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535):
+        return None
+    record = _broker_record()
+    return record[1] if record else None
 
 
 def network_closed() -> bool:
@@ -509,8 +562,15 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                # The one destination a tool-authenticated
                # request may go to, derived here from
                # secrets/teeny.env (broker_port), never
-               # from state/home/.broker-url.
-               **({"TEENY_BROKER_URL": f"http://127.0.0.1:{port}"} if port else {})}
+               # from state/home/.broker-url. On the
+               # ephemeral path the verified broker
+               # instance rides along, so the client
+               # can re-verify at send time that the
+               # listener is still that broker — not a
+               # successor's predecessor record, and not
+               # whatever bound the port after a stop.
+               **({"TEENY_BROKER_URL": f"http://127.0.0.1:{port}"} if port else {}),
+               **({"TEENY_BROKER_INSTANCE": instance} if (instance := broker_instance()) else {})}
         # An orphan of the tool is handed to this process, so it can be found.
         ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         old = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}

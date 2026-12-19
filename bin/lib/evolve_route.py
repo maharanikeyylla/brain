@@ -588,12 +588,17 @@ def _valid_filing_repo(repo: Any) -> bool:
     `.git` suffix. A setting like `brain` fails
     here, before it can be saved into a filing
     reservation every retry would replay."""
-    if not isinstance(repo, str) or repo.count("/") != 1:
+    # The hand's own validator decides, not a copy
+    # of its alphabets: `-brain` and
+    # `tiny--terminal` fail here exactly as they
+    # fail before send, so neither can pin a
+    # reservation a corrected setting cannot move.
+    try:
+        from teeny_hands.gh.client import split_repo
+        split_repo(repo)
+    except Exception:  # noqa: BLE001 - any refusal is an invalid slug
         return False
-    owner, name = repo.split("/")
-    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", owner)
-                and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", name)
-                and name not in (".", "..") and not name.endswith(".git"))
+    return True
 
 
 def _append_record(log_path: Path, record: Json) -> None:

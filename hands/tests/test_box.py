@@ -124,7 +124,13 @@ class BrokerPortTest(Scratch):
         self.addCleanup(self.env.stop)
         box.hand._ENV_CACHE = None
         self.addCleanup(setattr, box.hand, "_ENV_CACHE", None)
-        (self.root / "state" / "broker-port").write_text("45678\n")
+        self.record(45678)
+
+    def record(self, port, pid=None, starttime=None):
+        pid = os.getpid() if pid is None else pid
+        if starttime is None:
+            starttime = box._starttime(pid)
+        (self.root / "state" / "broker-port").write_text(f"{port} {pid} {starttime}\n")
 
     def test_a_stale_port_record_authorizes_nothing(self):
         self.assertIsNone(box.broker_port())
@@ -137,10 +143,91 @@ class BrokerPortTest(Scratch):
         # The broker is gone: its record is stale again.
         self.assertIsNone(box.broker_port())
 
+    def test_a_successors_lock_never_vouches_for_the_old_record(self):
+        # The old broker stopped; a successor holds
+        # the lock but has not replaced the record
+        # yet. The record names the dead instance,
+        # so the old port authorizes nothing even
+        # though a live broker holds the lock.
+        import fcntl
+        self.record(45678, pid=999999, starttime="1")
+        with open(self.root / "state" / "broker-port.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIsNone(box.broker_port())
+            self.assertIsNone(box.broker_instance())
+
+    def test_a_reused_pid_never_vouches_for_the_record(self):
+        import fcntl
+        self.record(45678, starttime="1")
+        with open(self.root / "state" / "broker-port.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIsNone(box.broker_port())
+
     def test_a_configured_port_needs_no_record(self):
         self.settings(BOX="1", BROKER_PORT="7790")
         box.hand._ENV_CACHE = None
         self.assertEqual(box.broker_port(), 7790)
+
+
+class BrokerClientInstanceTest(Scratch):
+    """At send time the boxed client re-verifies
+    the broker instance the box captured at
+    launch: a broker that stopped or was replaced
+    after lookup leaves a listener the tool token
+    must never reach."""
+
+    def setUp(self):
+        super().setUp()
+        import unittest.mock
+        import broker_client
+        self.client = broker_client
+        self.home = self.root / "state" / "home"
+        (self.home / ".broker-url").write_text("http://127.0.0.1:45678\n")
+        (self.home / ".broker-token").write_text("the-broker-token\n")
+        self.instance = f"{os.getpid()}:{box._starttime(os.getpid())}"
+        env = {"TEENY_BOX": "probe", "TEENY_BROKER_HOME": str(self.home),
+               "TEENY_BROKER_URL": "http://127.0.0.1:45678",
+               "TEENY_BROKER_INSTANCE": self.instance}
+        patcher = unittest.mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ready(self, text):
+        (self.home / ".broker-ready").write_text(text)
+
+    def test_a_stopped_brokers_port_receives_no_token(self):
+        # Clean stop cleared the readiness: the
+        # call is refused before any request, so
+        # whatever bound the port next gets nothing.
+        self.ready("")
+        with unittest.mock.patch.object(self.client.urllib.request, "build_opener") as opener:
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out["client_error"], "not_sent")
+        opener.assert_not_called()
+
+    def test_a_successors_readiness_receives_no_token(self):
+        # The successor published its own instance:
+        # this run's destination belonged to the
+        # predecessor, so nothing is sent.
+        self.ready(f"45678 {os.getpid()} 1\n")
+        with unittest.mock.patch.object(self.client.urllib.request, "build_opener") as opener:
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out["client_error"], "not_sent")
+        opener.assert_not_called()
+
+    def test_the_verified_instance_still_sends(self):
+        pid, starttime = self.instance.split(":")
+        self.ready(f"45678 {pid} {starttime}\n")
+        reply = unittest.mock.Mock()
+        reply.read.return_value = b'{"status": "ok"}'
+        reply.__enter__ = unittest.mock.Mock(return_value=reply)
+        reply.__exit__ = unittest.mock.Mock(return_value=False)
+        opener = unittest.mock.Mock()
+        opener.open.return_value = reply
+        with unittest.mock.patch.object(self.client.urllib.request, "build_opener", return_value=opener):
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out, {"status": "ok"})
+
 
 
 @unittest.skipUnless(jail.available(), "this kernel has no Landlock (ABI 3) to jail with")

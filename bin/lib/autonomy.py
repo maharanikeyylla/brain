@@ -521,6 +521,26 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
         # the hand cannot match to the landed issue. A new
         # draft still takes the current configuration.
         repo = issue.get("repo") or hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
+        # A destination the hand would reject before
+        # sending (a bare `brain` from the setting)
+        # is never pinned to the draft: no create
+        # could have reached GitHub under it, so a
+        # saved invalid slug is replaced by the
+        # current setting instead of replayed after
+        # the operator corrects it. A valid saved
+        # destination and its operation stand.
+        from teeny_hands.gh.client import split_repo
+        try:
+            split_repo(repo)
+        except Exception:
+            repo = hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
+            try:
+                split_repo(repo)
+            except Exception:
+                return {"opened": False,
+                        "why": f"LADDER_ISSUE_REPO {repo!r} is not OWNER/REPO; nothing was pinned or sent",
+                        "title": issue["title"]}
+            issue = {**issue, "op": None}
         op = issue.get("op") or hashlib.sha256(
             f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
         ).hexdigest()[:32]

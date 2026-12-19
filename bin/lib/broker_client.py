@@ -510,6 +510,31 @@ def _recovery_bearing(path: str, body: dict) -> bool:
     return isinstance(args, dict) and ("recovery_nonce" in args or args.get("reopen_owed") is True)
 
 
+def _broker_ready() -> tuple[int, str] | None:
+    """The broker's published readiness beside this
+    client — (port, "pid:starttime") — or None
+    when it cannot be read as one."""
+    try:
+        fields = _broker_file(".broker-ready").read_text().split()
+        port, pid, starttime = int(fields[0]), int(fields[1]), fields[2]
+    except (OSError, ValueError, IndexError):
+        return None
+    if not 1 <= port <= 65535 or pid <= 0 or not starttime.isdigit():
+        return None
+    return port, f"{pid}:{starttime}"
+
+
+def _starttime_of(pid: str) -> str | None:
+    """A process's start time from /proc, or None
+    when it cannot be read (a jail may not grant
+    /proc; the readiness check still stands)."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def _call(path: str, body: dict) -> dict:
     url = _broker_file(".broker-url").read_text().strip()
     token = _broker_file(".broker-token").read_text().strip()
@@ -537,6 +562,32 @@ def _call(path: str, body: dict) -> dict:
             return {"status": "error", "client_error": "not_sent",
                     "error": "the broker url beside this client is not the protected "
                              "broker destination; the tool token was not sent"}
+        instance = os.environ.get("TEENY_BROKER_INSTANCE")
+        if instance:
+            # The destination was derived from an
+            # ephemeral port record at launch; the
+            # broker behind it must still be the
+            # instance the box verified then. The
+            # readiness the broker published in this
+            # home must name that instance on that
+            # port, and the instance must still be
+            # the live process it recorded — a broker
+            # that stopped (cleanly, clearing its
+            # readiness, or replaced by a successor
+            # publishing its own) leaves a listener
+            # this run's credentials must never reach,
+            # whatever bound the port next.
+            ready = _broker_ready()
+            if ready is None or ready[0] != parts.port or ready[1] != instance:
+                return {"status": "error", "client_error": "not_sent",
+                        "error": "the broker instance behind the protected destination "
+                                 "could not be verified; the tool token was not sent"}
+            pid, _, starttime = instance.partition(":")
+            live = _starttime_of(pid)
+            if live is not None and live != starttime:
+                return {"status": "error", "client_error": "not_sent",
+                        "error": "the broker instance behind the protected destination "
+                                 "is gone; the tool token was not sent"}
         if _recovery_bearing(path, body) and not os.environ.get("TEENY_BOX_TOKEN"):
             # Registration failed, so this run holds
             # no principal the broker could bind a

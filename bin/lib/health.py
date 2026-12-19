@@ -2433,6 +2433,36 @@ def _issue_reopen_history(api: Any, owner: str, name: str,
     return None
 
 
+def _issue_was_renamed(repo: str, number: int) -> bool | None:
+    """Whether the issue's events carry a rename:
+    True when one stands, False when the whole
+    history reads without one, None when the
+    events cannot be read and nothing is proven.
+    A rename is how an issue is repurposed for
+    another incident; where two incidents' titles
+    can read identically, it is the evidence that
+    tells this incident's issue from theirs."""
+    from teeny_hands.gh.client import GitHubApi, split_repo
+    try:
+        owner, name = split_repo(repo)
+        api = GitHubApi.from_settings()
+    except Exception:  # noqa: BLE001 - unreadable proves nothing
+        return None
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
+                           query=(("per_page", "100"), ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing
+            return None
+        if not isinstance(got, list):
+            return None
+        if any(isinstance(event, Mapping) and event.get("event") == "renamed" for event in got):
+            return True
+        if len(got) < 100:
+            return False
+    return None
+
+
 # The openings of the recovery comments the health
 # close paths post (this version's and the older
 # checker's), plus this version's marker: what a
@@ -3581,11 +3611,12 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                     # — still this incident's name and
                     # moment, never the family prefix.
                     names = {parts[1]}
+                    styled_name = parts[1]
                     try:
                         from teeny_hands.guard.style import apply_house_style
-                        styled = apply_house_style(parts[1]).text.strip()
-                        if styled:
-                            names.add(styled)
+                        styled_name = apply_house_style(parts[1]).text.strip() or parts[1]
+                        if styled_name:
+                            names.add(styled_name)
                     except Exception:  # noqa: BLE001 - the raw name still binds as before
                         pass
                     bound = any(re.fullmatch(
@@ -3593,6 +3624,44 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         + r" has failed \d+ runs in a row \(since "
                         + re.escape(_when(since)) + r"\)", title) is not None
                         for name in names)
+                    if bound:
+                        # Styling can make two playbooks'
+                        # titles identical (`clean` and
+                        # `clean-dyor` in the same minute):
+                        # the title alone then cannot tell
+                        # this incident's issue from the
+                        # other playbook's. When this
+                        # record's name is ambiguous that
+                        # way — styling changed it, or it
+                        # is itself a styled form another
+                        # name could produce — the binding
+                        # needs evidence the title cannot
+                        # carry: the issue was filed in
+                        # this incident's own window, and
+                        # no rename ever repurposed it.
+                        # Without that evidence the close
+                        # waits instead of closing the
+                        # wrong issue.
+                        ambiguous = styled_name != parts[1]
+                        if not ambiguous:
+                            try:
+                                ambiguous = any(
+                                    apply_house_style(parts[1] + suffix).text.strip() == parts[1]
+                                    for suffix in ("-dyor", "-nfa"))
+                            except Exception:  # noqa: BLE001 - styling unknown: the title decides as before
+                                ambiguous = False
+                        if ambiguous:
+                            created = _iso_stamp(found.get("created_at"))
+                            opened = alarm.get("opened_at")
+                            filed_here = (created is not None and _usable_stamp(opened)
+                                          and float(opened) - 300 <= created <= float(opened) + 3600)
+                            renamed = _issue_was_renamed(repo, int(number))
+                            if renamed:
+                                alarm["close_superseded_by_retitle"] = True
+                                return {"retitled": True,
+                                        "issue_error": "the alarm issue was retitled for another incident "
+                                                       "before its recovery close was sent, so it is left open"}
+                            bound = filed_here and renamed is False
         elif ref.startswith("cron:"):
             stamps = [alarm.get("opened_at")]
             try:
@@ -3681,6 +3750,16 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             api = GitHubApi.from_settings()
             found = api.issue(owner, name, int(number))
         except Exception:  # noqa: BLE001 - unverifiable state: do not close blind
+            return {"issue_error": "the alarm issue's state could not be verified before"
+                                   + (" retrying its close" if retry else " its recovery close")
+                                   + "; the next check tries again"}
+        if not isinstance(found, Mapping):
+            # A read that answers no issue (None)
+            # proves nothing either: falling through
+            # would skip the reopen-history check
+            # below, and a later identity read that
+            # succeeds could close an issue an
+            # operator reopened. The close waits.
             return {"issue_error": "the alarm issue's state could not be verified before"
                                    + (" retrying its close" if retry else " its recovery close")
                                    + "; the next check tries again"}
@@ -6392,7 +6471,14 @@ def check() -> Json:
                     alarm = _raise(state, now, holds, errors)
                     out["alarm"] = "raised"
                 state["alarm"] = alarm
+                # The refusal rides beside the error:
+                # on a retry whose create stands
+                # uncertain, `alarm_noted` sends no
+                # new stimulus, so this output is the
+                # only place the standing guard
+                # refusal can be seen.
                 out.update(issue=_confirmed_issue(alarm), issue_error=alarm.get("issue_error"),
+                           issue_refusal=alarm.get("issue_refusal"),
                            issue_dry_run=alarm.get("issue_dry_run"))
             # Recovered incidents' GitHub work retries
             # on failing checks too: a successor outage

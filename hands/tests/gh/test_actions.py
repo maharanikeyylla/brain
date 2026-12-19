@@ -1512,6 +1512,48 @@ class IssueTest(Scratch):
         self.assertEqual(unscoped[5], {"witness_title": "repurposed by an operator",
                                        "witness_closed_at": "2026-12-16T12:01:00Z"})
 
+    def test_the_fallback_witness_must_name_the_standing_closure(self):
+        # Checkpoint B's witness names an older,
+        # already-undone closure; checkpoint A's
+        # witness names the closure that stands. A
+        # newer undispatched intent blocks the main
+        # path, and the fallback must select A's
+        # witness — selecting B's would let B's
+        # nonce mismatch retire A's repair.
+        repo = "tiny-terminal/brain"
+        nonce_a = "0123456789abcdef0123456789abcdef"
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1000"}):
+            a = actions._record_close_intent(repo, 41, 40, owner="outage-asks", nonce=nonce_a)
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1001"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, a))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1002"}):
+            self.assertTrue(actions._record_close_dispatched(
+                repo, 41, 40, a, "confirmed",
+                witness={"witness_title": "the standing ask",
+                         "witness_closed_at": "2026-12-16T12:10:00Z"}))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1003"}):
+            b = actions._record_close_intent(repo, 41, 40, owner="another-job",
+                                             nonce="fedcba9876543210fedcba9876543210")
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1004"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, b))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1005"}):
+            self.assertTrue(actions._record_close_dispatched(
+                repo, 41, 40, b, "confirmed",
+                witness={"witness_title": "the standing ask",
+                         "witness_closed_at": "2026-12-16T12:01:00Z"}))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1006"}):
+            c = actions._record_close_intent(repo, 41, 40, owner="third-job",
+                                             nonce="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1007"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, c))
+        import datetime as _dt
+        standing = _dt.datetime(2026, 12, 16, 12, 10, tzinfo=_dt.timezone.utc).timestamp()
+        got = actions._close_intent_at(repo, 41, 40, standing + 300,
+                                       standing_closed_at=standing)
+        self.assertEqual(got[0], "found")
+        self.assertEqual(got[1], a)
+        self.assertEqual(got[5]["witness_closed_at"], "2026-12-16T12:10:00Z")
+
     def test_a_guard_refusal_still_confirms_a_create_that_landed(self):
         # The guard now refuses the draft, but the
         # earlier attempt under this identity already

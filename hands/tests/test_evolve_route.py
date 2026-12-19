@@ -415,6 +415,29 @@ class RoutedLogLinesThatDoNotParse(unittest.TestCase):
                                           "2026-12-03T01:00:00Z")
             self.assertEqual(got["issue"], 101)
 
+    def test_slugs_the_hand_rejects_never_reserve(self):
+        # The filing validator must match the hand's
+        # split_repo exactly: a name starting with a
+        # hyphen and an owner with a doubled hyphen
+        # are refused before any reservation, exactly
+        # as the hand would refuse them before send.
+        import tempfile
+        for repo in ("tiny-terminal/-brain", "tiny--terminal/brain",
+                     "-tiny-terminal/brain", "tiny-terminal-/brain"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "routed.jsonl"
+                publisher = LabelPublisher()
+                route = {"family": "refusals:x:duplicate", "findings": ["f:refusals:x:duplicate"],
+                         "frozen": ["hands/x"], "title": "t", "text": "b"}
+                got = evolve_route.file_issue(route, repo, publisher, path,
+                                              "2026-12-03T00:00:00Z")
+                self.assertIn("not OWNER/REPO", got["error"], repo)
+                self.assertEqual(publisher.issues, [], repo)
+                self.assertFalse(any(r.get("filing") for r in evolve_route.read_log(path)), repo)
+                got = evolve_route.file_issue(route, "tiny-terminal/brain", publisher, path,
+                                              "2026-12-03T01:00:00Z")
+                self.assertEqual(got["issue"], 101, repo)
+
     def test_a_reservation_under_an_invalid_repository_is_discarded(self):
         # A reservation saved before validation existed
         # names `brain`: it never reached GitHub, so

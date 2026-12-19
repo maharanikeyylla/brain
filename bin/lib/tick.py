@@ -2401,7 +2401,11 @@ def _read_queue(path: Path) -> list[Json]:
         raise QueueUnreadable(f"{path.name}: {type(exc).__name__}") from exc
     try:
         items = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # Excessively nested JSON raises RecursionError
+        # from the parser: as unreadable as any other
+        # parse failure, reported through the queue
+        # diagnostic instead of stopping the beat.
         raise QueueUnreadable(f"{path.name}: not JSON") from exc
     if not isinstance(items, list):
         raise QueueUnreadable(f"{path.name}: not a list")
@@ -2808,6 +2812,7 @@ def resume(deadline: float) -> list[Json]:
     kept: list[Json] = []
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
+        kept_before = len(kept)
         entry: Json = {"do": do, "charge_key": f"{item.get('tick')}:{item.get('n', 0)}"}
         # A create already queued as uncertain keeps
         # that state until reconciliation proves an
@@ -3061,8 +3066,14 @@ def resume(deadline: float) -> list[Json]:
                 # The hand enforces the same deadline at send
                 # time: a create that reaches it past the hold
                 # is refused unsent instead of publishing late.
+                # Fractional seconds ride along: the
+                # local hold expires at its fractional
+                # moment, and a whole-second cutoff
+                # would let the hand refuse a replay
+                # this beat still permits.
                 body = {**body, "op": op, "not_after": dt.datetime.fromtimestamp(
-                    deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                    deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).isoformat(
+                    timespec="milliseconds").replace("+00:00", "Z")}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
             held_now = None
@@ -3210,6 +3221,20 @@ def resume(deadline: float) -> list[Json]:
                     # of dispatching on yesterday's charge.
                     item["charge_required"] = True
                 _save_deferred([item, *items[index + 1:], *kept])
+            # The beat deadline is rechecked here,
+            # after admission and the checkpoint
+            # writes: a create can pass its earlier
+            # check, wait on the cap lock or a queue
+            # write, and reach dispatch with the
+            # budget spent — the hand's not_after
+            # bounds the hold, not the beat. Out of
+            # time, the operation (and any durable
+            # charge already made) is retained
+            # unsent for the next beat, exactly as a
+            # hold retains it, uncertainty intact.
+            if held_now is None and time.monotonic() >= deadline:
+                held_now = (0, {"kept": "the beat ran out of time before dispatch"},
+                            {"deferred": True, "rule": item.get("rule") or PACED.get(do) or "deadline"})
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted,
                                                  env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
@@ -3441,8 +3466,34 @@ def resume(deadline: float) -> list[Json]:
                 kept.append({**item, "terminal": _terminal_record(entry)})
         try:
             _save_deferred([*items[index + 1:], *kept])
-        except (OSError, QueueUnreadable):
-            pass  # a persisted terminal record (or the kept item) stands for the next beat
+        except (OSError, QueueUnreadable) as exc:
+            # A persisted terminal record stands for
+            # the next beat, and so does a kept item
+            # the failed write left on disk — but a
+            # held replay whose reinsertion failed
+            # before the queue was replaced exists
+            # only in `kept`: calling it deferred
+            # would promise a retry no beat can make.
+            # Only a retained item may be called
+            # deferred; the write failure is reported
+            # under the queue diagnostic identity.
+            if entry.get("status") == "deferred" and len(kept) > kept_before:
+                try:
+                    retained = any(i.get("tick") == item.get("tick") and i.get("n") == item.get("n")
+                                   and i.get("do") == do for i in _load_deferred())
+                except (OSError, QueueUnreadable):
+                    retained = False
+                if not retained:
+                    entry.update(status="error",
+                                 result={"error": "the deferred queue could not keep "
+                                                  "this outcome; it was not retained "
+                                                  "for the next beat",
+                                         **({"uncertain": True} if create_uncertain else {})})
+                    _report(str(item.get("tick")), item.get("n", 0),
+                            {"do": do, "status": "error", "intent": dict(intent),
+                             "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                                 "the outcome was not kept for the next beat"}},
+                            identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
     return results
 
 

@@ -465,7 +465,8 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
 
 def _close_intent_at(repo: str, number: int, survivor: int,
                      not_after: float, owner: str | None = None,
-                     nonce_hash: str | None = None) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
+                     nonce_hash: str | None = None,
+                     standing_closed_at: float | None = None) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
     """The newest close-intent time for this target and survivor
     at or before NOT_AFTER, with the recovery owner and
     checkpoint-nonce hash that row recorded, the time
@@ -649,12 +650,19 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     # front of the older ones. It supersedes an older
     # confirmed dispatch only when it can match the
     # standing closure; an older witness whose stamp
-    # is the standing closure (at or before NOT_AFTER,
-    # which the caller sets from that stamp) names
-    # the close that stands, so that dispatch — and
-    # the caller's nonce check on it — decides
-    # instead. A confirmed foreign witness still
-    # prevents reopening through that same check.
+    # is the standing closure names the close that
+    # stands, so that dispatch — and the caller's
+    # nonce check on it — decides instead. A witness
+    # of an older, already-undone closure names a
+    # close that no longer stands: selecting it
+    # would let its checkpoint's nonce mismatch
+    # retire a repair another checkpoint's witness
+    # proves, so when the caller names the standing
+    # closure the witness must match its stamp
+    # (within the same five-minute skew the callers
+    # allow), never merely predate the cutoff. A
+    # confirmed foreign witness still prevents
+    # reopening through that same check.
     for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
         if at in cancelled or at > not_after or at in not_standing:
             continue
@@ -670,8 +678,11 @@ def _close_intent_at(repo: str, number: int, survivor: int,
                 str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
         except (ValueError, KeyError, TypeError):
             continue
-        if witness_at <= not_after:
-            return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
+        if witness_at > not_after:
+            continue
+        if standing_closed_at is not None and abs(witness_at - standing_closed_at) > 300:
+            continue
+        return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
     return blocked
 
 
@@ -3317,7 +3328,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     ledger_lookup = _close_intent_at(
                         repo, number, survivor, _closed_probe.timestamp() + 300,
                         owner=recovery_owner,
-                        nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                        nonce_hash=_recovery_nonce_hash(recovery_nonce),
+                        standing_closed_at=_closed_probe.timestamp())
                     ledger_witness = ledger_lookup[5]
             caller_witness: Json | None = None
             if _valid_witness(witness_title, witness_closed_at):
@@ -3545,7 +3557,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         lookup = _close_intent_at(
                             repo, number, survivor, probe.timestamp() + 300,
                             owner=recovery_owner,
-                            nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                            nonce_hash=_recovery_nonce_hash(recovery_nonce),
+                            standing_closed_at=probe.timestamp())
                         if lookup[0] == "unreadable":
                             # An unreadable ledger proves
                             # no absence of a witness:
@@ -3655,7 +3668,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         lookup = _close_intent_at(
                             repo, number, survivor, at + 300,
                             owner=recovery_owner,
-                            nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                            nonce_hash=_recovery_nonce_hash(recovery_nonce),
+                            standing_closed_at=at)
                         if lookup[0] == "unreadable":
                             # The ledger is global to
                             # every candidate: unreadable
@@ -4182,7 +4196,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # mask) the witness this recovery uses.
             (intent_status, intent_at, intent_owner, dispatched_at,
              intent_nonce_hash, _ledger_witness, _recorded_prefix) = _close_intent_at(
-                repo, number, survivor, closed_t.timestamp() + skew_seconds)
+                repo, number, survivor, closed_t.timestamp() + skew_seconds,
+                standing_closed_at=closed_t.timestamp())
             if intent_status == "unreadable":
                 return _refuse(None)
             if intent_status == "none" or intent_at is None:

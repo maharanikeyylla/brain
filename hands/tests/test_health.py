@@ -4512,7 +4512,10 @@ class HealthTest(unittest.TestCase):
         alarm = {"issue": 41, "ref": f"cron:{int(T0 + 3600)}", "opened_at": T0 + 3600,
                  "recovery_commented": True}
         title = f"Teeny's cron jobs stopped running (since {missed})"
-        api = self._fake_api({"state": "open", "title": title})
+        import datetime as dt
+        created = dt.datetime.fromtimestamp(T0 + 30, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        api = self._fake_api({"state": "open", "title": title, "created_at": created})
+        api.call.return_value = []
         with mock.patch.object(health.gh, "close_issue",
                                return_value={"closed_issue": "tiny-terminal/brain",
                                              "closed_title": title,
@@ -4521,6 +4524,64 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual(alarm.get("verified_issue_title"), title)
         api.reopen_issue.assert_not_called()
+
+    def test_a_styled_title_collision_needs_independent_evidence(self):
+        # `clean` and `clean-dyor` failing in the
+        # same minute publish the same styled title:
+        # the title alone cannot tell this record's
+        # issue from the other playbook's. A rename
+        # in the issue's history proves it was
+        # repurposed, so the close settles as
+        # retitled and nothing is closed; without
+        # filing-window evidence the close waits.
+        import datetime as dt
+        title = f"Teeny's playbook clean has failed 4 runs in a row (since {health._when(T0)})"
+        created = dt.datetime.fromtimestamp(T0 + 30, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        api = self._fake_api({"state": "open", "title": title, "created_at": created})
+        api.call.return_value = [{"event": "renamed", "created_at": created,
+                                  "rename": {"from": "old", "to": title}}]
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        close.assert_not_called()
+        alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        api = self._fake_api({"state": "open", "title": title})
+        api.call.return_value = []
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("could not be verified", out.get("issue_error") or "")
+        close.assert_not_called()
+
+    def test_a_failed_first_identity_read_waits_instead_of_closing(self):
+        # The first identity read answers no issue
+        # (None): falling through would skip the
+        # reopen-history check, and the later read
+        # that succeeds could close an issue an
+        # operator reopened. The close waits.
+        alarm = self._closed_alarm()
+        api = self._fake_api(None)
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("could not be verified", out.get("issue_error") or "")
+        close.assert_not_called()
+
+    def test_the_retry_output_names_a_standing_guard_refusal(self):
+        # First create uncertain, later retry
+        # refused: `alarm_noted` sends no new
+        # stimulus, so check()'s output itself must
+        # carry the refusal beside the unresolved
+        # create.
+        with mock.patch.object(health.gh, "open_issue",
+                               side_effect=[{"open_uncertain": True},
+                                            hand.Refused("held", rule="test")]):
+            outs = self.outage(2)
+            self.at(2 * QUARTER)
+            out = health.check()
+        self.assertTrue(str(out.get("issue_error") or "").startswith("uncertain"))
+        self.assertEqual(out.get("issue_refusal"), "refused: held")
 
     def test_a_guard_styled_playbook_title_binds_its_legacy_record(self):
         # The old hand published the playbook title
@@ -4531,7 +4592,10 @@ class HealthTest(unittest.TestCase):
         alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
                  "recovery_commented": True}
         title = f"Teeny's playbook clean has failed 4 runs in a row (since {health._when(T0)})"
-        api = self._fake_api({"state": "open", "title": title})
+        import datetime as dt
+        created = dt.datetime.fromtimestamp(T0 + 30, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        api = self._fake_api({"state": "open", "title": title, "created_at": created})
+        api.call.return_value = []
         with mock.patch.object(health.gh, "close_issue",
                                return_value={"closed_issue": "tiny-terminal/brain",
                                              "closed_title": title,
@@ -4540,6 +4604,64 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual(alarm.get("verified_issue_title"), title)
         api.reopen_issue.assert_not_called()
+
+    def test_a_styled_title_collision_needs_independent_evidence(self):
+        # `clean` and `clean-dyor` failing in the
+        # same minute publish the same styled title:
+        # the title alone cannot tell this record's
+        # issue from the other playbook's. A rename
+        # in the issue's history proves it was
+        # repurposed, so the close settles as
+        # retitled and nothing is closed; without
+        # filing-window evidence the close waits.
+        import datetime as dt
+        title = f"Teeny's playbook clean has failed 4 runs in a row (since {health._when(T0)})"
+        created = dt.datetime.fromtimestamp(T0 + 30, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        api = self._fake_api({"state": "open", "title": title, "created_at": created})
+        api.call.return_value = [{"event": "renamed", "created_at": created,
+                                  "rename": {"from": "old", "to": title}}]
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        close.assert_not_called()
+        alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        api = self._fake_api({"state": "open", "title": title})
+        api.call.return_value = []
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("could not be verified", out.get("issue_error") or "")
+        close.assert_not_called()
+
+    def test_a_failed_first_identity_read_waits_instead_of_closing(self):
+        # The first identity read answers no issue
+        # (None): falling through would skip the
+        # reopen-history check, and the later read
+        # that succeeds could close an issue an
+        # operator reopened. The close waits.
+        alarm = self._closed_alarm()
+        api = self._fake_api(None)
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("could not be verified", out.get("issue_error") or "")
+        close.assert_not_called()
+
+    def test_the_retry_output_names_a_standing_guard_refusal(self):
+        # First create uncertain, later retry
+        # refused: `alarm_noted` sends no new
+        # stimulus, so check()'s output itself must
+        # carry the refusal beside the unresolved
+        # create.
+        with mock.patch.object(health.gh, "open_issue",
+                               side_effect=[{"open_uncertain": True},
+                                            hand.Refused("held", rule="test")]):
+            outs = self.outage(2)
+            self.at(2 * QUARTER)
+            out = health.check()
+        self.assertTrue(str(out.get("issue_error") or "").startswith("uncertain"))
+        self.assertEqual(out.get("issue_refusal"), "refused: held")
 
     def test_an_ambiguous_reopen_names_the_operator_when_a_close_stands_in_the_window(self):
         # A reopen inside the one-second tolerance
@@ -4638,7 +4760,10 @@ class HealthTest(unittest.TestCase):
         alarm = {"issue": 41, "ref": f"playbook:studio:{int(T0)}", "opened_at": T0,
                  "recovery_commented": True}
         title = f"Teeny's playbook studio has failed 4 runs in a row (since {health._when(T0)})"
-        api = self._fake_api({"state": "open", "title": title})
+        import datetime as dt
+        created = dt.datetime.fromtimestamp(T0 + 30, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        api = self._fake_api({"state": "open", "title": title, "created_at": created})
+        api.call.return_value = []
         with mock.patch.object(health.gh, "close_issue",
                                return_value={"closed_issue": "tiny-terminal/brain",
                                              "closed_title": title,

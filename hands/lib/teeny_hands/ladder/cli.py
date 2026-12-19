@@ -240,10 +240,16 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # let this proposal reserve afresh under
                     # the corrected setting below. A valid
                     # repository's uncertain create keeps
-                    # its reservation.
-                    with hand.transaction(conn):
-                        conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                    pending = None
+                    # its reservation. A rehearsal retires
+                    # nothing: deleting the row would change
+                    # stored state during a preview, so the
+                    # preview reconciles the row as stored
+                    # (and meets the same rejection) while a
+                    # live retry does the cleanup.
+                    if not hand.dry_run():
+                        with hand.transaction(conn):
+                            conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                        pending = None
             if pending is not None:
                 pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
                 # The same proposal retrying — every
@@ -263,21 +269,32 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 send_body = issue["body"] if same else pbody
                 try:
                     got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
-                except Exception:
+                except Exception as exc:
                     # A confirmed rejection (the hand
                     # ledgered open-issue-failed) proves
                     # the pending proposal never
                     # published: release the reservation
                     # so corrected words can go, instead
                     # of replaying the rejected text
-                    # forever. An uncertain outcome
-                    # keeps it reserved. A rehearsal
-                    # releases nothing: deleting the row
-                    # would change stored state during a
+                    # forever. A guard refusal is just
+                    # as definitive on this path: the
+                    # hand re-raises Refused only after
+                    # its read-only reconciliation
+                    # proves no earlier create stands,
+                    # so the refused draft published
+                    # nothing and no ledger row will
+                    # ever confirm it — keeping the
+                    # reservation would replay the same
+                    # refused words forever. An
+                    # uncertain outcome keeps it
+                    # reserved. A rehearsal releases
+                    # nothing: deleting the row would
+                    # change stored state during a
                     # preview, so the preview's own error
                     # is the answer and a live retry does
                     # the cleanup.
-                    if not hand.dry_run() and _confirmed_rejection(pop, prepo):
+                    if not hand.dry_run() and (isinstance(exc, hand.Refused)
+                                               or _confirmed_rejection(pop, prepo)):
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                         raise hand.HandError(
