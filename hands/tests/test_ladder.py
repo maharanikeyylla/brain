@@ -254,16 +254,59 @@ class LadderTest(unittest.TestCase):
                 mock.patch.object(actions, "create_outcome",
                                   return_value={"outcome": "opened", "number": 41,
                                                 "html_url": "https://x/41",
-                                                "title": "fence-proposal: seeded"}):
+                                                "title": "fence-proposal: seeded"}) as outcome:
             out = cli.propose(None, dict(PROPOSAL), FakeGitHub())
         self.assertEqual(out["number"], 41)
         self.assertEqual(self.pending_rows(), [])
+        outcome.assert_called_with({"repo": "tiny-terminal/brain",
+                                    "nonce": "cccccccccccccccccccccccccccccccc"})
         conn = hand.open_db(cli._SCHEMA)
         try:
             recorded = [tuple(r) for r in conn.execute("SELECT repo, number FROM fence_proposals")]
         finally:
             conn.close()
         self.assertEqual(recorded, [("tiny-terminal/brain", 41)])
+
+    def test_an_unsent_replay_answer_still_reconciles_an_opened_ledger(self):
+        # The cap answers open_not_sent instead
+        # of raising: the ledger's opened
+        # verdict still completes the
+        # reservation rather than leaving it
+        # pending forever.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue",
+                               return_value={"open_not_sent": True, "number": None}), \
+                mock.patch.object(actions, "create_outcome",
+                                  return_value={"outcome": "opened", "number": 41,
+                                                "html_url": "https://x/41",
+                                                "title": "fence-proposal: seeded"}) as outcome:
+            out = cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(out["number"], 41)
+        self.assertEqual(self.pending_rows(), [])
+        outcome.assert_called_with({"repo": "tiny-terminal/brain",
+                                    "nonce": "cccccccccccccccccccccccccccccccc"})
+
+    def test_a_second_ledger_read_opened_completes_the_reservation(self):
+        # The first ledger read fails
+        # transiently; the retry confirms the
+        # opening, and that confirmation
+        # completes the reservation instead of
+        # re-raising the cap refusal.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue",
+                               side_effect=hand.Refused("cap", rule="external-cap")), \
+                mock.patch.object(actions, "create_outcome",
+                                  side_effect=[RuntimeError("unreadable"),
+                                               {"outcome": "opened", "number": 41,
+                                                "html_url": "https://x/41",
+                                                "title": "fence-proposal: seeded"}]):
+            out = cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(out["number"], 41)
+        self.assertEqual(self.pending_rows(), [])
 
     def test_a_cap_refusal_on_replay_records_a_recovered_proposal_then_refuses(self):
         # The same confirmed recovery under a
@@ -290,9 +333,12 @@ class LadderTest(unittest.TestCase):
                 mock.patch.object(actions, "create_outcome",
                                   return_value={"outcome": "opened", "number": 41,
                                                 "html_url": "https://x/41",
-                                                "title": "fence-proposal: seeded"}):
-            with self.assertRaises(hand.Refused):
+                                                "title": "fence-proposal: seeded"}) as outcome:
+            with self.assertRaises(hand.Refused) as refused:
                 cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(refused.exception.detail["rule"], "weekly")
+        outcome.assert_called_with({"repo": "someone/project",
+                                    "nonce": "cccccccccccccccccccccccccccccccc"})
         self.assertEqual(self.pending_rows(), [])
         conn = hand.open_db(cli._SCHEMA)
         try:

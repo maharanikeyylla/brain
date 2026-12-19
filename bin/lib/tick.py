@@ -3091,9 +3091,11 @@ def resume(deadline: float) -> list[Json]:
     orphans_unreadable = _orphan_unreadable
     results: list[Json] = []
     kept: list[Json] = []
+    held_unreadable = 0
     for index, item in enumerate(items):
         do, intent = item.get("do"), item.get("intent") or {}
         if orphans_unreadable and not isinstance(item.get("terminal"), dict):
+            held_unreadable += 1
             kept.append(item)
             continue
         kept_before = len(kept)
@@ -3979,6 +3981,16 @@ def resume(deadline: float) -> list[Json]:
                                 and kept[_kept_at].get("do") == do):
                             del kept[_kept_at]
                             break
+    if held_unreadable:
+        # The hold is reported, never silent:
+        # an unreadable orphan file blocks
+        # undecided replay, and the beat must
+        # not read as a clean ok while that
+        # block stands.
+        results.append({"do": "deferred_queue", "status": "error", "intent": {},
+                        "result": {"error": "terminal-orphans.json cannot be read; "
+                                             f"{held_unreadable} undecided deferred item(s) "
+                                             "were held unsent and the queue was left unchanged"}})
     return results
 
 

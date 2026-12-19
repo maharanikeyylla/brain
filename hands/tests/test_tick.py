@@ -6295,7 +6295,12 @@ class TickAdmissionReleaseTest(unittest.TestCase):
 
         with mock.patch.object(self.tick, "_read_queue", side_effect=unreadable_orphan):
             got = self.tick.resume(time.monotonic() + 300)
-        self.assertEqual(got, [])
+        # The hold is reported, never silent: a
+        # deferred_queue error names the
+        # unreadable orphan file while the
+        # undecided item stays queued unsent.
+        self.assertEqual([(r["do"], r["status"]) for r in got], [("deferred_queue", "error")])
+        self.assertIn("terminal-orphans.json", got[0]["result"]["error"])
         self.assertEqual([i["tick"] for i in self.tick._load_deferred()], ["t26"])
 
     def _expired_post(self):

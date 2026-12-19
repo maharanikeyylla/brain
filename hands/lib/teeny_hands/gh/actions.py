@@ -1917,10 +1917,30 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
                      if row["verb"] == "open-issue-intent"
                      and isinstance(row["detail"].get("title"), str)]
     distinct_titles = {title for _rowid, title in intent_titles}
+    # A recorded draft binding names the one
+    # draft a create answers for: a different
+    # draft under the same identity is never
+    # answered with that create's issue, even
+    # when the history holds a single create.
+    # An intent written before bindings
+    # existed carries none, and its plain
+    # fallback below stands.
+    bound_titles = {row["detail"]["draft_title"] for row in matched
+                    if row["verb"] == "open-issue-intent"
+                    and isinstance(row["detail"].get("draft_title"), str)}
+    if bound_titles and draft_title is not None and draft_title not in bound_titles:
+        at = min((row["at"] for row in matched), default=0.0)
+        return "uncertain", {"at": at, "sending": True}, None
     if len(distinct_titles) > 1:
         if draft_title in distinct_titles:
             start = min(rowid for rowid, title in intent_titles if title == draft_title)
-            later = [rowid for rowid, _title in intent_titles if rowid > start]
+            # A retry of the same draft continues
+            # its segment: only another draft's
+            # intent ends it, so a completion
+            # recorded after the retry still
+            # answers for the draft.
+            later = [rowid for rowid, title in intent_titles
+                     if rowid > start and title != draft_title]
             end = min(later) if later else None
             segment = [row for row in matched
                        if row["rowid"] >= start and (end is None or row["rowid"] < end)]
@@ -5170,7 +5190,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _forget_issues()
             out: Json = {**base, "reopened": True, "target_restored": True}
             if note is None:
+                # No note posts, but the restored
+                # title is still verified: an
+                # operator retitle or reclose
+                # after the reopen makes the undo
+                # unconfirmed, exactly as on the
+                # noted path below. A read that
+                # itself fails contradicts
+                # nothing and leaves the
+                # confirmed restore standing with
+                # its later state unknown.
                 out["comment_failed"] = True
+                try:
+                    restored = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - unverified subject, restore stands
+                    out["target_state"] = "unknown"
+                    return out
+                if restored is None or restored.get("state") != "open" \
+                        or restored.get("title") != patch_closed.get("title"):
+                    out["undo_unconfirmed"] = True
+                    out["target_restored"] = False
+                    if restored is None:
+                        out["target_state"] = "absent"
+                    elif restored.get("state") != "open":
+                        out["target_state"] = restored.get("state")
+                    else:
+                        out["target_state"] = "open"
+                        out["classification_changed"] = True
                 return out
             # The explanation posts by number, so
             # the restored subject is rechecked:

@@ -196,6 +196,22 @@ def _ledger_outcome(op: Any, repo: Any) -> str | None:
     return None
 
 
+def _ledger_verdict(op: Any, repo: Any) -> dict | None:
+    """One ledger read's raw verdict dict, or
+    None when the read itself failed: the
+    replay decides opened, unpublished and
+    uncertain from this one answer, retrying
+    a failed read once so a transient failure
+    never strands a confirmed opening."""
+    from ..gh import actions  # noqa: PLC0415
+
+    try:
+        outcome = actions.create_outcome({"repo": repo, "nonce": op})
+    except Exception:  # noqa: BLE001 - an unreadable ledger proves nothing
+        return None
+    return outcome if isinstance(outcome, dict) else None
+
+
 def _ledger_opened(op: Any, repo: Any) -> dict | None:
     """The ledger's proof that this exact
     operation opened a numbered issue — the
@@ -368,14 +384,19 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                         # sends. An uncertain verdict
                         # proves nothing and keeps the
                         # reservation, below.
-                        opened = _ledger_opened(pop, prepo)
+                        verdict = _ledger_verdict(pop, prepo)
+                        if verdict is None:
+                            verdict = _ledger_verdict(pop, prepo)
+                        opened = verdict if (verdict is not None
+                                             and verdict.get("outcome") == "opened"
+                                             and isinstance(verdict.get("number"), int)) else None
                         if opened is not None:
                             got = {"opened_issue": prepo, "number": opened["number"],
                                    "html_url": opened.get("html_url"),
                                    "title": opened.get("title") or ptitle,
                                    "already_opened": True}
                         else:
-                            outcome = _ledger_outcome(pop, prepo)
+                            outcome = verdict.get("outcome") if verdict is not None else None
                             if outcome in ("failed", "not_sent", "no_record"):
                                 with hand.transaction(conn):
                                     conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
@@ -397,19 +418,36 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # outcome releases the retained
                     # reservation instead of letting
                     # a later proposal publish it.
-                    outcome = _ledger_outcome(pop, prepo)
-                    if outcome in ("failed", "not_sent", "no_record"):
-                        with hand.transaction(conn):
-                            conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                        if outcome == "failed":
+                    verdict = _ledger_verdict(pop, prepo)
+                    if verdict is None:
+                        verdict = _ledger_verdict(pop, prepo)
+                    if (verdict is not None and verdict.get("outcome") == "opened"
+                            and isinstance(verdict.get("number"), int)):
+                        # The unsent answer came from
+                        # the cap, but the ledger
+                        # proves this operation
+                        # already opened its issue:
+                        # complete the reservation
+                        # from that proof, exactly as
+                        # on the exception path.
+                        got = {"opened_issue": prepo, "number": verdict["number"],
+                               "html_url": verdict.get("html_url"),
+                               "title": verdict.get("title") or ptitle,
+                               "already_opened": True}
+                    else:
+                        outcome = verdict.get("outcome") if verdict is not None else None
+                        if outcome in ("failed", "not_sent", "no_record"):
+                            with hand.transaction(conn):
+                                conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                            if outcome == "failed":
+                                raise hand.HandError(
+                                    "GitHub rejected the pending fence proposal; its weekly slot is "
+                                    "released, so a corrected proposal may go") from None
                             raise hand.HandError(
-                                "GitHub rejected the pending fence proposal; its weekly slot is "
+                                "the pending fence proposal was not sent; its weekly slot is "
                                 "released, so a corrected proposal may go") from None
-                        raise hand.HandError(
-                            "the pending fence proposal was not sent; its weekly slot is "
-                            "released, so a corrected proposal may go") from None
-                    raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
-                                         "unknown; the weekly slot stays reserved until it reconciles")
+                        raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
+                                             "unknown; the weekly slot stays reserved until it reconciles")
                 if got.get("open_uncertain"):
                     raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
                                          "unknown; the weekly slot stays reserved until it reconciles")
