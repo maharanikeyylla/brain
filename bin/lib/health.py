@@ -191,6 +191,11 @@ MAX_ERROR_CHARS = 300
 #: How far behind its schedule an enabled cron job may fall before it counts
 #: as stuck (bin/doctor --live uses the same ten minutes).
 STALE_SECS = 600
+#: The widest gap between two checks that still reads as one continuous
+#: model-history watch: one pinned interval (the job runs every 900
+#: seconds) plus scheduling and probe slack. A longer gap is a missed
+#: check, and no matching watch mark covers it on its own.
+MODEL_WATCH_COVERAGE_SECS = 1200
 #: Moltbook hides a write until its challenge is solved: the share of the
 #: last MOLTBOOK_WINDOW_SECS's writes that must be visible, once at least
 #: MOLTBOOK_MIN_WRITES went out.
@@ -597,6 +602,111 @@ def _restorable(record: Any, lane: str) -> bool:
     return False
 
 
+def _recovery_stage(record: Mapping[str, Any]) -> int:
+    """How far a record's recovery work has
+    progressed, as an explicit ordering between two
+    copies of one incident: a witnessed wrong close
+    (`undo_owed`) stands after the close attempt
+    that made it, the listing invalidation owed
+    after that undo settles (`cache_forget_owed`)
+    stands after the undo, and a superseded close
+    with no debt left stands after both. Below the
+    debts, the close attempt, the confirmed
+    recovery comment, its write-ahead attempt and
+    the recovery itself order the copies the same
+    way. The stage never reads a wall-clock
+    comparison between the copies: each debt is
+    created by the stage before it, so the stage
+    alone says which copy is newer where the two
+    disagree."""
+    if isinstance(record.get("cache_forget_owed"), Mapping):
+        return 6
+    if isinstance(record.get("undo_owed"), Mapping):
+        return 5
+    if record.get("close_superseded_by_retitle") or record.get("close_superseded_by_reopen"):
+        return 7
+    if _usable_stamp(record.get("close_attempted_at")) or record.get("rollback_close_completed"):
+        return 4
+    if record.get("recovery_commented"):
+        return 3
+    if _usable_stamp(record.get("recovery_comment_attempted_at")):
+        return 2
+    if record.get("recovered_at") is not None:
+        return 1
+    return 0
+
+
+def _merge_sidecar_progress(primary: Mapping[str, Any], sidecar: Mapping[str, Any]) -> Json:
+    """One incident's two copies reconciled: the
+    primary record carrying whichever copy's
+    recovery progress is newer. A matching ref
+    never proves the primary holds the same
+    progress — the sidecar replacement can succeed
+    where the primary replacement failed, leaving
+    the only saved `undo_owed` in the sidecar
+    beside a pre-PATCH primary record — so the
+    debt fields (`undo_owed`, `cache_forget_owed`,
+    the superseded marks) come from the copy at
+    the later `_recovery_stage`, and the monotonic
+    progress beside them (the confirmed comment,
+    the attempt stamps, a filed issue, the stored
+    notice) is unioned from either copy. A stale
+    sidecar therefore cannot revive an undo the
+    primary already settled into its cache debt,
+    and a newer sidecar's undo reaches a primary
+    copy that never saved it."""
+    merged = dict(primary)
+    primary_stage = _recovery_stage(primary)
+    sidecar_stage = _recovery_stage(sidecar)
+    if sidecar_stage > primary_stage:
+        for key in ("undo_owed", "cache_forget_owed",
+                    "close_superseded_by_retitle", "close_superseded_by_reopen"):
+            if key in sidecar:
+                merged[key] = sidecar[key]
+            else:
+                merged.pop(key, None)
+        if sidecar.get("issue_error") is not None:
+            merged["issue_error"] = sidecar["issue_error"]
+    elif sidecar_stage == primary_stage:
+        for key in ("close_superseded_by_retitle", "close_superseded_by_reopen"):
+            if sidecar.get(key):
+                merged[key] = True
+    if merged.get("recovered_at") is None and _usable_stamp(sidecar.get("recovered_at")):
+        merged["recovered_at"] = sidecar["recovered_at"]
+        if sidecar.get("recovered_by"):
+            merged["recovered_by"] = True
+    if isinstance(sidecar.get("issue"), int) and not isinstance(merged.get("issue"), int):
+        # The other copy's filed issue is the
+        # incident's issue, adopted bound to its
+        # repository; disagreeing repository
+        # evidence adopts nothing.
+        _adopt_issue(merged, sidecar)
+    if not isinstance(merged.get("verified_issue_title"), str) \
+            and isinstance(sidecar.get("verified_issue_title"), str):
+        merged["verified_issue_title"] = sidecar["verified_issue_title"]
+    if _stored_notice(merged) is None and _stored_notice(sidecar) is not None:
+        merged["notice"] = sidecar["notice"]
+    for key in ("alarm_noted", "recovered_noted", "recovery_commented",
+                "rollback_close_completed"):
+        if sidecar.get(key):
+            merged[key] = True
+    attempted = sidecar.get("recovery_comment_attempted_at")
+    if _usable_stamp(attempted) and (not _usable_stamp(merged.get("recovery_comment_attempted_at"))
+                                     or float(attempted) > float(merged["recovery_comment_attempted_at"])):
+        merged["recovery_comment_attempted_at"] = attempted
+        if isinstance(sidecar.get("recovery_comment_body"), str):
+            merged["recovery_comment_body"] = sidecar["recovery_comment_body"]
+    close_attempted = sidecar.get("close_attempted_at")
+    if _usable_stamp(close_attempted) and (not _usable_stamp(merged.get("close_attempted_at"))
+                                           or float(close_attempted) > float(merged["close_attempted_at"])):
+        merged["close_attempted_at"] = close_attempted
+    if sidecar.get("pending") == "close" and merged.get("pending") != "close":
+        merged["pending"] = "close"
+    elif not merged.get("pending") and sidecar.get("pending"):
+        merged["pending"] = sidecar["pending"]
+    return merged
+
+
 def _restore_pendings(state: Json) -> None:
     try:
         payload = json.loads(_pending_sidecar_path().read_text())
@@ -656,7 +766,28 @@ def _restore_pendings(state: Json) -> None:
                 if stimuli.has("health", "recovered", record["ref"]):
                     record = {**record, "recovered_at": hand.now(), "recovered_by": True}
             ref = record["ref"]
-            if ref in known or ref in settled:
+            if ref in settled:
+                # The settlement marker decides first:
+                # a stale sidecar mirror of settled
+                # work restores nothing, however much
+                # progress it carries.
+                continue
+            if ref in known:
+                # The primary pending list already
+                # holds this incident, but a matching
+                # ref does not prove it holds the same
+                # progress: reconcile the two copies
+                # so a sidecar-only `undo_owed` (the
+                # sidecar replacement succeeded where
+                # the primary one failed) reaches the
+                # record that will retry the close,
+                # instead of the ref suppressing it.
+                for held in records:
+                    if held.get("ref") == ref:
+                        merged = _merge_sidecar_progress(held, record)
+                        held.clear()
+                        held.update(merged)
+                        break
                 continue
             alarm = state.get(slot)
             slot_ref = alarm.get("ref") if isinstance(alarm, dict) else None
@@ -685,9 +816,25 @@ def _restore_pendings(state: Json) -> None:
                         adopted = dict(record)
                         if _adopt_issue(adopted, alarm):
                             record = adopted
+                    # The slot copy's own progress (a
+                    # confirmed comment, a close attempt)
+                    # reconciles into the recovered
+                    # record the same way, so moving the
+                    # work to the retry list loses
+                    # neither copy's progress.
+                    record = _merge_sidecar_progress(record, alarm)
                     state[slot] = None
                     records.append(record)
                     known.add(ref)
+                else:
+                    # Both copies stand in the same
+                    # phase: the sidecar's newer
+                    # progress reconciles into the slot
+                    # copy instead of the slot's ref
+                    # suppressing it.
+                    merged = _merge_sidecar_progress(alarm, record)
+                    alarm.clear()
+                    alarm.update(merged)
                 continue
             if record.get("recovered_at") is None and not isinstance(alarm, dict):
                 # An active alarm whose notice never
@@ -940,12 +1087,17 @@ def _stamp_model_watch(state: Json, now: float) -> None:
     interval and may have cleared a sibling
     incident the history never recorded, so the
     interval never reads as covered, even when
-    the two newer checks stand less than 600
-    seconds apart."""
+    the two newer checks stand close together.
+    Coverage needs both halves: the gap admits
+    one on-time pinned interval (the job runs
+    every 900 seconds, plus scheduling and probe
+    slack), and the mark must still match — the
+    gap alone establishes nothing, and a matching
+    mark alone does not cover a missed check."""
     watch = state.get("model_history_watch")
     if (isinstance(watch, list) and len(watch) == 2
             and _usable_stamp(watch[0]) and _usable_stamp(watch[1])
-            and now - float(watch[1]) <= 600
+            and now - float(watch[1]) <= MODEL_WATCH_COVERAGE_SECS
             and state.get("model_history_watch_mark") == _model_watch_mark(state)):
         state["model_history_watch"] = [float(watch[0]), now]
     else:
@@ -1865,7 +2017,14 @@ def _all_creator_issues(api, owner: str, name: str, me: str | None) -> list | No
     pages of the newest-first creator listing until a short page ends
     it. None when any page cannot be read or the listing does not end
     within the page bound — an incomplete read proves no absence, so
-    the caller stays pending instead of opening a second notice."""
+    the caller stays pending instead of opening a second notice.
+    Every row is validated before its page counts as read: a row
+    positively identified as a pull request carries no issue identity
+    to validate, but an issue row whose number, title or state cannot
+    be read makes the whole listing unreadable — callers skip such a
+    row, so accepting the page as complete could prove a notice
+    absent beside the very filing the row failed to identify, and
+    open a duplicate."""
     found: list = []
     for page in range(1, 51):
         query = [("state", "all"), ("per_page", "100"), ("page", str(page)),
@@ -1879,6 +2038,17 @@ def _all_creator_issues(api, owner: str, name: str, me: str | None) -> list | No
             return None
         if not isinstance(batch, list):
             return None
+        for row in batch:
+            if not isinstance(row, Mapping):
+                return None
+            if row.get("pull_request"):
+                continue
+            number = row.get("number")
+            title = row.get("title")
+            if not (isinstance(number, int) and not isinstance(number, bool) and number > 0
+                    and isinstance(title, str) and title
+                    and row.get("state") in ("open", "closed")):
+                return None
         found.extend(batch)
         if len(batch) < 100:
             return found
@@ -3102,6 +3272,29 @@ def _forget_issue_listing(owner: str, name: str) -> bool:
         return False
 
 
+def _already_closed_settlement(found: Mapping[str, Any], expected: list[str]) -> Json:
+    """The settlement for an issue a binding read
+    found already closed: `{}` only when the
+    standing title is this incident's, so the
+    closure is a verified close of the incident's
+    own issue. A different or unreadable title
+    settles nothing — the issue may have been
+    retitled after the final GET and closed by
+    the very PATCH whose reply was lost, and
+    `state=closed` alone cannot tell that wrong
+    closure from a verified one. With no witness
+    surviving, the outcome stays unresolved: the
+    record stays pending, and nothing reopens an
+    issue health cannot prove it closed."""
+    title = found.get("title")
+    if expected and isinstance(title, str) and title in expected:
+        return {}
+    return {"issue_error": "the alarm issue is already closed, but its title does not"
+                           " match this incident's, so whether this close made that"
+                           " closure cannot be verified; the close outcome stays"
+                           " unresolved and the next check tries again"}
+
+
 def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | None = None) -> Json:
     """Closes the alarm's issue, if it opened one; `{issue_error}`
     when that failed, `{preview, issue_error}` when a DRY_RUN
@@ -3231,9 +3424,12 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         # A first close with no binding to enforce
         # (a legacy record) proceeds as before; its
         # retry, once an attempt stands, waits below.
-        # Read the issue first — already closed means
-        # the close landed (or an operator closed it)
-        # and nothing is owed. On a retry, the reopen
+        # Read the issue first — already closed under
+        # this incident's title means the close
+        # landed (or an operator closed it) and
+        # nothing is owed; already closed under
+        # another title settles nothing. On a retry,
+        # the reopen
         # events — never `updated_at`, which an edit
         # also moves — decide whether an operator
         # acted since our attempt: a reopen at or
@@ -3257,7 +3453,15 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                    + "; the next check tries again"}
         if isinstance(found, Mapping):
             if found.get("state") == "closed" and not isinstance(alarm.get("undo_owed"), Mapping):
-                return {}
+                # Already closed settles only as a
+                # verified close: the standing title
+                # must be this incident's. A retitle
+                # after the final GET whose PATCH
+                # reply was lost leaves no witness,
+                # and settling on the state alone
+                # would report that wrong closure as
+                # this incident's success.
+                return _already_closed_settlement(found, expected)
             if found.get("state") == "closed":
                 # An undo is owed for this very closure: the
                 # generic already-closed success would retire
@@ -3483,7 +3687,11 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                    " its recovery close; the next check tries again"}
         if isinstance(standing, Mapping):
             if standing.get("state") == "closed":
-                return {}
+                # Closed between the binding read and
+                # dispatch: as on the binding read,
+                # only this incident's standing title
+                # settles it as a verified close.
+                return _already_closed_settlement(standing, expected)
             now_title = standing.get("title")
             if not isinstance(now_title, str):
                 return {"issue_error": "the alarm issue's title could not be verified before"
@@ -5023,9 +5231,58 @@ def _watch_memory(state: Json, now: float) -> Json:
     status = memory_status(now)
     alarm = state.get("memory_alarm")
     out: Json = {"memory": None, "memory_alarm": None}
+    # A recovery whose close could not be verified
+    # is retained work, held apart from the active
+    # alarm (as in _watch_act): the record carries
+    # its own recovery moment and closing words, so
+    # its close is retried from that saved recovery
+    # on every check — never occupying the alarm
+    # slot a new outage needs for its own ref, issue
+    # and notification state. Pending recoveries are
+    # keyed by incident ref, and a slot alarm an
+    # older save left already told recovered is
+    # that same retained work: it moves to its
+    # record here instead of standing in the slot
+    # as a live alarm.
+    recoveries: Json = {}
+    stored = state.get("memory_recovery")
+    if isinstance(stored, dict) and stored.get("ref"):
+        recoveries[str(stored["ref"])] = stored
+    elif isinstance(stored, dict):
+        recoveries = {str(k): v for k, v in stored.items() if isinstance(v, dict)}
+    if isinstance(alarm, dict) and alarm.get("recovered"):
+        record = {**alarm, "recovered_at": alarm.get("recovered_at") or now,
+                  "close_note": alarm.get("close_note") or "An embedding worked again. Closing.",
+                  "pending": True}
+        recoveries[str(record.get("ref"))] = record
+        alarm = None
+        state["memory_alarm"] = None
+    recovery_closed: Json | None = None
+    for ref in sorted(recoveries):
+        recovery = recoveries[ref]
+        state["memory_recovery"] = recoveries
+        closed = _close_issue(recovery, str(recovery.get("close_note") or
+                                            "An embedding worked again. Closing."),
+                              checkpoint=lambda: save(state))
+        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
+            recovery["issue_error"] = closed["issue_error"]
+        else:
+            recovery_closed = closed or {"closed": True}
+            recoveries.pop(ref, None)
+    state["memory_recovery"] = recoveries or None
     if status is None:
         if alarm:
             state["memory_alarm"] = None
+            alarm = None
+        if recoveries:
+            out["memory_alarm"] = "closing"
+        elif recovery_closed is not None:
+            out["memory_alarm"] = "cleared"
+            if recovery_closed.get("retitled") or recovery_closed.get("reopened"):
+                out.update(recovery_closed)
+        shown = next(iter(recoveries.values())) if recoveries else None
+        if isinstance(shown, dict):
+            out.update(memory_issue=_confirmed_issue(shown), memory_issue_error=shown.get("issue_error"))
         return out
     fails = status.pop("fail_count", None)
     before = state.get("memory_fail_count")
@@ -5039,23 +5296,54 @@ def _watch_memory(state: Json, now: float) -> Json:
         state["memory_down_since"] = None
         if alarm:
             down = f"from {_when(alarm['since'])} to {_when(now)}"
-            # The recovery is told once. If closing the issue fails, the alarm is kept and the
-            # close is retried by later checks, without telling the recovery again.
-            if not alarm.get("recovered"):
-                stimuli.add("health", "recovered", alarm["ref"],
+            note = f"An embedding worked again. Memory had none {down}. Closing."
+            # The recovery transition is checkpointed
+            # before any GitHub write: the incident
+            # moves to its retained recovery record
+            # and the alarm slot frees in the saved
+            # state first, so a stop (or a failed
+            # first-close read) during the close
+            # leaves the predecessor retrying from its
+            # recovery record while a successor outage
+            # raises its own alarm. The recovery is
+            # told once, under the record's
+            # `recovered` flag on the same checkpoint.
+            record = {**alarm, "recovered_at": now, "close_note": note, "pending": True}
+            if not record.get("recovered"):
+                stimuli.add("health", "recovered", record["ref"],
                             f"health: your memory embeds again; recall works. it had no embeddings {down}.",
-                            payload={"since": alarm["since"], "recovered_at": now, "issue": _confirmed_issue(alarm)})
-                alarm["recovered"] = True
-            state["memory_alarm"] = alarm
-            closed = _close_issue(alarm, f"An embedding worked again. Memory had none {down}. Closing.",
-                                  checkpoint=lambda: save(state))
+                            payload={"since": record["since"], "recovered_at": now, "issue": _confirmed_issue(record)})
+                record["recovered"] = True
+            recoveries[str(record.get("ref"))] = record
+            state["memory_recovery"] = recoveries
+            state["memory_alarm"] = None
+            alarm = None
+            save(state)
+            closed = _close_issue(record, note, checkpoint=lambda: save(state))
             out.update(closed)
             if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
-                state["memory_alarm"] = alarm
+                record["issue_error"] = closed["issue_error"]
                 out["memory_alarm"] = "closing"
-                return out
+            else:
+                recoveries.pop(str(record.get("ref")), None)
+                state["memory_recovery"] = recoveries or None
+                # A predecessor recovery still standing
+                # keeps the lane closing: this record's
+                # settled close does not finish the
+                # lane's recovery work while another
+                # record retries its own.
+                out["memory_alarm"] = "closing" if recoveries else "cleared"
+            save(state)
+        elif recoveries:
+            out["memory_alarm"] = "closing"
+        elif recovery_closed is not None:
             out["memory_alarm"] = "cleared"
+            if recovery_closed.get("retitled") or recovery_closed.get("reopened"):
+                out.update(recovery_closed)
         state["memory_alarm"] = None
+        shown = next(iter(recoveries.values())) if recoveries else None
+        if isinstance(shown, dict):
+            out.update(memory_issue=_confirmed_issue(shown), memory_issue_error=shown.get("issue_error"))
         return out
     state["memory_down"] = int(state.get("memory_down") or 0) + 1
     state["memory_down_since"] = state.get("memory_down_since") or now
@@ -5079,8 +5367,27 @@ def _watch_memory(state: Json, now: float) -> Json:
         )
         out["memory_alarm"] = "raised"
     state["memory_alarm"] = alarm
-    if alarm:
-        out.update(memory_issue=_confirmed_issue(alarm), memory_issue_error=alarm.get("issue_error"))
+    if recovery_closed is not None:
+        # A retained recovery settled this check:
+        # beside a successor alarm its outcome rides
+        # separately, never overwriting the
+        # successor's status; with no successor it
+        # is the lane's outcome while the new outage
+        # still counts toward its threshold.
+        if alarm:
+            out["memory_recovery_closed"] = recovery_closed
+        elif recoveries:
+            out["memory_alarm"] = "closing"
+            out["memory_recovery_closed"] = recovery_closed
+        else:
+            out["memory_alarm"] = "cleared"
+            if recovery_closed.get("retitled") or recovery_closed.get("reopened"):
+                out.update(recovery_closed)
+    elif recoveries and not alarm:
+        out["memory_alarm"] = "closing"
+    shown = alarm if alarm else (next(iter(recoveries.values())) if recoveries else None)
+    if isinstance(shown, dict):
+        out.update(memory_issue=_confirmed_issue(shown), memory_issue_error=shown.get("issue_error"))
     return out
 
 

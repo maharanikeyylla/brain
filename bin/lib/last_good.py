@@ -18,6 +18,19 @@ away), or a lab spine (SPINE_LAB=1). Only a promotion writes last-good, and
 promotion is off unless EVOLVE_AUTO_PROMOTE=1, so a checkout that never
 promoted never falls back.
 
+Before it may switch, `fallback` repairs the deferred queue the older tick
+is about to read (docs/mind.md, "A rollback that puts an older tick back in
+charge"): the merge bin/lib/tick.py's `_load_deferred` performs — fenced
+terminal records merge their plain twins away by admission identity, fenced
+creates merge their shared copies away, and records the current reader
+keeps fenced move out of the shared file — is run once over
+STATE/tick/deferred.json and STATE/tick/deferred-fenced.json and the merged
+queue is saved. The repair is a required step, not a courtesy: when a queue
+file cannot be read or the merged queue cannot be written, `fallback` fails
+and the older tick stays stopped, because that tick reads only
+deferred.json and would dispatch a decided record's plain twin — an expired
+or refused `reply_x` or `post_x` publishing as if never decided.
+
 While STATE/spine-fallback.json exists, bin/evolve files one public issue
 about it (generations go on: they build from main in Teeny's own clone) and
 evolve-watch opens the revert pull request. The operator clears it (deletes
@@ -27,8 +40,10 @@ the file) once main is good again.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +73,178 @@ def _read(path: Path) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+class _QueueUnreadable(Exception):
+    """A deferred-queue file exists but cannot be read as the
+    queue it is. Distinct from a missing file (an empty
+    queue): the repair must not guess at what it held."""
+
+
+def _read_queue(path: Path) -> list[dict]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except UnicodeDecodeError as exc:
+        raise _QueueUnreadable(f"{path.name}: not UTF-8 text") from exc
+    except OSError as exc:
+        raise _QueueUnreadable(f"{path.name}: {type(exc).__name__}") from exc
+    try:
+        items = json.loads(text)
+    except ValueError as exc:
+        raise _QueueUnreadable(f"{path.name}: not JSON") from exc
+    if not isinstance(items, list):
+        raise _QueueUnreadable(f"{path.name}: not a list")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _write_queue(path: Path, items: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _queue_key(item: dict) -> str:
+    return json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _op_key(item: dict) -> str | None:
+    op = item.get("op")
+    return op if isinstance(op, str) and re.fullmatch(r"[0-9a-f]{8,64}", op) else None
+
+
+def _create_key(item: dict) -> str:
+    """A create's identity apart from the stamps that say
+    where it lives (bin/lib/tick.py `_create_key`)."""
+    return _queue_key({key: value for key, value in item.items() if key not in ("do", "fenced")})
+
+
+def _admitting_key(item: dict) -> str:
+    """A create's admitting identity apart from every stamp
+    a checkpoint adds after admission (bin/lib/tick.py
+    `_admitting_key`)."""
+    return _queue_key({key: value for key, value in item.items()
+                       if key not in ("do", "fenced", "op", "may_have_published",
+                                      "rule", "counted")})
+
+
+def _issue_op(tick_value, n, intent: dict) -> str:
+    """One admitted issue create's stable operation identity
+    (bin/lib/tick.py `_issue_op`)."""
+    named = json.dumps({"tick": str(tick_value), "n": n, "repo": intent.get("repo"),
+                        "title": intent.get("title"), "text": intent.get("text")},
+                       ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(named.encode()).hexdigest()[:32]
+
+
+def _admission(item: dict) -> str:
+    return f"{item.get('tick')}:{item.get('n', 0)}"
+
+
+def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
+    """Merge the deferred queue once, as the current tick's
+    `_load_deferred` + `_save_deferred` would, and save the
+    merged queue: fenced terminal records merge their plain
+    twins away by admission identity, fenced creates merge
+    their shared copies away by operation and admitting
+    identity, and records the current reader keeps fenced
+    (creates, decided records) move out of the shared file
+    the older reader dispatches from. Returns (True, "")
+    when the queue the older tick will read is safe, and
+    (False, why) when a queue file cannot be read or the
+    merged queue cannot be written — the caller then keeps
+    the older tick stopped."""
+    shared_path = state / "tick" / "deferred.json"
+    fenced_path = state / "tick" / "deferred-fenced.json"
+    if not shared_path.exists() and not fenced_path.exists():
+        return True, ""
+    try:
+        fenced_raw = _read_queue(fenced_path)
+        shared_raw = _read_queue(shared_path)
+    except _QueueUnreadable as exc:
+        return False, f"the deferred queue could not be repaired ({exc}); the older tick stays stopped"
+    fenced_ops: set[str] = set()
+    fenced_create_keys: set[str] = set()
+    fenced_admitting_keys: set[str] = set()
+    fenced_terminal_admissions: set[str] = set()
+    seen: set[str] = set()
+    for raw in fenced_raw:
+        item = {**raw, "do": "open_issue", "fenced": True} \
+            if raw.get("do") == "open_issue_fenced" else {**raw, "fenced": True}
+        op = _op_key(item)
+        if op is not None:
+            if op in fenced_ops:
+                continue
+            fenced_ops.add(op)
+        elif _queue_key(item) in seen:
+            continue
+        seen.add(_queue_key(item))
+        if item.get("do") == "open_issue":
+            fenced_create_keys.add(_create_key(item))
+            fenced_admitting_keys.add(_admitting_key(item))
+        if isinstance(item.get("terminal"), dict):
+            fenced_terminal_admissions.add(_admission(item))
+    queued: list[dict] = []
+    moved: list[dict] = []
+
+    def move_fenced(stored: dict, normalized: dict) -> None:
+        op = _op_key(normalized)
+        if op is not None:
+            if op in fenced_ops:
+                return
+            fenced_ops.add(op)
+        elif _queue_key(normalized) in seen:
+            return
+        seen.add(_queue_key(normalized))
+        moved.append(stored)
+
+    for item in shared_raw:
+        op = _op_key(item)
+        if op is None and item.get("do") == "open_issue" \
+                and (_create_key(item) in fenced_create_keys
+                     or _admitting_key(item) in fenced_admitting_keys
+                     or _issue_op(item.get("tick"), item.get("n", 0),
+                                  item.get("intent") or {}) in fenced_ops):
+            continue  # the shared copy of a fenced create: the fenced checkpoint wins
+        if op is not None and op in fenced_ops:
+            continue  # the fenced copy of this operation is the checkpoint
+        if isinstance(item.get("terminal"), dict) and _queue_key(item) in seen:
+            continue  # the fenced twin of this decided record already stands
+        if _admission(item) in fenced_terminal_admissions:
+            continue  # the plain twin of a fenced terminal record: already decided
+        if item.get("do") == "open_issue_fenced":
+            move_fenced({**item, "fenced": True}, {**item, "do": "open_issue", "fenced": True})
+            continue
+        if item.get("do") == "open_issue":
+            # Every create is fenced from the older reader:
+            # a plain create still queued when its hold
+            # expires would be published stale by a rollback.
+            move_fenced({**item, "do": "open_issue_fenced", "fenced": True},
+                        {**item, "fenced": True})
+            continue
+        if isinstance(item.get("terminal"), dict):
+            # A decided outcome lives fenced whatever its
+            # verb: the older reader ignores the terminal
+            # record and would dispatch the work again.
+            move_fenced(item, {**item, "fenced": True})
+            continue
+        queued.append(item)
+    try:
+        # The fenced file lands first: a stop between the
+        # writes leaves the shared copies beside the fenced
+        # records that merge them away, never a record in
+        # neither file — and this fallback has not yet
+        # reported success, so no older tick has booted.
+        if moved:
+            _write_queue(fenced_path, [*fenced_raw, *moved])
+        if shared_path.exists():
+            _write_queue(shared_path, queued)
+    except OSError as exc:
+        return False, (f"the deferred queue could not be repaired ({type(exc).__name__}); "
+                       "the older tick stays stopped")
+    return True, ""
+
+
 def record(root: Path, state: Path, commit: str, gen: str | None = None) -> dict:
     full = _git(root, "rev-parse", "--verify", f"{commit}^{{commit}}")
     if full.returncode != 0:
@@ -85,6 +272,9 @@ def fallback(root: Path, state: Path, reason: str) -> tuple[bool, str]:
     dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
     if dirty.returncode != 0 or dirty.stdout.strip():
         return False, "the checkout has tracked edits; not throwing them away"
+    repaired, repair_detail = _repair_deferred_queue(state)
+    if not repaired:
+        return False, repair_detail
     switched = _git(root, "checkout", "-q", "--detach", good["commit"])
     if switched.returncode != 0:
         return False, f"git checkout failed: {switched.stderr.strip()[-200:]}"

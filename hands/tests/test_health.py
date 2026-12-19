@@ -662,10 +662,12 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(alarm["close_attempted_at"], stamps[-1])
 
     def test_a_close_retry_finds_the_lost_close_already_landed(self):
-        # The lost close did land: the retry reads a
-        # closed issue and owes nothing more.
+        # The lost close did land: the retry reads
+        # this incident's issue closed under its own
+        # title and owes nothing more.
         self.gh.route("GET", f"{ISSUES}/41",
-                      {"number": 41, "state": "closed", "title": "t",
+                      {"number": 41, "state": "closed",
+                       "title": f"Teeny's model is not answering (since {health._when(T0)})",
                        "updated_at": "2026-11-11T12:05:00Z",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         alarm = {"ref": f"outage:{int(T0)}", "issue": 41, "repo": "tiny-terminal/brain",
@@ -2174,13 +2176,12 @@ class HealthTest(unittest.TestCase):
         watched = {**state, "model_history_watch": [T0 - 8000, T0 + 1900]}
         self.assertIsNotNone(health._model_sibling_evidence(watched, alarm))
 
-    def test_a_rollback_inside_600_seconds_restarts_the_watch(self):
+    def test_a_rollback_inside_the_coverage_gap_restarts_the_watch(self):
         # The older checker runs between two newer
-        # checks less than 600 seconds apart: it
-        # clears a sibling incident while preserving
-        # the watch and its mark. The next newer
-        # check must not extend that watch over the
-        # rollback interval — the saved mark no
+        # checks: it clears a sibling incident while
+        # preserving the watch and its mark. The next
+        # newer check must not extend that watch over
+        # the rollback interval — the saved mark no
         # longer matches the state the rollback
         # saved, so the watch restarts and the
         # history is not treated as complete: a
@@ -2193,17 +2194,40 @@ class HealthTest(unittest.TestCase):
                  "last_error": "HTTP 401", "model_history": [],
                  "model_history_watch": [T0 - 8000, T0 + 100]}
         state["model_history_watch_mark"] = health._model_watch_mark(state)
-        # An uninterrupted interval keeps the watch.
-        health._stamp_model_watch(state, T0 + 400)
-        self.assertEqual(state["model_history_watch"], [T0 - 8000, T0 + 400])
+        # An uninterrupted interval keeps the watch:
+        # the pinned job runs every 900 seconds, so an
+        # on-time check 900 seconds after the last
+        # stamp extends the coverage instead of
+        # restarting it.
+        health._stamp_model_watch(state, T0 + 1000)
+        self.assertEqual(state["model_history_watch"], [T0 - 8000, T0 + 1000])
         # The rollback settles the sibling and resets
-        # the streak, preserving watch and mark.
+        # the streak, preserving watch and mark. The
+        # next check stands inside the coverage gap,
+        # but the saved mark no longer matches the
+        # state the rollback saved: that fingerprint
+        # change alone restarts the watch.
         state.update(alarm=None, failures=0, first_failed_at=None,
-                     last_ok_at=T0 + 500, last_error=None)
-        health._stamp_model_watch(state, T0 + 700)
-        self.assertEqual(state["model_history_watch"], [T0 + 700, T0 + 700])
-        recovered = {**sibling, "recovered_at": T0 + 600, "recovered_by": True}
+                     last_ok_at=T0 + 1100, last_error=None)
+        health._stamp_model_watch(state, T0 + 1300)
+        self.assertEqual(state["model_history_watch"], [T0 + 1300, T0 + 1300])
+        recovered = {**sibling, "recovered_at": T0 + 1200, "recovered_by": True}
         self.assertIsNone(health._model_sibling_evidence(state, recovered))
+
+    def test_a_missed_check_gap_restarts_the_watch_even_with_a_matching_mark(self):
+        # The mark matches, so no writer the mark can
+        # see saved in between — but the gap is longer
+        # than one pinned interval plus its slack: a
+        # check was missed, and the interval cannot
+        # read as covered on the mark alone.
+        state = {"alarm": None, "pending_recovery": [], "failures": 0,
+                 "first_failed_at": None, "last_ok_at": T0,
+                 "last_error": None, "model_history": [],
+                 "model_history_watch": [T0 - 8000, T0 + 100]}
+        state["model_history_watch_mark"] = health._model_watch_mark(state)
+        # Two pinned intervals pass with no check.
+        health._stamp_model_watch(state, T0 + 100 + 1801)
+        self.assertEqual(state["model_history_watch"], [T0 + 1901, T0 + 1901])
 
     def test_recovery_leaves_a_same_minute_successors_issue_unpatched(self):
         # The recovery path end to end: incident A
@@ -3866,6 +3890,69 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(sorted(c.args[0]["issue"] for c in close.call_args_list), [41, 42])
         self.assertIn("answered again", close.call_args.args[1])
 
+    def test_a_failed_memory_recovery_close_is_retained_apart_from_a_new_outage(self):
+        # Embeddings recover but the first close GET
+        # fails: the recovery is checkpointed in its
+        # own record before the close is sent and the
+        # alarm slot frees, so a successor outage
+        # raises its own alarm (its own ref, issue
+        # and stimulus) while the retained record
+        # keeps retrying its close on its own.
+        old_ref = f"memory:{int(T0 - 3600)}"
+        state = {"memory_alarm": {"ref": old_ref, "opened_at": T0 - 3600,
+                                  "since": T0 - 3600, "issue": 41, "checks": 2},
+                 "memory_down": 2, "memory_down_since": T0 - 3600}
+        failing = {"issue_error": "the alarm issue's state could not be verified before"
+                                  " its recovery close; the next check tries again"}
+
+        def ok(now):
+            return {"embeddings": "ok"}
+
+        def down(now):
+            return {"embeddings": "down", "error": "boom"}
+
+        with mock.patch.object(health, "memory_status", side_effect=ok), \
+                mock.patch.object(health, "_close_issue", return_value=failing):
+            out = health._watch_memory(state, T0)
+        self.assertEqual(out["memory_alarm"], "closing")
+        self.assertIsNone(state["memory_alarm"])
+        recovery = state["memory_recovery"][old_ref]
+        self.assertEqual((recovery["issue"], recovery["recovered_at"]), (41, T0))
+        self.assertIn("worked again", recovery["close_note"])
+        # The recovery transition was checkpointed
+        # before the close: the saved state already
+        # holds the record with the slot free.
+        saved = self.state()
+        self.assertIsNone(saved["memory_alarm"])
+        self.assertIn(old_ref, saved["memory_recovery"])
+        # Embeddings fail again: two checks raise a
+        # successor beside the retained recovery.
+        def opens(alarm, issue, checkpoint=None):
+            alarm["issue"] = 42
+
+        with mock.patch.object(health, "memory_status", side_effect=down), \
+                mock.patch.object(health, "_close_issue", return_value=failing), \
+                mock.patch.object(health, "_open_issue", side_effect=opens):
+            health._watch_memory(state, T0 + QUARTER)
+            self.assertIsNone(state["memory_alarm"])
+            out = health._watch_memory(state, T0 + 2 * QUARTER)
+        self.assertEqual(out["memory_alarm"], "raised")
+        self.assertEqual(state["memory_alarm"]["issue"], 42)
+        self.assertNotEqual(state["memory_alarm"]["ref"], old_ref)
+        self.assertEqual(state["memory_recovery"][old_ref]["issue"], 41)
+        successor = state["memory_alarm"]["ref"]
+        raised = [s for s in self.inbox() if s.get("kind") == "alarm" and s["ref"] == successor]
+        self.assertEqual(len(raised), 1)
+        # The retained close settles on its own
+        # record while the successor stays open.
+        with mock.patch.object(health, "memory_status", side_effect=down), \
+                mock.patch.object(health, "_close_issue", return_value={}) as close:
+            out = health._watch_memory(state, T0 + 3 * QUARTER)
+        self.assertIsNone(state["memory_recovery"])
+        self.assertEqual(close.call_args.args[0]["issue"], 41)
+        self.assertEqual(out["memory_alarm"], "open")
+        self.assertEqual(state["memory_alarm"]["issue"], 42)
+
     def _undo_alarm(self, **overrides):
         alarm = {"issue": 41, "ref": f"outage:{T0}", "first_failed_at": T0,
                  "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
@@ -3900,6 +3987,79 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("undo_owed", alarm)
         self.assertTrue(out.get("retitled"))
         self.assertNotIn("undo_owed", out)
+
+    def _closed_alarm(self, **overrides):
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
+                 "verified_issue_title": f"Teeny's model is not answering (since {health._when(T0)})"}
+        alarm.update(overrides)
+        return alarm
+
+    def test_an_already_closed_issue_under_this_incidents_title_settles(self):
+        # The close landed (or an operator closed the
+        # incident's own issue): the standing title is
+        # this incident's, so the already-closed read
+        # settles the close without another PATCH.
+        alarm = self._closed_alarm()
+        api = self._fake_api({"state": "closed", "title": alarm["verified_issue_title"],
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        api.reopen_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_an_already_closed_issue_under_another_title_stays_unresolved(self):
+        # The issue was retitled after the final GET,
+        # the PATCH landed and its reply was lost: no
+        # witness survived. `state=closed` alone must
+        # not settle that closure as this incident's
+        # successful close — the outcome stays
+        # unresolved, the record stays pending, and
+        # nothing reopens an issue health cannot
+        # prove it closed.
+        alarm = self._closed_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertIn("unresolved", out.get("issue_error") or "")
+        self.assertNotIn("retitled", out)
+        self.assertNotIn("undo_owed", out)
+        self.assertNotIn("close_superseded_by_retitle", alarm)
+        self.assertNotIn("undo_owed", alarm)
+        api.reopen_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_an_already_closed_issue_with_an_unreadable_title_stays_unresolved(self):
+        # A closed read whose title cannot be read
+        # proves no verified close either: the
+        # outcome stays unresolved instead of
+        # settling on the state alone.
+        alarm = self._closed_alarm()
+        api = self._fake_api({"state": "closed", "title": None,
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertIn("unresolved", out.get("issue_error") or "")
+        api.reopen_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_close_found_closed_under_another_title_at_dispatch_stays_unresolved(self):
+        # The binding read sees the issue open under
+        # this incident's title; by the final
+        # pre-dispatch read it stands closed under
+        # another title. That read must not settle
+        # the close on the state alone either.
+        alarm = self._closed_alarm()
+        api = self._fake_api(None)
+        api.call.return_value = []
+        api.issue.side_effect = [
+            {"state": "open", "title": alarm["verified_issue_title"]},
+            {"state": "closed", "title": "Another incident entirely",
+             "closed_at": "2026-11-11T12:15:00Z"}]
+        out = health._close_issue(alarm, "Closing.")
+        self.assertIn("unresolved", out.get("issue_error") or "")
+        self.assertNotIn("undo_owed", alarm)
+        api.reopen_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
 
     def test_a_saved_undo_stays_owed_in_rehearsal(self):
         # DRY_RUN with a saved undo: the rehearsal
@@ -4582,6 +4742,162 @@ class RestoreValidationTest(unittest.TestCase):
             self.assertIsNone(written["alarm"])
             self.assertEqual([r["ref"] for r in written["pending_recovery"]],
                              [f"outage:{int(T0)}"])
+
+    def _restore(self, state, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp) / "health-pending.json"
+            sidecar.write_text(json.dumps(payload))
+            with mock.patch.object(health, "_pending_sidecar_path", return_value=sidecar):
+                health._restore_pendings(state)
+        return state
+
+    def _pending_state(self, **overrides):
+        state = {"alarm": None, "pending_recovery": [], "cron_alarm": None,
+                 "cron_pending_recovery": [], "settled_refs": {}}
+        state.update(overrides)
+        return state
+
+    def test_a_sidecar_undo_owed_reconciles_into_the_primary_pending_copy(self):
+        # The sidecar replacement succeeded but the
+        # primary replacement failed: the sidecar
+        # holds the only copy of the witnessed
+        # `undo_owed`, the primary still holds the
+        # pre-PATCH record under the same ref. The
+        # matching ref must not suppress the newer
+        # sidecar progress on restart.
+        ref = f"outage:{int(T0)}"
+        primary = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                   "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                   "issue_error": "the close was not confirmed"}
+        sidecar_record = {**primary, "recovery_commented": True,
+                          "close_attempted_at": T0 + 900,
+                          "close_superseded_by_retitle": True,
+                          "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                        "closed_at": "2026-11-11T12:15:00Z",
+                                        "title": "Another incident entirely"}}
+        state = self._pending_state(pending_recovery=[dict(primary)])
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        (record,) = state["pending_recovery"]
+        self.assertEqual(record["undo_owed"]["title"], "Another incident entirely")
+        self.assertTrue(record["close_superseded_by_retitle"])
+        self.assertTrue(record["recovery_commented"])
+        self.assertEqual(record["close_attempted_at"], T0 + 900)
+
+    def test_a_sidecar_undo_owed_reconciles_into_the_primary_slot_copy(self):
+        # The same lost primary replacement, with the
+        # pre-PATCH record standing in the slot: the
+        # sidecar's undo reaches the slot copy
+        # instead of being suppressed by its ref.
+        ref = f"outage:{int(T0)}"
+        primary = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                   "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                   "recovery_commented": True, "close_attempted_at": T0 + 900,
+                   "issue_error": "the close was not confirmed"}
+        sidecar_record = {**primary, "close_superseded_by_retitle": True,
+                          "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                        "closed_at": "2026-11-11T12:15:00Z",
+                                        "title": "Another incident entirely"}}
+        state = self._pending_state(alarm=dict(primary))
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        held = state["alarm"] or state["pending_recovery"][0]
+        self.assertEqual(held["undo_owed"]["title"], "Another incident entirely")
+
+    def test_a_settled_ref_never_revives_from_a_stale_sidecar(self):
+        # The settlement marker stands in the
+        # primary: a stale sidecar mirror of the
+        # settled record restores nothing, however
+        # much progress it carries.
+        ref = f"outage:{int(T0)}"
+        sidecar_record = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                          "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                          "close_superseded_by_retitle": True,
+                          "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                        "closed_at": "2026-11-11T12:15:00Z",
+                                        "title": "Another incident entirely"}}
+        state = self._pending_state(settled_refs={ref: T0 + 2000})
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        self.assertEqual(state["pending_recovery"], [])
+        self.assertIsNone(state["alarm"])
+
+    def test_a_stale_sidecar_undo_does_not_revive_over_a_primary_cache_debt(self):
+        # The primary copy is the newer one: its
+        # undo already settled and only the listing
+        # invalidation is owed. The stale sidecar's
+        # `undo_owed` must not revive over that
+        # later stage.
+        ref = f"outage:{int(T0)}"
+        primary = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                   "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                   "recovery_commented": True, "close_attempted_at": T0 + 900,
+                   "close_superseded_by_retitle": True,
+                   "cache_forget_owed": {"repo": "tiny-terminal/brain"}}
+        sidecar_record = {**primary,
+                          "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                        "closed_at": "2026-11-11T12:15:00Z",
+                                        "title": "Another incident entirely"}}
+        sidecar_record.pop("cache_forget_owed")
+        state = self._pending_state(pending_recovery=[dict(primary)])
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        (record,) = state["pending_recovery"]
+        self.assertEqual(record["cache_forget_owed"], {"repo": "tiny-terminal/brain"})
+        self.assertNotIn("undo_owed", record)
+
+    def test_a_malformed_issue_row_makes_the_creator_listing_unreadable(self):
+        # A page carrying an issue row that cannot
+        # be identified (no usable number, title or
+        # state) proves no absence: the listing is
+        # unreadable, never a complete final page a
+        # caller could open a duplicate from.
+        class Listing:
+            def __init__(self, pages):
+                self.pages = pages
+
+            def _path(self, *parts):
+                return "/" + "/".join(parts)
+
+            def call(self, method, path, query=None):
+                return self.pages[int(dict(query)["page"]) - 1]
+
+        valid = {"number": 41, "title": "Teeny's model is not answering", "state": "open"}
+        malformed = [
+            {"title": "x", "state": "open"},
+            {"number": 0, "title": "x", "state": "open"},
+            {"number": True, "title": "x", "state": "open"},
+            {"number": "41", "title": "x", "state": "open"},
+            {"number": 42, "state": "open"},
+            {"number": 42, "title": None, "state": "open"},
+            {"number": 42, "title": "", "state": "open"},
+            {"number": 42, "title": "x"},
+            {"number": 42, "title": "x", "state": "weird"},
+            None,
+            "not a row",
+        ]
+        for row in malformed:
+            with self.subTest(row=row):
+                api = Listing([[valid, row]])
+                self.assertIsNone(health._all_creator_issues(api, "tiny-terminal", "brain", "me"))
+        # A malformed row on a later page poisons
+        # the whole listing the same way.
+        full = [{"number": n, "title": f"issue {n}", "state": "closed"} for n in range(1, 101)]
+        api = Listing([full, [{"title": "Teeny's model is not answering", "state": "open"}]])
+        self.assertIsNone(health._all_creator_issues(api, "tiny-terminal", "brain", "me"))
+
+    def test_a_pull_request_row_is_skipped_by_the_creator_listing_validation(self):
+        # A row positively identified as a pull
+        # request is not an issue row: it carries no
+        # issue identity to validate and never makes
+        # the listing unreadable.
+        class Listing:
+            def _path(self, *parts):
+                return "/" + "/".join(parts)
+
+            def call(self, method, path, query=None):
+                return [{"pull_request": {"url": "u"}},
+                        {"number": 41, "title": "x", "state": "closed"}]
+
+        got = health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me")
+        self.assertIsNotNone(got)
+        self.assertEqual([row.get("number") for row in got], [None, 41])
 
 
 class RoutingCore:

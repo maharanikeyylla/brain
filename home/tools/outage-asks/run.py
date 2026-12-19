@@ -292,11 +292,34 @@ PENDING_WINDOW_SECONDS = 15 * 60
 #: many seconds a page; a listing that still cannot finish
 #: proves nothing and opens nothing, exactly as before.
 LISTING_TIMEOUT = 240
-#: The box gives the whole run 240s; the run keeps its own
-#: deadline inside it so a listing never starts without time
-#: to finish and the report/state save always runs.
+#: The box gives the whole run 240s by default; the run keeps
+#: its own deadline inside the box's so a listing never starts
+#: without time to finish and the report/state save always
+#: runs. The box's wall clock is its BOX_TIMEOUT_SECS setting
+#: (bin/lib/box.py clamps it to 1..270); when that value
+#: reaches the tool's environment the run deadline derives
+#: from it, and the call timeouts below reserve the save
+#: margin inside it. The local cap stays the shorter bound
+#: for a direct invocation and for a box that allows more
+#: time than the cap.
 RUN_BUDGET_SECONDS = 225
 _RUN_END = None
+
+
+def _run_budget_seconds():
+    """Seconds this run may take: the local cap, shortened to
+    the box's own timeout when the box's BOX_TIMEOUT_SECS
+    stands in the environment. An absent or unreadable value
+    keeps the local cap, exactly as the box keeps its own
+    default for a value it cannot read."""
+    raw = os.environ.get("BOX_TIMEOUT_SECS")
+    if raw is None:
+        return RUN_BUDGET_SECONDS
+    try:
+        box_timeout = int(raw)
+    except ValueError:
+        return RUN_BUDGET_SECONDS
+    return min(RUN_BUDGET_SECONDS, max(1, min(box_timeout, 270)))
 #: Seconds kept back from every GitHub call for the run's
 #: final state save and report write: a call that eats the
 #: whole budget would leave its own outcome unsaved.
@@ -718,6 +741,25 @@ def judge_moltbook(pulse, at):
 
 
 JUDGES = {"x": judge_x, "receipts": judge_receipts, "moltbook": judge_moltbook}
+
+
+def _lane_order(state):
+    """This run's lane order, rotated from the last run's:
+    the starting lane advances by one each run and the new
+    start is left in `state["lane_start"]` for the caller
+    to checkpoint. A down lane's exhaustive listing can
+    eat most of a run's budget; in a fixed order the first
+    lane would take that budget on every run and the lanes
+    behind it would never finish a search, so no lane may
+    hold the first slot twice in a row. Rotation changes
+    only the order lanes are judged in — an incomplete
+    listing still authorizes no create, whichever lane
+    reads it."""
+    lanes = list(JUDGES)
+    start = state.get("lane_start", 0)
+    start = start % len(lanes) if type(start) is int else 0
+    state["lane_start"] = (start + 1) % len(lanes)
+    return lanes[start:] + lanes[:start]
 
 # --- state -------------------------------------------------------------------------
 
@@ -1153,6 +1195,21 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             kept, kept_stale, kept_created, kept_nonce = matches[0]
             if len(matches) <= 1:
                 remaining = 0
+                # The fresh singleton can be the pending
+                # create's own issue even when the listing
+                # reconciliation started from showed only
+                # other asks: judge the refund against it
+                # before returning it as the survivor, or
+                # the caller settles the attempt against
+                # the hand's ledger as `opened` and clears
+                # its identity with the attempt still
+                # charged. A singleton with no matching
+                # nonce owes no refund and closes nothing;
+                # a refund that cannot be saved keeps the
+                # debt pending through `refund_ok`.
+                if record is not None and not settle_pending_refund(record, matches, checkpoint):
+                    refund_ok = False
+                    errors.append(f"{lane}: the pending refund could not be saved; cleanup still pending")
                 break
             if record is not None and not settle_pending_refund(record, matches, checkpoint):
                 refund_ok = False
@@ -1211,6 +1268,23 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         result, _, close_refused, _, _ = gh_call("close-issue", body)
         window_until = parse_time(record.get("dup_until")) if record is not None else None
         window_passed = window_until is not None and now() > window_until
+        if result is not None and result.get("close_not_sent") and result.get("ledger_unwritable"):
+            # Nothing was sent because the hand could not
+            # record the close intent — a ledger failure,
+            # not a passed window. The unsent pair clears
+            # and cleanup stays pending for a later run;
+            # re-listing and checkpointing a fresh window
+            # here would only repeat the same refusal
+            # against a ledger that is still unwritable.
+            # The fresh-window retry below stays reserved
+            # for an actual deadline refusal.
+            errors.append(f"{lane}: duplicate ask #{number} was not closed: the hand could not "
+                          f"record its intent (ledger unwritable); cleanup still pending")
+            if record is not None and result.get("comment_posted"):
+                record["dup_commented"] = number
+            clear_intent()
+            remaining = max(1, len(matches) - 1)
+            break
         if (result is not None and result.get("close_not_sent")) or (close_refused and window_passed):
             # Nothing was sent: the close's deadline passed
             # in the broker's queue (its refusal, beside a
@@ -1519,6 +1593,20 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
     the count."""
     found, matches = find_asks(lane, record.get("since"), login)
     if found == "unreadable":
+        # An unreadable run confirms nothing about the
+        # pair, so it breaks the terminal-refusal streak
+        # like every other nonterminal answer: retirement
+        # needs consecutive confirmations, and a terminal
+        # refusal after this run must not retire the pair
+        # on two confirmations that were never consecutive.
+        # The pair itself is retained.
+        if record.get("dup_refusals"):
+            record["dup_refusals"] = 0
+            if checkpoint is not None:
+                try:
+                    checkpoint()
+                except OSError:
+                    pass  # the run's final save still carries the reset
         errors.append(f"{lane}: duplicate cleanup could not read the listing; still pending")
         return
     owed = record.get("dup_undo")
@@ -2191,7 +2279,7 @@ def write_work_copy(result):
 
 def run(dry_run=False):
     global _RUN_END
-    _RUN_END = time.monotonic() + RUN_BUDGET_SECONDS
+    _RUN_END = time.monotonic() + _run_budget_seconds()
     at = now()
     errors = []
     opened = []
@@ -2215,11 +2303,17 @@ def run(dry_run=False):
             # refund checks inside the cleanup are unchanged.
             try:
                 state, _rebuilt = load_state(own_dir() / "state.json", at)
+                lane_order = _lane_order(state)
                 changed = False
                 for record in state["lanes"].values():
                     if record.get("clean_runs"):
                         record["clean_runs"] = 0
                         changed = True
+                # The rotated lane start persists with the
+                # saves this path already makes (a broken
+                # streak, owed cleanup): a pulse failure
+                # that judged nothing and owes nothing
+                # writes no state, exactly as before.
                 if changed:
                     save_state(own_dir() / "state.json", state)
                 # The unknown result is saved before cleanup
@@ -2233,7 +2327,7 @@ def run(dry_run=False):
                 # Recognised lanes only, as the readable path
                 # iterates: an unknown lane name in the state
                 # file must not reach cleanup (or lanes_out).
-                owed = [lane for lane in JUDGES
+                owed = [lane for lane in lane_order
                         if isinstance(state["lanes"].get(lane), dict)
                         and state["lanes"][lane].get("dup_pending")]
                 if owed:
@@ -2262,9 +2356,21 @@ def run(dry_run=False):
         return 1
     directory = own_dir()
     state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
+    lane_order = _lane_order(state)
+    if not dry_run:
+        # Checkpoint the rotated start before any listing
+        # spends the run's budget: a run the box stops
+        # mid-listing must still hand the first slot to
+        # the next lane, or the lane that ate the budget
+        # keeps it on the next run too.
+        try:
+            save_state(directory / "state.json", state)
+        except OSError:
+            pass  # the run's final save still carries it and reports its own failure
     login = own_login(errors)
     lanes_out = {}
-    for lane, judge in JUDGES.items():
+    for lane in lane_order:
+        judge = JUDGES[lane]
         record = state["lanes"].setdefault(lane, fresh_lane())
         for key, value in fresh_lane().items():
             record.setdefault(key, value)

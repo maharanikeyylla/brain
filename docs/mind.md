@@ -678,7 +678,12 @@ without the terminal-record merge and checks a held item's age only
 after a held outcome, so an item the current tick already refused — its
 terminal record fenced, its plain copy left by a stop between the two
 queue writes — would otherwise publish under the older tick as if never
-decided.
+decided. The repair is enforced, not merely documented: the last-good
+fallback (`bin/lib/last_good.py`, which `bin/spine` runs before booting
+the older checkout) runs this merge as a required step before it may
+report success, and when the merge cannot run — a queue file unreadable,
+the merged queue unwritable — the fallback fails and the older tick
+stays stopped instead of booting over an unrepaired queue.
 
 ## Its diary
 

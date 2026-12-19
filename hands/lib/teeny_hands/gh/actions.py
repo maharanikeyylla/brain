@@ -174,6 +174,42 @@ def _record_intent(repo: str, external: bool, title: str, op: str | None = None)
     return rowid
 
 
+def _record_allowance_reservation(repo: str, title: str, identity: str | None,
+                                  intent_rowid: int | None) -> bool:
+    """Reserves one of the day's external-issue slots
+    for the send INTENT_ROWID is about to make,
+    before the POST is sent. The allowance is tracked
+    apart from the issue number: GitHub can accept
+    the create and answer a success reply that names
+    no issue, and that accepted create still spent
+    the slot — a count of numbered completions alone
+    would let a later create in another repository
+    spend it again. The reservation stands until a
+    failure or not-sent row proves the send rejected
+    or never dispatched (`external_issues_today`
+    releases it then); a completion for the same
+    create is the same charge, never a second one.
+    Not best-effort, like the intent: when it cannot
+    be written the caller must not send, or the send
+    could spend a slot nothing accounts for."""
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (hand.now(), "open-issue-allowance", repo, 1, None,
+                 json.dumps({"title": title, "intent_rowid": intent_rowid,
+                             **({"op": identity} if identity else {})}, ensure_ascii=False)),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"hands/gh: could not reserve an external-issue slot on {repo}: {type(exc).__name__}",
+              file=sys.stderr)
+        return False
+    return True
+
+
 def _recovery_nonce_hash(nonce: str | None) -> str | None:
     """The ledger form of a checkpoint nonce: its
     SHA-256, never the nonce itself, so reading
@@ -679,15 +715,75 @@ def max_external_prs() -> int:
     return _cap("GH_MAX_EXTERNAL_PRS_PER_DAY", DEFAULT_MAX_EXTERNAL_PRS_PER_DAY)
 
 
+_ALLOWANCE_VERBS = ("open-issue", "open-issue-failed", "open-issue-not-sent",
+                    "open-issue-intent", "open-issue-sending", "open-issue-allowance")
+
+
 def external_issues_today() -> int:
+    """Today's external-issue charges (UTC day). A
+    charge is one create that spent a slot, counted
+    apart from its issue number: a completion row
+    charges, and so does a slot reserved for a send
+    that may have been accepted — an empty success
+    reply or a lost answer leaves no numbered
+    completion, but the slot is spent all the same.
+    A reservation (or, from before reservations, a
+    sending marker) is released only when a failure
+    or not-sent row proves its send rejected or
+    never dispatched. Rows group by the create they
+    name — operation and title, or the intent a
+    row names — so a completion reconciled onto a
+    reserved send is that send's one charge, never
+    a second. A charge belongs to the day its send
+    was reserved or dispatched, so a completion
+    reconciled the next day does not spend the new
+    day's slot for yesterday's issue."""
     conn = _db()
     try:
-        row = conn.execute(
-            "SELECT count(*) FROM gh_actions WHERE verb = 'open-issue' AND external = 1 AND at >= ?", (_day_start(),)
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT rowid, at, verb, repo, ref, detail FROM gh_actions WHERE external = 1 AND verb IN "
+            f"({', '.join('?' for _ in _ALLOWANCE_VERBS)}) ORDER BY rowid ASC",
+            _ALLOWANCE_VERBS,
+        ).fetchall()
     finally:
         conn.close()
-    return int(row[0])
+    groups: dict[tuple, list[Json]] = {}
+    for rowid, at, verb, repo, ref, detail in rows:
+        try:
+            named = json.loads(detail or "{}")
+        except ValueError:
+            named = {}
+        if not isinstance(named, dict):
+            named = {}
+        op = named.get("op")
+        if isinstance(op, str) and op:
+            key = ("op", str(repo).lower(), op, named.get("title"))
+        elif verb == "open-issue-intent":
+            key = ("intent", int(rowid))
+        elif isinstance(named.get("intent_rowid"), int):
+            key = ("intent", int(named["intent_rowid"]))
+        else:
+            key = ("row", int(rowid))
+        groups.setdefault(key, []).append(
+            {"rowid": int(rowid), "at": float(at), "verb": verb, "ref": ref, "detail": named})
+    day = _day_start()
+    charges = 0
+    for group in groups.values():
+        settled = _settled_intent_ids(group)
+        charge_at: float | None = None
+        for row in group:
+            if row["verb"] == "open-issue":
+                # A completion row proves the POST was
+                # sent and accepted (or, without a
+                # usable number, sent with its outcome
+                # unnameable): the slot is spent.
+                charge_at = row["at"] if charge_at is None else min(charge_at, row["at"])
+            elif row["verb"] in ("open-issue-allowance", "open-issue-sending"):
+                if row["detail"].get("intent_rowid") not in settled:
+                    charge_at = row["at"] if charge_at is None else min(charge_at, row["at"])
+        if charge_at is not None and charge_at >= day:
+            charges += 1
+    return charges
 
 
 def max_external_issues() -> int:
@@ -1953,6 +2049,22 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 _record("open-issue-not-sent", repo, True, None, title=fields["title"],
                         intent_rowid=claimed.get("intent_rowid"), op=identity)
                 return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
+        send_intent_rowid = claimed.get("intent_rowid") if identity is not None else intent_rowid
+        if not _record_allowance_reservation(repo, fields["title"], identity, send_intent_rowid):
+            # No reservation, no POST: a send whose
+            # slot nothing accounts for could be
+            # accepted and spend the day's allowance
+            # twice over.
+            return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
+        if _deadline_passed(deadline):
+            # The reservation write can outlast the
+            # deadline: the POST stays unsent, and
+            # the not-sent row naming the intent
+            # releases the reserved slot.
+            _record("open-issue-not-sent", repo, True, None, title=fields["title"],
+                    intent_rowid=send_intent_rowid,
+                    **({"op": identity} if identity else {}))
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         try:
             opened = gh.open_issue(owner, name, fields["title"], text)
         except Exception as exc:
@@ -1976,6 +2088,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             return {"open_uncertain": True, "repo": repo, "external": True,
                     **({"op": identity} if identity else {})}
         _record("open-issue", repo, True, number, url=opened.get("html_url"), title=fields["title"],
+                intent_rowid=send_intent_rowid,
                 **({"op": identity} if identity else {}))
         return {"opened_issue": repo, "number": number, "title": fields["title"],
                 "html_url": opened.get("html_url"), "external": True}
@@ -2314,6 +2427,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                           if close_ceiling is not None else 15 * 60)
         return close_floor.timestamp() + window_seconds
 
+    ordinary_readback_confirmed = False
     if survivor is None:
         # The comment posts before the PATCH, so a PATCH
         # that fails leaves the comment public and the
@@ -2341,6 +2455,31 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     **({"comment_posted": True, "comment_id": progress["id"],
                         "comment_url": progress["url"]} if progress is not None else {})}
         closed = gh.close_issue(owner, name, number)
+        if closed.get("state") != "closed":
+            # An empty or otherwise unconfirming
+            # success reply proves no closure: the
+            # close counts only when the PATCH reply
+            # itself says closed, or a separate
+            # read-back does. The read-back stays
+            # apart from the reply — its title is a
+            # later read's, never the PATCH witness
+            # a caller may persist — so the reply's
+            # own fields (empty ones included) are
+            # what the answer carries. An
+            # unconfirmed close records no
+            # completion, and the comment progress
+            # above stands for the retry.
+            try:
+                back = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - unconfirmed is an answer the caller acts on
+                back = None
+            if back is not None and back.get("state") == "closed":
+                ordinary_readback_confirmed = True
+                closed = {**closed, "html_url": closed.get("html_url") or back.get("html_url")}
+            else:
+                return {"close_unconfirmed": True, "number": number,
+                        **({"comment_posted": True, "comment_id": progress["id"],
+                            "comment_url": progress["url"]} if progress is not None else {})}
     else:
         def _forget_issues() -> None:
             # Best-effort: a confirmed state change must not
@@ -2384,6 +2523,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             if got is None:
                 return False, False
             return got.get("state") == "open", _classified(got)
+
+        def _repo_answers() -> bool:
+            # A 404 for an issue reads as "gone" only
+            # when the repository itself answers:
+            # GitHub also answers 404 for a repository
+            # the token cannot see, and that absence
+            # proves nothing (the same check recovery
+            # applies before treating a target as
+            # absent).
+            try:
+                return gh.repo(owner, name) is not None
+            except Exception:  # noqa: BLE001 - unverified access proves no absence
+                return False
 
         def undo_close(unconfirmed: bool = False, close_mark: str | None = None,
                        prior_comment_failed: bool = False,
@@ -3048,6 +3200,28 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # this hand's recorded witness settles;
                 # caller-supplied evidence alone never
                 # does.
+                def _checkpoint_matches(lookup: tuple) -> bool:
+                    # The recorded intent is this
+                    # checkpoint's own: its recovery
+                    # owner is the caller, and its
+                    # nonce hash is the caller's
+                    # checkpoint nonce. A pair closed
+                    # and reopened in two incidents
+                    # records two witnesses; only the
+                    # current checkpoint's may settle
+                    # its recovery. A value one side
+                    # never recorded (a row from
+                    # before owners or nonces) cannot
+                    # mismatch.
+                    _status, _at, intent_owner, _dispatched, nonce_hash, _wit, _prefix = lookup
+                    if intent_owner is not None and recovery_owner is not None \
+                            and intent_owner != recovery_owner:
+                        return False
+                    if nonce_hash is not None and recovery_nonce is not None \
+                            and _recovery_nonce_hash(recovery_nonce) != nonce_hash:
+                        return False
+                    return True
+
                 recover_from_history = False
                 if witness is None:
                     if caller_witness is None:
@@ -3060,20 +3234,45 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             return False
                         if probe.tzinfo is None:
                             return False
-                        recorded = _close_intent_at(
-                            repo, number, survivor, probe.timestamp() + 300)[5]
+                        lookup = _close_intent_at(
+                            repo, number, survivor, probe.timestamp() + 300)
+                        recorded = lookup[5]
                         if not isinstance(recorded, dict) \
                                 or recorded.get("witness_title") != caller_witness["witness_title"] \
-                                or recorded.get("witness_closed_at") != caller_witness["witness_closed_at"]:
+                                or recorded.get("witness_closed_at") != caller_witness["witness_closed_at"] \
+                                or not _checkpoint_matches(lookup):
                             return False
                         witness = recorded
                 if witness is not None and target_now.get("title") != witness["witness_title"] \
                         and not _reopen_witness_matches(target_now):
                     return False
+
+                def _unverified() -> bool | None:
+                    # A failed verification is
+                    # inconclusive (None) only when a
+                    # witness this checkpoint could
+                    # settle on is in hand — selected
+                    # already, or recorded in the
+                    # ledger under this checkpoint's
+                    # identity naming the standing
+                    # title. With no such witness, the
+                    # open retitled target the caller
+                    # already read is proven, not
+                    # unverified: False.
+                    if witness is not None:
+                        return None
+                    lookup = _close_intent_at(repo, number, survivor, float("inf"))
+                    recorded = lookup[5]
+                    if isinstance(recorded, dict) and _checkpoint_matches(lookup) \
+                            and (target_now.get("title") == recorded.get("witness_title")
+                                 or _reopen_witness_matches(target_now)):
+                        return None
+                    return False
+
                 try:
                     own_login = _own_identity(gh)
                 except Exception:  # noqa: BLE001 - unverified stays handed off
-                    return None
+                    return _unverified()
                 sequence: list[tuple[float, str, str]] = []
                 complete = False
                 for page in range(1, 101):
@@ -3081,9 +3280,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         batch = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
                                         query=(("per_page", "100"), ("page", str(page))))
                     except Exception:  # noqa: BLE001 - unverified stays handed off
-                        return None
+                        return _unverified()
                     if not isinstance(batch, list):
-                        return None
+                        return _unverified()
                     for event in batch:
                         if not isinstance(event, dict):
                             continue
@@ -3101,28 +3300,43 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         login = actor.get("login") if isinstance(actor, dict) else None
                         if at is None or at.tzinfo is None \
                                 or not isinstance(login, str) or not login:
-                            return None
+                            return _unverified()
                         sequence.append((at.timestamp(), kind, login))
                     if len(batch) < 100:
                         complete = True
                         break
                 if not complete:
-                    return None
+                    return _unverified()
                 if recover_from_history:
                     # No caller witness survived: recover
                     # this hand's recorded witness from
                     # the history itself. Each closed
-                    # event probes the ledger by the
-                    # checkpoint identity (repo, number,
-                    # survivor); only a recorded witness
-                    # whose stamp matches that event
-                    # names the closure.
+                    # event probes the ledger, and only
+                    # a recorded witness whose stamp
+                    # matches that event AND whose
+                    # intent carries this checkpoint's
+                    # identity (owner and nonce) names
+                    # the closure: the pair may have
+                    # been closed in an earlier
+                    # incident under another title, and
+                    # that incident's witness — the
+                    # first match in history — is not
+                    # this checkpoint's to settle on.
+                    # Among this checkpoint's own
+                    # candidates the one whose intent
+                    # falls in its window, then the
+                    # latest, decides; the history
+                    # sequence and the final target
+                    # read below still verify it.
+                    candidates: list[tuple[float, Json, float | None]] = []
                     for at, kind, _login in sequence:
                         if kind != "closed":
                             continue
-                        recorded = _close_intent_at(
-                            repo, number, survivor, at + 300)[5]
-                        if not isinstance(recorded, dict):
+                        lookup = _close_intent_at(
+                            repo, number, survivor, at + 300)
+                        recorded = lookup[5]
+                        if not isinstance(recorded, dict) \
+                                or not _checkpoint_matches(lookup):
                             continue
                         try:
                             recorded_t = datetime.fromisoformat(
@@ -3130,10 +3344,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         except (ValueError, AttributeError):
                             continue
                         if abs(recorded_t - at) <= 1:
-                            witness = recorded
-                            break
-                    if witness is None:
+                            candidates.append((at, recorded, lookup[1]))
+                    if not candidates:
                         return False
+
+                    def _in_checkpoint_window(intent_at: float | None) -> bool:
+                        if close_floor is None or intent_at is None:
+                            return False
+                        ceiling = (close_ceiling.timestamp() if close_ceiling is not None
+                                   else close_floor.timestamp() + 15 * 60)
+                        return close_floor.timestamp() - 300 <= intent_at <= ceiling + 300
+
+                    candidates.sort(key=lambda c: (_in_checkpoint_window(c[2]), c[0]))
+                    witness = candidates[-1][1]
                     if target_now.get("title") != witness["witness_title"] \
                             and not _reopen_witness_matches(target_now):
                         return False
@@ -3177,10 +3400,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     current = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - unverified stays handed off
                     return None
-                if current is None or current.get("state") != "open" \
-                        or (current.get("title") != witness["witness_title"]
-                            and not _reopen_witness_matches(current)):
+                if current is None or current.get("state") != "open":
+                    # The final state cannot be
+                    # verified (the read failed, or
+                    # the issue no longer reads
+                    # open as the history left it):
+                    # inconclusive, never proof
+                    # against the settlement.
                     return None
+                if current.get("title") != witness["witness_title"] \
+                        and not _reopen_witness_matches(current):
+                    # Verified open under another
+                    # title: the history's
+                    # acknowledgment does not name
+                    # this standing issue, proven
+                    # rather than unverified.
+                    return False
                 return True
 
             def _left_open_settled() -> Json:
@@ -3253,13 +3488,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # the caller's word, never a terminal
                     # retirement over the disagreement.
                     return _handoff()
-                if target_now.get("state") == "open" and _successor_left_open() is True:
-                    # An operator reopened the handed-off
-                    # issue and left it open under its
-                    # witness title: the handoff is
-                    # settled by their decision, and the
-                    # pair clears without closing it.
-                    return _left_open_settled()
+                if target_now.get("state") == "open":
+                    left_open = _successor_left_open()
+                    if left_open is True:
+                        # An operator reopened the handed-off
+                        # issue and left it open under its
+                        # witness title: the handoff is
+                        # settled by their decision, and the
+                        # pair clears without closing it.
+                        return _left_open_settled()
+                    if left_open is None:
+                        # The check found (or could not
+                        # rule out) a witness but cannot
+                        # verify the final state — a
+                        # failed read is not proof the
+                        # target was retitled, so the
+                        # recovery stays pending and
+                        # nonterminal instead of retiring
+                        # as target_retitled below.
+                        pending: Json = {"undo_unconfirmed": True,
+                                         "classification_changed": True,
+                                         "target_state": "open",
+                                         "number": number, "survivor": survivor}
+                        if standing and classified:
+                            pending["survivor_stands"] = True
+                        else:
+                            pending["survivor_closed"] = True
+                        return pending
                 if target_now.get("state") == "closed" and _successor_settled() is True:
                     # An operator closed the handed-off
                     # issue again: the handoff is settled
@@ -3854,7 +4109,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         target = gh.issue(owner, name, number)
         if target is not None and target.get("state") == "open" and not _classified(target):
             return {"classification_changed": True, "number": number, "survivor": survivor}
-        if target is None or target.get("state") != "open":
+        if target is not None and target.get("state") not in ("open", "closed"):
+            # An empty or malformed success reply
+            # proves no state at all: `already_closed`
+            # is a claim only a verified closure (or a
+            # verified absence, below) earns, so the
+            # pair stays pending, unverified.
+            return {"close_unconfirmed": True, "target_unverified": True,
+                    "number": number, "survivor": survivor, "survivor_closed": False}
+        if target is None and not _repo_answers():
+            # A 404 whose repository does not answer
+            # either proves no absence: the target
+            # stays unverified, never already closed.
+            return {"close_unconfirmed": True, "target_unverified": True,
+                    "number": number, "survivor": survivor, "survivor_closed": False}
+        if target is None or target.get("state") == "closed":
             _forget_issues()
             standing, classified = survivor_read()
             if standing is True and classified:
@@ -3864,10 +4133,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     "number": number, "survivor": survivor,
                     **({"classification_changed": True} if standing is True else {})}
         def _reconcile_ambiguous_close(intent_at: float) -> Json:
+            read_failed = False
             try:
                 target_now = gh.issue(owner, name, number)
             except Exception:  # noqa: BLE001 - still ambiguous; say so
                 target_now = None
+                read_failed = True
             if target_now is not None and target_now.get("state") == "open":
                 # The target stands open after the
                 # ambiguous send: this dispatch closed
@@ -3881,8 +4152,25 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _record_close_dispatched(repo, number, survivor, intent_at, "observed_open")
                 raise hand.HandError(f"GitHub did not confirm closing #{number}; nothing closed")
             standing, classified = survivor_read()
+            survivor_closed = standing is not True or not classified
+            # Only a verified closure — or a verified
+            # absence, a 404 beside a repository that
+            # answers — earns the cleanup result a
+            # standing survivor otherwise implies. A
+            # read-back that failed, or answered no
+            # usable state, proves nothing about the
+            # target: it stays unverified and the
+            # checkpoint pending, however the
+            # survivor reads.
+            verified_closed = target_now is not None and target_now.get("state") == "closed"
+            verified_absent = target_now is None and not read_failed and _repo_answers()
+            if not (verified_closed or verified_absent):
+                return {"close_unconfirmed": True, "target_unverified": True,
+                        "number": number, "survivor": survivor,
+                        "survivor_closed": survivor_closed,
+                        **({"classification_changed": True} if standing is True and not classified else {})}
             return {"close_unconfirmed": True, "number": number, "survivor": survivor,
-                    "survivor_closed": standing is not True or not classified,
+                    "survivor_closed": survivor_closed,
                     **({"classification_changed": True} if standing is True and not classified else {})}
 
         if _close_deadline_passed():
@@ -3976,7 +4264,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record_close_not_sent(repo, number, survivor, intent_at)
             return {"close_unconfirmed": True, "target_unverified": True,
                     "number": number, "survivor": survivor}
-        if target_last is None or target_last.get("state") != "open":
+        if target_last is None and not _repo_answers():
+            # A 404 whose repository does not answer
+            # either proves no absence: send nothing,
+            # claim no closure, and keep the pair
+            # pending on an unverified target.
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"close_unconfirmed": True, "target_unverified": True,
+                    "number": number, "survivor": survivor}
+        if target_last is None or target_last.get("state") == "closed":
             _record_close_not_sent(repo, number, survivor, intent_at)
             _forget_issues()
             standing, classified = survivor_read()
@@ -4239,7 +4535,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         pass
     _record("close-issue", repo, False, number, url=closed.get("html_url"))
     return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url"),
-            "closed_title": closed.get("title"), "closed_at": closed.get("closed_at")}
+            "closed_title": closed.get("title"), "closed_at": closed.get("closed_at"),
+            **({"confirmed_by_readback": True} if ordinary_readback_confirmed else {})}
 
 
 def edit_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:

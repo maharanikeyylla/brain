@@ -449,6 +449,12 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
                "TEENY_BOX": name, "TEENY_CLI": str(client), "TEENY_TOOL_DIR": str(path.parent),
                "TEENY_WORK": str(shared), "TEENY_BROKER_HOME": str(home),
+               # The wall clock this run will be stopped
+               # at, so the tool derives its own save
+               # deadline from the real limit instead of
+               # a local guess (the value is clamped the
+               # same way here as in the tool).
+               "BOX_TIMEOUT_SECS": str(limit),
                **({"TEENY_BOX_TOKEN": tool_token} if tool_token else {}),
                # The one destination a tool-authenticated
                # request may go to, derived here from

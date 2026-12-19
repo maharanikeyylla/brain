@@ -1268,6 +1268,204 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["dup_pending"], record["pending_open"], record["attempts"]), (False, False, 2))
         self.assertEqual(closes, [])
 
+    def test_a_fresh_singleton_in_reconciliation_still_refunds_the_pending_attempt(self):
+        # The first listing showed two other asks, so no
+        # refund was owed against it; reconciliation's fresh
+        # listing shows only the nonce-bearing issue. The
+        # refund must be judged against that singleton
+        # before it is returned as the survivor — returning
+        # first lets the caller settle the pending attempt
+        # against the hand's ledger as `opened`, clearing
+        # its identity with all three attempts still charged.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        nonce_ask = {"number": 4243, "title": "Needs a person: top up the X API credits [oa:aaaaaaaaaaaaaaaa]",
+                     "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}
+        foreign_ask = {"number": 4242, "title": "Needs a person: top up the X API credits",
+                       "user": "tiny-terminal", "created_at": "2026-12-16T09:59:00Z"}
+        listing = {"issues": [nonce_ask]}
+        closes = []
+
+        def fake_gh_call(verb, body, timeout=None):
+            if verb == "issues":
+                return listing, False, False, True, True
+            closes.append(body)
+            return {"closed_issue": body["repo"], "number": body["number"]}, False, False, True, True
+
+        module.gh_call = fake_gh_call
+        foreign = [(4242, False, module.parse_time("2026-12-16T09:59:00Z"), None),
+                   (4244, False, module.parse_time("2026-12-16T10:02:00Z"), None)]
+
+        def pending_record():
+            record = module.fresh_lane()
+            record.update(phase="down", attempts=3, pending_open=True,
+                          pending_since="2026-12-16T10:00:00Z", pending_nonce="aaaaaaaaaaaaaaaa",
+                          dup_pending=True, since="2026-12-16T10:00:00Z")
+            return record
+
+        record = pending_record()
+        kept, _stale, _created, _nonce, closed, _remaining, refund_ok = module.reconcile_duplicates(
+            "x", foreign, [], "2026-12-16T10:00:00Z", "tiny-terminal",
+            record=record, checkpoint=lambda: None)
+        self.assertEqual((kept, refund_ok, record["attempts"], record["pending_open"]),
+                         (4243, True, 2, False))
+        self.assertEqual((closed, closes), ([], []))
+        # A refund checkpoint that fails keeps the debt:
+        # refund_ok is False and the pending attempt stands.
+        def failing_checkpoint():
+            raise OSError("disk gone")
+
+        record = pending_record()
+        _kept, _stale, _created, _nonce, _closed, _remaining, refund_ok = module.reconcile_duplicates(
+            "x", foreign, [], "2026-12-16T10:00:00Z", "tiny-terminal",
+            record=record, checkpoint=failing_checkpoint)
+        self.assertEqual((refund_ok, record["attempts"], record["pending_open"]), (False, 3, True))
+        # A singleton with no matching nonce refunds
+        # nothing and closes nothing.
+        listing["issues"] = [foreign_ask]
+        record = pending_record()
+        kept, _stale, _created, _nonce, closed, _remaining, refund_ok = module.reconcile_duplicates(
+            "x", foreign, [], "2026-12-16T10:00:00Z", "tiny-terminal",
+            record=record, checkpoint=lambda: None)
+        self.assertEqual((kept, refund_ok, record["attempts"], record["pending_open"]),
+                         (4242, True, 3, True))
+        self.assertEqual((closed, closes), ([], []))
+
+    def test_a_ledger_unwritable_close_is_not_a_window_expiry(self):
+        # The hand could not record the close intent
+        # (ledger_unwritable): nothing was sent, but the
+        # cause is the ledger, not a passed window. The
+        # unsent pair clears, cleanup stays pending, and
+        # the run does not re-list and retry a fresh window
+        # against a ledger that is still unwritable.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        asks = [{"number": 4242, "title": "Needs a person: top up the X API credits",
+                 "user": "tiny-terminal", "created_at": "2026-12-16T09:59:00Z"},
+                {"number": 4243, "title": "Needs a person: top up the X API credits",
+                 "user": "tiny-terminal", "created_at": "2026-12-16T10:01:00Z"}]
+        calls = {"issues": 0, "close-issue": 0}
+
+        def fake_gh_call(verb, body, timeout=None):
+            calls[verb] += 1
+            if verb == "issues":
+                return {"issues": asks}, False, False, True, True
+            return {"close_not_sent": True, "ledger_unwritable": True,
+                    "number": body["number"], "survivor": body["survivor"]}, False, False, True, True
+
+        module.gh_call = fake_gh_call
+        record = module.fresh_lane()
+        record.update(phase="asked", issue=4242, dup_pending=True, since="2026-12-16T10:00:00Z")
+        errors = []
+        module.cleanup_duplicates("x", record, "tiny-terminal", errors, checkpoint=lambda: None)
+        # One cleanup listing and reconciliation's one
+        # re-verification listing; no fresh-window retry.
+        self.assertEqual(calls, {"issues": 2, "close-issue": 1})
+        self.assertEqual((record["dup_pending"], record["dup_undo"]), (True, None))
+        self.assertTrue(any("ledger" in error for error in errors), errors)
+        self.assertFalse(any("window passed" in error for error in errors), errors)
+
+    def test_an_unreadable_listing_breaks_the_terminal_refusal_streak(self):
+        # One terminal refusal, then an unreadable listing:
+        # the confirmations are not consecutive, so the
+        # streak resets and the pair is retained. Two
+        # consecutive terminal refusals still retire it.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        mode = {"listing": "unreadable"}
+
+        def fake_gh_call(verb, body, timeout=None):
+            if verb == "issues":
+                if mode["listing"] == "unreadable":
+                    return None, 0, False, True, True
+                return {"issues": []}, False, False, True, True
+            return {"recovery_terminal": True, "terminal_reason": "foreign_close",
+                    "number": body["number"], "survivor": body["survivor"]}, False, False, True, True
+
+        module.gh_call = fake_gh_call
+        record = module.fresh_lane()
+        record.update(phase="asked", issue=4242, dup_pending=True,
+                      dup_undo=4243, dup_survivor=4242, dup_refusals=1,
+                      dup_since="2026-12-16T11:55:00Z", dup_until="2026-12-16T12:10:00Z",
+                      since="2026-12-16T10:00:00Z")
+        module.cleanup_duplicates("x", record, "tiny-terminal", [], checkpoint=lambda: None)
+        self.assertEqual((record["dup_refusals"], record["dup_undo"], record["dup_pending"]),
+                         (0, 4243, True))
+        mode["listing"] = "absent"
+        module.cleanup_duplicates("x", record, "tiny-terminal", [], checkpoint=lambda: None)
+        self.assertEqual((record["dup_refusals"], record["dup_undo"]), (1, 4243))
+        module.cleanup_duplicates("x", record, "tiny-terminal", [], checkpoint=lambda: None)
+        self.assertEqual((record["dup_undo"], record["dup_retired"]["reason"]), (None, "foreign_close"))
+
+    def test_the_run_budget_derives_from_the_box_timeout(self):
+        # With BOX_TIMEOUT_SECS=120 the box stops the tool
+        # at 120 seconds: the run's own deadline must sit
+        # inside that (the save margin is then reserved by
+        # the call timeouts), not at the 225-second local
+        # cap. A box that allows more time, no box value,
+        # or an unreadable one keeps the shorter local cap.
+        import importlib.util
+        import time
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("outage_asks_run", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, {"BOX_TIMEOUT_SECS": "120"}):
+            self.assertEqual(module._run_budget_seconds(), 120)
+        with mock.patch.dict(os.environ, {"BOX_TIMEOUT_SECS": "270"}):
+            self.assertEqual(module._run_budget_seconds(), module.RUN_BUDGET_SECONDS)
+        with mock.patch.dict(os.environ, {"BOX_TIMEOUT_SECS": "soon"}):
+            self.assertEqual(module._run_budget_seconds(), module.RUN_BUDGET_SECONDS)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("BOX_TIMEOUT_SECS", None)
+            self.assertEqual(module._run_budget_seconds(), module.RUN_BUDGET_SECONDS)
+        # And run() really sets its deadline from it.
+        def unreadable_pulse():
+            raise module.PulseUnreadable("no pulse in this test")
+
+        module.read_pulse = unreadable_pulse
+        with mock.patch.dict(os.environ, {"BOX_TIMEOUT_SECS": "120"}):
+            before = time.monotonic()
+            self.assertEqual(module.run(dry_run=True), 1)
+            self.assertLessEqual(module._RUN_END - before, 120.5)
+            self.assertGreaterEqual(module._RUN_END - before, 119)
+
+    def test_lane_order_rotates_across_runs(self):
+        # Every lane down: the first lane to list rotates
+        # across runs, so a lane whose listing eats the
+        # run budget cannot starve the others' searches
+        # run after run.
+        fixture = pulse(x=x_section("2026-12-14"),
+                        failing=[{"job": "teeny.tick", "failed_runs": 3,
+                                  "last_error": "refused: x_paused (402)"}],
+                        receipts={"job": "receipts", "last": "error",
+                                  "last_at": "2026-12-16T10:00:00Z", "runs": 3, "failed": 3,
+                                  "last_failures": [{"at": "2026-12-16T10:00:00Z"},
+                                                    {"at": "2026-12-16T08:00:00Z"}]},
+                        followers={"moltbook.karma": {"from": 10, "to": 14}},
+                        moltbook={"posts": [], "landed_posts": 0,
+                                  "comments": {"made": 0, "by_status": {}}})
+        first_prefixes = []
+        for _run in range(3):
+            self.gh_log.write_text("")
+            code, out, _ = self.run_tool(fixture)
+            self.assertEqual(code, 0)
+            first_prefixes.append(self.gh_calls("issues")[0]["body"]["title_prefix"])
+        self.assertEqual(first_prefixes,
+                         ["Needs a person: top up the X API credits",
+                          "Needs a person: find the secrets/ key my receipts match (see #1046)",
+                          "Needs a person: run hands/moltbook unlock"])
+
     def test_a_checkpointed_close_is_recovered_instead_of_read_as_acknowledged(self):
         # An earlier close lost its answer after committing,
         # and the survivor closed too: both asks are gone,
@@ -2433,6 +2631,86 @@ class OutageAsksTest(unittest.TestCase):
                    "box/outage-asks/recovery.json",
                    "work/outage-asks.json"}
         self.assertLessEqual(written, allowed)
+
+
+class LastGoodQueueRepairTest(unittest.TestCase):
+    """bin/lib/last_good.py: the deferred-queue repair runs
+    before a last-good fallback may boot the older tick."""
+
+    def setUp(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("last_good", REPO / "bin" / "lib" / "last_good.py")
+        self.last_good = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.last_good)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "checkout"
+        self.state = Path(tmp.name) / "state"
+        self.root.mkdir()
+
+        def git(*args):
+            proc = subprocess.run(["git", "-C", str(self.root), *args],
+                                  capture_output=True, text=True, check=True)
+            return proc.stdout.strip()
+
+        self.git = git
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "t")
+        git("config", "user.email", "t@example.invalid")
+        (self.root / "f").write_text("good\n")
+        git("add", "f")
+        git("commit", "-q", "-m", "good")
+        self.good = git("rev-parse", "HEAD")
+        (self.root / "f").write_text("promoted\n")
+        git("commit", "-q", "-am", "promoted")
+        self.bad = git("rev-parse", "HEAD")
+        self.queue_dir = self.state / "tick"
+        self.queue_dir.mkdir(parents=True)
+
+    def test_fallback_repairs_the_queue_before_booting_the_older_tick(self):
+        # The current tick stopped after writing the fenced
+        # terminal record and before rewriting the shared
+        # queue: the plain twin of the decided reply_x and
+        # the plain copy of the fenced create still stand in
+        # deferred.json, where the older reader — which
+        # reads only that file — would dispatch them.
+        intent = {"repo": "tiny-terminal/brain", "title": "T", "text": "words"}
+        (self.queue_dir / "deferred-fenced.json").write_text(json.dumps([
+            {"do": "reply_x", "tick": "t1", "n": 0, "intent": {"text": "hi"},
+             "terminal": {"status": "refused"}},
+            {"do": "open_issue_fenced", "fenced": True, "op": "0123456789abcdef0123456789abcdef",
+             "tick": "t2", "n": 1, "intent": intent}]))
+        (self.queue_dir / "deferred.json").write_text(json.dumps([
+            {"do": "reply_x", "tick": "t1", "n": 0, "intent": {"text": "hi"}},
+            {"do": "open_issue", "tick": "t2", "n": 1, "intent": intent},
+            {"do": "open_issue", "tick": "t4", "n": 0, "intent": {"repo": "tiny-terminal/brain",
+                                                                   "title": "U", "text": "more"}},
+            {"do": "post_x", "tick": "t3", "n": 0, "intent": {"text": "later"}}]))
+        self.last_good.record(self.root, self.state, self.good)
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.good)
+        shared = json.loads((self.queue_dir / "deferred.json").read_text())
+        self.assertEqual([(item["do"], item["tick"]) for item in shared], [("post_x", "t3")])
+        fenced = json.loads((self.queue_dir / "deferred-fenced.json").read_text())
+        self.assertEqual(sorted(item["tick"] for item in fenced), ["t1", "t2", "t4"])
+        moved = next(item for item in fenced if item["tick"] == "t4")
+        self.assertEqual(moved["do"], "open_issue_fenced")
+
+    def test_an_unreadable_queue_keeps_the_older_tick_stopped(self):
+        # The fenced file cannot be read: the merge cannot
+        # run, so the fallback fails and the older tick is
+        # never booted over an unrepaired queue.
+        (self.queue_dir / "deferred-fenced.json").write_text("not json")
+        (self.queue_dir / "deferred.json").write_text(json.dumps([
+            {"do": "reply_x", "tick": "t1", "n": 0, "intent": {"text": "hi"}}]))
+        self.last_good.record(self.root, self.state, self.good)
+        ok, why = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertFalse(ok)
+        self.assertIn("deferred", why)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.bad)
+        self.assertFalse((self.state / "spine-fallback.json").exists())
 
 
 if __name__ == "__main__":
