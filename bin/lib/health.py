@@ -723,7 +723,33 @@ def _restore_pendings(state: Json) -> None:
         records = _pending_list(state, records_key)
         known = {r.get("ref") for r in records if isinstance(r.get("ref"), str)}
         for record in section:
-            if not _restorable(record, key) or not _unfinished(record):
+            if not _restorable(record, key):
+                continue
+            if not _unfinished(record):
+                # A finished sidecar record restores
+                # nothing new, but its progress can
+                # still reconcile a primary copy of
+                # the same incident that stands
+                # unfinished (a terminal sidecar
+                # record beside a primary still
+                # holding its undo): merge it into
+                # the matching copy, and only there.
+                ref = record["ref"]
+                if ref in settled:
+                    continue
+                if ref in known:
+                    for held in records:
+                        if held.get("ref") == ref:
+                            merged = _merge_sidecar_progress(held, record)
+                            held.clear()
+                            held.update(merged)
+                            break
+                    continue
+                slot_alarm = state.get(slot)
+                if isinstance(slot_alarm, dict) and slot_alarm.get("ref") == ref:
+                    merged = _merge_sidecar_progress(slot_alarm, record)
+                    slot_alarm.clear()
+                    slot_alarm.update(merged)
                 continue
             if key == "model" and record.get("recovered_at") is None:
                 # The rollback checker can clear this
@@ -2041,8 +2067,17 @@ def _all_creator_issues(api, owner: str, name: str, me: str | None) -> list | No
         for row in batch:
             if not isinstance(row, Mapping):
                 return None
-            if row.get("pull_request"):
-                continue
+            pr = row.get("pull_request")
+            if pr is not None:
+                # Only a positively identified pull
+                # request (the mapping GitHub sends)
+                # skips issue validation: a present
+                # but malformed value proves no
+                # identity either way, so the whole
+                # listing is unreadable.
+                if isinstance(pr, Mapping):
+                    continue
+                return None
             number = row.get("number")
             title = row.get("title")
             if not (isinstance(number, int) and not isinstance(number, bool) and number > 0
@@ -3272,7 +3307,8 @@ def _forget_issue_listing(owner: str, name: str) -> bool:
         return False
 
 
-def _already_closed_settlement(found: Mapping[str, Any], expected: list[str]) -> Json:
+def _already_closed_settlement(found: Mapping[str, Any], expected: list[str],
+                               attempted: bool = False) -> Json:
     """The settlement for an issue a binding read
     found already closed: `{}` only when the
     standing title is this incident's, so the
@@ -3289,6 +3325,17 @@ def _already_closed_settlement(found: Mapping[str, Any], expected: list[str]) ->
     title = found.get("title")
     if expected and isinstance(title, str) and title in expected:
         return {}
+    if expected and isinstance(title, str) and not attempted:
+        # No close was ever sent for this
+        # incident, so this closure cannot be a
+        # lost-reply PATCH of ours: an operator
+        # closed the issue under another title,
+        # and the alarm retires without a write
+        # instead of staying unresolved forever.
+        return {"retitled": True, "already_closed_other_title": True,
+                "issue_error": "the alarm issue is already closed under another title; "
+                               "no close was sent for this incident, so the alarm "
+                               "retires without a write"}
     return {"issue_error": "the alarm issue is already closed, but its title does not"
                            " match this incident's, so whether this close made that"
                            " closure cannot be verified; the close outcome stays"
@@ -3403,6 +3450,52 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         elif ref.startswith("memory:") and _usable_stamp(alarm.get("since")):
             expected.append(
                 f"Teeny's memory has no embeddings (since {_when(alarm['since'])})")
+    if not retry and not expected and not hand.dry_run() \
+            and not isinstance(alarm.get("undo_owed"), Mapping):
+        # A first close with no binding to enforce
+        # (a legacy record) must not PATCH blind by
+        # number: read the issue's identity first.
+        # A readable title in this lane's family
+        # binds as the verified title (persisted
+        # before any dispatch, so a lost reply can
+        # settle on the retry); a readable title
+        # outside the family ends the obligation
+        # without a write; anything unreadable
+        # waits. The family is the lane's own
+        # title prefix, never an exact title this
+        # record cannot reconstruct.
+        families = {"outage:": "Teeny's model is not answering",
+                    "cron:": "Teeny's cron jobs stopped running",
+                    "act:": "Teeny's playbook drafts fail on the model provider",
+                    "memory:": "Teeny's memory has no embeddings"}
+        ref = str(alarm.get("ref") or "")
+        family = next((prefix for key, prefix in families.items()
+                       if ref.startswith(key)), None)
+        from teeny_hands.gh.client import GitHubApi, split_repo
+        try:
+            owner, name = split_repo(repo)
+            found = GitHubApi.from_settings().issue(owner, name, int(number))
+        except Exception:  # noqa: BLE001 - unverifiable identity: do not close blind
+            return {"issue_error": "the alarm issue's identity could not be verified before "
+                                   "its recovery close; the next check tries again"}
+        if not isinstance(found, Mapping):
+            return {"issue_error": "the alarm issue's identity could not be verified before "
+                                   "its recovery close; the next check tries again"}
+        title = found.get("title")
+        if family is None or not isinstance(title, str):
+            return {"issue_error": "the alarm issue's identity could not be verified before "
+                                   "its recovery close; the next check tries again"}
+        if not title.startswith(family):
+            alarm["close_superseded_by_retitle"] = True
+            return {"retitled": True,
+                    "issue_error": "the alarm issue was retitled for another incident "
+                                   "before its recovery close was sent, so it is left open"}
+        alarm["verified_issue_title"] = title
+        if checkpoint is not None:
+            checkpoint()
+        expected = [title]
+        if found.get("state") == "closed":
+            return _already_closed_settlement(found, expected, attempted=False)
     if (retry or expected) and not (isinstance(alarm.get("undo_owed"), Mapping)
                                     and not hand.dry_run()):
         # A saved undo settles first, against the
@@ -3461,7 +3554,10 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 # and settling on the state alone
                 # would report that wrong closure as
                 # this incident's success.
-                return _already_closed_settlement(found, expected)
+                settlement = _already_closed_settlement(found, expected, attempted=retry)
+                if settlement.get("already_closed_other_title"):
+                    alarm["close_superseded_by_retitle"] = True
+                return settlement
             if found.get("state") == "closed":
                 # An undo is owed for this very closure: the
                 # generic already-closed success would retire
@@ -3691,7 +3787,12 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 # dispatch: as on the binding read,
                 # only this incident's standing title
                 # settles it as a verified close.
-                return _already_closed_settlement(standing, expected)
+                settlement = _already_closed_settlement(standing, expected, attempted=retry)
+                if settlement.get("already_closed_other_title"):
+                    alarm["close_superseded_by_retitle"] = True
+                    if checkpoint is not None:
+                        checkpoint()
+                return settlement
             now_title = standing.get("title")
             if not isinstance(now_title, str):
                 return {"issue_error": "the alarm issue's title could not be verified before"
@@ -3752,7 +3853,15 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             # and reopening on it would undo a valid
             # close — or a newer operator close.
             witness_title = got.get("closed_title")
-            if isinstance(witness_title, str) and witness_title in expected:
+            # A closure confirmed only by the hand's
+            # read-back carries no PATCH witness:
+            # its title proves nothing about the
+            # close this call made, so the fast
+            # path below never applies and the
+            # confirmation read decides.
+            readback_only = bool(got.get("confirmed_by_readback"))
+            if isinstance(witness_title, str) and witness_title in expected \
+                    and not readback_only:
                 return {}
             witness_at = got.get("closed_at")
             if isinstance(witness_title, str) and witness_title not in expected:
@@ -3782,6 +3891,29 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 return {}
             if isinstance(after, Mapping) and after.get("state") == "closed":
                 after_title = after.get("title")
+                if readback_only and isinstance(after_title, str) \
+                        and after_title not in expected:
+                    # The read-back confirmed a
+                    # closure, but the standing
+                    # title is not this incident's
+                    # and no PATCH witness dates the
+                    # retitle: the undo stays owed
+                    # explicitly (checkpointed with
+                    # the standing closure's stamp),
+                    # and nothing reopens on a GET
+                    # title alone.
+                    alarm["undo_owed"] = {"repo": repo, "number": number,
+                                          "closed_at": after.get("closed_at"),
+                                          "title": after_title}
+                    alarm["close_superseded_by_retitle"] = True
+                    if checkpoint is not None:
+                        checkpoint()
+                    return {"retitled": True, "undo_owed": True,
+                            "issue_error": "the alarm issue was retitled for another incident "
+                                           "as its recovery close landed and the closure "
+                                           "this close made can no longer be identified; "
+                                           "the issue may still be closed and reopening it "
+                                           "stays owed for an operator to settle"}
                 witness_at = got.get("closed_at")
                 same_closure = (isinstance(witness_at, str) and bool(witness_at)
                                 and after.get("closed_at") == witness_at)

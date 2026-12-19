@@ -669,7 +669,14 @@ item of any verb — `post_x`, `reply_x`, or any other — whose admission
 identity carries a terminal record in `deferred-fenced.json` is refused
 by hand, whatever its age: an expired `reply_x` is a terminal refusal
 like any other, and its plain twin would publish under an older
-dispatcher just as a `post_x` twin would. A refused plain twin still
+dispatcher just as a `post_x` twin would. A plain undecided create —
+an `open_issue` item with no terminal record anywhere — is fenced or
+refused by hand the same way before the older dispatcher runs: it is
+not a held item with a terminal twin, but its hold can expire under
+the older tick, which would then publish a create the current tick
+never decided, against the pre-send rule. Where the manual fence
+cannot prove every plain create already fenced, the older dispatcher
+stays stopped until the automatic repair can run. A refused plain twin still
 inside its hold is already decided, and refusing only items older than
 their hold would leave it dispatchable. If the fenced file cannot be
 read, every held item is refused, or the older dispatcher stays stopped

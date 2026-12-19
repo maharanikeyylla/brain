@@ -324,6 +324,16 @@ def _run_budget_seconds():
 #: final state save and report write: a call that eats the
 #: whole budget would leave its own outcome unsaved.
 SAVE_MARGIN_SECONDS = 10
+#: This run's own budget, set in run(): the save
+#: margin scales to it, so a short box timeout
+#: still leaves room to start calls instead of
+#: the fixed margin eating the whole budget.
+_RUN_BUDGET = None
+#: Lanes whose duplicate cleanup hit an unwritable
+#: ledger this run: their second reconciliation
+#: this run is deferred, never repeated against
+#: the same unwritable ledger.
+_deferred_cleanup = set()
 #: How long after its checkpoint a duplicate close can still
 #: be the close that checkpoint sent: the broker call times
 #: out at 60s and the hand inside it at 300s, so the close
@@ -339,6 +349,16 @@ CLOSE_WINDOW_SECONDS = 15 * 60
 RECOVERY_RETIRE_AFTER = 2
 
 
+def _save_margin():
+    """Seconds kept back for the final save: the
+    full margin on a normal budget, scaled down
+    (never below a second) when the run's own
+    budget is short."""
+    if _RUN_BUDGET:
+        return min(SAVE_MARGIN_SECONDS, max(1.0, _RUN_BUDGET / 5))
+    return SAVE_MARGIN_SECONDS
+
+
 def _call_timeout(cap=60):
     """Seconds one GitHub call may still take, or None when
     only the save margin remains: every blocking call runs
@@ -350,7 +370,7 @@ def _call_timeout(cap=60):
     the caller's existing ambiguous-write handling."""
     if _RUN_END is None:
         return cap
-    remaining = _RUN_END - time.monotonic() - SAVE_MARGIN_SECONDS
+    remaining = _RUN_END - time.monotonic() - _save_margin()
     if remaining <= 0:
         return None
     return min(cap, remaining)
@@ -362,10 +382,10 @@ def _listing_timeout():
     before the run deadline authorizes nothing."""
     if _RUN_END is None:
         return LISTING_TIMEOUT
-    remaining = _RUN_END - time.monotonic()
-    if remaining < 20:
+    remaining = _RUN_END - time.monotonic() - _save_margin()
+    if remaining < 1:
         return None
-    return min(LISTING_TIMEOUT, remaining - SAVE_MARGIN_SECONDS)
+    return min(LISTING_TIMEOUT, remaining)
 #: Clock skew allowed before the mark: GitHub's created_at and
 #: this clock need not agree to the second.
 PENDING_SKEW_SECONDS = 120
@@ -511,6 +531,16 @@ def gh_call(verb, body, timeout=None):
         return None, 0, False, True, False
     if answer.get("status") == "refused":
         return None, 0, True, True, True
+    if answer.get("client_error"):
+        # The client generated this error itself:
+        # the broker never answered (not_sent: the
+        # request provably never left; unanswered:
+        # its fate is unknown), so nothing here
+        # proves the hand attempted anything. A
+        # create it names stays pending and is
+        # reconciled by create-outcome, never
+        # charged as attempted.
+        return None, 0, False, True, False
     if answer.get("status") != "ok":
         return None, 0, False, True, True
     result = answer.get("result")
@@ -1280,6 +1310,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
             # for an actual deadline refusal.
             errors.append(f"{lane}: duplicate ask #{number} was not closed: the hand could not "
                           f"record its intent (ledger unwritable); cleanup still pending")
+            _deferred_cleanup.add(lane)
             if record is not None and result.get("comment_posted"):
                 record["dup_commented"] = number
             clear_intent()
@@ -2278,8 +2309,18 @@ def write_work_copy(result):
 
 
 def run(dry_run=False):
-    global _RUN_END
-    _RUN_END = time.monotonic() + _run_budget_seconds()
+    global _RUN_END, _RUN_BUDGET
+    _RUN_BUDGET = _run_budget_seconds()
+    _deferred_cleanup.clear()
+    _RUN_END = time.monotonic() + _RUN_BUDGET
+    try:
+        # The box's own stop instant, on the same
+        # monotonic clock: this run starts after
+        # the box, so its deadline is the earlier
+        # of its budget and the box's stop.
+        _RUN_END = min(_RUN_END, float(os.environ["BOX_DEADLINE_MONOTONIC"]))
+    except (KeyError, ValueError):
+        pass
     at = now()
     errors = []
     opened = []
@@ -2331,6 +2372,15 @@ def run(dry_run=False):
                         if isinstance(state["lanes"].get(lane), dict)
                         and state["lanes"][lane].get("dup_pending")]
                 if owed:
+                    # Owed cleanup spends GitHub time
+                    # before the final save: persist
+                    # the rotated lane start (and the
+                    # streak reset) first, so a stop
+                    # inside the first listing cannot
+                    # hand the same first slot to
+                    # the next run again.
+                    save_state(own_dir() / "state.json", state)
+                    changed = True
                     login = own_login(errors)
                     for lane in owed:
                         record = state["lanes"][lane]
@@ -2401,6 +2451,19 @@ def run(dry_run=False):
                     number, stale = matches[0][0], matches[0][1]
                     if len(matches) > 1:
                         if dry_run:
+                            record["dup_pending"] = True
+                        elif lane in _deferred_cleanup:
+                            # This run's earlier cleanup
+                            # already hit the unwritable
+                            # ledger: reconciling again
+                            # now would only repeat the
+                            # same refusal. The debt
+                            # stays pending for a later
+                            # run; the re-list above
+                            # still judged the standing
+                            # ask.
+                            errors.append(f"{lane}: duplicate cleanup deferred this run "
+                                          f"(ledger unwritable); cleanup still pending")
                             record["dup_pending"] = True
                         elif settle_pending_refund(
                                 record, matches,

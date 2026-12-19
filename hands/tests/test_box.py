@@ -240,7 +240,8 @@ class JailTest(Scratch):
     def test_a_tool_gets_its_arguments_and_none_of_the_callers_environment(self):
         got = self.run_probe()
         self.assertEqual(got["args"], ["one", "two=2"])
-        self.assertEqual(got["env"], ["HOME", "LANG", "PATH", "TEENY_BOX", "TEENY_BOX_TOKEN",
+        self.assertEqual(got["env"], ["BOX_DEADLINE_MONOTONIC", "BOX_TIMEOUT_SECS", "HOME", "LANG",
+                                      "PATH", "TEENY_BOX", "TEENY_BOX_TOKEN",
                                       "TEENY_BROKER_HOME", "TEENY_BROKER_URL", "TEENY_CLI",
                                       "TEENY_TOOL_DIR", "TEENY_WORK", "TMPDIR"])
 
@@ -1035,6 +1036,46 @@ class CronTest(Scratch):
         self.assertEqual((cron_policy.BOX_TOOL.pattern, cron_policy.BOX_ARG.pattern, cron_policy.BOX_MAX_ARGS,
                           cron_policy.BOX_ENTRIES),
                          (box.TOOL_NAME.pattern, box.TOOL_ARG.pattern, box.MAX_ARGS, box.ENTRIES))
+
+
+class WriteAllTest(unittest.TestCase):
+    def test_a_short_write_is_completed_not_published(self):
+        # One os.write may write part of its input:
+        # the staged write must loop until the whole
+        # payload stands, never replace over a
+        # truncated file.
+        from unittest import mock
+        real_write = os.write
+        calls = []
+
+        def short_write(fd, data):
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real_write(fd, data[:2])
+            return real_write(fd, data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "staged"
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with mock.patch.object(os, "write", short_write):
+                    box._write_all(fd, b"whole-payload")
+            finally:
+                os.close(fd)
+            self.assertEqual(target.read_bytes(), b"whole-payload")
+            self.assertGreater(len(calls), 1)
+
+    def test_a_write_that_makes_no_progress_raises(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "staged"
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with mock.patch.object(os, "write", return_value=0):
+                    with self.assertRaises(OSError):
+                        box._write_all(fd, b"payload")
+            finally:
+                os.close(fd)
 
 
 class RepoTest(unittest.TestCase):

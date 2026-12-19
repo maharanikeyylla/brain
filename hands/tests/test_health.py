@@ -1093,6 +1093,11 @@ class HealthTest(unittest.TestCase):
         record = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
                   "repo": "tiny-terminal/brain", "stale_jobs": ["job-a"],
                   "recovered_at": T0 + 900, "alarm_noted": True}
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                       "updated_at": "2026-11-11T12:05:00Z"})
         state = {"cron_alarm": None, "cron_pending_recovery": [record]}
         self.gh.route("POST", f"{ISSUES}/41/comments", {"message": "reply lost"}, status=500)
         records, settled = health._drive_cron_pendings(state, T0 + 1800)
@@ -2322,6 +2327,11 @@ class HealthTest(unittest.TestCase):
         record = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
                   "repo": "tiny-terminal/brain", "stale_jobs": ["job-a"],
                   "recovered_at": T0 + 900, "alarm_noted": True}
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                       "updated_at": "2026-11-11T12:05:00Z"})
         state = {"cron_alarm": None, "cron_pending_recovery": [record]}
         self.gh.route("POST", f"{ISSUES}/41/comments", {"message": "reply lost"}, status=500)
         records, settled = health._drive_cron_pendings(state, T0 + 1800)
@@ -2360,6 +2370,11 @@ class HealthTest(unittest.TestCase):
         record = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
                   "repo": "tiny-terminal/brain", "stale_jobs": ["job-a"],
                   "recovered_at": T0 + 900, "alarm_noted": True}
+        self.gh.route("GET", f"{ISSUES}/41",
+                      {"number": 41, "state": "open",
+                       "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
+                       "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                       "updated_at": "2026-11-11T12:05:00Z"})
         state = {"cron_alarm": None, "cron_pending_recovery": [record]}
         self.gh.route("POST", f"{ISSUES}/41/comments", {"message": "reply lost"}, status=500)
         records, settled = health._drive_cron_pendings(state, T0 + 1800, still_stale=["teeny.dyor"])
@@ -3953,6 +3968,62 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out["memory_alarm"], "open")
         self.assertEqual(state["memory_alarm"]["issue"], 42)
 
+    def test_the_watch_mark_survives_a_save_load_round_trip(self):
+        # Control: an uninterrupted save/load
+        # keeps the mark matching, so the next
+        # on-time check extends the watch. A
+        # rollback that settles the alarm in the
+        # persisted file without recomputing the
+        # mark restarts the coverage instead.
+        sibling = {"ref": f"outage:{int(T0 + 5)}", "opened_at": T0 + 5,
+                   "first_failed_at": T0 + 5}
+        state = {**json.loads(json.dumps(health.FRESH)),
+                 "alarm": sibling, "pending_recovery": [], "failures": 2,
+                 "first_failed_at": T0 + 5, "last_ok_at": T0 - 60,
+                 "last_error": "HTTP 401", "model_history": [],
+                 "model_history_watch": [T0 - 8000, T0 + 100]}
+        state["model_history_watch_mark"] = health._model_watch_mark(state)
+        health.save(state)
+        loaded = health.load()
+        health._stamp_model_watch(loaded, T0 + 1000)
+        self.assertEqual(loaded["model_history_watch"], [T0 - 8000, T0 + 1000])
+        # The rollback settles the sibling in the
+        # persisted state, preserving watch and
+        # mark: the loaded mark no longer matches.
+        persisted = self.state()
+        persisted.update(alarm=None, failures=0, first_failed_at=None,
+                         last_ok_at=T0 + 1100, last_error=None)
+        (self.root / "state" / "health.json").write_text(json.dumps(persisted))
+        loaded = health.load()
+        health._stamp_model_watch(loaded, T0 + 1300)
+        self.assertEqual(loaded["model_history_watch"], [T0 + 1300, T0 + 1300])
+
+    def test_the_memory_recovery_is_checkpointed_before_its_close_is_sent(self):
+        # At the moment the recovery close is
+        # dispatched, the persisted state already
+        # holds the slot free and the recovery
+        # record for issue 41: a stop inside the
+        # close cannot lose the obligation.
+        old_ref = f"memory:{int(T0 - 3600)}"
+        state = {"memory_alarm": {"ref": old_ref, "opened_at": T0 - 3600,
+                                  "since": T0 - 3600, "issue": 41, "checks": 2},
+                 "memory_down": 2, "memory_down_since": T0 - 3600}
+        seen = {}
+
+        def close(alarm, comment, checkpoint=None):
+            saved = self.state()
+            seen["memory_alarm"] = saved["memory_alarm"]
+            seen["recovery"] = saved["memory_recovery"][old_ref]
+            return {"issue_error": "the alarm issue's state could not be verified before "
+                                   "its recovery close; the next check tries again"}
+
+        with mock.patch.object(health, "memory_status",
+                               side_effect=lambda now: {"embeddings": "ok"}), \
+                mock.patch.object(health, "_close_issue", side_effect=close):
+            health._watch_memory(state, T0)
+        self.assertIsNone(seen["memory_alarm"])
+        self.assertEqual(seen["recovery"]["issue"], 41)
+
     def _undo_alarm(self, **overrides):
         alarm = {"issue": 41, "ref": f"outage:{T0}", "first_failed_at": T0,
                  "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
@@ -4006,6 +4077,7 @@ class HealthTest(unittest.TestCase):
         out = health._close_issue(alarm, "Closing.")
         self.assertEqual(out, {})
         api.reopen_issue.assert_not_called()
+        api.close_issue.assert_not_called()
         self.assertEqual(self.gh.requests("PATCH"), [])
 
     def test_an_already_closed_issue_under_another_title_stays_unresolved(self):
@@ -4027,6 +4099,7 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("close_superseded_by_retitle", alarm)
         self.assertNotIn("undo_owed", alarm)
         api.reopen_issue.assert_not_called()
+        api.close_issue.assert_not_called()
         self.assertEqual(self.gh.requests("PATCH"), [])
 
     def test_an_already_closed_issue_with_an_unreadable_title_stays_unresolved(self):
@@ -4040,7 +4113,112 @@ class HealthTest(unittest.TestCase):
         out = health._close_issue(alarm, "Closing.")
         self.assertIn("unresolved", out.get("issue_error") or "")
         api.reopen_issue.assert_not_called()
+        api.close_issue.assert_not_called()
         self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_an_already_closed_issue_under_another_title_retires_without_an_attempt(self):
+        # No close was ever sent for this
+        # incident, so a closure under another
+        # title cannot be our lost-reply PATCH:
+        # an operator closed it, and the alarm
+        # retires without a write instead of
+        # staying unresolved forever.
+        alarm = self._closed_alarm(close_attempted_at=None)
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        self.assertTrue(out.get("already_closed_other_title"))
+        self.assertTrue(alarm["close_superseded_by_retitle"])
+        api.reopen_issue.assert_not_called()
+        api.close_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_legacy_first_close_binds_the_standing_title_before_dispatch(self):
+        # A legacy cron record binds no exact
+        # title and has no attempt standing: the
+        # first close reads the issue's identity,
+        # persists the family-matching title as
+        # the binding, and only then dispatches —
+        # so a lost reply can settle on the retry.
+        alarm = {"issue": 41, "ref": f"cron:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        api = self._fake_api({"state": "open", "title": title})
+        checkpoints = []
+        with mock.patch.object(health.gh, "close_issue",
+                               return_value={"closed_issue": "tiny-terminal/brain",
+                                             "closed_title": title,
+                                             "closed_at": "2026-11-11T12:15:00Z"}) as close:
+            out = health._close_issue(alarm, "Closing.",
+                                      checkpoint=lambda: checkpoints.append(
+                                          alarm.get("verified_issue_title")))
+        self.assertEqual(out, {})
+        self.assertEqual(alarm["verified_issue_title"], title)
+        self.assertIn(title, checkpoints)
+        close.assert_called_once()
+        api.close_issue.assert_not_called()
+
+    def test_a_legacy_first_close_under_another_family_writes_nothing(self):
+        # The standing title is outside this
+        # lane's family: the issue is another
+        # incident's now, and the first close
+        # retires without any write.
+        alarm = {"issue": 41, "ref": f"cron:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        api = self._fake_api({"state": "open", "title": "Another incident entirely"})
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        self.assertTrue(alarm["close_superseded_by_retitle"])
+        close.assert_not_called()
+        api.close_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_legacy_close_found_closed_under_its_family_title_settles(self):
+        # The legacy issue already stands closed
+        # under a title in this lane's family:
+        # binding it settles the close with no
+        # write at all.
+        alarm = {"issue": 41, "ref": f"cron:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        title = f"Teeny's cron jobs stopped running (since {health._when(T0)})"
+        api = self._fake_api({"state": "closed", "title": title,
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        self.assertEqual(alarm["verified_issue_title"], title)
+        close.assert_not_called()
+        api.close_issue.assert_not_called()
+
+    def test_a_readback_confirmed_close_under_another_title_owes_the_undo(self):
+        # The hand confirmed the closure only by
+        # read-back (no PATCH witness), and the
+        # confirmation read finds the issue
+        # closed under another title: no fast
+        # path settles it, nothing reopens on a
+        # GET title alone, and the undo stays
+        # owed explicitly.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        after = {"state": "closed", "title": "Another incident entirely",
+                 "closed_at": "2026-11-11T12:15:00Z"}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, standing, after]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain",
+                                                "confirmed_by_readback": True}):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("undo_owed"))
+        self.assertEqual(alarm["undo_owed"]["title"], "Another incident entirely")
+        self.assertEqual(alarm["undo_owed"]["closed_at"], "2026-11-11T12:15:00Z")
+        api.reopen_issue.assert_not_called()
+        api.close_issue.assert_not_called()
 
     def test_a_close_found_closed_under_another_title_at_dispatch_stays_unresolved(self):
         # The binding read sees the issue open under
@@ -4842,6 +5020,57 @@ class RestoreValidationTest(unittest.TestCase):
         self.assertEqual(record["cache_forget_owed"], {"repo": "tiny-terminal/brain"})
         self.assertNotIn("undo_owed", record)
 
+    def test_a_terminal_sidecar_record_reconciles_a_primary_still_holding_its_undo(self):
+        # The sidecar copy reached the terminal
+        # superseded stage (its undo settled,
+        # no debt left) while the primary copy
+        # still holds the owed undo: the
+        # finished sidecar record must still
+        # reconcile the primary copy instead of
+        # being skipped as finished work.
+        ref = f"outage:{int(T0)}"
+        primary = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                   "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                   "recovery_commented": True, "close_attempted_at": T0 + 900,
+                   "close_superseded_by_retitle": True,
+                   "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                 "closed_at": "2026-11-11T12:15:00Z",
+                                 "title": "Another incident entirely"},
+                   "issue_error": "reopening the retitled alarm issue could not be confirmed"}
+        sidecar_record = {**primary}
+        sidecar_record.pop("undo_owed")
+        sidecar_record.pop("pending")
+        sidecar_record.pop("issue_error")
+        self.assertFalse(health._unfinished(sidecar_record))
+        self.assertTrue(health._unfinished(primary))
+        state = self._pending_state(pending_recovery=[dict(primary)])
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        (record,) = state["pending_recovery"]
+        self.assertNotIn("undo_owed", record)
+        self.assertTrue(record["close_superseded_by_retitle"])
+
+    def test_a_terminal_sidecar_record_reconciles_the_slot_copy(self):
+        # The same terminal sidecar record
+        # beside a slot copy still holding its
+        # undo: the slot copy reconciles too.
+        ref = f"outage:{int(T0)}"
+        primary = {"ref": ref, "opened_at": T0, "first_failed_at": T0,
+                   "recovered_at": T0 + 900, "issue": 41, "pending": "close",
+                   "recovery_commented": True, "close_attempted_at": T0 + 900,
+                   "close_superseded_by_retitle": True,
+                   "undo_owed": {"repo": "tiny-terminal/brain", "number": 41,
+                                 "closed_at": "2026-11-11T12:15:00Z",
+                                 "title": "Another incident entirely"},
+                   "issue_error": "reopening the retitled alarm issue could not be confirmed"}
+        sidecar_record = {**primary}
+        sidecar_record.pop("undo_owed")
+        sidecar_record.pop("pending")
+        sidecar_record.pop("issue_error")
+        state = self._pending_state(alarm=dict(primary))
+        self._restore(state, {"model": [sidecar_record], "cron": []})
+        held = state["alarm"] or state["pending_recovery"][0]
+        self.assertNotIn("undo_owed", held)
+
     def test_a_malformed_issue_row_makes_the_creator_listing_unreadable(self):
         # A page carrying an issue row that cannot
         # be identified (no usable number, title or
@@ -4898,6 +5127,42 @@ class RestoreValidationTest(unittest.TestCase):
         got = health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me")
         self.assertIsNotNone(got)
         self.assertEqual([row.get("number") for row in got], [None, 41])
+
+    def test_a_malformed_pull_request_value_makes_the_listing_unreadable(self):
+        # Only the mapping GitHub sends positively
+        # identifies a pull request: a present but
+        # malformed value proves no identity, so
+        # the listing is unreadable instead of the
+        # row slipping past issue validation.
+        class Listing:
+            def _path(self, *parts):
+                return "/" + "/".join(parts)
+
+            def call(self, method, path, query=None):
+                return [{"pull_request": True, "number": 42,
+                         "title": "x", "state": "open"}]
+
+        self.assertIsNone(health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me"))
+
+    def test_a_malformed_row_inside_a_full_page_makes_the_listing_unreadable(self):
+        # The malformed row hides inside a full
+        # 100-row page, with a valid short page
+        # after it: the listing still proves no
+        # absence.
+        full = [{"number": n, "title": f"issue {n}", "state": "closed"} for n in range(1, 101)]
+        full[57] = {"number": 58, "title": None, "state": "closed"}
+
+        class Listing:
+            def _path(self, *parts):
+                return "/" + "/".join(parts)
+
+            def call(self, method, path, query=None):
+                page = int(dict(query)["page"])
+                return full if page == 1 else [
+                    {"number": 101, "title": "Teeny's model is not answering",
+                     "state": "open"}]
+
+        self.assertIsNone(health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me"))
 
 
 class RoutingCore:

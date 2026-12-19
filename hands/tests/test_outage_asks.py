@@ -2633,6 +2633,186 @@ class OutageAsksTest(unittest.TestCase):
         self.assertLessEqual(written, allowed)
 
 
+class RunUnitTest(unittest.TestCase):
+    """home/tools/outage-asks/run.py at unit level: the
+    client-error accounting, the scaled save margin,
+    the pulse-failure checkpoint, and the deferred
+    ledger cleanup."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("outage_run", TOOL)
+        self.run_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.run_mod)
+        self.run_mod._RUN_END = None
+        self.run_mod._RUN_BUDGET = None
+        self.run_mod._deferred_cleanup.clear()
+
+    def _gh_answer(self, payload):
+        from unittest import mock
+        proc = mock.Mock(stdout=json.dumps(payload))
+        with mock.patch.object(self.run_mod.subprocess, "run", return_value=proc):
+            return self.run_mod.gh_call("open-issue", {"repo": "a/b"})
+
+    def test_a_client_error_is_never_an_answered_attempt(self):
+        # The client generated the error itself:
+        # the broker never answered, so a create
+        # it names was not attempted and stays
+        # pending for create-outcome to settle.
+        for kind in ("not_sent", "unanswered"):
+            with self.subTest(kind=kind):
+                result, _omitted, refused, started, answered = self._gh_answer(
+                    {"status": "error", "client_error": kind, "error": "x"})
+                self.assertIsNone(result)
+                self.assertFalse(refused)
+                self.assertTrue(started)
+                self.assertFalse(answered)
+
+    def test_a_broker_error_still_counts_as_answered(self):
+        # The broker's own error status means the
+        # hand ran and failed definitively: the
+        # attempt stands charged.
+        _result, _omitted, _refused, _started, answered = self._gh_answer(
+            {"status": "error", "error": "the hand failed"})
+        self.assertTrue(answered)
+
+    def test_a_short_box_budget_still_starts_calls_and_listings(self):
+        # BOX_TIMEOUT_SECS=10 or 15: the scaled
+        # save margin leaves room to start the
+        # pulse and a listing instead of the fixed
+        # margin eating the whole budget.
+        import time
+        for budget in (10, 15):
+            with self.subTest(budget=budget):
+                self.run_mod._RUN_BUDGET = budget
+                self.run_mod._RUN_END = time.monotonic() + budget
+                self.assertIsNotNone(self.run_mod._call_timeout(60))
+                self.assertIsNotNone(self.run_mod._listing_timeout())
+                self.assertGreater(self.run_mod._listing_timeout(), 0)
+        self.run_mod._RUN_BUDGET = 225
+        self.run_mod._RUN_END = time.monotonic() + 225
+        self.assertEqual(self.run_mod._save_margin(), self.run_mod.SAVE_MARGIN_SECONDS)
+
+    def test_a_pulse_failure_with_owed_cleanup_saves_before_cleanup(self):
+        # Owed duplicate cleanup spends GitHub
+        # time: the rotated lane start persists
+        # before the first cleanup listing, so a
+        # stop inside it cannot hand the same
+        # first slot to the next run.
+        from unittest import mock
+        mod = self.run_mod
+        saved = []
+        state = {"lanes": {"x": {"clean_runs": 0, "dup_pending": True,
+                                 "issue": 41, "attempts": 0}},
+                 "lane_order": ["x"]}
+        order = []
+
+        def cleanup(lane, record, login, errors, checkpoint=None):
+            order.append(("cleanup", len(saved)))
+            raise RuntimeError("stop inside cleanup")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "read_pulse",
+                                  side_effect=mod.PulseUnreadable("no pulse")), \
+                mock.patch.object(mod, "load_state", return_value=(state, False)), \
+                mock.patch.object(mod, "_lane_order", return_value=["x"]), \
+                mock.patch.object(mod, "own_dir", return_value=Path(tmp)), \
+                mock.patch.object(mod, "save_state",
+                                  side_effect=lambda path, s: saved.append(1)), \
+                mock.patch.object(mod, "write_work_copy", return_value=None), \
+                mock.patch.object(mod, "own_login", return_value="tiny-terminal"), \
+                mock.patch.object(mod, "cleanup_duplicates", side_effect=cleanup):
+            with self.assertRaises(RuntimeError):
+                mod.run()
+        self.assertEqual(order, [("cleanup", 1)])
+
+    def test_a_ledger_unwritable_cleanup_defers_the_second_reconcile(self):
+        # The first reconciliation hits the
+        # unwritable ledger and defers the lane;
+        # the asked path's second reconciliation
+        # this run is skipped, the debt stays
+        # pending, and no second close is sent.
+        from unittest import mock
+        mod = self.run_mod
+        errors = []
+        record = {"dup_pending": True}
+        result = {"close_not_sent": True, "ledger_unwritable": True}
+        matches = [(41, False, "2026-12-16T11:00:00Z", None),
+                   (42, False, "2026-12-16T11:30:00Z", None)]
+        listing = {"issues": [
+            {"number": 41, "title": "Needs a person: top up the X API credits (X silent since 2026-12-16)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:00:00Z"},
+            {"number": 42, "title": "Needs a person: top up the X API credits (X silent since 2026-12-16)",
+             "user": "tiny-terminal", "created_at": "2026-12-16T11:30:00Z"}]}
+        closes = []
+
+        def gh_call(verb, body, timeout=None):
+            if verb == "issues":
+                return listing, 0, False, True, True
+            closes.append(verb)
+            return result, 0, False, True, True
+
+        with mock.patch.object(mod, "gh_call", side_effect=gh_call):
+            remaining = mod.reconcile_duplicates(
+                "x", matches, errors, login="tiny-terminal", record=record)[5]
+        self.assertEqual(remaining, 1)
+        self.assertIn("x", mod._deferred_cleanup)
+        self.assertEqual(closes, ["close-issue"])
+
+
+class BrokerClientErrorTest(unittest.TestCase):
+    """bin/lib/broker_client.py: client-generated
+    errors name whether the request was sent."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "broker_client", REPO / "bin" / "lib" / "broker_client.py")
+        self.client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.client)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / ".broker-url").write_text("http://127.0.0.1:9")
+        (self.home / ".broker-token").write_text("tok")
+        self._env = dict(os.environ)
+        os.environ.pop("TEENY_BOX", None)
+        os.environ["TEENY_BROKER_HOME"] = str(self.home)
+        self.addCleanup(lambda: os.environ.update(self._env))
+
+    def test_a_refused_connection_is_not_sent_and_a_timeout_is_unanswered(self):
+        import urllib.error
+        from unittest import mock
+
+        def opener_raising(exc):
+            opener = mock.Mock()
+            opener.open.side_effect = exc
+            return mock.Mock(return_value=opener)
+
+        refused = urllib.error.URLError(ConnectionRefusedError("refused"))
+        with mock.patch.object(self.client.urllib.request, "build_opener",
+                               opener_raising(refused)):
+            out = self.client._call("/gh", {})
+        self.assertEqual(out["client_error"], "not_sent")
+        timed_out = urllib.error.URLError(TimeoutError("timed out"))
+        with mock.patch.object(self.client.urllib.request, "build_opener",
+                               opener_raising(timed_out)):
+            out = self.client._call("/gh", {})
+        self.assertEqual(out["client_error"], "unanswered")
+
+    def test_a_non_json_answer_is_unanswered(self):
+        from unittest import mock
+        resp = mock.MagicMock()
+        resp.read.return_value = b"not json"
+        opener = mock.Mock()
+        opener.open.return_value.__enter__ = mock.Mock(return_value=resp)
+        opener.open.return_value.__exit__ = mock.Mock(return_value=False)
+        with mock.patch.object(self.client.urllib.request, "build_opener",
+                               return_value=opener):
+            out = self.client._call("/gh", {})
+        self.assertEqual(out["client_error"], "unanswered")
+
+
 class LastGoodQueueRepairTest(unittest.TestCase):
     """bin/lib/last_good.py: the deferred-queue repair runs
     before a last-good fallback may boot the older tick."""
@@ -2658,6 +2838,7 @@ class LastGoodQueueRepairTest(unittest.TestCase):
         git("init", "-q", "-b", "main")
         git("config", "user.name", "t")
         git("config", "user.email", "t@example.invalid")
+        git("config", "commit.gpgsign", "false")
         (self.root / "f").write_text("good\n")
         git("add", "f")
         git("commit", "-q", "-m", "good")

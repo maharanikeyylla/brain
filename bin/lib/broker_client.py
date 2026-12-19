@@ -450,7 +450,10 @@ def check(body: dict) -> dict:
 
 
 def _fail(message: str) -> int:
-    print(json.dumps({"status": "error", "error": message}))
+    # A usage or token failure never sent a
+    # request: say so in the machine field a
+    # caller accounts by, beside the words.
+    print(json.dumps({"status": "error", "error": message, "client_error": "not_sent"}))
     return 1
 
 
@@ -531,7 +534,7 @@ def _call(path: str, body: dict) -> dict:
         parts = urllib.parse.urlsplit(trusted)
         if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port \
                 or url.rstrip("/") != trusted:
-            return {"status": "error",
+            return {"status": "error", "client_error": "not_sent",
                     "error": "the broker url beside this client is not the protected "
                              "broker destination; the tool token was not sent"}
         if _recovery_bearing(path, body) and not os.environ.get("TEENY_BOX_TOKEN"):
@@ -543,7 +546,7 @@ def _call(path: str, body: dict) -> dict:
             # while the run's ordinary bearer calls
             # above still reach the protected
             # destination as before.
-            return {"status": "error",
+            return {"status": "error", "client_error": "not_sent",
                     "error": "this run holds no registered broker principal, so its "
                              "recovery call was not sent; checkpoint again on a run "
                              "whose principal registers"}
@@ -568,12 +571,20 @@ def _call(path: str, body: dict) -> dict:
             raw = exc.read()
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
-        return {"status": "error", "error": f"the broker is not answering at {url}: {reason}"}
+        # A refused connection proves nothing was
+        # sent; any other transport failure (a
+        # timeout above all) leaves the request's
+        # fate unknown, so the two are named apart.
+        kind = "not_sent" if isinstance(reason, ConnectionRefusedError) else "unanswered"
+        return {"status": "error", "client_error": kind,
+                "error": f"the broker is not answering at {url}: {reason}"}
     try:
         answer = json.loads(raw)
     except ValueError:
-        return {"status": "error", "error": "the broker's answer is not JSON"}
-    return answer if isinstance(answer, dict) else {"status": "error", "error": "the broker's answer is not an object"}
+        return {"status": "error", "client_error": "unanswered",
+                "error": "the broker's answer is not JSON"}
+    return answer if isinstance(answer, dict) else {"status": "error", "client_error": "unanswered",
+                                                      "error": "the broker's answer is not an object"}
 
 
 def main(argv: list[str]) -> int:

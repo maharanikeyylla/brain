@@ -464,7 +464,8 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
 
 
 def _close_intent_at(repo: str, number: int, survivor: int,
-                     not_after: float) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
+                     not_after: float, owner: str | None = None,
+                     nonce_hash: str | None = None) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
     """The newest close-intent time for this target and survivor
     at or before NOT_AFTER, with the recovery owner and
     checkpoint-nonce hash that row recorded, the time
@@ -534,12 +535,12 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         if named.get("survivor") != survivor:
             continue
         if verb == "close-issue-intent":
-            owner = named.get("recovery_owner")
-            nonce_hash = named.get("recovery_nonce_sha256")
+            rec_owner = named.get("recovery_owner")
+            rec_nonce = named.get("recovery_nonce_sha256")
             recorded_prefix = named.get("title_prefix")
             intents.append((float(at), bool(named.get("sending_required")),
-                            owner if isinstance(owner, str) and owner else None,
-                            nonce_hash if isinstance(nonce_hash, str) and nonce_hash else None,
+                            rec_owner if isinstance(rec_owner, str) and rec_owner else None,
+                            rec_nonce if isinstance(rec_nonce, str) and rec_nonce else None,
                             recorded_prefix if isinstance(recorded_prefix, str) and recorded_prefix else None))
         elif verb == "close-issue-not-sent" and isinstance(named.get("intent_at"), (int, float)):
             cancelled.add(float(named["intent_at"]))
@@ -593,8 +594,19 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         earlier = [t for t, _, _, _, _ in intents if t <= stamp]
         if earlier:
             cancelled.add(max(earlier))
-    for at, sending_required, owner, nonce_hash, recorded_prefix in intents:
+    for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
         if at in cancelled or at > not_after:
+            continue
+        # A caller naming its checkpoint identity
+        # skips intents another checkpoint recorded:
+        # an undispatched newer intent from a
+        # different checkpoint must not mask the
+        # older intent this checkpoint's witness
+        # names. A value one side never recorded
+        # cannot mismatch.
+        if owner is not None and rec_owner is not None and rec_owner != owner:
+            continue
+        if nonce_hash is not None and rec_nonce is not None and rec_nonce != nonce_hash:
             continue
         if sending_required and at not in sending:
             continue
@@ -609,7 +621,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # The newest such intent decides, and
             # recovery restores by replacement instead
             # of reopening a closure it cannot own.
-            return "unattributable", at, owner, unattributable[at], nonce_hash, None, recorded_prefix
+            return "unattributable", at, rec_owner, unattributable[at], rec_nonce, None, recorded_prefix
         if sending_required and at not in dispatched:
             # The sending row stands but no dispatch row
             # does: the hand may have stopped before the
@@ -618,8 +630,8 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # this send's. The newest such intent decides:
             # an older dispatched intent belongs to an
             # earlier checkpoint, not this close.
-            return "undispatched", at, owner, None, nonce_hash, None, recorded_prefix
-        return "found", at, owner, dispatched.get(at), nonce_hash, witnesses.get(at), recorded_prefix
+            return "undispatched", at, rec_owner, None, rec_nonce, None, recorded_prefix
+        return "found", at, rec_owner, dispatched.get(at), rec_nonce, witnesses.get(at), recorded_prefix
     return "none", None, None, None, None, None, None
 
 
@@ -1317,7 +1329,8 @@ def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, 
 
 
 def _claim_create_send(repo: str, external: bool, title: str, identity: str,
-                       intent_rowid: int | None = None) -> tuple[str, Json]:
+                       intent_rowid: int | None = None,
+                       reserve_allowance: bool = False) -> tuple[str, Json]:
     """Publishes this call as the one sender of the
     create IDENTITY, atomically: under the ledger's
     write lock (`BEGIN IMMEDIATE`, so no other process
@@ -1451,6 +1464,22 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                                  "intent_rowid": intent["rowid"], "intent_at": intent["at"]},
                                 ensure_ascii=False)),
                 )
+                if reserve_allowance:
+                    # The day's external-issue slot is
+                    # reserved inside this same
+                    # transaction: a reservation that
+                    # cannot be written rolls the
+                    # sending marker back with it, so
+                    # no marker stands eating the slot
+                    # for a create that was never sent
+                    # (and a retry can claim afresh).
+                    conn.execute(
+                        "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (hand.now(), "open-issue-allowance", repo, 1, None,
+                         json.dumps({"title": title, "intent_rowid": intent["rowid"],
+                                     "op": identity}, ensure_ascii=False)),
+                    )
                 outcome = ("send", {"intent_rowid": intent["rowid"], "intent_at": intent["at"]})
                 return outcome
         finally:
@@ -2023,7 +2052,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # overlapping call with this identity
             # reconciles instead of POSTing twice.
             claim, claimed = _claim_create_send(repo, True, fields["title"], identity,
-                                                intent_rowid=intent_rowid)
+                                                intent_rowid=intent_rowid,
+                                                reserve_allowance=True)
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
@@ -2050,12 +2080,21 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                         intent_rowid=claimed.get("intent_rowid"), op=identity)
                 return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         send_intent_rowid = claimed.get("intent_rowid") if identity is not None else intent_rowid
-        if not _record_allowance_reservation(repo, fields["title"], identity, send_intent_rowid):
+        if identity is None and not _record_allowance_reservation(repo, fields["title"], identity, send_intent_rowid):
             # No reservation, no POST: a send whose
             # slot nothing accounts for could be
             # accepted and spend the day's allowance
-            # twice over.
+            # twice over. The not-sent row names
+            # the intent so it settles instead of
+            # standing unresolved beside the refusal.
+            _record("open-issue-not-sent", repo, True, None, title=fields["title"],
+                    intent_rowid=intent_rowid)
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
+        # With an identity, the reservation rode
+        # inside the claim transaction above: a
+        # reservation failure there rolled the
+        # sending marker back, so reaching here
+        # means the slot stands reserved.
         if _deadline_passed(deadline):
             # The reservation write can outlast the
             # deadline: the POST stays unsent, and
@@ -2455,6 +2494,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     **({"comment_posted": True, "comment_id": progress["id"],
                         "comment_url": progress["url"]} if progress is not None else {})}
         closed = gh.close_issue(owner, name, number)
+        # Only the PATCH reply's own closed state
+        # makes its title a witness: a read-back
+        # that confirms the closure later proves
+        # the issue stands closed, never that the
+        # PATCH reply's title stood at the close.
+        patch_confirmed = closed.get("state") == "closed"
         if closed.get("state") != "closed":
             # An empty or otherwise unconfirming
             # success reply proves no closure: the
@@ -3167,7 +3212,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         return True
                 return False
 
+            final_state = "unknown"
+
             def _successor_left_open() -> bool | None:
+                nonlocal final_state
                 # A verified left-open acknowledgment
                 # after a handoff: the witness closure
                 # was reopened by a different login and
@@ -3235,7 +3283,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         if probe.tzinfo is None:
                             return False
                         lookup = _close_intent_at(
-                            repo, number, survivor, probe.timestamp() + 300)
+                            repo, number, survivor, probe.timestamp() + 300,
+                            owner=recovery_owner,
+                            nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                        if lookup[0] == "unreadable":
+                            # An unreadable ledger proves
+                            # no absence of a witness:
+                            # inconclusive, never the
+                            # terminal False below.
+                            return None
                         recorded = lookup[5]
                         if not isinstance(recorded, dict) \
                                 or recorded.get("witness_title") != caller_witness["witness_title"] \
@@ -3261,7 +3317,11 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # unverified: False.
                     if witness is not None:
                         return None
-                    lookup = _close_intent_at(repo, number, survivor, float("inf"))
+                    lookup = _close_intent_at(repo, number, survivor, float("inf"),
+                                              owner=recovery_owner,
+                                              nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                    if lookup[0] == "unreadable":
+                        return None
                     recorded = lookup[5]
                     if isinstance(recorded, dict) and _checkpoint_matches(lookup) \
                             and (target_now.get("title") == recorded.get("witness_title")
@@ -3333,7 +3393,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         if kind != "closed":
                             continue
                         lookup = _close_intent_at(
-                            repo, number, survivor, at + 300)
+                            repo, number, survivor, at + 300,
+                            owner=recovery_owner,
+                            nonce_hash=_recovery_nonce_hash(recovery_nonce))
+                        if lookup[0] == "unreadable":
+                            # The ledger is global to
+                            # every candidate: unreadable
+                            # settles nothing either way.
+                            return None
                         recorded = lookup[5]
                         if not isinstance(recorded, dict) \
                                 or not _checkpoint_matches(lookup):
@@ -3399,7 +3466,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 try:
                     current = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - unverified stays handed off
+                    final_state = "unknown"
                     return None
+                observed = current.get("state") if isinstance(current, dict) else None
+                final_state = observed if observed in ("open", "closed") else "unknown"
                 if current is None or current.get("state") != "open":
                     # The final state cannot be
                     # verified (the read failed, or
@@ -3508,7 +3578,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # as target_retitled below.
                         pending: Json = {"undo_unconfirmed": True,
                                          "classification_changed": True,
-                                         "target_state": "open",
+                                         "target_state": final_state,
                                          "number": number, "survivor": survivor}
                         if standing and classified:
                             pending["survivor_stands"] = True
@@ -4169,6 +4239,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         "number": number, "survivor": survivor,
                         "survivor_closed": survivor_closed,
                         **({"classification_changed": True} if standing is True and not classified else {})}
+            if verified_closed and not _classified(target_now):
+                # Closed, but no longer reading as
+                # the selected ask: a verified
+                # closure of a repurposed issue is
+                # not this pair's cleanup, and no
+                # reopen is authorized on a
+                # read-back alone.
+                return {"close_unconfirmed": True, "target_unverified": True,
+                        "classification_changed": True,
+                        "number": number, "survivor": survivor,
+                        "survivor_closed": survivor_closed}
             return {"close_unconfirmed": True, "number": number, "survivor": survivor,
                     "survivor_closed": survivor_closed,
                     **({"classification_changed": True} if standing is True and not classified else {})}
@@ -4525,7 +4606,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         _record("close-issue", repo, False, number, url=closed.get("html_url"))
         _forget_issues()
         out = {"closed_issue": repo, "number": number, "html_url": closed.get("html_url"),
-               "closed_title": closed.get("title"), "closed_at": closed.get("closed_at")}
+               **({"closed_title": patch_closed.get("title"),
+                   "closed_at": patch_closed.get("closed_at")} if patch_witness else {})}
         if comment_failed:
             out["comment_failed"] = True
         return out
@@ -4535,7 +4617,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         pass
     _record("close-issue", repo, False, number, url=closed.get("html_url"))
     return {"closed_issue": repo, "number": number, "html_url": closed.get("html_url"),
-            "closed_title": closed.get("title"), "closed_at": closed.get("closed_at"),
+            **({"closed_title": closed.get("title"), "closed_at": closed.get("closed_at")}
+               if patch_confirmed else {}),
             **({"confirmed_by_readback": True} if ordinary_readback_confirmed else {})}
 
 

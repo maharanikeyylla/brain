@@ -329,6 +329,19 @@ class _Tail(threading.Thread):
         return self.tail.decode("utf-8", "replace")
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Writes DATA whole or raises: one `os.write`
+    may write part of its input, and a staged file
+    replaced over a short write would publish a
+    truncated registry entry or client."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 def run(name: str, args: list[str]) -> tuple[int, Json]:
     if not enabled():
         return 0, {"ok": False, "skipped": "BOX is not 1 in secrets/teeny.env"}
@@ -412,7 +425,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                 # beside the token, so the broker
                 # can tell a live run from an entry
                 # a killed box never revoked.
-                os.write(fd, f"{tool_token}\n{os.getpid()} {_starttime(os.getpid())}\n".encode())
+                _write_all(fd, f"{tool_token}\n{os.getpid()} {_starttime(os.getpid())}\n".encode())
             finally:
                 os.close(fd)
             registered.replace(tokens / name)
@@ -435,7 +448,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
             fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
             try:
                 os.fchmod(fd, 0o755)
-                os.write(fd, (LIB / "broker_client.py").read_bytes())
+                _write_all(fd, (LIB / "broker_client.py").read_bytes())
             finally:
                 os.close(fd)
             staged.replace(client)
@@ -446,6 +459,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
             # for, here and after the child exits.
             _revoke_tool_token(tokens, name, tool_token)
             return 1, {"ok": False, "error": f"broker client: {type(exc).__name__}: nothing was run"}
+        started = time.monotonic()
         env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
                "TEENY_BOX": name, "TEENY_CLI": str(client), "TEENY_TOOL_DIR": str(path.parent),
                "TEENY_WORK": str(shared), "TEENY_BROKER_HOME": str(home),
@@ -455,6 +469,12 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                # a local guess (the value is clamped the
                # same way here as in the tool).
                "BOX_TIMEOUT_SECS": str(limit),
+               # The same deadline as a monotonic
+               # instant (one host clock): the tool
+               # starts later than the box, so a
+               # duration alone would let its own
+               # deadline overrun the box's stop.
+               "BOX_DEADLINE_MONOTONIC": repr(started + limit),
                **({"TEENY_BOX_TOKEN": tool_token} if tool_token else {}),
                # The one destination a tool-authenticated
                # request may go to, derived here from
@@ -464,7 +484,6 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         # An orphan of the tool is handed to this process, so it can be found.
         ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         old = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
-        started = time.monotonic()
         code: int | str | None = "stopped"
         read_end, write_end = os.pipe()
         tail = _Tail(read_end)
@@ -477,7 +496,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
             write_end = -1
             tail.start()
             try:
-                code = proc.wait(timeout=limit)
+                code = proc.wait(timeout=max(0.0, started + limit - time.monotonic()))
             except subprocess.TimeoutExpired:
                 code = None
         except Stopped:
