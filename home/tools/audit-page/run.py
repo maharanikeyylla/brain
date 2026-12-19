@@ -2361,24 +2361,62 @@ def _record_key(create: bool):
     """
     path = _record_key_path()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a writerless FIFO at the key
+        # pathname must not stall the open before
+        # fstat can reject it as not a regular
+        # file. A regular key reads normally.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW
+                     | os.O_NONBLOCK)
     except FileNotFoundError:
         if not create:
             return None
+        # Build the key in a private temporary
+        # file and install it only after the
+        # complete write succeeds: a short or
+        # failed write must never leave a
+        # truncated key at the final name, where
+        # its mere existence would block every
+        # later creation retry. os.link installs
+        # without replacing an existing key.
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            tmp_name = f".record.key.tmp-{os.getpid()}-{os.urandom(6).hex()}"
+            tmp = path.parent / tmp_name
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                          0o600)
-        except FileExistsError:
-            return _record_key(create=False)
         except OSError:
             return None
         try:
-            os.write(fd, (os.urandom(32).hex() + "\n").encode("ascii"))
+            payload = (os.urandom(32).hex() + "\n").encode("ascii")
+            written = 0
+            while written < len(payload):
+                count = os.write(fd, payload[written:])
+                if count <= 0:
+                    raise OSError("short write on record key")
+                written += count
+            os.fsync(fd)
         except OSError:
             os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
             return None
         os.close(fd)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return None
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         return _record_key(create=False)
     except OSError:
         return None
@@ -2446,9 +2484,22 @@ def _published_record_read(dir_fd, tag):
     # folder. A forged, legacy, or unverifiable
     # record proves nothing, so the predecessor
     # is retained instead of retired.
+    # A malformed MAC field (non-ASCII, wrong
+    # length) is not a mismatch to compare:
+    # compare_digest raises TypeError on
+    # non-ASCII str input instead of returning
+    # False. Reject anything that is not exactly
+    # 64 lowercase hex characters first, so a
+    # malformed record simply proves nothing
+    # and publication proceeds retaining the
+    # predecessor.
+    mac = lines[2].strip()
+    if len(mac) != 64 or any(
+            char not in "0123456789abcdef" for char in mac):
+        return None
     key = _record_key(create=False)
     if key is None or not hmac.compare_digest(
-            lines[2].strip(), _record_mac(key, tag, digest)):
+            mac, _record_mac(key, tag, digest)):
         return None
     return digest
 
@@ -3957,47 +4008,6 @@ def main(argv) -> int:
                                           dir_fd=dir_fd)
                         except OSError:
                             pass
-                    # Resolve the receipt's folder once,
-                    # after retention, and build both
-                    # paths from that one value: two
-                    # resolutions at different moments
-                    # can name different folders when
-                    # the folder is renamed between
-                    # them. A resolution failure here
-                    # does not undo the committed page
-                    # or its verified retention; it
-                    # reports a structured error naming
-                    # where the previous page is kept.
-                    try:
-                        dir_path = _effective_dir_path(
-                            dir_fd, root / "audit-page")
-                    except OSError as exc:
-                        if retained_name is not None:
-                            try:
-                                named = os.stat(
-                                    retained_name,
-                                    dir_fd=dir_fd,
-                                    follow_symlinks=False)
-                                if _stat_id(named) != backup_id:
-                                    retained_name = None
-                            except OSError:
-                                retained_name = None
-                        if retained_name is None and \
-                                backup_name is not None:
-                            retained_name = \
-                                _previous_page_recovery_name(
-                                    dir_fd, backup_name,
-                                    backup_id, backup_fd, tag,
-                                    captured_name=extra_capture,
-                                    input_ids=input_ids)
-                        kept = (
-                            f"; the previous page is kept "
-                            f"as {retained_name}"
-                            if retained_name is not None
-                            else "")
-                        raise OSError(
-                            f"{exc}; the page was "
-                            f"published{kept}")
                     # Final identity check immediately
                     # before the receipt is built: a
                     # page displaced after the commit
@@ -4046,6 +4056,22 @@ def main(argv) -> int:
                                 _stat_id(published) != staged_id or \
                                 _hash_fd(pub_fd) != hashlib.sha256(
                                     page_bytes).hexdigest()
+                            if not changed:
+                                # The descriptor verified
+                                # the staged inode, but a
+                                # peer can replace the
+                                # canonical name while
+                                # the hash runs: the
+                                # receipt vouches for a
+                                # path, so the name must
+                                # still name the verified
+                                # inode after the hash,
+                                # not only at open time.
+                                named = os.stat(
+                                    page_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                changed = \
+                                    _stat_id(named) != staged_id
                         finally:
                             os.close(pub_fd)
                     except OSError:
@@ -4059,6 +4085,50 @@ def main(argv) -> int:
                         raise OSError(
                             "published page changed after "
                             f"commit{kept}")
+                    # Resolve the receipt's folder once,
+                    # after registry cleanup and the
+                    # final check, and build both paths
+                    # from that one value: a folder
+                    # renamed during cleanup must be
+                    # named by its current name, and
+                    # two resolutions at different
+                    # moments can name different
+                    # folders when the folder is
+                    # renamed between them. A resolution failure here
+                    # does not undo the committed page
+                    # or its verified retention; it
+                    # reports a structured error naming
+                    # where the previous page is kept.
+                    try:
+                        dir_path = _effective_dir_path(
+                            dir_fd, root / "audit-page")
+                    except OSError as exc:
+                        if retained_name is not None:
+                            try:
+                                named = os.stat(
+                                    retained_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                if _stat_id(named) != backup_id:
+                                    retained_name = None
+                            except OSError:
+                                retained_name = None
+                        if retained_name is None and \
+                                backup_name is not None:
+                            retained_name = \
+                                _previous_page_recovery_name(
+                                    dir_fd, backup_name,
+                                    backup_id, backup_fd, tag,
+                                    captured_name=extra_capture,
+                                    input_ids=input_ids)
+                        kept = (
+                            f"; the previous page is kept "
+                            f"as {retained_name}"
+                            if retained_name is not None
+                            else "")
+                        raise OSError(
+                            f"{exc}; the page was "
+                            f"published{kept}")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(

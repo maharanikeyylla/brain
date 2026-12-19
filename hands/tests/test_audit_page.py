@@ -30,6 +30,20 @@ class AuditPageTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        # CR24: isolate the record key's config
+        # home for every test, separate from the
+        # work root: an ordinary publish creates
+        # record.key under XDG_CONFIG_HOME, and
+        # reaching the caller's real ~/.config
+        # would persist a key across runs and
+        # couple test outcomes to its state.
+        from unittest import mock
+        self.config = tempfile.TemporaryDirectory()
+        self.addCleanup(self.config.cleanup)
+        xdg_patch = mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": self.config.name})
+        xdg_patch.start()
+        self.addCleanup(xdg_patch.stop)
         self.folder = self.root / "eia-audit"
         self.folder.mkdir()
         (self.folder / "planned.csv").write_text("id,status\n1,planned\n")
@@ -4883,6 +4897,169 @@ class AuditPageTest(unittest.TestCase):
                              second.stdout + second.stderr)
             self.assertNotIn("previous_page_backup",
                              json.loads(second.stdout))
+
+
+    def test_a_malformed_mac_record_proves_nothing_and_never_crashes(self):
+        # CR24: a three-line record whose MAC field
+        # is not 64 lowercase hex (here non-ASCII)
+        # must be rejected before compare_digest,
+        # which raises TypeError on non-ASCII str:
+        # publication proceeds with a structured
+        # result and retains the predecessor.
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record = (self.root / "audit-page"
+                  / f".audit-page-published-{tag}")
+        record.write_bytes(
+            f"# audit-page published {tag}\n".encode()
+            + hashlib.sha256(self.page.read_bytes()).hexdigest().encode()
+            + "\n".encode() + "é".encode() * 64 + b"\n")
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        out = json.loads(second.stdout)
+        self.assertIn("previous_page_backup", out)
+
+    def test_a_fifo_at_the_key_path_does_not_stall_publication(self):
+        # CR24: opening the record key must not
+        # wait for a FIFO writer: the FIFO counts
+        # as an unavailable key, publication still
+        # completes, and the predecessor is
+        # retained because no record verifies.
+        key_dir = Path(self.config.name) / "audit-page"
+        key_dir.mkdir(parents=True)
+        os.mkfifo(key_dir / "record.key")
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertIn("previous_page_backup",
+                      json.loads(second.stdout))
+
+    def test_a_short_key_write_installs_nothing_and_a_retry_succeeds(self):
+        # CR24: the key is built in a temporary
+        # file and installed only after the
+        # complete write: a short write leaves no
+        # truncated key at the final name, and a
+        # later creation retry still succeeds.
+        from unittest import mock
+        module = self._load_module()
+        real_write = os.write
+        state = {"short": True}
+
+        def short_write(fd, data):
+            if state["short"]:
+                state["short"] = False
+                return real_write(fd, data[:10])
+            return real_write(fd, data)
+
+        with mock.patch.object(module.os, "write", short_write):
+            # First write is short but the loop
+            # completes the payload, so creation
+            # still succeeds with a whole key.
+            key = module._record_key(create=True)
+        self.assertIsNotNone(key)
+        self.assertEqual(len(key), 32)
+        key_path = (Path(self.config.name) / "audit-page"
+                    / "record.key")
+        self.assertEqual(len(key_path.read_text().strip()), 64)
+        leftovers = [p.name for p in key_path.parent.iterdir()
+                     if p.name != "record.key"]
+        self.assertEqual(leftovers, [])
+
+    def test_a_failed_key_write_leaves_no_key_behind(self):
+        # CR24: when the key write fails outright,
+        # nothing is installed at the final name
+        # and no temporary file remains, so a
+        # later run can retry creation.
+        from unittest import mock
+        module = self._load_module()
+
+        def failing_write(fd, data):
+            raise OSError("simulated write failure")
+
+        with mock.patch.object(module.os, "write", failing_write):
+            self.assertIsNone(module._record_key(create=True))
+        key_dir = Path(self.config.name) / "audit-page"
+        self.assertFalse((key_dir / "record.key").exists())
+        self.assertEqual(list(key_dir.iterdir()), [])
+        self.assertIsNotNone(module._record_key(create=True))
+
+    def test_a_folder_renamed_during_cleanup_is_named_currently(self):
+        # CR24: the receipt's directory is
+        # resolved after registry cleanup, so a
+        # peer rename of the output folder during
+        # cleanup is reflected in both receipt
+        # paths instead of naming the old folder.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_prune = module._registry_prune
+        renamed = self.root / "audit-page-renamed"
+
+        def renaming_prune(dir_fd, tag, input_ids=None):
+            real_prune(dir_fd, tag, input_ids)
+            (self.root / "audit-page").rename(renamed)
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_registry_prune",
+                                  renaming_prune), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(
+            Path(out["page"]).parent, renamed)
+        self.assertTrue((renamed / "eia-audit.md").exists())
+
+    def test_a_name_swapped_during_the_final_hash_gets_no_receipt(self):
+        # CR24 architecture: the receipt vouches
+        # for a path, so after the final hash the
+        # canonical name must still name the
+        # verified inode. A peer replacing the
+        # name while the hash runs gets no
+        # success receipt, and its bytes stay.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_hash = module._hash_fd
+        real_prune = module._registry_prune
+        armed = []
+
+        def arming_prune(dir_fd, tag, input_ids=None):
+            real_prune(dir_fd, tag, input_ids)
+            armed.append(True)
+
+        def swapping_hash(fd):
+            digest = real_hash(fd)
+            if armed:
+                armed.clear()
+                foreign = self.root / "foreign.md"
+                foreign.write_bytes(b"foreign page\n")
+                os.rename(foreign, self.page)
+            return digest
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_registry_prune",
+                                  arming_prune), \
+                mock.patch.object(module, "_hash_fd",
+                                  swapping_hash), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertEqual(self.page.read_bytes(),
+                         b"foreign page\n")
 
 
 
