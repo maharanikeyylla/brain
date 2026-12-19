@@ -513,3 +513,7 @@ command = "bin/box originals-count days=7 until=yesterday log"
 schedule = "17 * * * *"
 tz = "UTC"
 command = "bin/box outage-asks"
+[jobs.promises-due]
+schedule = "30 6 * * *"
+tz = "UTC"
+command = "bin/box promises-due"

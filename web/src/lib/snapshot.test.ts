@@ -9,6 +9,7 @@ const HOME = {
     url: "https://github.com/tiny-terminal/diary/tree/main/receipts",
     head: 0,
     latest: [],
+    latestX: [],
     tally: [],
   },
   stats: {
@@ -134,7 +135,11 @@ describe("checkSnapshot", () => {
           { seq: 17, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 16, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        latestX: [
+          { seq: 17, kind: "x.post", at: "2026-11-28T00:00:00Z" },
+          { seq: 16, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
+        ],
+        tally: [{ kind: "x.post", count: 2 }, { kind: "x.reply", count: 1 }],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: false },
       },
     }
@@ -247,7 +252,7 @@ describe("checkSnapshot", () => {
     // not be read.
     const unavailable = {
       ...HOME,
-      receipts: { source: "unavailable", url: HOME.receipts.url, latest: [], tally: [] },
+      receipts: { source: "unavailable", url: HOME.receipts.url, latest: [], latestX: [], tally: [] },
     }
     expect(checkSnapshot(unavailable)).toBeTruthy()
     expect(
@@ -289,7 +294,11 @@ describe("checkSnapshot", () => {
           { seq: 3, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 2, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        latestX: [
+          { seq: 3, kind: "x.post", at: "2026-11-28T00:00:00Z" },
+          { seq: 2, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
+        ],
+        tally: [{ kind: "x.post", count: 2 }, { kind: "x.reply", count: 1 }],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: true },
       },
     }
