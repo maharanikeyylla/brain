@@ -14,6 +14,7 @@ import os
 os.environ.setdefault("TEENY_CRON_BACKEND", "sqlite")
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -792,6 +793,38 @@ class RehearsalCountsTest(BrokerCase):
         self.assertEqual(self.post("/do", issue)[0], 200)
         self.assertEqual(self.caps(), {"open_issue": 1})
         self.assertEqual(self.post("/do", issue)[0], 403)
+
+    def test_a_retry_after_a_definitive_rejection_needs_a_fresh_admission(self):
+        # The hand ledger proves GitHub rejected
+        # the earlier POST (outcome failed): the
+        # same-day charge that paid for that
+        # rejected send must not exempt the next
+        # send. Reconciliation stays free, but a
+        # new send spends a fresh admission — at
+        # a spent cap it is refused and nothing
+        # is dispatched again.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = sys.stdin.read()
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:],
+                         "body": json.loads(body) if body.strip() else None}) + "\n")
+if sys.argv[1:2] == ["create-outcome"]:
+    print(json.dumps({"outcome": "failed"}))
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="1")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        self.assertEqual(self.post("/do", issue)[0], 200)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        code, out = self.post("/do", issue)
+        self.assertEqual(code, 403, out)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 1, self.hand_calls())
 
 
 class UnicodeTest(BrokerCase):
@@ -2281,6 +2314,38 @@ class NotesAppendTest(BrokerCase):
             client.close()
             accepted.close()
             server.close()
+
+    def test_the_peer_check_proves_a_broker_in_another_process(self):
+        # The broker holds the accepted socket in
+        # its own process: the client-side row of
+        # /proc/net/tcp names this process's
+        # socket, never the broker's, so the peer
+        # proof must read the server-side row.
+        # Holding both endpoints in one process
+        # (the test above) cannot tell the two
+        # rows apart.
+        import socket
+        module = self._broker_client_module()
+        if not Path("/proc/net/tcp").exists():
+            self.skipTest("no /proc")
+        listener = subprocess.Popen(
+            [sys.executable, "-c",
+             "import socket,sys,time\n"
+             "s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1)\n"
+             "print(s.getsockname()[1],flush=True)\n"
+             "c,_=s.accept();time.sleep(30)\n"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(listener.stdout.readline())
+            client = socket.create_connection(("127.0.0.1", port))
+            try:
+                self.assertIs(module._peer_is_broker(client, listener.pid), True)
+                self.assertIs(module._peer_is_broker(client, os.getpid()), False)
+            finally:
+                client.close()
+        finally:
+            listener.terminate()
+            listener.wait()
 
     def test_an_argument_nested_too_deeply_is_a_clean_error_not_a_traceback(self):
         # _object() parses the client's JSON argument with json.loads and

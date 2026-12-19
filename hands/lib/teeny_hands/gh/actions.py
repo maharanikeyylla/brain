@@ -5176,15 +5176,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
-            confirmed = isinstance(reply, dict) and reply.get("state") == "open"
-            if not confirmed:
+            # The response that confirms the reopen
+            # must also carry the witnessed title:
+            # a reply showing the issue open under
+            # another title proves a retitle landed
+            # before the PATCH answered, and a
+            # later read that fails cannot wash
+            # that contradiction away. A reply
+            # without a usable title confirms
+            # nothing by itself; the read-back
+            # settles it, title included.
+            confirming = reply if isinstance(reply, dict) \
+                and reply.get("state") == "open" and reply.get("title") is not None else None
+            if confirming is None:
                 try:
                     back = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - unconfirmed is an answer the caller acts on
                     back = None
-                confirmed = back is not None and back.get("state") == "open"
-            if not confirmed:
+                confirming = back if back is not None and back.get("state") == "open" else None
+            if confirming is None:
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            # A confirming title that already differs
+            # from the witnessed closure is evidence
+            # the later reads below must not lose: if
+            # they fail, this stands as the
+            # contradiction instead of the restore
+            # standing on the reply's state alone.
+            confirming_title_changed = confirming.get("title") != patch_closed.get("title")
             _record("reopen-issue", repo, False, number,
                     url=(reply or {}).get("html_url") if isinstance(reply, dict) else None)
             _forget_issues()
@@ -5204,6 +5222,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 try:
                     restored = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - unverified subject, restore stands
+                    if confirming_title_changed:
+                        # The confirming response itself
+                        # showed another title: that
+                        # contradiction stands even
+                        # though this read failed.
+                        out["undo_unconfirmed"] = True
+                        out["target_restored"] = False
+                        out["target_state"] = "open"
+                        out["classification_changed"] = True
+                        return out
                     out["target_state"] = "unknown"
                     return out
                 if restored is None or restored.get("state") != "open" \
@@ -5235,6 +5263,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 out["comment_failed"] = True
                 out["comment_skipped_subject_changed"] = True
                 if read_failed:
+                    if confirming_title_changed:
+                        # The confirming response itself
+                        # showed another title: that
+                        # contradiction stands even
+                        # though this read failed, and
+                        # no note claims this issue is
+                        # the restored ask.
+                        out["undo_unconfirmed"] = True
+                        out["target_restored"] = False
+                        out["target_state"] = "open"
+                        out["classification_changed"] = True
+                        return out
                     # The read itself failed and
                     # contradicts nothing: the
                     # confirmed restore stands, with

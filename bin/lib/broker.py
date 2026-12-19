@@ -630,6 +630,7 @@ def do(body: Json, entry: Json) -> Json:
         raise Refused(f"no such verb {_clipped(verb)!r}; the broker verbs are {', '.join(mind_verbs())}")
     create_op = None
     counted_retry = False
+    rejected_retry = False
     landed = None
     reconcile_only = False
     if verb == "open_issue":
@@ -694,6 +695,20 @@ def do(body: Json, entry: Json) -> Json:
                 # read-only below.
                 counted_retry = _admission_charged(
                     create_op, repo, body.get("title"), today_only=True)
+                if landed is not None and landed.get("unsent") and landed.get("failed"):
+                    # GitHub definitively rejected the
+                    # earlier POST: the charge that paid
+                    # for that send is spent on it, so
+                    # the next send is a new send and
+                    # needs a fresh admission below —
+                    # the same-day exemption never
+                    # carries a settled rejection into
+                    # another write attempt. A refusal
+                    # that sent nothing (not_sent without
+                    # failed) keeps its charge: its send
+                    # has not happened yet.
+                    counted_retry = False
+                    rejected_retry = True
                 reconcile_only = bool(landed is not None and landed.get("uncertain"))
                 if landed is not None and landed.get("unreadable") and isinstance(recorded, dict) \
                         and _admission_binding(create_op, repo, body.get("title")) is not None:
@@ -782,10 +797,22 @@ def do(body: Json, entry: Json) -> Json:
                               "retry it under the same op")
         try:
             if not unrecorded:
-                tick._charge_admission(verb, create_op, today_only=True)
+                if rejected_retry:
+                    # The standing charge paid for the
+                    # rejected send; this send spends
+                    # a fresh slot under the same
+                    # identity instead of reusing it.
+                    tick._charge_fresh_admission(verb, create_op)
+                else:
+                    tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
-                _drop_admission(create_op)
+                if not rejected_retry:
+                    _drop_admission(create_op)
+                # A rejected retry keeps its binding:
+                # the identity's words stand recorded
+                # for the retry a later day can pay
+                # for, and nothing was sent.
                 raise Refused(str(exc)) from None
             # An uncertain create at a spent cap: the
             # hand may confirm an opening read-only,
@@ -2573,29 +2600,39 @@ def serve() -> int:
     # local process binds the released port next.
     port_lock = _hold_port_lock()
     previous_term = None
+    cleaning = [False]
     try:
         # SIGTERM stops the broker the orderly way,
         # through the cleanup in the finally below:
-        # the handler turns the signal into the
-        # same stop Ctrl-C makes, and ignores any
-        # repeat while that cleanup runs, so a
-        # second SIGTERM can never cut it short
-        # with readiness still published. A broker
-        # served off the main thread cannot take a
-        # handler; it keeps the default action.
-        cleaning = [False]
+        # the handler asks the server to stop and
+        # ignores any repeat while that cleanup
+        # runs, so a second SIGTERM can never cut
+        # it short with readiness still published.
+        # A broker served off the main thread
+        # cannot take a handler; it keeps the
+        # default action.
 
         def _stop_on_term(_signum, _frame):
-            # Once cleanup has been entered the
-            # signal only asks; it never raises
-            # into the finally below, where the
-            # sibling except cannot catch it and
-            # the readiness clear would be skipped.
+            # The handler never raises: a raise
+            # landing between serve_forever's
+            # return (or an uncaught exception)
+            # and the finally's first statement
+            # would escape through the finally
+            # itself, where the sibling except
+            # cannot catch it, and skip the
+            # readiness clear. It marks cleanup,
+            # ignores repeats, and stops the
+            # server from a side thread —
+            # shutdown() must not run on the
+            # serve_forever thread — so the
+            # finally below always runs to its
+            # end whatever moment the signal
+            # chose.
             if cleaning[0]:
                 return
             cleaning[0] = True
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            raise _Terminated
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
         try:
             previous_term = signal.signal(signal.SIGTERM, _stop_on_term)

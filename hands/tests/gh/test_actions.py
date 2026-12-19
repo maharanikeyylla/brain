@@ -2469,6 +2469,70 @@ class IssueTest(Scratch):
                          (True, True, False))
         self.assertEqual(out["classification_changed"], True)
 
+    def test_a_note_less_restore_checks_the_confirming_replys_title(self):
+        # The reopen PATCH reply itself carries a
+        # different title than the witnessed
+        # closure, and the read after it fails:
+        # the confirming response already
+        # contradicts the restoration, so the
+        # answer must not report target_restored
+        # on the reply's state alone.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_lands_retitled(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z",
+                       title="repurposed by an operator")
+            return True
+
+        def repurposed(state, updated_at, closed_at, title="repurposed by an operator"):
+            return {"number": 41, "state": state, "title": title,
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed" and box.get("title") == "repurposed by an operator")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+                        "actor": {"login": "tiny-terminal"}}],
+                      when=lambda seen: box["state"] == "closed")
+
+        def reopen_reply_retitled(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            box["reopened"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None,
+                                 title="retitled in the reply"),
+                      when=reopen_reply_retitled)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "Server Error"}, status=500,
+                      when=lambda seen: box.get("reopened"))
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=close_lands_retitled)
+        real_guarded = actions.guarded
+
+        def note_refused(fields, kind, context, judge=True):
+            if fields.get("body", "").startswith("Reopening this issue"):
+                raise hand.HandError("note refused")
+            return real_guarded(fields, kind, context, judge)
+
+        with mock.patch.object(actions, "guarded", side_effect=note_refused):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                       "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_restored"]),
+                         (True, True, False))
+        self.assertEqual(out["classification_changed"], True)
+
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
                          reply_title=True, reply_empty=False, guard_fails_after_confirm=False,

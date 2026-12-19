@@ -657,7 +657,12 @@ def _peer_is_broker(sock, pid_number: int) -> bool | None:
         remote_port = sock.getpeername()[1]
     except (OSError, IndexError, TypeError):
         return None
-    inode = _socket_inode(local_port, remote_port)
+    # The broker holds the accepted socket, whose
+    # /proc row runs broker-port -> client-port;
+    # the client-side row (client -> broker) names
+    # this process's own socket and would reject
+    # every broker in another process.
+    inode = _socket_inode(remote_port, local_port)
     if inode is None:
         return None
     try:
@@ -828,7 +833,7 @@ def _call(path: str, body: dict) -> dict:
                 # connection, before any header.
                 ready = _broker_ready()
                 if ready is None or ready[0] != bound_port or ready[1] != bound_instance \
-                        or _process_gone(bound_pid) is True:
+                        or _pid_alive(bound_pid) is not True:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}

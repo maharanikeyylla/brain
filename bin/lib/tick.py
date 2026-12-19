@@ -874,6 +874,30 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
     return True
 
 
+def _charge_fresh_admission(do: str, op: str) -> bool:
+    """Charges DO's daily allowance for a new send under
+    operation OP even when an earlier charge stands under
+    it today: the standing charge paid for the send that
+    already reached GitHub and was definitively rejected,
+    so this send spends a fresh slot. The count increments
+    and OP re-dates today in the same caps-file replace;
+    refuses (ValueError) when the day is spent. True when
+    this call spent the slot."""
+    if hand.dry_run():
+        return False
+    key = _cap_key(do)
+    limit = mind_cap(do) if do in MIND_CAPS else None
+    with _caps_lock():
+        day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        counts, charged = _caps_state(day)
+        if limit is not None and counts.get(key, 0) >= limit:
+            raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
+        counts[key] = counts.get(key, 0) + 1
+        charged[op] = day
+        _write_caps(day, counts, charged)
+    return True
+
+
 def _release_admission(do: str, op: str) -> bool:
     """Releases the admission charge OP stands
     under today, decrementing the day's count

@@ -335,18 +335,29 @@ class BrokerClientInstanceTest(Scratch):
         self.addCleanup(reap)
         starttime = self.client._starttime_of(str(broker_pid))
         self.assertIsNotNone(starttime, "the stand-in broker's start time must be readable")
-        instance = f"{broker_pid}:{starttime}"
-        os.environ["TEENY_BROKER_INSTANCE"] = instance
         os.environ["TEENY_BROKER_URL"] = f"http://127.0.0.1:{port}"
         (self.home / ".broker-url").write_text(f"http://127.0.0.1:{port}\n")
-        self.ready(f"{port} {broker_pid} {starttime}\n")
         body = {"verb": "close-issue", "args": {"recovery_nonce": "nonce-marker-789"}}
+        # The live control names this process as
+        # the instance: the receiver above holds
+        # the accepted socket here, and the bound
+        # path proves the peer is the verified
+        # pid before sending — naming the sleeper
+        # would (rightly) refuse the control too.
+        own_start = self.client._starttime_of(str(os.getpid()))
+        os.environ["TEENY_BROKER_INSTANCE"] = f"{os.getpid()}:{own_start}"
+        self.ready(f"{port} {os.getpid()} {own_start}\n")
         out = self.client._call("/gh", body)
         self.assertEqual(out, {"status": "ok"}, out)
         self.assertEqual(len(received), 1, received)
         self.assertTrue((received[0][0].get("X-Teeny-Tool") or "").startswith("probe:"), received)
         self.assertIn(b"nonce-marker-789", received[0][1])
         received.clear()
+        # From here the destination belongs to the
+        # stand-in broker: its instance stands in
+        # the readiness the zombie leaves behind.
+        os.environ["TEENY_BROKER_INSTANCE"] = f"{broker_pid}:{starttime}"
+        self.ready(f"{port} {broker_pid} {starttime}\n")
         # Terminate the broker without clearing
         # readiness and without reaping it: the
         # zombie the guard must refuse.
@@ -374,36 +385,44 @@ class BrokerClientInstanceTest(Scratch):
         self.assertEqual(received, [], received)
         self.assertEqual(out.get("client_error"), "not_sent", out)
 
+    def _bound_connection(self):
+        # The bound path connects first and proves
+        # the peer before any header: supply the
+        # HTTPConnection double and the peer proof
+        # the instance checks select.
+        conn = unittest.mock.Mock()
+        conn.sock = unittest.mock.Mock()
+        conn.getresponse.return_value.read.return_value = b'{"status": "ok"}'
+        return conn
+
     def test_a_live_broker_without_proc_still_sends(self):
         # The control: a live broker in a jail
         # that grants no /proc still serves — the
         # start time is unreadable, but the
         # process stands, so the call goes out.
+        # The peer cannot be proven without
+        # /proc either, so the bound path's
+        # re-read readiness and liveness carry
+        # the send.
         pid, starttime = self.instance.split(":")
         self.ready(f"45678 {pid} {starttime}\n")
-        reply = unittest.mock.Mock()
-        reply.read.return_value = b'{"status": "ok"}'
-        reply.__enter__ = unittest.mock.Mock(return_value=reply)
-        reply.__exit__ = unittest.mock.Mock(return_value=False)
-        opener = unittest.mock.Mock()
-        opener.open.return_value = reply
+        conn = self._bound_connection()
         with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
-                unittest.mock.patch.object(self.client.urllib.request, "build_opener", return_value=opener):
+                unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
+                unittest.mock.patch.object(self.client, "_peer_is_broker", return_value=None):
             out = self.client._call("/gh", {"verb": "whoami"})
         self.assertEqual(out, {"status": "ok"})
+        conn.request.assert_called_once()
 
     def test_the_verified_instance_still_sends(self):
         pid, starttime = self.instance.split(":")
         self.ready(f"45678 {pid} {starttime}\n")
-        reply = unittest.mock.Mock()
-        reply.read.return_value = b'{"status": "ok"}'
-        reply.__enter__ = unittest.mock.Mock(return_value=reply)
-        reply.__exit__ = unittest.mock.Mock(return_value=False)
-        opener = unittest.mock.Mock()
-        opener.open.return_value = reply
-        with unittest.mock.patch.object(self.client.urllib.request, "build_opener", return_value=opener):
+        conn = self._bound_connection()
+        with unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
+                unittest.mock.patch.object(self.client, "_peer_is_broker", return_value=True):
             out = self.client._call("/gh", {"verb": "whoami"})
         self.assertEqual(out, {"status": "ok"})
+        conn.request.assert_called_once()
 
 
 
@@ -463,6 +482,53 @@ class BrokerServeTest(Scratch):
             self.assertEqual(broker.serve(), 0)
         self.assertEqual(order, ["ready", "close"])
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_sigterm_at_cleanup_entry_after_an_uncaught_exception_still_cleans_up(self):
+        # serve_forever raises an uncaught
+        # exception: cleanup is entered with the
+        # shutdown flag still false, and a
+        # SIGTERM delivered exactly there must
+        # not raise into the finally and skip
+        # the readiness clear and socket close.
+        import signal
+        import sys
+        import unittest.mock
+        import broker
+        order = []
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = RuntimeError("serve_forever failure")
+        server.server_close.side_effect = lambda: order.append("close")
+        source = Path(broker.__file__).read_text().splitlines()
+        finally_lines = [n for n, line in enumerate(source, 1)
+                         if line.strip() == "cleaning[0] = True"]
+        self.assertTrue(finally_lines)
+        entry_line = finally_lines[-1]
+        fired = []
+
+        def trace(frame, event, arg):
+            if (not fired and event == "line"
+                    and frame.f_code.co_filename == broker.__file__
+                    and frame.f_code.co_name == "serve"
+                    and frame.f_lineno == entry_line):
+                fired.append(True)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return trace
+
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker.mind_home, "write",
+                                           side_effect=lambda *a: order.append("ready")):
+            sys.settrace(trace)
+            try:
+                with self.assertRaises(RuntimeError):
+                    broker.serve()
+            finally:
+                sys.settrace(None)
+        self.assertEqual(fired, [True], "the SIGTERM must land at cleanup entry")
+        self.assertEqual(order, ["ready", "close"])
 
     def test_a_failed_readiness_write_falls_back_to_unlink(self):
         import unittest.mock
