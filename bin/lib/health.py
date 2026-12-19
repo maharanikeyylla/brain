@@ -922,7 +922,19 @@ def _adopt_issue(merged: Json, source: Mapping[str, Any]) -> bool:
             merged["repo"] = source_repo
         merged["issue_repo"] = source_repo
         merged.pop("issue_repo_unverified", None)
+        # The adopted issue stands verified in
+        # its repository, so it satisfies the
+        # notice obligation a guard refusal was
+        # recorded against: the refusal no longer
+        # describes this record, exactly as a
+        # confirmed create clears it.
+        merged.pop("issue_refusal", None)
     else:
+        # Provisional: the number may name
+        # another repository's issue, so the
+        # notice is still owed and a standing
+        # refusal stays until verification
+        # binds the issue to this incident.
         merged["issue_repo_unverified"] = True
     return True
 
@@ -1038,6 +1050,13 @@ def _merge_primary_owners(state: Json) -> None:
                 merged["notice"] = alarm["notice"]
             if merged.get("issue"):
                 merged["issue_error"] = None
+                if not merged.get("issue_repo_unverified"):
+                    # A verified issue stands on the
+                    # merged record, so the notice
+                    # obligation is satisfied and a
+                    # refusal recorded against the
+                    # owed create no longer stands.
+                    merged.pop("issue_refusal", None)
             merged.pop("handoff_unresolved", None)
             for key in ("alarm_noted", "recovered_noted", "recovery_commented"):
                 if alarm.get(key):
@@ -2258,6 +2277,11 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
         alarm["issue_error"] = None
+        # The adopted filing satisfies the notice
+        # obligation the guard refusal stood
+        # against, so the refusal clears with the
+        # error, as a confirmed create clears it.
+        alarm.pop("issue_refusal", None)
         alarm["issue_dry_run"] = False
         alarm.pop("issue_repo_unverified", None)
         if raw.get("state") == "closed":
@@ -2438,11 +2462,21 @@ def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str
     after the named closure: True when one stands
     (the standing closure is a later one), False
     when the whole history reads without one,
-    None when the events cannot be read and
-    nothing is proven."""
+    None when nothing is proven — the events
+    cannot be read, or a reopen stands in the
+    closure's own second and cannot be ordered
+    against it."""
     owed_stamp = _iso_stamp(closed_at)
     if owed_stamp is None:
         return None
+    # A reopen stamped in the owed closure's own
+    # second cannot be ordered against it: the
+    # stamps carry no finer grain, so the reopen
+    # may precede that closure (an earlier cycle
+    # inside one second) or follow it. That is
+    # ambiguous, never absent — unless a later
+    # reopen proves the ordering outright.
+    same_second = False
     for page in range(1, 101):
         try:
             got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
@@ -2458,8 +2492,10 @@ def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str
                     return None
                 if stamp > owed_stamp:
                     return True
+                if stamp == owed_stamp:
+                    same_second = True
         if len(got) < 100:
-            return False
+            return None if same_second else False
     return None
 
 
@@ -2467,16 +2503,19 @@ def _issue_rename_verdict(repo: str, number: int, raw_name: str, styled_name: st
                           since_stamp: str, current_title: str) -> str:
     """What the issue's rename history proves:
     "none" when the whole history reads without a
-    rename, "harmless" when renames stand but none
-    ties the issue to another incident and the
-    last one restored the standing title,
+    rename, "harmless" when the history starts at
+    this incident's verified title and the last
+    rename restored the standing title,
     "repurposed" when a rename carried the issue
     from another incident's alarm title, and
     "unknown" when the events cannot be read or
     cannot distinguish a harmless edit from a
     repurposing. A rename alone is no proof: an
     operator may edit a title and restore it, and
-    the issue still belongs to its incident."""
+    the issue still belongs to its incident — but
+    a one-way rename into the standing title
+    from some other title proves nothing about
+    whose issue this is."""
     from teeny_hands.gh.client import GitHubApi, split_repo
     try:
         owner, name = split_repo(repo)
@@ -2515,7 +2554,63 @@ def _issue_rename_verdict(repo: str, number: int, raw_name: str, styled_name: st
             return "repurposed"
     if renames[-1][1] != current_title:
         return "unknown"
-    return "harmless"
+    # A rename history is harmless only when it
+    # starts at this incident's verified title:
+    # an operator edited that title and later
+    # restored it. A one-way rename from some
+    # other title into the standing one proves
+    # nothing about whose issue this is — the
+    # number may name a stranger's filing that
+    # was retitled to look like this incident's
+    # — so it stays unresolved.
+    first = pattern.fullmatch(renames[0][0])
+    if first and first.group(1) in (raw_name, styled_name) \
+            and first.group(2) == since_stamp:
+        return "harmless"
+    return "unknown"
+
+
+def _playbook_body_ties(raw_name: str, styled_name: str, body: str, since_stamp: str) -> bool:
+    """Whether a notice body ties its filing to
+    this playbook's incident: the body names the
+    playbook and its failing-since stamp, in a
+    form no other playbook could have published.
+    The hand styles the body before posting, so
+    the published name is the styled one (`clean`
+    for `clean-dyor`) — but styling can erase
+    the very distinction between two playbooks:
+    `clean` and `clean-dyor` publish the same
+    styled name, so that name proves neither.
+    A name form proves this playbook only when
+    no neighbouring playbook — the raw name with
+    a disclaimer suffix added or stripped —
+    publishes under it, literally or styled.
+    The raw name verbatim still proves its
+    playbook when it survives that test (no
+    neighbour publishes `clean-dyor`); a form
+    styling made ambiguous proves nothing, and
+    the filing needs prompt timing or an
+    operator instead."""
+    if f"failing since: {since_stamp}" not in body:
+        return False
+    candidates = {raw_name + "-dyor", raw_name + "-nfa"}
+    for suffix in ("-dyor", "-nfa"):
+        if raw_name.endswith(suffix) and len(raw_name) > len(suffix):
+            candidates.add(raw_name[:-len(suffix)])
+    candidates.discard(raw_name)
+    try:
+        from teeny_hands.guard.style import apply_house_style
+
+        def forms(name: str) -> set[str]:
+            return {name, apply_house_style(name).text.strip() or name}
+    except Exception:  # noqa: BLE001 - styling unknown: only the raw name can prove
+        def forms(name: str) -> set[str]:
+            return {name}
+    other_forms: set[str] = set()
+    for candidate in candidates:
+        other_forms |= forms(candidate)
+    return any(f"of the {form} playbook" in body and form not in other_forms
+               for form in (raw_name, styled_name))
 
 
 # The openings of the recovery comments the health
@@ -3110,6 +3205,11 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     alarm["repo"] = repo
     alarm["issue_repo"] = repo
     alarm["issue_error"] = None
+    # As on the exact-title path: the adopted
+    # filing satisfies the notice obligation, so
+    # a guard refusal recorded against the owed
+    # create clears with the error.
+    alarm.pop("issue_refusal", None)
     alarm["issue_dry_run"] = False
     alarm.pop("issue_repo_unverified", None)
     if raw.get("state") == "closed":
@@ -3242,6 +3342,11 @@ def _reconcile_rollback_issue(alarm: Json, notice: Json | None) -> str:
     # reconciliation.
     alarm["issue_repo"] = repo
     alarm["issue_error"] = None
+    # The verified rollback filing satisfies the
+    # notice obligation, so a guard refusal
+    # recorded against the owed create clears
+    # with the error.
+    alarm.pop("issue_refusal", None)
     alarm["issue_dry_run"] = False
     alarm.pop("issue_repo_unverified", None)
     alarm.pop("rollback_issue", None)
@@ -3319,6 +3424,13 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
     body = found.get("body") if isinstance(found, Mapping) else None
     if _incident_bound(alarm, lane, title, body):
         alarm.pop("issue_repo_unverified", None)
+        # Verification binds the adopted issue to
+        # this incident, so it satisfies the
+        # notice obligation: a guard refusal
+        # recorded while the create was owed
+        # clears now, never beside the confirmed
+        # issue.
+        alarm.pop("issue_refusal", None)
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
         # The binding verified above also binds the
@@ -3715,8 +3827,10 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                             # filing inside the alarm's
                             # first hour, or the notice
                             # body itself naming this
-                            # record's raw playbook and
-                            # its failing-since stamp — a
+                            # record's playbook — in a
+                            # form no other playbook
+                            # publishes — and its
+                            # failing-since stamp: a
                             # retry that filed hours later
                             # carries that body still. A
                             # late filing with neither is
@@ -3726,8 +3840,18 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                             prompt = (created is not None and _usable_stamp(opened)
                                       and float(opened) - 300 <= created <= float(opened) + 3600)
                             body = found.get("body") if isinstance(found.get("body"), str) else ""
-                            body_ties = (f"of the {parts[1]} playbook" in body
-                                         and f"failing since: {_when(since)}" in body)
+                            # The published body carries
+                            # the styled name, so the tie
+                            # is judged on the forms the
+                            # hand could have published —
+                            # and a styled form another
+                            # playbook also publishes
+                            # (`clean` for `clean-dyor`)
+                            # ties nothing: only prompt
+                            # timing or an operator can
+                            # settle such a filing.
+                            body_ties = _playbook_body_ties(parts[1], styled_name, body,
+                                                            _when(since))
                             filed_here = prompt or (body_ties and (created is None
                                                                    or not _usable_stamp(opened)
                                                                    or created >= float(opened) - 300))

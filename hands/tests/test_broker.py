@@ -273,6 +273,37 @@ class StartUpTest(BrokerCase):
         code, out = self.post("/goals")
         self.assertEqual((code, out["status"]), (200, "ok"))
 
+    def test_sigterm_stops_the_broker_with_readiness_cleared(self):
+        # SIGTERM is how the broker is stopped in
+        # service: it must run the orderly cleanup
+        # — .broker-ready cleared before the port
+        # is released — and exit 0, not die by the
+        # signal with readiness still naming it.
+        # A repeat SIGTERM on the way out changes
+        # nothing.
+        import signal
+        import socket
+        self.start()
+        ready = self.home / ".broker-ready"
+        deadline = time.monotonic() + 20
+        while not (ready.exists() and ready.read_text().strip()):
+            if self.proc.poll() is not None:
+                self.fail(f"broker exited {self.proc.returncode}: {self.proc.stderr.read()}")
+            if time.monotonic() > deadline:
+                self.fail("broker never published its readiness")
+            time.sleep(0.05)
+        port = int(self.url.rsplit(":", 1)[1])
+        self.proc.send_signal(signal.SIGTERM)
+        try:
+            self.proc.send_signal(signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # already gone: the repeat was never needed
+        self.assertEqual(self.proc.wait(timeout=20), 0)
+        self.assertEqual(ready.read_text().strip(), "")
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))  # the port was released, after readiness
+
     @unittest.skipUnless(Path("/proc/net/tcp").exists(), "reads the kernel's socket table")
     def test_the_daemon_listens_on_127_0_0_1_only(self):
         self.start()

@@ -25,7 +25,11 @@ terminal records merge their plain twins away by admission identity, fenced
 creates merge their shared copies away, and records the current reader
 keeps fenced move out of the shared file — is run once over
 STATE/tick/deferred.json and STATE/tick/deferred-fenced.json and the merged
-queue is saved. The repair is a required step, not a courtesy: when a queue
+queue is saved. The repair runs under the tick lock a beat holds for its
+whole run (STATE/locks/tick.lock): a detached beat can still be inside
+`resume` while the core is stopped, and its persisted outcome must not be
+overwritten by a repair working from an earlier snapshot. While that lock
+is busy the repair does not run at all. The repair is a required step, not a courtesy: when a queue
 file cannot be read or the merged queue cannot be written, `fallback` fails
 and the older tick stays stopped, because that tick reads only
 deferred.json and would dispatch a decided record's plain twin — an expired
@@ -40,12 +44,14 @@ the file) once main is good again.
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -254,6 +260,35 @@ def record(root: Path, state: Path, commit: str, gen: str | None = None) -> dict
     return value
 
 
+#: Seconds `fallback` waits for the tick lock before
+#: keeping the older tick stopped, mirroring the wait
+#: bin/lib/tick.py's `beat` allows before it reports
+#: another beat still running.
+_TICK_LOCK_TIMEOUT_SECS = 5.0
+
+
+def _tick_lock(state: Path):
+    """The tick lock a beat holds for its whole run
+    (bin/lib/tick.py `beat`, via teeny_hands.hand's
+    `lock("tick")`: an exclusive flock on
+    STATE/locks/tick.lock), taken the same way, or
+    None when a beat still holds it after the wait.
+    The caller closes the returned file to release."""
+    locks = state / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    fh = open(locks / "tick.lock", "a+")
+    deadline = time.monotonic() + _TICK_LOCK_TIMEOUT_SECS
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                fh.close()
+                return None
+            time.sleep(0.2)
+
+
 def fallback(root: Path, state: Path, reason: str) -> tuple[bool, str]:
     if os.environ.get("SPINE_LAB") == "1":
         return False, "a lab spine never falls back"
@@ -272,15 +307,37 @@ def fallback(root: Path, state: Path, reason: str) -> tuple[bool, str]:
     dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
     if dirty.returncode != 0 or dirty.stdout.strip():
         return False, "the checkout has tracked edits; not throwing them away"
-    repaired, repair_detail = _repair_deferred_queue(state)
-    if not repaired:
-        return False, repair_detail
-    switched = _git(root, "checkout", "-q", "--detach", good["commit"])
-    if switched.returncode != 0:
-        return False, f"git checkout failed: {switched.stderr.strip()[-200:]}"
-    _write(state / "spine-fallback.json", {"from": head_sha, "to": good["commit"], "gen": good.get("gen"),
-                                          "reason": reason[:300], "at": iso()})
-    return True, f"checked out last-good {good['commit'][:12]} (was {head_sha[:12]})"
+    # The repair rewrites the queue from the snapshot
+    # it reads, so it must be exclusive with a beat:
+    # a detached beat can still be inside `resume`
+    # (bin/spine stops only the core), persist a
+    # decided outcome, and remove its item — and an
+    # unlocked repair would then rewrite deferred.json
+    # from its earlier snapshot, re-adding the plain
+    # item with no terminal record for the older
+    # reader to dispatch again. The beat holds the
+    # tick lock for its whole run; take the same lock
+    # for the repair and the switch. While a beat
+    # holds it, the queue is not repaired at all: the
+    # older tick stays stopped and the next boot
+    # retries the fallback.
+    lock_fh = _tick_lock(state)
+    if lock_fh is None:
+        return False, ("the tick lock is busy (a beat is still running); the deferred queue was not "
+                       "repaired and the older tick stays stopped")
+    try:
+        repaired, repair_detail = _repair_deferred_queue(state)
+        if not repaired:
+            return False, repair_detail
+        switched = _git(root, "checkout", "-q", "--detach", good["commit"])
+        if switched.returncode != 0:
+            return False, f"git checkout failed: {switched.stderr.strip()[-200:]}"
+        _write(state / "spine-fallback.json", {"from": head_sha, "to": good["commit"], "gen": good.get("gen"),
+                                              "reason": reason[:300], "at": iso()})
+        return True, f"checked out last-good {good['commit'][:12]} (was {head_sha[:12]})"
+    finally:
+        fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        lock_fh.close()
 
 
 def main(argv: list[str]) -> int:

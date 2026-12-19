@@ -134,6 +134,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -2541,6 +2542,15 @@ def _keep_notes(stop: threading.Event) -> None:
             return
 
 
+class _Terminated(Exception):
+    """SIGTERM asked serve() to stop: raised by
+    its handler so the orderly cleanup below —
+    readiness cleared before the socket closes —
+    runs exactly as it does for Ctrl-C, instead
+    of the default action killing the process
+    with .broker-ready still naming it."""
+
+
 def serve() -> int:
     if not mind_on():
         print("[broker] the mind agent is off: set MIND=1 in secrets/teeny.env to serve it", file=sys.stderr)
@@ -2562,16 +2572,43 @@ def serve() -> int:
     # calls (which carry credentials) to whatever
     # local process binds the released port next.
     port_lock = _hold_port_lock()
+    previous_term = None
     try:
+        # SIGTERM stops the broker the orderly way,
+        # through the cleanup in the finally below:
+        # the handler turns the signal into the
+        # same stop Ctrl-C makes, and ignores any
+        # repeat while that cleanup runs, so a
+        # second SIGTERM can never cut it short
+        # with readiness still published. A broker
+        # served off the main thread cannot take a
+        # handler; it keeps the default action.
+        def _stop_on_term(_signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise _Terminated
+
+        try:
+            previous_term = signal.signal(signal.SIGTERM, _stop_on_term)
+        except (ValueError, OSError):
+            previous_term = None
         install(server.server_address[1], token)
         print(f"[broker] serving the mind on http://{HOST}:{server.server_address[1]}", file=sys.stderr)
         if hand.number("MIND_PRS_PER_DAY", 0, 0, MAX_PRS_PER_DAY) > 0:
             threading.Thread(target=_prepare_clone, args=(server,), daemon=True).start()
         threading.Thread(target=_keep_notes, args=(threading.Event(),), daemon=True).start()
         server.serve_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _Terminated):
         pass
     finally:
+        if previous_term is not None:
+            # Cleanup runs to its end whatever
+            # repeats arrive: further SIGTERMs are
+            # ignored until the previous handler is
+            # restored on the way out below.
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            except (ValueError, OSError):
+                pass
         # Readiness dies before the socket does:
         # while .broker-ready still names this
         # instance, a boxed client passes its
@@ -2628,6 +2665,11 @@ def serve() -> int:
             pass  # the released lock already fails the record closed
         if port_lock is not None:
             port_lock.close()
+        if previous_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_term)
+            except (ValueError, OSError):
+                pass
     return 0
 
 

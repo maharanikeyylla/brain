@@ -2400,13 +2400,27 @@ class TickTest(unittest.TestCase):
         item = self.held_issue(T0)
         op = self.tick_module._issue_op(item["tick"], item["n"], item["intent"])
         self.tick_module._charge_admission("open_issue", op)
+        # The operation identity is persisted before
+        # the slow save is installed, so the clock
+        # cannot run out on the identity write and
+        # pass this test through the earlier
+        # deadline branch without ever reaching the
+        # pre-send checkpoint it names.
+        self.tick_module._save_deferred([{**item, "op": op}])
         self.at(600)
         clock = {"now": 1000.0}
+        checkpoint = {"reached": False}
         real_save = self.tick_module._save_deferred
 
         def slow_save(items):
             real_save(items)
-            clock["now"] = 2000.0
+            # Only the pre-send checkpoint carries
+            # the write-ahead may_have_published
+            # marker: the beat clock runs out on
+            # that save, and on no earlier one.
+            if any(i.get("may_have_published") for i in items):
+                checkpoint["reached"] = True
+                clock["now"] = 2000.0
 
         def fake_run_hand(name, argv, body, env=None):
             if argv == ["create-outcome"]:
@@ -2418,6 +2432,7 @@ class TickTest(unittest.TestCase):
                 mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
                 mock.patch.object(self.tick_module, "_send") as send:
             got = self.tick_module.resume(1500.0)
+        self.assertTrue(checkpoint["reached"], "the pre-send checkpoint was never saved")
         send.assert_not_called()
         self.assertEqual([r["status"] for r in got], ["deferred"])
         queued = self.tick_module._load_deferred()
@@ -2456,6 +2471,41 @@ class TickTest(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual([r["status"] for r in got], ["refused"])
         self.assertEqual(self.tick_module._load_deferred(), [])
+
+    def test_a_reply_whose_hold_expires_during_the_consume_write_is_refused_with_beat_time_left(self):
+        # The consume write crosses the reply's hold
+        # expiry while the beat clock stays inside
+        # its budget: the hold deadline is enforced
+        # before dispatch on its own, so the expired
+        # reply is refused — never sent late just
+        # because the beat still has time.
+        item = {"tick": "t", "n": 0, "do": "reply_x",
+                "intent": {"do": "reply_x", "to": "111", "text": "words"},
+                "deferred_at": T0, "rule": "paced"}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([item])
+        self.at(3590)
+        real_save = self.tick_module._save_deferred
+
+        def slow_save(items):
+            real_save(items)
+            self.at(3610)
+
+        sent = (0, {"ok": True}, None)
+        with mock.patch.object(self.tick_module.time, "monotonic", side_effect=lambda: 1000.0), \
+                mock.patch.object(self.tick_module, "_save_deferred", side_effect=slow_save), \
+                mock.patch.object(self.tick_module, "_send", return_value=sent) as send:
+            got = self.tick_module.resume(1500.0)
+        send.assert_not_called()
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("too old to send", got[0]["result"]["refused"])
+        self.assertEqual(self.tick_module._load_deferred(), [])
+        texts = [s["text"] for s in stimuli.pending()]
+        self.assertTrue(any("too old to send" in t for t in texts), texts)
+        self.assertFalse(any("tried again by itself" in t for t in texts), texts)
 
     def test_a_deadline_skip_whose_hold_expires_before_retention_is_refused(self):
         # The hold is still inside its limit when
@@ -2502,6 +2552,13 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["refused"])
         self.assertIn("too old to send", got[0]["result"]["refused"])
         self.assertEqual(self.tick_module._load_deferred(), [])
+        # Dispatch never started, so the inbox must
+        # not say the reply was tried again this
+        # beat: the deadline skip is reported as
+        # the unsent refusal it is.
+        texts = [s["text"] for s in stimuli.pending()]
+        self.assertTrue(any("too old to send" in t for t in texts), texts)
+        self.assertFalse(any("tried again by itself" in t for t in texts), texts)
 
     def test_a_held_replay_whose_reinsertion_fails_is_not_called_deferred(self):
         # Dispatch consumed the reply from the
@@ -2608,6 +2665,21 @@ class TickTest(unittest.TestCase):
                 mock.patch.object(self.tick_module, "_send", return_value=held):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["deferred"])
+        # The returned entry marks the retention
+        # unverified explicitly — it must not read
+        # like a deferred outcome whose save
+        # succeeded — while the inbox keeps the
+        # separate queue diagnostic.
+        self.assertTrue(got[0].get("retention_unverified"), got[0])
+        self.assertTrue(got[0]["result"].get("retention_unverified"), got[0])
+        texts = [s["text"] for s in stimuli.pending()]
+        self.assertTrue(any("could not be verified" in t for t in texts), texts)
+        # Reads recover: the reinsertion failed
+        # before writing, so the queue holds no
+        # reply to retry — exactly the outcome the
+        # unverified mark warns about, and one the
+        # unreadable readback could not prove.
+        self.assertEqual(self.tick_module._load_deferred(), [])
 
     def test_a_checkpoint_counted_without_a_charge_is_charged_on_replay(self):
         # A beat stopped between the dispatch checkpoint
@@ -5896,6 +5968,85 @@ class TickTest(unittest.TestCase):
         self.assertTrue((log.parent / "beat.log.1").read_text().startswith("old\n"))
         self.assertLess(log.stat().st_size, 10_000)
         self.assertNotIn("old\n", log.read_text())
+
+
+class LastGoodTickLockTest(unittest.TestCase):
+    """bin/lib/last_good.py: the deferred-queue repair
+    runs under the tick lock a beat holds, so a
+    detached beat still inside `resume` cannot have
+    its persisted outcome overwritten by a repair
+    working from an earlier snapshot."""
+
+    def setUp(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("last_good", REPO / "bin" / "lib" / "last_good.py")
+        self.last_good = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.last_good)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "checkout"
+        self.state = Path(tmp.name) / "state"
+        self.root.mkdir()
+
+        def git(*args):
+            proc = subprocess.run(["git", "-C", str(self.root), *args],
+                                  capture_output=True, text=True, check=True)
+            return proc.stdout.strip()
+
+        self.git = git
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "t")
+        git("config", "user.email", "t@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        (self.root / "f").write_text("good\n")
+        git("add", "f")
+        git("commit", "-q", "-m", "good")
+        self.good = git("rev-parse", "HEAD")
+        (self.root / "f").write_text("promoted\n")
+        git("commit", "-q", "-am", "promoted")
+        self.bad = git("rev-parse", "HEAD")
+        self.queue_dir = self.state / "tick"
+        self.queue_dir.mkdir(parents=True)
+        # A decided reply stands fenced while its plain
+        # twin still stands in the shared queue: the
+        # repair merges the twin away before the older
+        # tick may boot.
+        (self.queue_dir / "deferred-fenced.json").write_text(json.dumps([
+            {"do": "reply_x", "tick": "t1", "n": 0, "intent": {"text": "hi"},
+             "terminal": {"status": "refused"}}]))
+        (self.queue_dir / "deferred.json").write_text(json.dumps([
+            {"do": "reply_x", "tick": "t1", "n": 0, "intent": {"text": "hi"}},
+            {"do": "post_x", "tick": "t3", "n": 0, "intent": {"text": "later"}}]))
+        self.last_good.record(self.root, self.state, self.good)
+
+    def test_fallback_does_not_repair_while_a_beat_holds_the_tick_lock(self):
+        before = (self.queue_dir / "deferred.json").read_bytes()
+        locks = self.state / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        fh = open(locks / "tick.lock", "a+")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with mock.patch.object(self.last_good, "_TICK_LOCK_TIMEOUT_SECS", 0.2, create=True):
+                ok, why = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+        # The repair did not run: the older tick stays
+        # stopped, the queue is byte-for-byte what the
+        # running beat left, and no fallback was made.
+        self.assertFalse(ok)
+        self.assertIn("tick lock", why)
+        self.assertEqual((self.queue_dir / "deferred.json").read_bytes(), before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.bad)
+        self.assertFalse((self.state / "spine-fallback.json").exists())
+        # The next boot retries with the lock free: the
+        # repair runs and the fallback switches.
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.good)
+        shared = json.loads((self.queue_dir / "deferred.json").read_text())
+        self.assertEqual([(item["do"], item["tick"]) for item in shared], [("post_x", "t3")])
 
 
 if __name__ == "__main__":

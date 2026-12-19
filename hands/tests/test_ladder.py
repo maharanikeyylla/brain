@@ -204,18 +204,35 @@ class LadderTest(unittest.TestCase):
         # have reached GitHub, so a live retry
         # retires it — but a rehearsal changes no
         # stored state: the preview leaves the row
-        # standing and previews the proposal under
-        # the corrected repository the live retry
-        # would use, and only that retry cleans it.
+        # standing, and only that retry cleans it.
+        # The preview itself is the proposal the
+        # live call would submit after discarding
+        # the invalid reservation — the current
+        # submission B, title, body, and fence —
+        # never the reserved proposal A under the
+        # corrected repository.
         self.seed_pending("brain")
-        out = cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        other = {**PROPOSAL, "fence": "ladder:merge",
+                 "title": "let merges land without a person",
+                 "ask": "merge a green pull request without waiting for a person",
+                 "evidence": "nine merges this month waited on a person (L5.human_merged 0/5)",
+                 "would_do": "merge the next green pull request myself",
+                 "risk": "a bad merge could land; the checks stay the gate"}
+        out = cli.propose(None, dict(other), FakeGitHub())
         self.assertTrue(out.get("dry_run"))
         self.assertEqual(out.get("would_open_issue"), "tiny-terminal/brain")
+        self.assertEqual(out.get("fence"), "ladder:merge")
+        self.assertEqual(out.get("title"), "fence-proposal: let merges land without a person")
+        self.assertIn("## What I am asking for\n\n" + other["ask"], out["body"])
+        self.assertIn("## My evidence\n\n" + other["evidence"], out["body"])
+        self.assertIn("`merge`, at L4", out["body"])
+        self.assertNotIn("seeded body", out["body"])
         self.assertEqual(len(self.pending_rows()), 1)
         self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
         gh = FakeGitHub()
-        cli.propose(None, dict(PROPOSAL), gh)
+        cli.propose(None, dict(other), gh)
         self.assertEqual(len(gh.opened), 1)
+        self.assertEqual(gh.opened[0][2], "fence-proposal: let merges land without a person")
         self.assertEqual(self.pending_rows(), [])
 
     def test_a_guard_refusal_on_replay_releases_the_reservation(self):
@@ -240,8 +257,33 @@ class LadderTest(unittest.TestCase):
         self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
         with mock.patch.object(actions, "open_issue", side_effect=hand.Refused("held", rule="test")), \
                 mock.patch.object(actions, "create_outcome", return_value={"outcome": "no_record"}):
-            with self.assertRaises(hand.HandError):
+            # The ledger confirms no GitHub
+            # rejection — nothing was sent — so the
+            # guard's own refusal is the answer,
+            # never a claim GitHub rejected it; the
+            # reservation is still released.
+            with self.assertRaises(hand.Refused):
                 cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_a_missing_token_on_replay_returns_the_setup_error_and_releases(self):
+        # The process stopped after saving the
+        # reservation and before any create reached
+        # the ledger. On retry the GitHub token is
+        # unavailable, so client setup fails before
+        # any request reaches GitHub: the ledger's
+        # `no_record` proves the reservation
+        # unpublished and releases it, but the
+        # caller hears the setup error that
+        # actually happened — correcting the
+        # proposal text cannot fix a missing token,
+        # and GitHub rejected nothing.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\n")
+        self.seed_pending("tiny-terminal/brain")
+        with self.assertRaises(hand.HandError) as caught:
+            cli.propose(None, dict(PROPOSAL))
+        self.assertIn("GITHUB_TOKEN", str(caught.exception))
+        self.assertNotIn("rejected", str(caught.exception))
         self.assertEqual(self.pending_rows(), [])
 
     def test_a_refusal_with_an_uncertain_create_keeps_the_reservation(self):

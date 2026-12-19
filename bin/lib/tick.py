@@ -3222,25 +3222,30 @@ def resume(deadline: float) -> list[Json]:
                     # of dispatching on yesterday's charge.
                     item["charge_required"] = True
                 _save_deferred([item, *items[index + 1:], *kept])
-            # The beat deadline is rechecked here,
-            # after admission and the checkpoint
-            # writes: a create can pass its earlier
-            # check, wait on the cap lock or a queue
-            # write, and reach dispatch with the
-            # budget spent — the hand's not_after
-            # bounds the hold, not the beat. Out of
-            # time, the operation (and any durable
-            # charge already made) is retained
+            # Hold expiry and the beat deadline are
+            # both rechecked here, after admission and
+            # the checkpoint writes: an item can pass
+            # its earlier checks, wait on the cap lock
+            # or a queue write, and reach dispatch
+            # with its hold expired, the budget spent,
+            # or both — the hand's not_after bounds
+            # the hold, not the beat, and the hands
+            # do not enforce tick's hold deadline at
+            # all. An expired hold meets the same
+            # expiry refusal the pre-dispatch check
+            # raises, whatever beat time remains: the
+            # skipped dispatch is never read as a
+            # success the mind already heard, and an
+            # expired reply is never sent late just
+            # because the beat still has time. Out of
+            # beat time alone, the operation (and any
+            # durable charge already made) is retained
             # unsent for the next beat, exactly as a
             # hold retains it, uncertainty intact.
-            if held_now is None and time.monotonic() >= deadline:
-                # The deadline skip is decided here,
-                # before any result is interpreted: a
-                # hold that expired during the writes
-                # above meets the same expiry refusal
-                # the pre-dispatch check raises — the
-                # skipped dispatch is never read as a
-                # success the mind already heard.
+            if held_now is None:
+                paused_since_now = _paused_since(item)
+                if paused_since_now is not None and hand.now() - paused_since_now >= X_PAUSE_MAX_AGE_SECS:
+                    raise ValueError("held more than a day because X's API credits had run out: too old to send as it was written")
                 keep_limit_now = X_PAUSE_MAX_AGE_SECS if item.get("rule") == X_PAUSED else DEFERRED_MAX_AGE_SECS
                 if hand.now() - deferred_at >= keep_limit_now:
                     held_by_now = item.get("rule") or PACED.get(do)
@@ -3255,9 +3260,10 @@ def resume(deadline: float) -> list[Json]:
                                          "so the issue was not sent")
                     raise ValueError(f"{held_by_now or 'held'}: held {keep_limit_now // 60} minutes without going out; "
                                      "too old to send as it was written")
-                held_now = (0, {"kept": "the beat ran out of time before dispatch"},
-                            {"deferred": True, "deadline_skip": True,
-                             "rule": item.get("rule") or PACED.get(do) or "deadline"})
+                if time.monotonic() >= deadline:
+                    held_now = (0, {"kept": "the beat ran out of time before dispatch"},
+                                {"deferred": True, "deadline_skip": True,
+                                 "rule": item.get("rule") or PACED.get(do) or "deadline"})
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted,
                                                  env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
@@ -3553,6 +3559,18 @@ def resume(deadline: float) -> list[Json]:
                     # confirms the item absent.
                     retained = None
                 if retained is None:
+                    # The returned entry carries the
+                    # unverified retention explicitly:
+                    # it must not read like a deferred
+                    # outcome whose save succeeded. The
+                    # inbox diagnostic below stays
+                    # separate (its own identity), and
+                    # nothing here claims the item is
+                    # absent — only a successful
+                    # readback could prove that.
+                    entry["retention_unverified"] = True
+                    if isinstance(entry.get("result"), dict):
+                        entry["result"] = {**entry["result"], "retention_unverified": True}
                     _report(str(item.get("tick")), item.get("n", 0),
                             {"do": do, "status": "deferred", "intent": dict(intent),
                              "result": {"error": f"the deferred queue cannot be read ({exc}); "
@@ -4010,12 +4028,20 @@ def _report(tick: str, n: int, entry: Mapping[str, Any], *, identity: str | None
     target = next((entry["intent"].get(k) for k in ("to", "post_id", "message_id", "repo", "id") if entry["intent"].get(k)), "")
     text = f"your {do}{' on ' + str(target) if target else ''}: {what}"
     paced = entry.get("paced") or {}
+    # A deadline skip never reached a hand: the beat
+    # ran out of time before dispatch, and a hold
+    # that then expired is refused unsent. It keeps
+    # `resumed` (the item was taken up again), but it
+    # was not tried again, so the resumed wording
+    # below — which claims a real hand attempt this
+    # beat — stands only where dispatch started.
+    resumed = bool(paced.get("resumed")) and not paced.get("deadline_skip")
     if paced.get("reconciled") and entry["status"] == "done":
         # The ledger already held this create: the issue
         # was open before this beat and nothing was sent
         # in it, whatever held the item last beat.
         text += "; the issue had already been opened, so nothing was sent this beat"
-    elif paced.get("resumed") and paced.get("held_by") == JUDGE_OUTAGE:
+    elif resumed and paced.get("held_by") == JUDGE_OUTAGE:
         if entry["status"] == "done":
             text += ("; held last beat only because the content guard's judge could not be reached (a model outage,"
                      " not your words), it was screened again and went out by itself at the start of this one, as you wrote it")
@@ -4024,12 +4050,12 @@ def _report(tick: str, n: int, entry: Mapping[str, Any], *, identity: str | None
                      " so it was not sent")
         else:
             text += "; tried again by itself this beat, after the content guard's judge could not be reached last beat"
-    elif paced.get("resumed") and X_PAUSED in (paced.get("held_by"), result.get("rule")):
+    elif resumed and X_PAUSED in (paced.get("held_by"), result.get("rule")):
         if entry["status"] == "done":
             text += ("; held because X's API credits had run out, it went out by itself when X was back, as you wrote it")
         else:
             text += "; held because X's API credits had run out, and tried again by itself this beat"
-    elif paced.get("resumed") and not (result.get("uncertain") or result.get("open_uncertain")):
+    elif resumed and not (result.get("uncertain") or result.get("open_uncertain")):
         if entry["status"] == "done":
             text += "; held by the pacing last beat, it went out by itself at the start of this one, as you wrote it"
         elif do in PACED and result.get("rule") == PACED[do]:

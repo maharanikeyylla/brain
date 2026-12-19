@@ -23,6 +23,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import stat
 import sys
 import urllib.error
@@ -524,25 +525,88 @@ def _broker_ready() -> tuple[int, str] | None:
     return port, f"{pid}:{starttime}"
 
 
-def _starttime_of(pid: str) -> str | None:
-    """A process's start time from /proc, or None
-    when it cannot be read (a jail may not grant
-    /proc; the readiness check still stands)."""
+def _proc_state(pid: int) -> str | None:
+    """A process's state letter from /proc/<pid>/stat
+    (the field after the parenthesised comm), or
+    None when /proc cannot be read for it."""
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text()
-        return stat.rsplit(")", 1)[1].split()[19]
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return fields[0] if fields else None
+
+
+def _process_gone(pid: int) -> bool | None:
+    """Whether a process has exited — a zombie
+    counts as gone: it keeps its pid, its /proc
+    entry and its start time, but its socket is
+    released, so nothing it vouched for stands.
+    True when exit is proven, False when the
+    process is proven still running, None when
+    neither can be told. /proc's state letter
+    decides where /proc is granted; without it a
+    pidfd turns readable the moment its process
+    exits, zombie or not, child or not; a child
+    of ours can also be asked through waitpid.
+    Only when none of those answers does the
+    caller fall back to signal 0, which alone
+    cannot tell a zombie from a live process."""
+    state = _proc_state(pid)
+    if state is not None:
+        return state in ("Z", "X", "x")
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is not None:
+        try:
+            fd = pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                return bool(poller.poll(0))
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    try:
+        waited, _status = os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        return None
+    return waited == pid
+
+
+def _starttime_of(pid: str) -> str | None:
+    """A live process's start time from /proc, or
+    None when it cannot be read (a jail may not
+    grant /proc; the readiness check still
+    stands) — and None for an exited process,
+    whose start time must never vouch for it."""
+    try:
+        fields = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] in ("Z", "X", "x"):
+            return None
+        return fields[19]
     except (OSError, IndexError, ValueError):
         return None
 
 
 def _pid_alive(pid: int) -> bool | None:
-    """Whether a process exists, without /proc:
-    signal 0 reaches no handler, it only asks the
-    kernel — a jailed client can ask it where a
-    jail grants no /proc. True when the process
+    """Whether a process is still running,
+    without /proc: an exited process (a zombie
+    above all, which signal 0 alone would call
+    alive) is refused first, then signal 0 —
+    which reaches no handler, it only asks the
+    kernel, and a jailed client can ask it where
+    a jail grants no /proc. True when the process
     stands (or stands beyond this uid's reach),
     False when it is gone, None when even that
     cannot be told."""
+    gone = _process_gone(pid)
+    if gone is not None:
+        return not gone
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -602,6 +666,25 @@ def _call(path: str, body: dict) -> dict:
                         "error": "the broker instance behind the protected destination "
                                  "could not be verified; the tool token was not sent"}
             pid, _, starttime = instance.partition(":")
+            try:
+                pid_number = int(pid)
+            except ValueError:
+                pid_number = None
+            # Existence is not liveness: an exited
+            # broker nobody reaped keeps its pid, its
+            # /proc start time and its answer to
+            # signal 0, while its socket stands
+            # released for whatever binds the port
+            # next. Exit is therefore checked on
+            # both paths — before the start-time
+            # comparison a zombie would pass, and
+            # before the /proc-less liveness a
+            # zombie would pass — while a broker
+            # proven still running serves either way.
+            if pid_number is None or _process_gone(pid_number) is True:
+                return {"status": "error", "client_error": "not_sent",
+                        "error": "the broker instance behind the protected destination "
+                                 "is gone; the tool token was not sent"}
             live = _starttime_of(pid)
             if live is not None and live != starttime:
                 return {"status": "error", "client_error": "not_sent",
@@ -616,10 +699,7 @@ def _call(path: str, body: dict) -> dict:
                 # live broker in a /proc-less jail
                 # still serves. Anything unverifiable
                 # refuses before any header is set.
-                try:
-                    alive = _pid_alive(int(pid))
-                except ValueError:
-                    alive = None
+                alive = _pid_alive(pid_number)
                 if alive is not True:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "

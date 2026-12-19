@@ -1287,6 +1287,67 @@ class IssueTest(Scratch):
             self.assertEqual((out["number"], out["already_opened"]), (41, True))
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
 
+    def test_a_guard_refused_reconciliation_finds_a_styled_create_by_operation(self):
+        # The first create published the styled
+        # title `the model, is down` from the raw
+        # `the model — is down`, and its reply was
+        # lost: the intent and sending marker stand
+        # under the styled title, with no completion
+        # row. The read-only retry's draft is now
+        # refused by the guard, so only the raw
+        # title is at hand — the ledger lookup must
+        # still find the create by its operation
+        # identity and confirm the landed issue,
+        # never answer `open_not_sent` for a POST
+        # that may have landed.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565658"
+        styled = "the model, is down"
+        intent = actions._record_intent(repo, False, styled, op)
+        claim, _ = actions._claim_create_send(repo, False, styled, op, intent_rowid=intent)
+        self.assertEqual(claim, "send")
+        mark = actions._op_mark(op, styled)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": styled, "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z",
+                        "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+                        "body": f"since noon.\n\n{mark}"}])
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            out = actions.open_issue({"repo": repo, "title": "the model — is down",
+                                      "body": "since noon.", "op": op,
+                                      "reconcile_only": True})
+        self.assertNotIn("open_not_sent", out)
+        self.assertEqual((out["number"], out["already_opened"], out["title"]),
+                         (41, True, styled))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
+    def test_a_guard_refused_reconciliation_keeps_a_styled_create_uncertain(self):
+        # The same styled create, but the listing
+        # cannot confirm it and its sending marker
+        # stands: the outcome stays uncertain —
+        # the earlier POST may have landed — and
+        # never collapses to `open_not_sent`.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565659"
+        styled = "the model, is down"
+        intent = actions._record_intent(repo, False, styled, op)
+        claim, _ = actions._claim_create_send(repo, False, styled, op, intent_rowid=intent)
+        self.assertEqual(claim, "send")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            out = actions.open_issue({"repo": repo, "title": "the model — is down",
+                                      "body": "since noon.", "op": op,
+                                      "reconcile_only": True})
+        self.assertTrue(out["open_uncertain"])
+        self.assertNotIn("open_not_sent", out)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def test_a_failed_preparation_retirement_preserves_the_known_outcome(self):
         # A peer already opened the issue; this call's
         # preparation retirement cannot commit. The
@@ -1550,6 +1611,74 @@ class IssueTest(Scratch):
         standing = _dt.datetime(2026, 12, 16, 12, 10, tzinfo=_dt.timezone.utc).timestamp()
         got = actions._close_intent_at(repo, 41, 40, standing + 300,
                                        standing_closed_at=standing)
+        self.assertEqual(got[0], "found")
+        self.assertEqual(got[1], a)
+        self.assertEqual(got[5]["witness_closed_at"], "2026-12-16T12:10:00Z")
+
+    def test_the_primary_witness_must_name_the_standing_closure(self):
+        # No third, undispatched intent stands in
+        # front: the newest eligible intent is
+        # checkpoint B's confirmed dispatch, whose
+        # witness names its older 12:08 closure.
+        # The standing closure is A's 12:10 one, so
+        # the primary lookup must skip B's witness
+        # and select A's — returning B would let
+        # B's nonce mismatch retire A's repair
+        # without reopening the target. When the
+        # standing closure is B's own 12:08 one,
+        # B's exact witness is selected instead,
+        # so the caller's nonce check still blocks
+        # another checkpoint from reopening it.
+        repo = "tiny-terminal/brain"
+        nonce_a = "0123456789abcdef0123456789abcdef"
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1000"}):
+            a = actions._record_close_intent(repo, 41, 40, owner="outage-asks", nonce=nonce_a)
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1001"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, a))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1002"}):
+            self.assertTrue(actions._record_close_dispatched(
+                repo, 41, 40, a, "confirmed",
+                witness={"witness_title": "the standing ask",
+                         "witness_closed_at": "2026-12-16T12:10:00Z"}))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1003"}):
+            b = actions._record_close_intent(repo, 41, 40, owner="another-job",
+                                             nonce="fedcba9876543210fedcba9876543210")
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1004"}):
+            self.assertTrue(actions._record_close_sending(repo, 41, 40, b))
+        with mock.patch.dict(os.environ, {"TEENY_NOW": "1005"}):
+            self.assertTrue(actions._record_close_dispatched(
+                repo, 41, 40, b, "confirmed",
+                witness={"witness_title": "the standing ask",
+                         "witness_closed_at": "2026-12-16T12:08:00Z"}))
+        import datetime as _dt
+        standing = _dt.datetime(2026, 12, 16, 12, 10, tzinfo=_dt.timezone.utc).timestamp()
+        got = actions._close_intent_at(repo, 41, 40, standing + 300,
+                                       standing_closed_at=standing)
+        self.assertEqual(got[0], "found")
+        self.assertEqual(got[1], a)
+        self.assertEqual(got[5]["witness_closed_at"], "2026-12-16T12:10:00Z")
+        older = _dt.datetime(2026, 12, 16, 12, 8, tzinfo=_dt.timezone.utc).timestamp()
+        got = actions._close_intent_at(repo, 41, 40, older + 300,
+                                       standing_closed_at=older)
+        self.assertEqual(got[0], "found")
+        self.assertEqual(got[1], b)
+        self.assertEqual(got[5]["witness_closed_at"], "2026-12-16T12:08:00Z")
+        # Retrieving this checkpoint's own witness
+        # is a different question from attributing
+        # the standing closure: scoped to A, a
+        # successor closure at 12:12 still answers
+        # A's 12:10 witness for the successor
+        # checks to verify against the event
+        # sequence, while the attribution lookup
+        # above finds no witness naming 12:12.
+        successor = _dt.datetime(2026, 12, 16, 12, 12, tzinfo=_dt.timezone.utc).timestamp()
+        got = actions._close_intent_at(repo, 41, 40, successor + 300,
+                                       standing_closed_at=successor)
+        self.assertEqual(got[0], "none")
+        got = actions._close_intent_at(
+            repo, 41, 40, successor + 300, owner="outage-asks",
+            nonce_hash=actions._recovery_nonce_hash(nonce_a),
+            standing_closed_at=successor, require_standing_match=False)
         self.assertEqual(got[0], "found")
         self.assertEqual(got[1], a)
         self.assertEqual(got[5]["witness_closed_at"], "2026-12-16T12:10:00Z")
@@ -3860,6 +3989,31 @@ class IssueTest(Scratch):
         # deadlocking on the lost response.
         self._witness_recovery_setup()
         self._left_open_routes()
+        out = self._left_open_call()
+        self.assertEqual((out["operator_handoff_settled"], out["left_open"],
+                          out["target_state"]), (True, True, "open"))
+
+    def test_a_left_open_event_one_second_from_the_witness_still_settles(self):
+        # The event history stamps the closure one
+        # second after the PATCH reply's own
+        # `closed_at` witness: an event's
+        # `created_at` and the issue's `closed_at`
+        # are two readings of one closure, so the
+        # event probe matches within that second
+        # while a `closed_at` comparison stays
+        # exact. A newer undispatched intent from
+        # this checkpoint stands in front, so the
+        # witness is selected through the fallback
+        # the exact comparison governs.
+        self._witness_recovery_setup()
+        stamp = datetime.fromisoformat("2026-12-16T12:02:00+00:00").timestamp()
+        with mock.patch.dict(os.environ, {"TEENY_NOW": str(stamp)}):
+            blocker = actions._record_close_intent(
+                "tiny-terminal/brain", 41, 40, owner="outage-asks",
+                nonce="0123456789abcdef0123456789abcdef")
+            self.assertTrue(actions._record_close_sending(
+                "tiny-terminal/brain", 41, 40, blocker))
+        self._left_open_routes(closed_at="2026-12-16T12:01:01Z")
         out = self._left_open_call()
         self.assertEqual((out["operator_handoff_settled"], out["left_open"],
                           out["target_state"]), (True, True, "open"))

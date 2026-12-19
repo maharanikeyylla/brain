@@ -179,19 +179,30 @@ def _recent(conn) -> int:
     return conn.execute("SELECT COUNT(*) FROM fence_proposals WHERE at >= ?", (since,)).fetchone()[0]
 
 
+def _ledger_outcome(op: Any, repo: Any) -> str | None:
+    """The create ledger's outcome for this
+    operation — `opened`, `failed`, `not_sent`,
+    `no_record`, or `uncertain` — or None when
+    the ledger cannot be read, which proves
+    nothing either way."""
+    from ..gh import actions  # noqa: PLC0415
+
+    try:
+        outcome = actions.create_outcome({"repo": repo, "nonce": op})
+    except Exception:  # noqa: BLE001 - an unreadable ledger proves nothing
+        return None
+    if isinstance(outcome, dict) and isinstance(outcome.get("outcome"), str):
+        return outcome["outcome"]
+    return None
+
+
 def _confirmed_rejection(op: str, repo: str) -> bool:
     """Whether the hand ledger proves this operation
     did not publish: its outcome is `failed` (GitHub
     rejected the POST) or `not_sent`. An uncertain or
     unreadable outcome proves nothing and keeps the
     reservation."""
-    from ..gh import actions  # noqa: PLC0415
-
-    try:
-        outcome = actions.create_outcome({"repo": repo, "nonce": op})
-    except Exception:  # noqa: BLE001 - an unreadable ledger keeps the reservation
-        return False
-    return isinstance(outcome, dict) and outcome.get("outcome") in ("failed", "not_sent")
+    return _ledger_outcome(op, repo) in ("failed", "not_sent")
 
 
 def _proven_unpublished(op: Any, repo: Any) -> bool:
@@ -203,12 +214,7 @@ def _proven_unpublished(op: Any, repo: Any) -> bool:
     readable ledger without one proves no POST
     was sent. An uncertain or opened outcome, or
     an unreadable ledger, proves nothing."""
-    from ..gh import actions  # noqa: PLC0415
-    try:
-        outcome = actions.create_outcome({"repo": repo, "nonce": op})
-    except Exception:  # noqa: BLE001 - an unreadable ledger proves nothing
-        return False
-    return isinstance(outcome, dict) and outcome.get("outcome") in ("failed", "not_sent", "no_record")
+    return _ledger_outcome(op, repo) in ("failed", "not_sent", "no_record")
 
 
 def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
@@ -258,19 +264,18 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # let this proposal reserve afresh under
                     # the corrected setting below. A valid
                     # repository's uncertain create keeps
-                    # its reservation. A rehearsal retires
-                    # nothing: deleting the row would change
-                    # stored state during a preview, so the
-                    # preview reconciles the proposal under
-                    # the corrected repository the live
-                    # retry would use, while the row stands
-                    # for that retry's cleanup.
+                    # its reservation. A rehearsal deletes
+                    # nothing — the row stands for the live
+                    # retry's cleanup — but it previews the
+                    # proposal that retry would submit
+                    # after discarding the invalid
+                    # reservation: the current submission,
+                    # never the reserved one under the
+                    # corrected repository.
                     if not hand.dry_run():
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                        pending = None
-                    else:
-                        send_repo = repo
+                    pending = None
             if pending is not None:
                 pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
                 # The same proposal retrying — every
@@ -316,13 +321,23 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # change stored state during a
                     # preview, so the preview's own error
                     # is the answer and a live retry does
-                    # the cleanup.
-                    if not hand.dry_run() and _proven_unpublished(pop, prepo):
-                        with hand.transaction(conn):
-                            conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                        raise hand.HandError(
-                            "GitHub rejected the pending fence proposal; its weekly slot is "
-                            "released, so a corrected proposal may go") from None
+                    # the cleanup. The released answer
+                    # names a GitHub rejection only when
+                    # the ledger recorded one (`failed`):
+                    # a `no_record` cleanup — client
+                    # setup failing before any request,
+                    # a missing token say — returns the
+                    # original error, which correcting
+                    # the proposal text cannot fix.
+                    if not hand.dry_run():
+                        outcome = _ledger_outcome(pop, prepo)
+                        if outcome in ("failed", "not_sent", "no_record"):
+                            with hand.transaction(conn):
+                                conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                            if outcome == "failed":
+                                raise hand.HandError(
+                                    "GitHub rejected the pending fence proposal; its weekly slot is "
+                                    "released, so a corrected proposal may go") from None
                     raise
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": send_repo, "label": LABEL, "fence": pfence,

@@ -466,7 +466,9 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
 def _close_intent_at(repo: str, number: int, survivor: int,
                      not_after: float, owner: str | None = None,
                      nonce_hash: str | None = None,
-                     standing_closed_at: float | None = None) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
+                     standing_closed_at: float | None = None,
+                     standing_tolerance: float = 0.0,
+                     require_standing_match: bool = True) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
     """The newest close-intent time for this target and survivor
     at or before NOT_AFTER, with the recovery owner and
     checkpoint-nonce hash that row recorded, the time
@@ -595,6 +597,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         earlier = [t for t, _, _, _, _ in intents if t <= stamp]
         if earlier:
             cancelled.add(max(earlier))
+    mismatched: tuple | None = None
     for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
         if at in cancelled or at > not_after:
             continue
@@ -643,8 +646,53 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # repair a witnessed close is owed.
             blocked = ("undispatched", at, rec_owner, None, rec_nonce, None, recorded_prefix)
             break
-        return "found", at, rec_owner, dispatched.get(at), rec_nonce, witnesses.get(at), recorded_prefix
+        witness = witnesses.get(at)
+        if standing_closed_at is not None and witness is not None:
+            # A confirmed witness names the closure
+            # its own PATCH made: when the caller
+            # names the standing closure, a witness
+            # stamped for a different one attributes
+            # nothing here — selecting it would let
+            # its checkpoint's nonce mismatch retire
+            # a repair the standing closure's own
+            # witness proves. Skip it and keep
+            # searching older intents, exactly as
+            # the fallback below does; an exact
+            # witness from another checkpoint still
+            # returns, so the caller's nonce check
+            # blocks reopening. Both stamps are
+            # GitHub's `closed_at` on this path, so
+            # the comparison is exact unless the
+            # caller probed by an event's
+            # `created_at` and named the tolerance
+            # that source carries. A witness whose
+            # stamp cannot be read proves no match
+            # and is skipped the same way. A caller
+            # retrieving its own checkpoint's
+            # witness rather than attributing the
+            # standing closure (the successor checks
+            # verify an earlier witness against the
+            # event sequence themselves) names no
+            # match requirement: the exact witness
+            # is still preferred, and only when none
+            # stands does the newest mismatched one
+            # answer.
+            try:
+                witness_at = datetime.fromisoformat(
+                    str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, TypeError):
+                continue
+            if witness_at > not_after:
+                continue
+            if abs(witness_at - standing_closed_at) > standing_tolerance:
+                if not require_standing_match and mismatched is None:
+                    mismatched = ("found", at, rec_owner, dispatched.get(at),
+                                  rec_nonce, witness, recorded_prefix)
+                continue
+        return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
     else:
+        if mismatched is not None:
+            return mismatched
         return "none", None, None, None, None, None, None
     # A newer intent that proves nothing stands in
     # front of the older ones. It supersedes an older
@@ -662,9 +710,14 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     # exactly — both stamps are GitHub's closed_at,
     # so no clock skew separates two closures a
     # tolerance could confuse — never merely
-    # predate the cutoff. A confirmed foreign
-    # witness still prevents reopening through
-    # that same check.
+    # predate the cutoff. Only a caller probing by
+    # an event's created_at names a tolerance: that
+    # stamp and the PATCH reply's closed_at are two
+    # readings of one closure and can differ by a
+    # second, and the probe's own sequence checks
+    # still decide. A confirmed foreign witness
+    # still prevents reopening through that same
+    # check.
     for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
         if at in cancelled or at > not_after or at in not_standing:
             continue
@@ -682,7 +735,8 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             continue
         if witness_at > not_after:
             continue
-        if standing_closed_at is not None and witness_at != standing_closed_at:
+        if standing_closed_at is not None \
+                and abs(witness_at - standing_closed_at) > standing_tolerance:
             continue
         return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
     return blocked
@@ -1832,6 +1886,34 @@ def _recorded_create_by_op(repo: str, identity: str) -> tuple[str | None, Json, 
     return state, info, admitted
 
 
+def _recorded_create_after_guard(repo: str, identity: str, title: str,
+                                 guard_refused: bool) -> tuple[str | None, Json, str]:
+    """The ledger's verdict for a create lookup,
+    with the title the lookup may answer under.
+    The title-exact reader decides first. When
+    the guard refused a read-only reconciliation
+    it withheld the styled title the earlier
+    attempt published under — the raw draft's
+    title (`the model — is down`) names no row
+    the styled publish (`the model, is down`)
+    wrote — so a miss there falls back to the
+    operation-only reader: the identity (the
+    caller's `op`, or the title's own `[oa:]`
+    mark) is this one create's name, and its
+    rows carry the admitted title every later
+    step (the mark, the retirement, the answer)
+    must use. Without a refusal the styled
+    title is in hand and a title-exact miss is
+    a different create, never this one's
+    answer."""
+    state, recorded = _recorded_create(repo, identity, title)
+    if state is None and guard_refused:
+        state, recorded, admitted = _recorded_create_by_op(repo, identity)
+        if admitted:
+            title = admitted
+    return state, recorded, title
+
+
 def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, name: str,
                               gh: GitHubApi, external: bool) -> Json | None:
     """What a guard-refused create may still learn
@@ -1874,26 +1956,33 @@ def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, na
     return None
 
 
-def _guarded_for_create(body: Mapping[str, Any], repo: str, judge: bool) -> dict[str, str]:
+def _guarded_for_create(body: Mapping[str, Any], repo: str, judge: bool) -> tuple[dict[str, str], bool]:
     """The fields a create publishes — or, for a
     read-only reconciliation, the fields it looks
-    up. A reconciliation publishes nothing: it
-    asks the ledger and the listing whether an
-    earlier attempt landed, under the title that
-    attempt filed. The guard screening the draft
-    again must not block that read: a draft the
-    guard now refuses may already stand on
-    GitHub, and only the read can say so. A
+    up — and whether the guard refused that
+    reconciliation. A reconciliation publishes
+    nothing: it asks the ledger and the listing
+    whether an earlier attempt landed, under the
+    title that attempt filed. The guard screening
+    the draft again must not block that read: a
+    draft the guard now refuses may already stand
+    on GitHub, and only the read can say so. A
     refused reconciliation proceeds on the raw
-    fields for the lookup alone; every path that
-    can POST still goes through `guarded`."""
+    fields for the lookup alone, flagged so the
+    lookup can fall back to the operation's own
+    rows (`_recorded_create_after_guard`): the
+    raw title names no row the styled publish
+    wrote, and answering from it alone would
+    call a landed create not sent. Every path
+    that can POST still goes through `guarded`
+    and raises on refusal."""
     fields = {"title": _string(body, "title"), "body": _string(body, "body")}
     if body.get("reconcile_only") is True:
         try:
-            return guarded(fields, "issue", {"repo": repo}, judge)
+            return guarded(fields, "issue", {"repo": repo}, judge), False
         except hand.Refused:
-            return fields
-    return guarded(fields, "issue", {"repo": repo}, judge)
+            return fields, True
+    return guarded(fields, "issue", {"repo": repo}, judge), False
 
 def _record_deadline_refusal(repo: str, external: bool, title: str, identity: str | None) -> None:
     """A deadline refusal ledgered against the exact
@@ -1937,7 +2026,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                                    and all(isinstance(x, str) and 0 < len(x) <= 50 for x in labels)):
         raise hand.HandError('"labels" must be a list of 1 to 5 label names')
     try:
-        fields = _guarded_for_create(body, repo, judge)
+        fields, guard_refused = _guarded_for_create(body, repo, judge)
     except hand.Refused:
         # The guard refuses this draft, so nothing new
         # may POST — but an earlier attempt under this
@@ -1972,7 +2061,9 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # path; the write-ahead row can, once it is read
         # as the idempotency key it already is.
         try:
-            state, recorded = _recorded_create(repo, identity, fields["title"])
+            state, recorded, admitted_title = _recorded_create_after_guard(
+                repo, identity, fields["title"], guard_refused)
+            fields = {**fields, "title": admitted_title}
         except Exception:  # noqa: BLE001 - an unreadable ledger is not an empty one
             # The ledger cannot be read, so nothing about
             # this identity is proven and no POST may go
@@ -2190,7 +2281,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     if max_external_issues() == 0:
         _spend_external("issues", 0, "GH_MAX_EXTERNAL_ISSUES_PER_DAY", 0)  # refuses, saying so
     try:
-        fields = _guarded_for_create(body, repo, judge)
+        fields, guard_refused = _guarded_for_create(body, repo, judge)
     except hand.Refused:
         # As on the own-repo path: the refusal blocks
         # every new POST, never the read-only
@@ -2220,7 +2311,9 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # uncertain one reconciles by its operation
             # mark before any second POST.
             try:
-                state, recorded = _recorded_create(repo, identity, fields["title"])
+                state, recorded, admitted_title = _recorded_create_after_guard(
+                    repo, identity, fields["title"], guard_refused)
+                fields = {**fields, "title": admitted_title}
             except Exception:  # noqa: BLE001 - an unreadable ledger is not an empty one
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if state == "opened":
@@ -3327,11 +3420,25 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 except ValueError:
                     _closed_probe = None
                 if _closed_probe is not None and _closed_probe.tzinfo is not None:
+                    # This scoped lookup retrieves this
+                    # checkpoint's recorded witness; it
+                    # does not attribute the standing
+                    # closure (the unscoped lookup
+                    # below does, exact-match only).
+                    # The standing closure may be a
+                    # successor's — reopened, then
+                    # closed again by an operator — and
+                    # the successor checks verify this
+                    # checkpoint's earlier witness
+                    # against that sequence, so an
+                    # exact witness is preferred but an
+                    # earlier own witness still answers.
                     ledger_lookup = _close_intent_at(
                         repo, number, survivor, _closed_probe.timestamp() + 300,
                         owner=recovery_owner,
                         nonce_hash=_recovery_nonce_hash(recovery_nonce),
-                        standing_closed_at=_closed_probe.timestamp())
+                        standing_closed_at=_closed_probe.timestamp(),
+                        require_standing_match=False)
                     ledger_witness = ledger_lookup[5]
             caller_witness: Json | None = None
             if _valid_witness(witness_title, witness_closed_at):
@@ -3667,11 +3774,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     for at, kind, _login in sequence:
                         if kind != "closed":
                             continue
+                        # The probe stamp is the event's
+                        # created_at, not a closed_at: it
+                        # can sit a second from the PATCH
+                        # reply's witness stamp for the
+                        # same closure, so this probe —
+                        # and only this probe — matches
+                        # within that second.
                         lookup = _close_intent_at(
                             repo, number, survivor, at + 300,
                             owner=recovery_owner,
                             nonce_hash=_recovery_nonce_hash(recovery_nonce),
-                            standing_closed_at=at)
+                            standing_closed_at=at, standing_tolerance=1.0)
                         if lookup[0] == "unreadable":
                             # The ledger is global to
                             # every candidate: unreadable

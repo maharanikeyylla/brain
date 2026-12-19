@@ -205,7 +205,8 @@ class BrokerClientInstanceTest(Scratch):
         (self.home / ".broker-url").write_text("http://127.0.0.1:45678\n")
         (self.home / ".broker-token").write_text("the-broker-token\n")
         self.instance = f"{os.getpid()}:{box._starttime(os.getpid())}"
-        env = {"TEENY_BOX": "probe", "TEENY_BROKER_HOME": str(self.home),
+        env = {"TEENY_BOX": "probe", "TEENY_BOX_TOKEN": "probe-token",
+               "TEENY_BROKER_HOME": str(self.home),
                "TEENY_BROKER_URL": "http://127.0.0.1:45678",
                "TEENY_BROKER_INSTANCE": self.instance}
         patcher = unittest.mock.patch.dict(os.environ, env)
@@ -243,18 +244,135 @@ class BrokerClientInstanceTest(Scratch):
         # time from, liveness alone must refuse
         # the call before any header is set, so
         # whatever bound the released port next
-        # receives nothing.
+        # receives nothing. The run holds a
+        # principal (TEENY_BOX_TOKEN above), so
+        # the recovery call is refused by the
+        # liveness guard itself, never by the
+        # no-principal refusal behind it: delete
+        # the dead-process check and this call
+        # goes out.
         import subprocess as sp
         proc = sp.Popen([sys.executable, "-c", "pass"])
         proc.wait()
         dead = f"{proc.pid}:1"
         os.environ["TEENY_BROKER_INSTANCE"] = dead
         self.ready(f"45678 {proc.pid} 1\n")
+        # The opener would answer ok if the call
+        # ever reached it, so a removed liveness
+        # check fails on the opener assertion
+        # below, not on a mock's shape.
+        reply = unittest.mock.Mock()
+        reply.read.return_value = b'{"status": "ok"}'
+        reply.__enter__ = unittest.mock.Mock(return_value=reply)
+        reply.__exit__ = unittest.mock.Mock(return_value=False)
+        opener = unittest.mock.Mock()
+        opener.open.return_value = reply
         with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
-                unittest.mock.patch.object(self.client.urllib.request, "build_opener") as opener:
+                unittest.mock.patch.object(self.client.urllib.request, "build_opener",
+                                           return_value=opener) as build_opener:
             out = self.client._call("/gh", {"verb": "whoami", "args": {"recovery_nonce": "n"}})
+        build_opener.assert_not_called()
         self.assertEqual(out["client_error"], "not_sent")
-        opener.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to leave an unreaped broker")
+    def test_a_zombie_brokers_replacement_listener_receives_no_token(self):
+        # The broker exited and nobody reaped it:
+        # a zombie keeps its pid, its /proc start
+        # time and its answer to signal 0, while
+        # its port stands released. A replacement
+        # receiver binds that port and the ready
+        # file still names the zombie's instance
+        # on it — the call must be refused before
+        # any header is set, on the /proc path
+        # and on the /proc-less one alike, so the
+        # receiver gets neither X-Teeny-Tool nor
+        # the recovery nonce. The live control
+        # first proves the receiver would have
+        # captured both had the call gone out.
+        import http.server
+        import signal
+        import threading
+        import time
+
+        received = []
+
+        class Receiver(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                received.append((dict(self.headers), body))
+                answer = b'{"status": "ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *_args):
+                pass
+
+        broker_pid = os.fork()
+        if broker_pid == 0:  # the broker stand-in: lives until killed
+            try:
+                time.sleep(120)
+            finally:
+                os._exit(0)
+        receiver = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+        self.addCleanup(receiver.server_close)
+        threading.Thread(target=receiver.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(receiver.shutdown)
+        port = receiver.server_address[1]
+
+        def reap():
+            try:
+                os.kill(broker_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(broker_pid, 0)
+            except OSError:
+                pass
+
+        self.addCleanup(reap)
+        starttime = self.client._starttime_of(str(broker_pid))
+        self.assertIsNotNone(starttime, "the stand-in broker's start time must be readable")
+        instance = f"{broker_pid}:{starttime}"
+        os.environ["TEENY_BROKER_INSTANCE"] = instance
+        os.environ["TEENY_BROKER_URL"] = f"http://127.0.0.1:{port}"
+        (self.home / ".broker-url").write_text(f"http://127.0.0.1:{port}\n")
+        self.ready(f"{port} {broker_pid} {starttime}\n")
+        body = {"verb": "close-issue", "args": {"recovery_nonce": "nonce-marker-789"}}
+        out = self.client._call("/gh", body)
+        self.assertEqual(out, {"status": "ok"}, out)
+        self.assertEqual(len(received), 1, received)
+        self.assertTrue((received[0][0].get("X-Teeny-Tool") or "").startswith("probe:"), received)
+        self.assertIn(b"nonce-marker-789", received[0][1])
+        received.clear()
+        # Terminate the broker without clearing
+        # readiness and without reaping it: the
+        # zombie the guard must refuse.
+        os.kill(broker_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                state = Path(f"/proc/{broker_pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                state = None
+            if state == "Z" or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        self.assertEqual(state, "Z", "the killed broker must stand as an unreaped zombie")
+        out = self.client._call("/gh", body)
+        self.assertEqual(received, [], received)
+        self.assertEqual(out.get("client_error"), "not_sent", out)
+        # The same zombie with no /proc to read:
+        # the start time and the state letter are
+        # both unreadable, so exit must be told
+        # another way — and still refused.
+        with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
+                unittest.mock.patch.object(self.client, "_proc_state", return_value=None, create=True):
+            out = self.client._call("/gh", body)
+        self.assertEqual(received, [], received)
+        self.assertEqual(out.get("client_error"), "not_sent", out)
 
     def test_a_live_broker_without_proc_still_sends(self):
         # The control: a live broker in a jail
@@ -313,6 +431,38 @@ class BrokerServeTest(Scratch):
                                            side_effect=lambda *a: order.append("ready")):
             self.assertEqual(broker.serve(), 0)
         self.assertEqual(order, ["ready", "close"])
+
+    def test_sigterm_clears_readiness_before_the_socket_closes(self):
+        # SIGTERM stops serve() the orderly way:
+        # readiness clears before the socket
+        # closes, exactly as for Ctrl-C, instead
+        # of the default action killing the
+        # process with .broker-ready still naming
+        # it. A repeat SIGTERM during the cleanup
+        # is ignored, and the handler serve()
+        # found is the one it leaves behind.
+        import signal
+        import unittest.mock
+        import broker
+        order = []
+
+        def clear_ready(*_args):
+            order.append("ready")
+            os.kill(os.getpid(), signal.SIGTERM)  # a repeat, mid-cleanup
+
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        server.server_close.side_effect = lambda: order.append("close")
+        previous = signal.getsignal(signal.SIGTERM)
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker.mind_home, "write", side_effect=clear_ready):
+            self.assertEqual(broker.serve(), 0)
+        self.assertEqual(order, ["ready", "close"])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
 
     def test_a_failed_readiness_write_falls_back_to_unlink(self):
         import unittest.mock
