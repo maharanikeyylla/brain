@@ -1460,7 +1460,8 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "comment": (("repo", "number", "body"), ()),
     "close-issue": (("repo", "number"), ("comment", "survivor", "expect_title_prefix", "expect_creator", "reopen_owed",
                                          "close_not_before", "close_not_after", "recovery_owner",
-                                         "recovery_nonce", "witness_title", "witness_closed_at")),
+                                         "recovery_nonce", "witness_title", "witness_closed_at",
+                                         "reopen_witness_title", "reopen_witness_updated_at")),
 }
 #: The survivor-close grants: which boxed job may
 #: initiate a conditional-reopen close, and for which
@@ -1534,7 +1535,10 @@ GH_EXAMPLES = {
                     'refused unsent; '
                     '"witness_title"/"witness_closed_at": the close PATCH reply\'s own title and closure stamp, '
                     'together — recovery attributes a retitled target\'s closure to that close only while the '
-                    'standing closure still matches both exactly)'),
+                    'standing closure still matches both exactly; '
+                    '"reopen_witness_title"/"reopen_witness_updated_at": the reopen PATCH reply\'s own title and '
+                    'update stamp, together — the open state an undo made whose compensating close is still '
+                    'owed, so recovery hands that state to an operator instead of retiring the pair over it)'),
 }
 _GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _GH_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -1976,6 +1980,26 @@ def gh(body: Json, entry: Json) -> Json:
                     stamp = None
             if stamp is None or stamp.tzinfo is None:
                 raise _gh_shape(verb, '"witness_closed_at" is a UTC time like 2026-12-16T12:00:00Z')
+        # The reopen PATCH's witness, paired like the
+        # close witness: it names the open state an
+        # undo made, and either half alone names
+        # nothing recovery can attribute.
+        if ("reopen_witness_title" in args) != ("reopen_witness_updated_at" in args):
+            raise _gh_shape(verb, '"reopen_witness_title" and "reopen_witness_updated_at" are one witness: '
+                                  'the reopen PATCH reply\'s title and its update stamp, together')
+        if "reopen_witness_title" in args and not (isinstance(args["reopen_witness_title"], str)
+                                                   and args["reopen_witness_title"].strip()):
+            raise _gh_shape(verb, '"reopen_witness_title" is the title the reopen PATCH reply carried')
+        if "reopen_witness_updated_at" in args:
+            value = args["reopen_witness_updated_at"]
+            stamp = None
+            if isinstance(value, str):
+                try:
+                    stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    stamp = None
+            if stamp is None or stamp.tzinfo is None:
+                raise _gh_shape(verb, '"reopen_witness_updated_at" is a UTC time like 2026-12-16T12:00:00Z')
         # A survivor close carries a conditional
         # reopen, so it is admitted only as a
         # checkpointed, classification-bound close:

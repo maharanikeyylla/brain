@@ -4242,7 +4242,16 @@ def _beat(deadline: float) -> Json:
                     "result": {"error": f"the deferred queue cannot be read ({exc}); "
                                          "nothing deferred was sent and the queue was left unchanged"}}]
     try:
-        rhythm.spent_once(_sent_keys(resumed), keep=_terminal_charge_keys())
+        # Owed charges retry here, before the model-turn
+        # gates: the asleep, idle and failed-turn returns
+        # below exit before the post-turn charge, and an
+        # owed key left to that call alone stays
+        # unrecorded until a beat completes a turn.
+        # spent_once saves the queue when only owed keys
+        # remain, so the retry clears them without a
+        # fresh charge.
+        rhythm.spent_once(_sent_keys(resumed) + rhythm.owed_charges(),
+                          keep=_terminal_charge_keys())
     except OSError:
         pass  # accounting failure never aborts the beat; the keys charge on a later pass
     more: Json = {"resumed": resumed} if resumed else {}

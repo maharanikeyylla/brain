@@ -957,10 +957,20 @@ def save(state: Mapping[str, Any]) -> None:
     # checker reads an occupied slot as the current
     # outage): in the written primary it rides the
     # pending list, and the sidecar carries it too.
+    # A recovered record whose close an operator's
+    # retitle or reopen superseded is finished work,
+    # but it must leave the slot in the same write:
+    # a terminal checkpoint taken the moment its
+    # undo settles would otherwise publish it as an
+    # active recovered alarm, and the older checker
+    # would close by number the very issue the undo
+    # just restored open.
     written = dict(state)
     for slot, records_key in (("alarm", "pending_recovery"), ("cron_alarm", "cron_pending_recovery")):
         alarm = written.get(slot)
-        if isinstance(alarm, dict) and alarm.get("recovered_at") is not None and _unfinished(alarm):
+        if isinstance(alarm, dict) and alarm.get("recovered_at") is not None and (
+                _unfinished(alarm) or alarm.get("close_superseded_by_retitle")
+                or alarm.get("close_superseded_by_reopen")):
             records = [dict(r) for r in written.get(records_key) or [] if isinstance(r, dict)]
             if all(r.get("ref") != alarm.get("ref") for r in records):
                 records.append(dict(alarm))
@@ -3119,7 +3129,15 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         elif ref.startswith("memory:") and _usable_stamp(alarm.get("since")):
             expected.append(
                 f"Teeny's memory has no embeddings (since {_when(alarm['since'])})")
-    if retry or expected:
+    if (retry or expected) and not (isinstance(alarm.get("undo_owed"), Mapping)
+                                    and not hand.dry_run()):
+        # A saved undo settles first, against the
+        # repository and number its witness recorded
+        # (below): the ordinary binding read reads
+        # the alarm's current repository, and a
+        # setting moved since the wrong close would
+        # judge the retry against another
+        # repository's same-numbered issue.
         # A close bound to the recovery transition it
         # authorizes, never sent blind by repository
         # and number — on a retry of a close whose
@@ -3228,17 +3246,38 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         # identifiably the same one (same
         # closed_at and witness title). A newer
         # operator closure retires the obligation
-        # without touching it.
+        # without touching it. The retry reads the
+        # repository and number the witness saved,
+        # never the alarm's current repository: a
+        # legacy alarm may carry no stored
+        # repository of its own, and the setting
+        # moving since the wrong close must not
+        # judge this undo against another
+        # repository's same-numbered issue.
+        owed_repo = owed.get("repo") if isinstance(owed.get("repo"), str) and owed.get("repo") else repo
+        owed_number = owed.get("number") if isinstance(owed.get("number"), int) else number
         from teeny_hands.gh.client import GitHubApi, split_repo
         try:
-            owner, name = split_repo(repo)
+            owner, name = split_repo(owed_repo)
             api = GitHubApi.from_settings()
-            standing = api.issue(owner, name, int(number))
+            standing = api.issue(owner, name, int(owed_number))
         except Exception:  # noqa: BLE001 - unverifiable: the obligation stands
             return {"retitled": True, "undo_owed": True,
                     "issue_error": "reopening the retitled alarm issue could not be "
                                    "verified; the next check tries again"}
         if isinstance(standing, Mapping) and standing.get("state") == "open":
+            # The reopen stands confirmed by this
+            # read: listings cached while the issue
+            # stood closed are stale from this
+            # moment, so they are invalidated before
+            # the obligation retires — a later check
+            # reading the stale listing must not
+            # resurrect the closed view.
+            try:
+                from teeny_hands.gh import cache as _gh_cache
+                _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+            except Exception:  # noqa: BLE001 - the reopen stands either way
+                pass
             alarm.pop("undo_owed", None)
             alarm["close_superseded_by_retitle"] = True
             return {"retitled": True,
@@ -3251,7 +3290,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         if (isinstance(standing, Mapping) and standing.get("state") == "closed"
                 and standing.get("title") == owed.get("title") and same_closure):
             try:
-                reply = api.reopen_issue(owner, name, int(number))
+                reply = api.reopen_issue(owner, name, int(owed_number))
             except Exception:  # noqa: BLE001 - the obligation stands for the next check
                 return {"retitled": True, "undo_owed": True,
                         "issue_error": "the alarm issue was retitled for another incident "
@@ -3260,7 +3299,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             confirmed = isinstance(reply, Mapping) and reply.get("state") == "open"
             if not confirmed:
                 try:
-                    back = api.issue(owner, name, int(number))
+                    back = api.issue(owner, name, int(owed_number))
                 except Exception:  # noqa: BLE001 - unconfirmed keeps the obligation
                     back = None
                 confirmed = isinstance(back, Mapping) and back.get("state") == "open"
@@ -3269,12 +3308,12 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         "issue_error": "the alarm issue was retitled for another incident "
                                        "as its recovery close landed, and reopening it "
                                        "could not be confirmed"}
-            alarm.pop("undo_owed", None)
             try:
                 from teeny_hands.gh import cache as _gh_cache
                 _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
             except Exception:  # noqa: BLE001 - the reopen stands either way
                 pass
+            alarm.pop("undo_owed", None)
             alarm["close_superseded_by_retitle"] = True
             return {"retitled": True,
                     "issue_error": "the alarm issue was retitled for another incident "
@@ -3495,15 +3534,25 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                 "issue_error": "the alarm issue was retitled for another incident "
                                                "as its recovery close landed, and reopening it "
                                                "could not be confirmed"}
-                    alarm.pop("undo_owed", None)
-                    if checkpoint is not None:
-                        checkpoint()
+                    # The reopen stands confirmed: the
+                    # stale closed listing is invalidated
+                    # before the terminal checkpoint, so
+                    # a checkpoint save that fails cannot
+                    # skip the invalidation and leave the
+                    # pre-reopen listing cached. The
+                    # superseded mark rides the same
+                    # checkpoint, so the written state
+                    # keeps this recovered record out of
+                    # the active slot (save() demotes it).
                     try:
                         from teeny_hands.gh import cache as _gh_cache
                         _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
                     except Exception:  # noqa: BLE001 - the reopen stands either way
                         pass
+                    alarm.pop("undo_owed", None)
                     alarm["close_superseded_by_retitle"] = True
+                    if checkpoint is not None:
+                        checkpoint()
                     return {"retitled": True,
                             "issue_error": "the alarm issue was retitled for another incident "
                                            "as its recovery close landed, so the close was "
@@ -3513,11 +3562,19 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                     # Already open again: nothing is owed a
                     # reopen; the retitle still ends the
                     # record as superseded, never as a
-                    # successful close of the alarm.
+                    # successful close of the alarm. The
+                    # reopen this read confirms invalidates
+                    # the stale closed listing before the
+                    # terminal checkpoint, as above.
+                    try:
+                        from teeny_hands.gh import cache as _gh_cache
+                        _gh_cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+                    except Exception:  # noqa: BLE001 - the reopen stands either way
+                        pass
                     alarm.pop("undo_owed", None)
+                    alarm["close_superseded_by_retitle"] = True
                     if checkpoint is not None:
                         checkpoint()
-                    alarm["close_superseded_by_retitle"] = True
                     return {"retitled": True,
                             "issue_error": "the alarm issue was retitled for another incident "
                                            "as its recovery close landed, so the close was "
@@ -4716,7 +4773,12 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         else:
             recoveries.pop(str(record.get("ref")), None)
             state["act_recovery"] = recoveries or None
-            out["act_alarm"] = "cleared"
+            # A predecessor recovery still standing
+            # keeps the lane closing: this record's
+            # settled close does not finish the
+            # lane's recovery work while another
+            # record retries its own.
+            out["act_alarm"] = "closing" if recoveries else "cleared"
         save(state)
     elif alarm:
         if not alarm.get("issue") and runs:
@@ -5013,6 +5075,11 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                 recoveries[book].pop(_ref, None)
                 if closed:
                     problems += [f"{book}: {closed['issue_error']}"]
+                if recoveries.get(book):
+                    # One settled predecessor does not
+                    # clear the playbook while another
+                    # recovery still retries its close.
+                    out[book] = "closing"
         if recoveries.get(book) == {}:
             recoveries.pop(book, None)
         now_found, alarm = found.get(book) or {"runs": 0, "ok_at": None, "recent": False}, alarms.get(book)
@@ -5062,7 +5129,10 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                 recoveries[book].pop(str(record.get("ref")), None)
                 if recoveries.get(book) == {}:
                     recoveries.pop(book, None)
-                out[book] = "cleared"
+                # As in the act lane: a predecessor
+                # recovery still standing keeps this
+                # playbook closing, never cleared.
+                out[book] = "closing" if recoveries.get(book) else "cleared"
                 problems += [f"{book}: {closed['issue_error']}"] if closed else []
             state["playbook_alarm"] = alarms
             state["playbook_recovery"] = recoveries

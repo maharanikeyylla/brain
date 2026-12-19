@@ -1093,6 +1093,7 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         record["dup_until"] = None
         record["dup_nonce"] = None
         record["dup_witness"] = None
+        record["dup_reopen_witness"] = None
         record["dup_handoff"] = None
         record["dup_refusals"] = 0
         if checkpoint is not None:
@@ -1106,13 +1107,24 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
         # checkpointed pair, so recovery can attribute
         # a retitled target's closure to this close —
         # title and stamp together, never the title
-        # alone.
+        # alone. The reopen PATCH's witness rides the
+        # same way when an undo reopened the target
+        # but its compensating close is still owed:
+        # it names the open state that reopen made,
+        # so recovery hands that state to an operator
+        # instead of retiring the pair over it.
         if record is None or result is None:
             return
         witness = {key: result[key] for key in ("witness_title", "witness_closed_at")
                    if isinstance(result.get(key), str) and result[key]}
         if witness:
             record["dup_witness"] = {"target": number, **witness}
+        reopen_witness = {key: result[key] for key in ("reopen_witness_title",
+                                                       "reopen_witness_updated_at")
+                          if isinstance(result.get(key), str) and result[key]}
+        if reopen_witness:
+            record["dup_reopen_witness"] = {"target": number, **reopen_witness}
+        if witness or reopen_witness:
             # Persist the witness now, not at the run's
             # final save: a stop before that save would
             # lose it, and the next run's recovery would
@@ -1320,6 +1332,21 @@ def reconcile_duplicates(lane, matches, errors, since=None, login=None, record=N
                 errors.append(f"{lane}: ask #{number} could not be reopened after #{survivor} closed; recovery pending")
                 remaining = max(1, len(matches) - 1)
                 break
+            if result.get("operator_handoff"):
+                # The undo reopened the target but its
+                # compensating close could not be
+                # attributed: the open state is handed
+                # to an operator with its reopen
+                # witness persisted, and the pair stays
+                # owed — never retired over an open
+                # state recovery cannot attribute.
+                keep_witness(result, number)
+                if record is not None:
+                    record["dup_handoff"] = True
+                errors.append(f"{lane}: ask #{number} was reopened after #{survivor} closed "
+                              f"and its compensating close is handed to an operator; recovery pending")
+                remaining = max(1, len(matches) - 1)
+                break
             if result.get("undo_unconfirmed"):
                 errors.append(f"{lane}: ask #{number} was reopened after #{survivor} closed "
                               f"but no longer reads as the selected ask; recovery pending")
@@ -1505,6 +1532,7 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
             record["dup_until"] = None
             record["dup_nonce"] = None
             record["dup_witness"] = None
+            record["dup_reopen_witness"] = None
             record["dup_handoff"] = None
             record["dup_refusals"] = 0
 
@@ -1535,6 +1563,18 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                        for key in ("witness_title", "witness_closed_at")):
                     body["witness_title"] = witness["witness_title"]
                     body["witness_closed_at"] = witness["witness_closed_at"]
+            reopen_witness = record.get("dup_reopen_witness")
+            if isinstance(reopen_witness, dict) and reopen_witness.get("target") == owed:
+                # The reopen PATCH's witness: the open
+                # state an undo made whose compensating
+                # close is still owed. Title and update
+                # stamp together, as with the close
+                # witness; an incomplete pair names
+                # nothing the hand can attribute.
+                if all(isinstance(reopen_witness.get(key), str) and reopen_witness[key]
+                       for key in ("reopen_witness_title", "reopen_witness_updated_at")):
+                    body["reopen_witness_title"] = reopen_witness["reopen_witness_title"]
+                    body["reopen_witness_updated_at"] = reopen_witness["reopen_witness_updated_at"]
             if record.get("dup_nonce"):
                 # The checkpoint's nonce proves this
                 # recovery holds the checkpoint the

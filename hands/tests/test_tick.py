@@ -762,6 +762,22 @@ class TickTest(unittest.TestCase):
         self.assertEqual(self.journal(), "")
         self.assertEqual(self.learned(), [])
 
+    def test_an_asleep_beat_still_retries_owed_charges(self):
+        # Owed charges retry before the model-turn
+        # gates: an asleep beat returns before the
+        # post-turn charge, so an owed key left to
+        # that call alone would stay unrecorded
+        # until a beat completed a turn. The
+        # pre-gate retry charges it exactly once
+        # and clears the owed queue.
+        tick = _tick_module()
+        tick.rhythm.owe_charges(["like:7"])
+        self.assertEqual(tick.rhythm.owed_charges(), ["like:7"])
+        self.night(3)
+        self.tick()
+        self.assertEqual(tick.rhythm.owed_charges(), [])
+        self.assertEqual(tick.rhythm.load()["actions_today"], 1)
+
     def test_the_batch_reaches_the_mind_on_its_one_thread(self):
         stimuli.add("x", "mention", "111", "gm teeny, what are you building?", who="ana")
         stimuli.add("moltbook", "comment", "c9", "this post is wild", who="crabby", payload={"post_id": "p1"})

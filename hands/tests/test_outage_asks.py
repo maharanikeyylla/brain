@@ -1582,6 +1582,28 @@ class OutageAsksTest(unittest.TestCase):
                          (4243, True, 0))
         self.assertTrue(any("handed to an operator" in e for e in out["errors"]), out)
 
+    def test_a_reopen_witness_is_presented_and_the_handoff_keeps_it(self):
+        # An earlier undo reopened the target and
+        # its compensating close is still owed: the
+        # checkpointed reopen witness rides the
+        # recovery to the hand, and the handoff
+        # keeps the pair — reopen witness included —
+        # instead of retiring over the open state.
+        self._seed_pair(dup_reopen_witness={"target": 4243,
+                                            "reopen_witness_title": "repurposed by an operator",
+                                            "reopen_witness_updated_at": "2026-12-16T12:02:00Z"})
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="handoff")
+        self.assertEqual(code, 0)
+        recoveries = [c for c in self.gh_calls("close-issue") if c["body"].get("reopen_owed")]
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual((recoveries[0]["body"]["reopen_witness_title"],
+                          recoveries[0]["body"]["reopen_witness_updated_at"]),
+                         ("repurposed by an operator", "2026-12-16T12:02:00Z"))
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_handoff"]), (4243, True))
+        self.assertEqual(record["dup_reopen_witness"]["target"], 4243)
+
     def test_a_failed_recovery_keeps_the_obligation_and_spends_nothing(self):
         # Recovery itself fails this run: the obligation
         # stays checkpointed, the missing ask is not read as
