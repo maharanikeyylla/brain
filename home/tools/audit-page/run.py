@@ -4028,6 +4028,12 @@ def main(argv) -> int:
                     # receipt vouches for them. A
                     # mismatch is reported without
                     # undoing the foreign edit.
+                    # CR23: registry cleanup runs before
+                    # this final check, never after it:
+                    # a peer edit landing during cleanup
+                    # must still fail the check instead
+                    # of riding a success receipt.
+                    _registry_prune(dir_fd, tag, input_ids)
                     try:
                         pub_fd = os.open(
                             page_name,
@@ -4057,7 +4063,6 @@ def main(argv) -> int:
                     if retained_name is not None:
                         retained_previous = str(
                             dir_path / retained_name)
-                    _registry_prune(dir_fd, tag, input_ids)
                 except OSError:
                     # Every scratch name this run minted
                     # is retired here, not only the first

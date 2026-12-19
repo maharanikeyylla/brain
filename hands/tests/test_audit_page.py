@@ -4799,6 +4799,39 @@ class AuditPageTest(unittest.TestCase):
         self.assertIn("changed after commit", buf.getvalue())
         self.assertEqual(self.page.read_bytes(), b"peer edit\n")
 
+    def test_an_edit_during_registry_cleanup_gets_no_receipt(self):
+        # CR23: registry cleanup runs before the
+        # final identity/digest check, so a peer
+        # edit landing during cleanup still fails
+        # the check: no success receipt, and the
+        # peer's bytes are left exactly in place.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_prune = module._registry_prune
+
+        def editing_prune(dir_fd, tag, input_ids=None):
+            real_prune(dir_fd, tag, input_ids)
+            fd = os.open("eia-audit.md", os.O_WRONLY | os.O_TRUNC,
+                         dir_fd=dir_fd)
+            try:
+                os.write(fd, b"peer edit\n")
+            finally:
+                os.close(fd)
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root),
+                 "XDG_CONFIG_HOME": str(self.root / "config")}), \
+                mock.patch.object(module, "_registry_prune",
+                                  editing_prune), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertEqual(self.page.read_bytes(), b"peer edit\n")
+
     def test_a_forged_publication_record_retires_nothing(self):
         # CR22 architecture: a two-line record forged
         # in the shared output folder to match a
