@@ -196,6 +196,26 @@ def _ledger_outcome(op: Any, repo: Any) -> str | None:
     return None
 
 
+def _ledger_opened(op: Any, repo: Any) -> dict | None:
+    """The ledger's proof that this exact
+    operation opened a numbered issue — the
+    read-only verdict a replay may complete a
+    reservation from even when new external
+    creates are disabled — or None when the
+    ledger proves no such opening (uncertain,
+    unpublished, or unreadable)."""
+    from ..gh import actions  # noqa: PLC0415
+
+    try:
+        outcome = actions.create_outcome({"repo": repo, "nonce": op})
+    except Exception:  # noqa: BLE001 - an unreadable ledger proves nothing
+        return None
+    if (isinstance(outcome, dict) and outcome.get("outcome") == "opened"
+            and isinstance(outcome.get("number"), int)):
+        return outcome
+    return None
+
+
 def _confirmed_rejection(op: str, repo: str) -> bool:
     """Whether the hand ledger proves this operation
     did not publish: its outcome is `failed` (GitHub
@@ -295,6 +315,7 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 send_body = issue["body"] if same else pbody
                 if send_repo is None:
                     send_repo = prepo
+                got = None
                 try:
                     got = actions.open_issue({"repo": send_repo, "title": ptitle, "body": send_body, "op": pop}, gh)
                 except Exception as exc:
@@ -330,15 +351,40 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # original error, which correcting
                     # the proposal text cannot fix.
                     if not hand.dry_run():
-                        outcome = _ledger_outcome(pop, prepo)
-                        if outcome in ("failed", "not_sent", "no_record"):
-                            with hand.transaction(conn):
-                                conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
-                            if outcome == "failed":
-                                raise hand.HandError(
-                                    "GitHub rejected the pending fence proposal; its weekly slot is "
-                                    "released, so a corrected proposal may go") from None
-                    raise
+                        # The refusal may precede any
+                        # ledger read — the external
+                        # cap refuses before the hand
+                        # checks its ledger — while an
+                        # earlier attempt under this
+                        # exact operation already
+                        # opened its issue. The
+                        # read-only ledger verdict
+                        # completes the reservation
+                        # then: the weekly record
+                        # lands and the replay answers
+                        # from the recorded issue,
+                        # authorizing no new create and
+                        # bypassing no cap for new
+                        # sends. An uncertain verdict
+                        # proves nothing and keeps the
+                        # reservation, below.
+                        opened = _ledger_opened(pop, prepo)
+                        if opened is not None:
+                            got = {"opened_issue": prepo, "number": opened["number"],
+                                   "html_url": opened.get("html_url"),
+                                   "title": opened.get("title") or ptitle,
+                                   "already_opened": True}
+                        else:
+                            outcome = _ledger_outcome(pop, prepo)
+                            if outcome in ("failed", "not_sent", "no_record"):
+                                with hand.transaction(conn):
+                                    conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                                if outcome == "failed":
+                                    raise hand.HandError(
+                                        "GitHub rejected the pending fence proposal; its weekly slot is "
+                                        "released, so a corrected proposal may go") from None
+                    if got is None:
+                        raise
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": send_repo, "label": LABEL, "fence": pfence,
                             "title": got["title"], "body": got["body"]}

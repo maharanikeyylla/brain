@@ -57,6 +57,35 @@ class RecordedCreateByOpTest(Scratch):
         state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title A")
         self.assertEqual((state, info["number"], admitted), ("opened", 41, "Title A"))
 
+    def test_a_draft_title_binding_resolves_the_styled_create(self):
+        # The same operation first expired under
+        # `Title B`, then published the styled
+        # `the model, is down` from the raw draft
+        # `the model \u2014 is down`. The intent rows
+        # carry the draft each admitted title came
+        # from, so the guard-refused retry naming
+        # only the raw draft resolves to its own
+        # recorded create instead of answering
+        # uncertain over two admitted titles.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "Title B", "draft_title": "Title B"}),
+            ("open-issue-not-sent", None, {"op": "op1", "title": "Title B", "intent_rowid": 1}),
+            ("open-issue-intent", None, {"op": "op1", "title": "the model, is down",
+                                         "draft_title": "the model \u2014 is down"}),
+            ("open-issue", "42", {"op": "op1", "title": "the model, is down", "url": "https://x/42"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        state, info, admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "the model \u2014 is down")
+        self.assertEqual((state, info["number"], admitted), ("opened", 42, "the model, is down"))
+
     def test_an_undistinguished_draft_answers_uncertain(self):
         self._rows()
         state, _info, _admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title C")
@@ -1387,6 +1416,50 @@ class IssueTest(Scratch):
         self.assertNotIn("open_not_sent", out)
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
+    def test_a_styled_create_persists_its_draft_title_binding(self):
+        # The intent row names both titles: the
+        # admitted one the hand publishes and the
+        # raw draft it came from, so a later
+        # guard-refused retry holding only the
+        # draft can still resolve to this create.
+        repo = "tiny-terminal/brain"
+        out = actions.open_issue({"repo": repo, "title": "the model \u2014 is down",
+                                  "body": "since noon.", "op": "5656565656565660"})
+        self.assertEqual(out["title"], "the model, is down")
+        intents = [json.loads(r["detail"]) for r in ledger() if r["verb"] == "open-issue-intent"]
+        self.assertEqual(intents[-1]["draft_title"], "the model \u2014 is down")
+
+    def test_a_guard_refused_retry_returns_the_recorded_styled_issue(self):
+        # One operation, two creates: the first
+        # expired unsent under `Title B`; the
+        # second published the styled title and
+        # its number stands in the ledger. The
+        # guard now refuses the raw draft: the
+        # retry returns the recorded issue
+        # without posting again, instead of
+        # treating the expired intent as a second
+        # candidate and searching under the raw
+        # title's marker.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565661"
+        expired = actions._record_intent(repo, False, "Title B", op, draft_title="Title B")
+        actions._record("open-issue-not-sent", repo, False, None, title="Title B",
+                        intent_rowid=expired, op=op)
+        actions._record_intent(repo, False, "the model, is down", op,
+                               draft_title="the model \u2014 is down")
+        actions._record("open-issue", repo, False, 42, url="https://x/42",
+                        title="the model, is down", op=op)
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            out = actions.open_issue({"repo": repo, "title": "the model \u2014 is down",
+                                      "body": "since noon.", "op": op,
+                                      "reconcile_only": True})
+        self.assertEqual((out["number"], out["already_opened"], out["title"]),
+                         (42, True, "the model, is down"))
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def test_a_failed_preparation_retirement_preserves_the_known_outcome(self):
         # A peer already opened the issue; this call's
         # preparation retirement cannot commit. The
@@ -2455,6 +2528,66 @@ class IssueTest(Scratch):
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
                                    {"state": "open"}])
 
+    def test_an_operator_close_after_the_restore_is_not_reported_restored(self):
+        # The restore reopens the repurposed
+        # issue, then an operator closes it again
+        # before the explanation's recheck: the
+        # answer keeps the reopen as evidence but
+        # reports the final closed state and
+        # leaves the restoration unconfirmed,
+        # instead of telling the caller the issue
+        # "has been restored open" and clearing
+        # its checkpoint over the operator's
+        # close.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_lands_retitled(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z",
+                       title="repurposed by an operator")
+            return True
+
+        def repurposed(state, updated_at, closed_at):
+            return {"number": 41, "state": state, "title": "repurposed by an operator",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed" and box.get("title") == "repurposed by an operator")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+                        "actor": {"login": "tiny-terminal"}}],
+                      when=lambda seen: box["state"] == "closed")
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=close_lands_retitled)
+
+        def restore_then_operator_closes(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            box["operator_closed"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None),
+                      when=restore_then_operator_closes)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:03:00Z", "2026-12-16T12:03:00Z"),
+                      when=lambda seen: box.get("operator_closed"))
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_state"]),
+                         (True, True, "closed"))
+        self.assertNotEqual(out.get("target_restored"), True)
+        self.assertEqual(out["comment_skipped_subject_changed"], True)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
+
     def test_an_operator_reclose_before_the_restore_patch_is_not_reopened(self):
         # The restore re-verifies its witness at
         # the write: an operator who reopens and
@@ -2962,6 +3095,55 @@ class IssueTest(Scratch):
                          (True, True, True))
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "close-issue-dispatched", "reopen-issue"])
 
+    def test_an_operator_close_after_the_reopen_is_not_reported_restored(self):
+        # The undo reopens the duplicate, then an
+        # operator closes it again before the
+        # explanation's recheck: the note is
+        # suppressed, and the answer reports the
+        # final closed state beside the reopen
+        # instead of confirming a restoration the
+        # operator already reversed. The reopen
+        # stays as evidence the PATCH happened;
+        # recovery reassesses the pair rather
+        # than adopting a closed ask.
+        box = self.tracked(41)
+        self.standing(40)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
+                      when=lambda seen: box["state"] == "closed")
+
+        def reopen_then_operator_closes(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            box["operator_closed"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:02:00Z", "closed_at": None,
+                       "html_url": "u41", "body": "b"},
+                      when=reopen_then_operator_closes)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": "2026-12-16T12:03:00Z",
+                       "html_url": "u41", "body": "b"},
+                      when=lambda seen: box.get("operator_closed"))
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_state"]),
+                         (True, True, "closed"))
+        self.assertEqual(out["comment_skipped_subject_changed"], True)
+        self.assertNotIn("target_open", out)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
+
     def test_an_unconfirmed_reopen_is_reported_as_failed(self):
         # The reopen PATCH answers without confirming the
         # issue open, and the read-back still shows it closed:
@@ -3078,6 +3260,36 @@ class IssueTest(Scratch):
                           out["classification_changed"]), (True, True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+
+    def test_an_ambiguous_close_verifying_absence_forgets_the_listing(self):
+        # The close reply is lost and the target
+        # now 404s beside a repository that
+        # answers: the verified absence earns the
+        # cleanup result, and the ordinary
+        # listing cached while the issue stood
+        # open is forgotten, exactly as on a
+        # verified-closed read-back.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_reply_lost(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box["patched"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "boom"}, status=500, when=close_reply_lost)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "Not Found"}, status=404,
+                      when=lambda seen: box.get("patched"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain",
+                      {"full_name": "tiny-terminal/brain"})
+        with mock.patch.object(actions.cache, "forget", wraps=actions.cache.forget) as forget:
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["close_unconfirmed"], out["survivor_closed"]), (True, False))
+        forget.assert_called_with("issues", "tiny-terminal/brain")
 
     def test_an_ambiguous_close_whose_readback_fails_stays_unverified(self):
         # The PATCH 500s without closing and the

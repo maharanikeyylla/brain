@@ -147,7 +147,8 @@ def _record(verb: str, repo: str, external: bool, ref: Any, **detail: Any) -> No
         print(f"hands/gh: did {verb} on {repo} but could not record it: {type(exc).__name__}", file=sys.stderr)
 
 
-def _record_intent(repo: str, external: bool, title: str, op: str | None = None) -> int | None:
+def _record_intent(repo: str, external: bool, title: str, op: str | None = None,
+                   draft_title: str | None = None) -> int | None:
     """Writes the create-intent row a create POST is about to
     need, before the POST is sent. Unlike `_record` this one
     is not best-effort: `create_outcome` reads an intent with
@@ -156,14 +157,20 @@ def _record_intent(repo: str, external: bool, title: str, op: str | None = None)
     as `no_record` and refunded. When the intent cannot be
     written the caller must not send the POST at all — a
     sent create with no intent row is exactly the false
-    proof this row exists to prevent."""
+    proof this row exists to prevent. The row also binds
+    the admitted TITLE to the raw draft it was styled
+    from (`draft_title`): a guard-refused retry holding
+    only the draft resolves through that binding in
+    `_recorded_create_by_op`."""
     try:
         conn = _db()
         try:
             cursor = conn.execute(
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (hand.now(), "open-issue-intent", repo, int(external), None,
-                 json.dumps({"title": title, **({"op": op, "marked": True} if op else {})}, ensure_ascii=False)),
+                 json.dumps({"title": title, **({"op": op, "marked": True} if op else {}),
+                             **({"draft_title": draft_title} if draft_title else {})},
+                            ensure_ascii=False)),
             )
             rowid = int(cursor.lastrowid)
         finally:
@@ -1456,7 +1463,8 @@ def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, 
 
 def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                        intent_rowid: int | None = None,
-                       reserve_allowance: bool = False) -> tuple[str, Json]:
+                       reserve_allowance: bool = False,
+                       draft_title: str | None = None) -> tuple[str, Json]:
     """Publishes this call as the one sender of the
     create IDENTITY, atomically: under the ledger's
     write lock (`BEGIN IMMEDIATE`, so no other process
@@ -1578,7 +1586,8 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                         "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (at, "open-issue-intent", repo, int(external), None,
-                         json.dumps({"title": title, "op": identity, "marked": True},
+                         json.dumps({"title": title, "op": identity, "marked": True,
+                                     **({"draft_title": draft_title} if draft_title else {})},
                                     ensure_ascii=False)),
                     )
                     intent = {"rowid": int(cursor.lastrowid), "at": at}
@@ -1893,7 +1902,18 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
     # answers uncertain, and only a history
     # identifying one create keeps the plain
     # fallback.
-    intent_titles = [(row["rowid"], row["detail"]["title"]) for row in matched
+    # Each intent is keyed by the draft it was
+    # styled from: the binding recorded beside
+    # the admitted title. An intent written
+    # before bindings existed keys by its
+    # admitted title alone, so an old history
+    # whose draft cannot be distinguished from
+    # another create's stays uncertain below
+    # rather than guessing.
+    intent_titles = [(row["rowid"],
+                      row["detail"]["draft_title"] if isinstance(row["detail"].get("draft_title"), str)
+                      else row["detail"]["title"])
+                     for row in matched
                      if row["verb"] == "open-issue-intent"
                      and isinstance(row["detail"].get("title"), str)]
     distinct_titles = {title for _rowid, title in intent_titles}
@@ -1905,9 +1925,17 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
             segment = [row for row in matched
                        if row["rowid"] >= start and (end is None or row["rowid"] < end)]
             state, info = _create_state(segment)
-            return state, info, draft_title
+            # The segment's admitted title rides
+            # the answer — the completion row's
+            # own title, else the segment intent's
+            # — never the raw draft, whose marker
+            # the published issue does not carry.
+            segment_admitted = info.get("title") if isinstance(info.get("title"), str) else next(
+                (row["detail"]["title"] for row in segment
+                 if isinstance(row["detail"].get("title"), str)), draft_title)
+            return state, info, segment_admitted
         at = min((row["at"] for row in matched), default=0.0)
-        return "uncertain", {"at": at, "sending": True}, draft_title
+        return "uncertain", {"at": at, "sending": True}, None
     state, info = _create_state(matched)
     return state, info, admitted
 
@@ -2010,7 +2038,8 @@ def _guarded_for_create(body: Mapping[str, Any], repo: str, judge: bool) -> tupl
             return fields, True
     return guarded(fields, "issue", {"repo": repo}, judge), False
 
-def _record_deadline_refusal(repo: str, external: bool, title: str, identity: str | None) -> None:
+def _record_deadline_refusal(repo: str, external: bool, title: str, identity: str | None,
+                             draft_title: str | None = None) -> None:
     """A deadline refusal ledgered against the exact
     attempt it refuses: the call records its own
     intent first and the not-sent row names it, so
@@ -2019,7 +2048,7 @@ def _record_deadline_refusal(repo: str, external: bool, title: str, identity: st
     no not-sent row: the refusal still answers
     open_not_sent, and the ledger keeps whatever
     earlier attempts prove."""
-    intent_rowid = _record_intent(repo, external, title, identity)
+    intent_rowid = _record_intent(repo, external, title, identity, draft_title=draft_title)
     if intent_rowid:
         _record("open-issue-not-sent", repo, external, None, title=title,
                 intent_rowid=intent_rowid,
@@ -2152,7 +2181,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # it. An unnamed row would settle by title
         # and could retire another caller's standing
         # preparation under the same words.
-        intent_rowid = _record_intent(repo, False, fields["title"], identity)
+        intent_rowid = _record_intent(repo, False, fields["title"], identity,
+                                      draft_title=_string(body, "title"))
         if intent_rowid:
             _record("open-issue-not-sent", repo, False, None, title=fields["title"],
                     intent_rowid=intent_rowid,
@@ -2168,7 +2198,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     # so its intent commits first, as before.
     intent_rowid = None
     if identity is None:
-        intent_rowid = _record_intent(repo, False, fields["title"], identity)
+        intent_rowid = _record_intent(repo, False, fields["title"], identity,
+                                      draft_title=_string(body, "title"))
         if not intent_rowid:
             # No intent row, no POST: without it a sent create
             # whose completion row was lost would read back as
@@ -2179,7 +2210,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
     if _deadline_passed(deadline):
         if identity is not None:
-            _record_deadline_refusal(repo, False, fields["title"], identity)
+            _record_deadline_refusal(repo, False, fields["title"], identity,
+                                     draft_title=_string(body, "title"))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
         # The intent write itself can wait on other
         # writers past the deadline: the POST is this
@@ -2200,7 +2232,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # claim — no refusal follows it, so a marker
         # standing always means its POST was attempted.
         claim, claimed = _claim_create_send(repo, False, fields["title"], identity,
-                                            intent_rowid=intent_rowid)
+                                            intent_rowid=intent_rowid,
+                                            draft_title=_string(body, "title"))
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                     "html_url": claimed.get("html_url"), "already_opened": True,
@@ -2385,7 +2418,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # day's external allowance and POST.
             return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "external": True}
         if _deadline_passed(deadline):
-            _record_deadline_refusal(repo, True, fields["title"], identity)
+            _record_deadline_refusal(repo, True, fields["title"], identity,
+                                     draft_title=_string(body, "title"))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         _spend_external("issues", max_external_issues(), "GH_MAX_EXTERNAL_ISSUES_PER_DAY", external_issues_today())
         open_issues = gh.search_issues(f"repo:{repo} author:{user()} type:issue state:open", 5)
@@ -2401,7 +2435,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 f"{repo}'s contributing policy does not welcome AI contributions", rule="contributing", policy=verdict
             )
         if _deadline_passed(deadline):
-            _record_deadline_refusal(repo, True, fields["title"], identity)
+            _record_deadline_refusal(repo, True, fields["title"], identity,
+                                     draft_title=_string(body, "title"))
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         # As on the own-repo path: an identified
         # create's intent rides inside the claim's
@@ -2410,7 +2445,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
         # records its intent first.
         intent_rowid = None
         if identity is None:
-            intent_rowid = _record_intent(repo, True, fields["title"], identity)
+            intent_rowid = _record_intent(repo, True, fields["title"], identity,
+                                          draft_title=_string(body, "title"))
             if not intent_rowid:
                 # As on the own-repo path: no intent row, no
                 # POST, and the not-sent answer a caller can
@@ -2419,7 +2455,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
         if _deadline_passed(deadline):
             if identity is not None:
-                _record_deadline_refusal(repo, True, fields["title"], identity)
+                _record_deadline_refusal(repo, True, fields["title"], identity,
+                                     draft_title=_string(body, "title"))
                 return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
             # As on the own-repo path: the intent write
             # can outlast the deadline, so the POST is
@@ -2434,6 +2471,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # overlapping call with this identity
             # reconciles instead of POSTing twice.
             claim, claimed = _claim_create_send(repo, True, fields["title"], identity,
+                                                draft_title=_string(body, "title"),
                                                 intent_rowid=intent_rowid,
                                                 reserve_allowance=True)
             if claim == "opened":
@@ -3052,14 +3090,47 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # repurposing after the restoration
                 # never receives an account of a
                 # reopen that was not its own.
+                read_failed = False
                 try:
                     restored = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - unverified subject: the note goes unsaid
                     restored = None
+                    read_failed = True
                 if restored is None or restored.get("state") != "open" \
                         or not _stands_as_selected(restored):
                     out["comment_failed"] = True
                     out["comment_skipped_subject_changed"] = True
+                    if read_failed:
+                        # The read itself failed: it
+                        # contradicts nothing, so the
+                        # confirmed reopen stands and
+                        # only the later state is
+                        # reported, as unknown.
+                        out["target_state"] = "unknown"
+                        return out
+                    # The later read contradicts the
+                    # restoration — an operator
+                    # closed or retitled the target
+                    # after the reopen. The reopen
+                    # stays as evidence the PATCH
+                    # happened, but no confirmed
+                    # restoration is reported: the
+                    # final state rides separately
+                    # and the undo is unconfirmed, so
+                    # the caller reassesses the pair
+                    # instead of adopting a target
+                    # that no longer stands open as
+                    # selected, and never reverses
+                    # the operator's close itself.
+                    out["undo_unconfirmed"] = True
+                    out.pop("target_open", None)
+                    if restored is None:
+                        out["target_state"] = "absent"
+                    elif restored.get("state") != "open":
+                        out["target_state"] = restored.get("state")
+                    else:
+                        out["target_state"] = "open"
+                        out["classification_changed"] = True
                     return out
                 try:
                     made = gh.comment(owner, name, number, note)
@@ -4678,17 +4749,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # checkpoint pending, however the
             # survivor reads.
             verified_closed = target_now is not None and target_now.get("state") == "closed"
-            if verified_closed:
+            verified_absent = target_now is None and not read_failed and _repo_answers()
+            if verified_closed or verified_absent:
                 # The read-back proves the target
-                # closed, so the ordinary listing
+                # closed — or a 404 beside a
+                # repository that answers proves it
+                # absent — so the ordinary listing
                 # cached while it stood open is
-                # stale from this moment — exactly
+                # stale from this moment, exactly
                 # as on the confirmed-PATCH path.
                 # Attribution stays ambiguous: the
-                # GET proves closure, never which
-                # operation closed it.
+                # read proves the target's end,
+                # never which operation caused it.
+                # A failed read or an unverified
+                # 404 proves neither and keeps the
+                # pending path below.
                 _forget_issues()
-            verified_absent = target_now is None and not read_failed and _repo_answers()
             if not (verified_closed or verified_absent):
                 return {"close_unconfirmed": True, "target_unverified": True,
                         "number": number, "survivor": survivor,
@@ -5102,14 +5178,46 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # witnessed title, or the successor
             # would receive an account of a
             # reopen that was not its own.
+            read_failed = False
             try:
                 restored = gh.issue(owner, name, number)
             except Exception:  # noqa: BLE001 - unverified subject: the note goes unsaid
                 restored = None
+                read_failed = True
             if restored is None or restored.get("state") != "open" \
                     or restored.get("title") != patch_closed.get("title"):
                 out["comment_failed"] = True
                 out["comment_skipped_subject_changed"] = True
+                if read_failed:
+                    # The read itself failed and
+                    # contradicts nothing: the
+                    # confirmed restore stands, with
+                    # the later state reported as
+                    # unknown beside it.
+                    out["target_state"] = "unknown"
+                    return out
+                # The later read contradicts the
+                # restore — an operator closed or
+                # retitled the issue after the
+                # reopen PATCH. The reopen stays
+                # as evidence the PATCH happened,
+                # but the restoration is no longer
+                # confirmed: the final state rides
+                # separately and the undo is
+                # unconfirmed, so the caller keeps
+                # its checkpoint for reassessment
+                # instead of reporting the issue
+                # restored open over the
+                # operator's close.
+                out["undo_unconfirmed"] = True
+                out["target_restored"] = False
+                if restored is None:
+                    out["target_state"] = "absent"
+                elif restored.get("state") != "open":
+                    out["target_state"] = restored.get("state")
+                else:
+                    out["target_state"] = "open"
+                    out["classification_changed"] = True
                 return out
             try:
                 made = gh.comment(owner, name, number, note)

@@ -235,6 +235,72 @@ class LadderTest(unittest.TestCase):
         self.assertEqual(gh.opened[0][2], "fence-proposal: let merges land without a person")
         self.assertEqual(self.pending_rows(), [])
 
+    def test_a_cap_refusal_on_replay_records_the_confirmed_proposal(self):
+        # External creates were disabled after
+        # GitHub accepted the reserved proposal:
+        # the replay meets the cap before the
+        # ledger is read, but the read-only
+        # ledger proves this exact operation
+        # opened issue 41. The reservation
+        # completes and the weekly record lands
+        # without authorizing any new create,
+        # instead of the saved row blocking every
+        # later proposal while the cap is off.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue",
+                               side_effect=hand.Refused("cap", rule="external-cap")), \
+                mock.patch.object(actions, "create_outcome",
+                                  return_value={"outcome": "opened", "number": 41,
+                                                "html_url": "https://x/41",
+                                                "title": "fence-proposal: seeded"}):
+            out = cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(out["number"], 41)
+        self.assertEqual(self.pending_rows(), [])
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            recorded = [tuple(r) for r in conn.execute("SELECT repo, number FROM fence_proposals")]
+        finally:
+            conn.close()
+        self.assertEqual(recorded, [("tiny-terminal/brain", 41)])
+
+    def test_a_cap_refusal_on_replay_records_a_recovered_proposal_then_refuses(self):
+        # The same confirmed recovery under a
+        # different new proposal: the recovered
+        # issue is recorded first, and only then
+        # does the weekly refusal answer the new
+        # proposal \u2014 the reservation never
+        # survives to block it forever.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            cli._ensure_fingerprint(conn)
+            with hand.transaction(conn):
+                conn.execute(
+                    "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op, fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hand.now(), PROPOSAL["fence"], "someone/project", "fence-proposal: seeded",
+                     "seeded body", "cccccccccccccccccccccccccccccccc", "a-different-proposal"))
+        finally:
+            conn.close()
+        with mock.patch.object(actions, "open_issue",
+                               side_effect=hand.Refused("cap", rule="external-cap")), \
+                mock.patch.object(actions, "create_outcome",
+                                  return_value={"outcome": "opened", "number": 41,
+                                                "html_url": "https://x/41",
+                                                "title": "fence-proposal: seeded"}):
+            with self.assertRaises(hand.Refused):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            recorded = [tuple(r) for r in conn.execute("SELECT repo, number FROM fence_proposals")]
+        finally:
+            conn.close()
+        self.assertEqual(recorded, [("someone/project", 41)])
+
     def test_a_guard_refusal_on_replay_releases_the_reservation(self):
         # The process stopped after reserving A;
         # the replay meets a guard refusal, and the
