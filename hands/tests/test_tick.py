@@ -6218,6 +6218,141 @@ class TickAdmissionReleaseTest(unittest.TestCase):
         self.assertEqual([(i["do"], i["tick"]) for i in fenced], [("reply_x", "t10")])
         self.assertEqual(shared, [])
 
+    def test_a_same_day_recharge_outranks_the_release_tombstone(self):
+        op = "12" * 16
+        self.assertTrue(self.tick._charge_admission("open_issue", op))
+        self.assertTrue(self.tick._release_admission("open_issue", op))
+        self.assertTrue(self.tick._charge_admission("open_issue", op))
+        self.assertTrue(self.tick._admission_charged_today(op))
+        self.assertFalse(self.tick._charge_admission("open_issue", op))
+        self.assertEqual(self.tick._caps_today(), {"open_issue": 1})
+
+    def test_a_save_that_never_imported_the_orphans_leaves_them(self):
+        orphan_item = {"do": "reply_x", "tick": "t20", "n": 0, "intent": {"text": "hi"}}
+        self.assertTrue(self.tick._append_orphan(orphan_item, {"status": "refused"}))
+        other = {"do": "post_x", "tick": "t21", "n": 0, "intent": {"text": "yo"}}
+        self.tick._save_deferred([dict(other)])
+        real_read = self.tick._read_queue
+        failed = {"orphan": False}
+
+        def flaky_read(path):
+            if path == self.tick._orphan_path() and not failed["orphan"]:
+                failed["orphan"] = True
+                raise self.tick.QueueUnreadable("terminal-orphans.json: PermissionError")
+            return real_read(path)
+
+        with mock.patch.object(self.tick, "_read_queue", side_effect=flaky_read):
+            loaded = self.tick._load_deferred()
+        self.assertEqual([i["tick"] for i in loaded], ["t21"])
+        self.tick._save_deferred(loaded)
+        self.assertTrue(self.tick._orphan_path().exists())
+        kept = self.tick._read_queue(self.tick._orphan_path())
+        self.assertEqual([(i["tick"], i["terminal"]) for i in kept], [("t20", {"status": "refused"})])
+
+    def test_a_terminal_orphan_supersedes_every_undecided_copy(self):
+        item = {"do": "post_x", "tick": "t22", "n": 1, "intent": {"text": "hi"}}
+        self.tick._write_queue(self.tick._fenced_path(), [{**item, "fenced": True}])
+        self.tick._write_queue(self.tick._deferred_path(), [dict(item)])
+        self.assertTrue(self.tick._append_orphan(item, {"status": "refused"}))
+        loaded = self.tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].get("terminal"), {"status": "refused"})
+
+    def _expired_post(self):
+        item = {"do": "post_x", "tick": "t23", "n": 0, "rule": "pacing",
+                "deferred_at": self.tick.hand.now() - 7200,
+                "intent": {"do": "post_x", "text": "hi"}}
+        self.tick._save_deferred([dict(item)])
+        return item
+
+    def test_a_refusal_before_the_consume_write_retires_the_undecided_copy(self):
+        self._expired_post()
+        tick = self.tick
+        real_save = tick._save_deferred
+
+        def save_failing_on_terminal(items):
+            if any(isinstance(i.get("terminal"), dict) for i in items):
+                raise OSError("disk full")
+            return real_save(items)
+
+        with mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_terminal), \
+                mock.patch.object(tick, "_append_orphan", return_value=False):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(tick._load_deferred(), [])
+
+    def test_a_refusal_over_a_standing_undecided_copy_is_not_reported_terminal(self):
+        self._expired_post()
+        tick = self.tick
+        real_save = tick._save_deferred
+        real_write = tick._write_queue
+
+        def save_failing_on_terminal(items):
+            if any(isinstance(i.get("terminal"), dict) for i in items):
+                raise OSError("disk full")
+            return real_save(items)
+
+        def write_failing_on_shared(path, items):
+            if path == tick._deferred_path():
+                raise OSError("disk full")
+            return real_write(path, items)
+
+        with mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_terminal), \
+                mock.patch.object(tick, "_append_orphan", return_value=False), \
+                mock.patch.object(tick, "_write_queue", side_effect=write_failing_on_shared):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertIn("was not reported", got[0]["result"]["error"])
+        kept = tick._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("terminal", kept[0])
+
+    def test_a_partial_terminal_save_does_not_claim_no_checkpoint_stands(self):
+        item = {"do": "reply_x", "tick": "t24", "n": 0, "rule": "pacing",
+                "deferred_at": self.tick.hand.now(),
+                "intent": {"do": "reply_x", "to": "111", "text": "gm"}}
+        self.tick._save_deferred([dict(item)])
+        tick = self.tick
+        real_save = tick._save_deferred
+
+        def save_partial(items):
+            terminal = [i for i in items if isinstance(i.get("terminal"), dict)]
+            if terminal:
+                tick._write_queue(tick._fenced_path(), [{**i, "fenced": True} for i in terminal])
+                raise OSError("disk full")
+            return real_save(items)
+
+        def send_done(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
+            return 0, {"status": "done", "result": {"sent": True}}, None
+
+        with mock.patch.object(tick, "_send", side_effect=send_done), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_partial), \
+                mock.patch.object(tick, "_append_orphan", return_value=False):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertIn("stands", got[0]["result"]["error"])
+        self.assertNotIn("no checkpoint stands", got[0]["result"]["error"])
+        loaded = tick._load_deferred()
+        self.assertEqual(loaded[0].get("terminal", {}).get("status"), "done")
+
+    def test_a_queue_diagnostic_carries_no_answer_ref(self):
+        tick = self.tick
+        captured = {}
+
+        def fake_add(surface, kind, identity, text, payload=None):
+            captured.update(identity=identity, text=text, payload=payload)
+
+        entry = {"do": "reply_x", "status": "error",
+                 "intent": {"do": "reply_x", "to": "111", "text": "gm"},
+                 "result": {"error": "the deferred queue cannot be read"}}
+        with mock.patch.object(tick.stimuli, "add", side_effect=fake_add):
+            tick._report("t25", 0, entry, identity="t25:0:queue")
+        self.assertNotIn("ref", captured["payload"])
+        self.assertTrue(captured["payload"].get("queue_diagnostic"))
+        batch = [{"surface": "hand", "kind": "outcome",
+                  "payload": {"status": "error", "ref": "111", "queue_diagnostic": True}}]
+        self.assertEqual(tick._parked(batch), [])
+
     def test_an_orphan_terminal_record_is_merged_by_the_next_load(self):
         item = {"do": "reply_x", "tick": "t7", "n": 0, "intent": {"text": "hi"}}
         self.assertTrue(self.tick._append_orphan(item, {"status": "refused"}))

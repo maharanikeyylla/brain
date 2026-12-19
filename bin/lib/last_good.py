@@ -166,11 +166,21 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     the older tick stopped."""
     shared_path = state / "tick" / "deferred.json"
     fenced_path = state / "tick" / "deferred-fenced.json"
-    if not shared_path.exists() and not fenced_path.exists():
+    orphan_path = state / "tick" / "terminal-orphans.json"
+    if not shared_path.exists() and not fenced_path.exists() and not orphan_path.exists():
         return True, ""
     try:
         fenced_raw = _read_queue(fenced_path)
         shared_raw = _read_queue(shared_path)
+        # Terminal orphans are decisions the current
+        # reader made but could not land in the
+        # queue: reconcile them here, or the older
+        # reader — which never reads the sidecar —
+        # would dispatch the pending copy beside a
+        # refusal already made. An unreadable
+        # sidecar stops the fallback like any
+        # unreadable queue file.
+        orphans = _read_queue(orphan_path)
     except _QueueUnreadable as exc:
         return False, f"the deferred queue could not be repaired ({exc}); the older tick stays stopped"
     fenced_ops: set[str] = set()
@@ -194,6 +204,8 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             fenced_admitting_keys.add(_admitting_key(item))
         if isinstance(item.get("terminal"), dict):
             fenced_terminal_admissions.add(_admission(item))
+    orphan_terminal_admissions = {_admission(o) for o in orphans
+                                  if isinstance(o.get("terminal"), dict)}
     queued: list[dict] = []
     moved: list[dict] = []
 
@@ -207,6 +219,12 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             return
         seen.add(_queue_key(normalized))
         moved.append(stored)
+
+    for orphan in orphans:
+        # The orphan record joins the fenced file,
+        # where the current reader finalizes it;
+        # its plain twin merges away below.
+        move_fenced({**orphan, "fenced": True}, {**orphan, "fenced": True})
 
     for item in shared_raw:
         op = _op_key(item)
@@ -222,6 +240,8 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             continue  # the fenced twin of this decided record already stands
         if _admission(item) in fenced_terminal_admissions:
             continue  # the plain twin of a fenced terminal record: already decided
+        if _admission(item) in orphan_terminal_admissions:
+            continue  # the plain twin of a terminal orphan: already decided
         if item.get("do") == "open_issue_fenced":
             move_fenced({**item, "fenced": True}, {**item, "do": "open_issue", "fenced": True})
             continue
@@ -238,16 +258,17 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             # record and would dispatch the work again.
             move_fenced(item, {**item, "fenced": True})
             continue
-        if item.get("do") in ("reply_x", "post_x"):
-            # An undecided held X write lives fenced
-            # too: the older reader dispatches it
-            # before it ever checks the hold's age,
-            # so a reply whose hold expires before
-            # its first beat would publish late.
-            # Fenced, it waits where only a reader
-            # that enforces expiry before dispatch
-            # can reach it — dispatching it fresh
-            # or refusing it expired.
+        if item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook"):
+            # An undecided held publication lives
+            # fenced too — X and Moltbook alike: the
+            # older reader dispatches it before it
+            # ever checks the hold's age, so a post
+            # whose hold expires before its first
+            # beat would publish late. Fenced, it
+            # waits where only a reader that enforces
+            # expiry before dispatch can reach it —
+            # dispatching it fresh or refusing it
+            # expired.
             move_fenced(item, {**item, "fenced": True})
             continue
         queued.append(item)
@@ -280,10 +301,18 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
         # records that merge them away, never a record in
         # neither file — and this fallback has not yet
         # reported success, so no older tick has booted.
-        if moved:
-            _write_queue(fenced_path, [*fenced_raw, *moved])
+        fenced_out = [i for i in fenced_raw
+                      if isinstance(i.get("terminal"), dict)
+                      or _admission(i) not in orphan_terminal_admissions]
+        if moved or len(fenced_out) != len(fenced_raw):
+            _write_queue(fenced_path, [*fenced_out, *moved])
         if shared_path.exists():
             _write_queue(shared_path, queued)
+        if orphans:
+            # Every orphan record now stands fenced
+            # (or already did): the sidecar clears
+            # last, after both queue writes land.
+            orphan_path.unlink(missing_ok=True)
     except OSError as exc:
         return False, (f"the deferred queue could not be repaired ({type(exc).__name__}); "
                        "the older tick stays stopped")

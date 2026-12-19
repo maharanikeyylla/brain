@@ -218,5 +218,31 @@ class LastGood(unittest.TestCase):
         self.assertEqual(status["fallback"]["to"], self.good)
 
 
+class DeferredRepair(unittest.TestCase):
+    def test_the_repair_fences_moltbook_and_reconciles_terminal_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            tick_dir = state / "tick"
+            tick_dir.mkdir(parents=True)
+            post = {"do": "post_moltbook", "tick": "t1", "n": 0,
+                    "intent": {"do": "post_moltbook", "text": "hi"}}
+            comment = {"do": "comment_moltbook", "tick": "t1", "n": 1,
+                       "intent": {"do": "comment_moltbook", "text": "yo"}}
+            refused = {"do": "post_moltbook", "tick": "t0", "n": 2,
+                       "intent": {"do": "post_moltbook", "text": "old"}}
+            (tick_dir / "deferred.json").write_text(json.dumps([post, comment, refused]) + "\n")
+            (tick_dir / "terminal-orphans.json").write_text(
+                json.dumps([{**refused, "terminal": {"status": "refused"}}]) + "\n")
+            ok, why = last_good._repair_deferred_queue(state)
+            self.assertTrue(ok, why)
+            shared = json.loads((tick_dir / "deferred.json").read_text())
+            self.assertEqual(shared, [])
+            fenced = json.loads((tick_dir / "deferred-fenced.json").read_text())
+            self.assertEqual(sorted(i["tick"] + ":" + str(i["n"]) for i in fenced), ["t0:2", "t1:0", "t1:1"])
+            terminal = [i for i in fenced if i["tick"] == "t0"]
+            self.assertEqual(terminal[0]["terminal"], {"status": "refused"})
+            self.assertFalse((tick_dir / "terminal-orphans.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

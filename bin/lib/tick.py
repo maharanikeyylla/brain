@@ -771,21 +771,25 @@ def _caps_state(day: str) -> tuple[dict[str, int], dict[str, str]]:
         proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
     except (OSError, ValueError):
         proof = {}
-    if isinstance(proof, dict) and isinstance(proof.get("charged"), dict):
-        for op, d in proof["charged"].items():
-            if isinstance(d, str):
-                charged.setdefault(str(op), d)
-    # A released charge stays released: the
-    # release tombstone in the caps file
-    # outranks the unchanged proof sidecar, so
-    # a same-day charge restored from the proof
-    # cannot be imported again after its slot
-    # was returned. Proof for operations that
-    # were not released is untouched.
     released = saved.get("released")
     released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
         if isinstance(released, dict) else {}
-    charged = {op: d for op, d in charged.items() if released.get(op) != d}
+    if isinstance(proof, dict) and isinstance(proof.get("charged"), dict):
+        for op, d in proof["charged"].items():
+            # A released charge stays released: the
+            # release tombstone in the caps file
+            # outranks the unchanged proof sidecar, so
+            # a same-day charge restored from the proof
+            # cannot be imported again after its slot
+            # was returned. The tombstone filters only
+            # the imported proof: a charge the caps
+            # file itself records — the same operation
+            # charged again the same day after its
+            # release — stands as written, or the new
+            # debit would read as unpaid and spend a
+            # second slot.
+            if isinstance(d, str) and released.get(str(op)) != d:
+                charged.setdefault(str(op), d)
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     return counts, {op: d for op, d in charged.items() if d >= keep_from}
 
@@ -806,6 +810,11 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
         if isinstance(keep, dict) else {}
     if released:
         keep.update(released)
+    # A tombstone beside an explicit charge for
+    # the same day is spent: the operation was
+    # charged again after its release, and the
+    # charge record itself is the standing proof.
+    keep = {op: d for op, d in keep.items() if charged.get(op) != d}
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     keep = {op: d for op, d in keep.items() if d >= keep_from}
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
@@ -2209,6 +2218,7 @@ def _parked(batch: list[Mapping[str, Any]]) -> list[str]:
     for s in batch:
         payload = s.get("payload") or {}
         if (s.get("surface"), s.get("kind")) == ("hand", "outcome") and payload.get("status") in ("refused", "error") \
+                and not payload.get("queue_diagnostic") \
                 and isinstance(payload.get("ref"), str) and payload["ref"]:
             out.append(payload["ref"])
     return out
@@ -2433,6 +2443,15 @@ def _orphan_path() -> Path:
     return hand.state_dir() / "tick" / "terminal-orphans.json"
 
 
+#: The orphan records the last load imported, by
+#: queue key — or None when that load could not
+#: read the orphan file (or no load ran). A save
+#: may clear only the orphans its snapshot
+#: accounted for; one whose load never imported
+#: them leaves the file for the next load.
+_orphan_import: set[str] | None = None
+
+
 def _append_orphan(item: Mapping[str, Any], record: Json) -> bool:
     """Preserves a decided item's terminal record
     beside the queue when the queue save that
@@ -2584,6 +2603,14 @@ def _load_deferred() -> list[Json]:
             fenced_terminal_admissions.add(
                 f"{item.get('tick')}:{item.get('n', 0)}")
         fenced.append(item)
+    # An undecided fenced copy beside its own
+    # terminal record (a stop between writes, a
+    # repair that fenced the orphan): the
+    # terminal record stands and the copy never
+    # replays ahead of it.
+    fenced[:] = [i for i in fenced
+                 if isinstance(i.get("terminal"), dict)
+                 or f"{i.get('tick')}:{i.get('n', 0)}" not in fenced_terminal_admissions]
     queued: list[Json] = []
     for item in _read_queue(_deferred_path()):
         op = _op_key(item)
@@ -2655,10 +2682,14 @@ def _load_deferred() -> list[Json]:
                 fenced.append(back)
         else:
             queued.append(item)
+    global _orphan_import
     try:
         orphans = _read_queue(_orphan_path())
     except QueueUnreadable:
         orphans = []
+        _orphan_import = None
+    else:
+        _orphan_import = {_queue_key(o) for o in orphans}
     standing = {(i.get("tick"), i.get("n", 0), i.get("do")): i for i in [*fenced, *queued]}
     for orphan in orphans:
         key = (orphan.get("tick"), orphan.get("n", 0), orphan.get("do"))
@@ -2676,8 +2707,17 @@ def _load_deferred() -> list[Json]:
             # carries a terminal record is the
             # checkpoint and stands ahead of the
             # duplicate orphan.
-            fenced[:] = [i for i in fenced if i is not twin]
-            queued[:] = [i for i in queued if i is not twin]
+            # Every undecided copy of the admission
+            # goes, not only the last one standing:
+            # fenced and shared copies can coexist,
+            # and one left behind would replay ahead
+            # of the terminal record appended here.
+            fenced[:] = [i for i in fenced
+                         if not ((i.get("tick"), i.get("n", 0), i.get("do")) == key
+                                 and not isinstance(i.get("terminal"), dict))]
+            queued[:] = [i for i in queued
+                         if not ((i.get("tick"), i.get("n", 0), i.get("do")) == key
+                                 and not isinstance(i.get("terminal"), dict))]
             fenced.append({**orphan, "fenced": True})
     return [*fenced, *queued]
 
@@ -2708,7 +2748,8 @@ def _resides_fenced(item: Mapping[str, Any]) -> bool:
         # replacements turns into a lost action,
         # and the fenced copy is its only copy
         # until a save lands whole.
-        item.get("do") in ("reply_x", "post_x") and item.get("fenced") is True) or (
+        item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook")
+        and item.get("fenced") is True) or (
         # A decided outcome lives fenced whatever
         # its verb: the merge-base reader ignores
         # the terminal record and would dispatch
@@ -2766,7 +2807,7 @@ def _save_deferred(items: list[Json]) -> None:
     if not leaving:
         _write_queue(_deferred_path(), queued)
     try:
-        _read_queue(_orphan_path())
+        current_orphans = _read_queue(_orphan_path())
     except QueueUnreadable:
         # Unrecovered outcomes may stand in an
         # unreadable orphan file: a save that
@@ -2774,7 +2815,73 @@ def _save_deferred(items: list[Json]) -> None:
         # their only copy.
         pass
     else:
-        _orphan_path().unlink(missing_ok=True)
+        if _orphan_import is not None:
+            # Clear only the orphan records this
+            # snapshot accounted for — the ones the
+            # load imported (finalized or riding in
+            # the snapshot) and any whose terminal
+            # record the snapshot itself carries. A
+            # record the load never saw (its read
+            # failed, then recovered) stays for the
+            # next load: this save never imported
+            # its outcome.
+            terminal_keys = {(i.get("tick"), i.get("n", 0), i.get("do"))
+                             for i in stamped if isinstance(i.get("terminal"), dict)}
+            remaining = [o for o in current_orphans
+                         if _queue_key(o) not in _orphan_import
+                         and (o.get("tick"), o.get("n", 0), o.get("do")) not in terminal_keys]
+            if not remaining:
+                _orphan_path().unlink(missing_ok=True)
+            elif len(remaining) != len(current_orphans):
+                _write_queue(_orphan_path(), remaining)
+
+
+def _retire_undecided_copy(item: Mapping[str, Any]) -> bool:
+    """Removes ITEM's undecided copies from both
+    queue files after its terminal save failed:
+    the decision stands in the orphan record (or
+    is reported at once), so no replayable copy
+    may remain for a later beat — or an older
+    reader the fallback hands the shared queue —
+    to dispatch beside it. True when no undecided
+    copy stands in either file afterwards."""
+    key = (item.get("tick"), item.get("n", 0), item.get("do"))
+    retired = True
+    for path in (_deferred_path(), _fenced_path()):
+        try:
+            current = _read_queue(path)
+        except QueueUnreadable:
+            retired = False
+            continue
+        kept = [i for i in current
+                if not ((i.get("tick"), i.get("n", 0), i.get("do")) == key
+                        and not isinstance(i.get("terminal"), dict))]
+        if len(kept) != len(current):
+            try:
+                _write_queue(path, kept)
+            except OSError:
+                retired = False
+    return retired
+
+
+def _terminal_record_standing(item: Mapping[str, Any]) -> bool | None:
+    """Whether a terminal record for ITEM stands
+    in any queue file: True when one is read,
+    False when every file read clean and none
+    stands, None when a read failed and absence
+    cannot be claimed."""
+    key = (item.get("tick"), item.get("n", 0), item.get("do"))
+    unreadable = False
+    for path in (_fenced_path(), _orphan_path(), _deferred_path()):
+        try:
+            records = _read_queue(path)
+        except QueueUnreadable:
+            unreadable = True
+            continue
+        if any((i.get("tick"), i.get("n", 0), i.get("do")) == key
+               and isinstance(i.get("terminal"), dict) for i in records):
+            return True
+    return None if unreadable else False
 
 
 def _defer(item: Json) -> None:
@@ -2972,6 +3079,15 @@ def resume(deadline: float) -> list[Json]:
         # below must not re-report it as unsent.
         charged_this_attempt = False
         dispatched = False
+        # Whether the consume write removed this
+        # item from the durable queue. A refusal
+        # raised before it (expiry, route
+        # validation) leaves the undecided record
+        # standing and replayable, so its outcome
+        # may be reported as terminal only once
+        # that copy is retired or a terminal
+        # record stands over it.
+        consumed = False
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         create_rejected = False
         settled_unsent = False
@@ -3259,6 +3375,7 @@ def resume(deadline: float) -> list[Json]:
                 # outcome below re-queues it, since a hold
                 # sent nothing.
                 _save_deferred([*items[index + 1:], *kept])
+                consumed = True
             if do == "open_issue" and held_now is None and time.monotonic() >= deadline:
                 # The create lookup above is read-only
                 # and may outlast the beat: a confirmed
@@ -3685,43 +3802,58 @@ def resume(deadline: float) -> list[Json]:
                 # the record rides beside the queue
                 # until a load merges it back.
                 orphan_kept = _append_orphan(item, terminal_record)
-                if orphan_kept:
-                    # The decision is durable beside
-                    # the queue but not yet in it, so
-                    # it is not reported: the next
-                    # beat finalizes the orphan record
-                    # and reports it under the intent's
-                    # identity. The queue error is
-                    # reported instead — under its own
-                    # identity, never `tick:n`.
-                    entry.update(status="error",
-                                 result={"error": f"the deferred queue cannot be read ({exc}); "
-                                                  "the outcome was not reported and its terminal "
-                                                  "record stands beside the queue for the next beat"})
-                    _report(str(item.get("tick")), item.get("n", 0), entry,
-                            identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
-                elif do != "open_issue":
-                    # Neither the queue nor the orphan
-                    # file retained the outcome, and
-                    # the consume write already removed
-                    # this item, so no checkpoint stands
-                    # and no later beat can finalize or
-                    # redispatch it. The known outcome
-                    # reaches the mind now — its receipt
-                    # must not depend on a queue write
-                    # that failed — and the queue
-                    # diagnostic says the record was not
-                    # retained, so a resubmission is
-                    # weighed against a write that may
-                    # already have landed.
-                    _report(str(item.get("tick")), item.get("n", 0), entry)
-                    diagnostic = {**entry, "status": "error",
-                                  "result": {"error": f"the deferred queue cannot be read ({exc}); "
-                                                      "the outcome above was reported but its "
-                                                      "terminal record was not retained and no "
-                                                      "checkpoint stands"}}
-                    _report(str(item.get("tick")), item.get("n", 0), diagnostic,
-                            identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                if do != "open_issue":
+                    # A terminal outcome may be reported
+                    # only when no replayable copy of the
+                    # admission stands: the consume write
+                    # removed it, this retire removed it
+                    # after a refusal that never reached
+                    # the consume write, or a terminal
+                    # record stands over it for the next
+                    # beat to finalize. A partial save may
+                    # already have committed the terminal
+                    # record to the fenced file, so
+                    # absence is claimed only on a clean
+                    # readback.
+                    retired = consumed or _retire_undecided_copy(item)
+                    standing = True if orphan_kept else _terminal_record_standing(item)
+                    if standing is True:
+                        entry.update(status="error",
+                                     result={"error": f"the deferred queue cannot be read ({exc}); "
+                                                      "the outcome was not reported and its terminal "
+                                                      f"record stands {'beside the queue' if orphan_kept else 'in the queue'} "
+                                                      "for the next beat"})
+                        _report(str(item.get("tick")), item.get("n", 0), entry,
+                                identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                    elif retired:
+                        # No checkpoint stands and no copy
+                        # can replay: the known outcome
+                        # reaches the mind now — its receipt
+                        # must not depend on a queue write
+                        # that failed — and the diagnostic
+                        # says the record was not retained,
+                        # so a resubmission is weighed
+                        # against a write that may already
+                        # have landed. A readback that
+                        # failed claims only unverified
+                        # retention, never absence.
+                        _report(str(item.get("tick")), item.get("n", 0), entry)
+                        diagnostic = {**entry, "status": "error",
+                                      "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                                          "the outcome above was reported but its "
+                                                          "terminal record was not retained and "
+                                                          + ("whether a checkpoint stands could not be verified"
+                                                             if standing is None else
+                                                             "no checkpoint stands")}}
+                        _report(str(item.get("tick")), item.get("n", 0), diagnostic,
+                                identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                    else:
+                        entry.update(status="error",
+                                     result={"error": f"the deferred queue cannot be read ({exc}); "
+                                                      "the outcome was not reported and its undecided "
+                                                      "record stands for the next beat"})
+                        _report(str(item.get("tick")), item.get("n", 0), entry,
+                                identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
                 else:
                     # A create's pre-dispatch checkpoint
                     # stands on disk with its operation
@@ -4324,14 +4456,22 @@ def _report(tick: str, n: int, entry: Mapping[str, Any], *, identity: str | None
             text += "; not sent" + ("; what it answered is still unanswered" if do in ANSWERS else "")
     if entry.get("resolved"):
         text += "; it cleared " + ", ".join(f"follow-up #{r['id']} ({r['about'][:80]})" for r in entry["resolved"])
+    # A queue diagnostic is not the intent's
+    # outcome: it carries no answer ref, so the
+    # answer-state readers (`_parked`,
+    # `_unanswered`) never take it for a refused
+    # answer beside the outcome it accompanies.
+    diagnostic = bool(identity and identity.endswith(":queue"))
     payload = {"do": do, "status": entry["status"]}
+    if diagnostic:
+        payload["queue_diagnostic"] = True
     if note:
         payload["note"] = note
         if isinstance(result.get("request"), int):
             payload["request"] = result["request"]
     if queued:
         payload["task"] = queued
-    refs = _refs(do, entry["intent"])
+    refs = [] if diagnostic else _refs(do, entry["intent"])
     if refs:
         payload["ref"] = refs[0]
     stimuli.add("hand", "outcome", identity or f"{tick}:{n}", text, payload=payload)
@@ -4388,8 +4528,8 @@ def _unanswered(since: float) -> list[str]:
             payload = json.loads(row["payload"] or "{}")
         except ValueError:
             continue
-        if isinstance(payload, dict) and payload.get("do") in ANSWERS and isinstance(payload.get("ref"), str) \
-                and payload["ref"]:
+        if isinstance(payload, dict) and payload.get("do") in ANSWERS and not payload.get("queue_diagnostic") \
+                and isinstance(payload.get("ref"), str) and payload["ref"]:
             last.pop(payload["ref"], None)  # the newest goes last
             last[payload["ref"]] = str(payload.get("status"))
     return [ref for ref, status in last.items() if status in ("refused", "error")]
