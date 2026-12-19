@@ -2387,37 +2387,48 @@ def _record_key(create: bool):
         except OSError:
             return None
         try:
-            payload = (os.urandom(32).hex() + "\n").encode("ascii")
-            written = 0
-            while written < len(payload):
-                count = os.write(fd, payload[written:])
-                if count <= 0:
-                    raise OSError("short write on record key")
-                written += count
-            os.fsync(fd)
-        except OSError:
-            os.close(fd)
+            try:
+                payload = (os.urandom(32).hex() + "\n").encode("ascii")
+                written = 0
+                while written < len(payload):
+                    count = os.write(fd, payload[written:])
+                    if count <= 0:
+                        raise OSError("short write on record key")
+                    written += count
+                os.fsync(fd)
+            except OSError:
+                return None
+            # Close exactly once, and treat a close
+            # error as an unavailable key: Linux can
+            # report delayed I/O errors on close, so
+            # a failed close means the key bytes may
+            # not be durable and must not be
+            # installed. The finally below removes
+            # the temporary file on every path, and
+            # the no-replace install runs only after
+            # the write, sync, and close all succeed.
+            close_fd, fd = fd, None
+            try:
+                os.close(close_fd)
+            except OSError:
+                return None
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass
+            except OSError:
+                return None
+            return _record_key(create=False)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-            return None
-        os.close(fd)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            pass
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            return None
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return _record_key(create=False)
     except OSError:
         return None
     try:
@@ -2427,7 +2438,10 @@ def _record_key(create: bool):
     except OSError:
         return None
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if data is None:
         return None
     text = data.decode("ascii", "replace").strip()
@@ -2466,7 +2480,10 @@ def _published_record_read(dir_fd, tag):
     except OSError:
         return None
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if data is None:
         return None
     lines = [line for line in
@@ -2551,6 +2568,32 @@ def _published_record_write(dir_fd, tag, digest,
             if not lines or \
                     lines[0] != f"# audit-page published {tag}":
                 return
+            # Ownership parity with the read side: a
+            # header alone does not prove this tool
+            # wrote the occupant — a writable file
+            # from another workflow in a shared
+            # output folder can carry the header.
+            # Truncate only a record whose MAC
+            # verifies under the key held outside
+            # the folder; an unproven occupant is
+            # left exactly as it sits and the next
+            # run retains instead of retiring.
+            if len(lines) != 3:
+                return
+            occupant_digest = lines[1].strip()
+            occupant_mac = lines[2].strip()
+            if len(occupant_digest) != 64 or any(
+                    char not in "0123456789abcdef"
+                    for char in occupant_digest):
+                return
+            if len(occupant_mac) != 64 or any(
+                    char not in "0123456789abcdef"
+                    for char in occupant_mac):
+                return
+            if not hmac.compare_digest(
+                    occupant_mac,
+                    _record_mac(key, tag, occupant_digest)):
+                return
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"# audit-page published {tag}\n"
@@ -2562,7 +2605,10 @@ def _published_record_write(dir_fd, tag, digest,
         pass
     finally:
         if fd is not None:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _bytes_match_digest(data, digest) -> bool:
@@ -3158,6 +3204,8 @@ def main(argv) -> int:
                     raise OSError(
                         f"cannot lock output folder: {exc}")
                 tag = _scratch_tag(page_name)
+                recovered_capture = None
+                recovered_id = None
                 # Reconcile an interrupted earlier run of
                 # this same page: scratch names carry
                 # this page's tag, and only regular
@@ -3239,11 +3287,34 @@ def main(argv) -> int:
                                                 entry_fd,
                                                 dir_fd, tag)
                                         if verdict is True:
-                                            if not _restore_captured(
-                                                    dir_fd, entry,
-                                                    page_name,
-                                                    _stat_id(st)):
-                                                keep = True
+                                            # Do not reinstate the
+                                            # draft at the
+                                            # canonical name: an
+                                            # empty slot cannot
+                                            # distinguish an
+                                            # interrupted
+                                            # fallback from a
+                                            # deliberate
+                                            # withdrawal, and a
+                                            # restored draft
+                                            # would stay visible
+                                            # if this run then
+                                            # fails before its
+                                            # commit. Carry the
+                                            # capture as the
+                                            # previous page
+                                            # instead, so the
+                                            # staged page
+                                            # publishes straight
+                                            # into the slot and
+                                            # the capture retires
+                                            # or is retained by
+                                            # the usual verified
+                                            # paths.
+                                            if recovered_capture is None:
+                                                recovered_capture = entry
+                                                recovered_id = _stat_id(st)
+                                            keep = True
                                         elif verdict is None:
                                             keep = True
                                     finally:
@@ -3422,6 +3493,47 @@ def main(argv) -> int:
                         previous_verified = \
                             _previous_page_verified(
                                 backup_fd, dir_fd, tag)
+                    elif recovered_capture is not None:
+                        # The previous page survived only
+                        # as a capture: bind it as the
+                        # previous page without
+                        # reinstating it at the canonical
+                        # name. The staged page publishes
+                        # into the empty slot, and the
+                        # capture retires or is retained
+                        # through the same verified paths
+                        # as a backup link. A capture that
+                        # no longer holds the recovered
+                        # inode binds nothing and the run
+                        # proceeds as a first publication,
+                        # leaving the capture in place.
+                        try:
+                            named = os.stat(
+                                recovered_capture,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False)
+                        except OSError:
+                            named = None
+                        if named is not None and \
+                                _stat_id(named) == recovered_id:
+                            backup_name = recovered_capture
+                            backup_id = recovered_id
+                            backup_fd = os.open(
+                                backup_name,
+                                os.O_RDONLY | os.O_NOFOLLOW
+                                | os.O_NONBLOCK,
+                                dir_fd=dir_fd)
+                            bound = os.fstat(backup_fd)
+                            if not stat.S_ISREG(bound.st_mode) or \
+                                    _stat_id(bound) != backup_id:
+                                raise OSError(
+                                    "previous page cannot be "
+                                    "backed up for rollback")
+                            previous_digest = \
+                                _published_record_read(dir_fd, tag)
+                            previous_verified = \
+                                _previous_page_verified(
+                                    backup_fd, dir_fd, tag)
                     # Commit: publish the staged
                     # descriptor. A first publish links
                     # it into the free canonical name; a
@@ -3719,9 +3831,14 @@ def main(argv) -> int:
                             staged_id = restage_id
                             staged_name = restage_name
                         if not linked:
+                            kept = (
+                                f"; the previous page is kept "
+                                f"as {backup_name}"
+                                if backup_name is not None
+                                else "")
                             raise OSError(
                                 "published page is not "
-                                "the staged page")
+                                f"the staged page{kept}")
                     except OSError:
                         if captured_name is not None:
                             if _restore_captured(
@@ -3928,6 +4045,7 @@ def main(argv) -> int:
                         hashlib.sha256(page_bytes).hexdigest(),
                         input_ids)
                     retained_name = None
+                    retained_id = None
                     if backup_name is not None:
                         retired = False
                         if previous_verified and \
@@ -3994,6 +4112,24 @@ def main(argv) -> int:
                                     "previous page could not "
                                     "be retained under a "
                                     "verified name")
+                        if retained_name is not None:
+                            # Capture the retained file's
+                            # own identity: a recovery
+                            # copy retained from the
+                            # descriptor is a different
+                            # inode than backup_id, and
+                            # the receipt checks below
+                            # must verify the name
+                            # against the file it
+                            # actually holds.
+                            try:
+                                named = os.stat(
+                                    retained_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                retained_id = _stat_id(named)
+                            except OSError:
+                                retained_id = None
                     if extra_capture is not None and \
                             extra_capture != retained_name:
                         # Retirement or retention is
@@ -4109,7 +4245,10 @@ def main(argv) -> int:
                                     retained_name,
                                     dir_fd=dir_fd,
                                     follow_symlinks=False)
-                                if _stat_id(named) != backup_id:
+                                expected_id = retained_id \
+                                    if retained_id is not None \
+                                    else backup_id
+                                if _stat_id(named) != expected_id:
                                     retained_name = None
                             except OSError:
                                 retained_name = None
@@ -4129,6 +4268,54 @@ def main(argv) -> int:
                         raise OSError(
                             f"{exc}; the page was "
                             f"published{kept}")
+                    if retained_name is not None:
+                        # A successful resolution proves
+                        # nothing about the retained
+                        # name: a peer can replace it
+                        # while the folder resolves.
+                        # Recheck the retained file's
+                        # identity here too, recover
+                        # from the still-open backup
+                        # descriptor when it moved, and
+                        # fail without naming the
+                        # replacement when recovery
+                        # cannot verify a name.
+                        expected_id = retained_id \
+                            if retained_id is not None \
+                            else backup_id
+                        try:
+                            named = os.stat(
+                                retained_name,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False)
+                            moved = _stat_id(named) != expected_id
+                        except OSError:
+                            moved = True
+                        if moved:
+                            retained_name = \
+                                _previous_page_recovery_name(
+                                    dir_fd, backup_name,
+                                    backup_id, backup_fd, tag,
+                                    captured_name=extra_capture,
+                                    input_ids=input_ids)
+                            if retained_name is None:
+                                raise OSError(
+                                    "page published but the "
+                                    "previous page could not "
+                                    "be retained under a "
+                                    "verified name")
+                            try:
+                                named = os.stat(
+                                    retained_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                                retained_id = _stat_id(named)
+                            except OSError:
+                                raise OSError(
+                                    "page published but the "
+                                    "previous page could not "
+                                    "be retained under a "
+                                    "verified name")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(
