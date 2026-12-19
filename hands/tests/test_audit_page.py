@@ -576,10 +576,12 @@ class AuditPageTest(unittest.TestCase):
         real_readlink = os.readlink
         tampered = []
 
-        def tampering_link(src, dst, **kwargs):
-            if not tampered and str(dst) == "eia-audit.md":
+        real_exchange = module._rename_exchange
+
+        def tampering_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not tampered:
                 tampered.append(True)
-                dir_fd = kwargs["dst_dir_fd"]
                 for name in os.listdir(dir_fd):
                     if name.startswith(".bak-"):
                         os.unlink(name, dir_fd=dir_fd)
@@ -590,7 +592,7 @@ class AuditPageTest(unittest.TestCase):
                             os.write(fd, b"planted backup\n")
                             os.close(fd)
                 out_dir.rename(moved)
-            return real_link(src, dst, **kwargs)
+            return result
 
         def no_proc_readlink(path, *args, **kwargs):
             if str(path).startswith("/proc/self/fd/"):
@@ -599,7 +601,8 @@ class AuditPageTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", tampering_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  tampering_exchange), \
                 mock.patch.object(os, "readlink", no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
@@ -653,11 +656,14 @@ class AuditPageTest(unittest.TestCase):
         renamed = []
         swapped_backup = []
 
-        def renaming_link(src, dst, **kwargs):
-            if not renamed and str(dst) == "eia-audit.md":
+        real_exchange = module._rename_exchange
+
+        def renaming_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not renamed:
                 renamed.append(True)
                 out_dir.rename(moved)
-            return real_link(src, dst, **kwargs)
+            return result
 
         trash_replaces = []
 
@@ -665,13 +671,13 @@ class AuditPageTest(unittest.TestCase):
             dir_fd = kwargs.get("src_dir_fd")
             if dir_fd is not None and str(dst).startswith(".trash-"):
                 trash_replaces.append(True)
-            # The first .trash- rename is the commit's
-            # capture; the second is the rollback's.
-            # Swap the backup only at the rollback's
-            # capture, so the swap lands in the phase
+            # The commit publishes by atomic exchange,
+            # so the first .trash- rename is the
+            # rollback's capture. Swap the backup
+            # there, so the swap lands in the phase
             # this test is about.
             if dir_fd is not None and not swapped_backup and \
-                    len(trash_replaces) == 2:
+                    len(trash_replaces) == 1:
                 swapped_backup.append(True)
                 for name in os.listdir(dir_fd):
                     if name.startswith(".bak-"):
@@ -689,7 +695,8 @@ class AuditPageTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", renaming_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  renaming_exchange), \
                 mock.patch.object(os, "replace", swapping_replace), \
                 mock.patch.object(os, "readlink", no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
@@ -719,9 +726,11 @@ class AuditPageTest(unittest.TestCase):
         swapped = []
         committed = []
 
-        def committing_link(src, dst, **kwargs):
-            result = real_link(src, dst, **kwargs)
-            if str(dst) == "eia-audit.md":
+        real_exchange = module._rename_exchange
+
+        def committing_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result:
                 committed.append(True)
             return result
 
@@ -744,7 +753,8 @@ class AuditPageTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", committing_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  committing_exchange), \
                 mock.patch.object(os, "open", swapping_open), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
@@ -787,24 +797,19 @@ class AuditPageTest(unittest.TestCase):
             os.write(fd, b"competing update\n")
             os.close(fd)
 
-        def committing_link(src, dst, **kwargs):
-            result = real_link(src, dst, **kwargs)
-            if not installed and str(dst) == "eia-audit.md":
-                installed.append(True)
-                install_competitor(kwargs["dst_dir_fd"])
-            return result
+        real_exchange = module._rename_exchange
 
-        def committing_replace(src, dst, **kwargs):
-            result = real_replace(src, dst, **kwargs)
-            if not installed and str(dst) == "eia-audit.md":
+        def committing_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not installed:
                 installed.append(True)
-                install_competitor(kwargs["dst_dir_fd"])
+                install_competitor(dir_fd)
             return result
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", committing_link), \
-                mock.patch.object(os, "replace", committing_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  committing_exchange), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertEqual(code, 4, buf.getvalue())
@@ -838,24 +843,19 @@ class AuditPageTest(unittest.TestCase):
             os.unlink("eia-audit.md", dir_fd=dir_fd)
             os.mkdir("eia-audit.md", dir_fd=dir_fd)
 
-        def committing_link(src, dst, **kwargs):
-            result = real_link(src, dst, **kwargs)
-            if not installed and str(dst) == "eia-audit.md":
-                installed.append(True)
-                install_directory(kwargs["dst_dir_fd"])
-            return result
+        real_exchange = module._rename_exchange
 
-        def committing_replace(src, dst, **kwargs):
-            result = real_replace(src, dst, **kwargs)
-            if not installed and str(dst) == "eia-audit.md":
+        def committing_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not installed:
                 installed.append(True)
-                install_directory(kwargs["dst_dir_fd"])
+                install_directory(dir_fd)
             return result
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", committing_link), \
-                mock.patch.object(os, "replace", committing_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  committing_exchange), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertEqual(code, 4, buf.getvalue())
@@ -957,11 +957,14 @@ class AuditPageTest(unittest.TestCase):
         renamed = []
         substituted = []
 
-        def renaming_replace(src, dst, **kwargs):
-            if not renamed:
+        real_exchange = module._rename_exchange
+
+        def renaming_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not renamed:
                 renamed.append(True)
                 out_dir.rename(moved)
-            return real_replace(src, dst, **kwargs)
+            return result
 
         def no_proc_readlink(path, *args, **kwargs):
             if str(path).startswith("/proc/self/fd/"):
@@ -973,11 +976,12 @@ class AuditPageTest(unittest.TestCase):
             if page_name != "eia-audit.md":
                 return real_link_fd(fd, page_name, dir_fd,
                                     expected_id)
+            # The commit publishes by atomic exchange,
+            # so the first page-name link is the
+            # rollback's backup link and the second is
+            # the copy's publication.
             page_calls.append(True)
             if len(page_calls) == 1:
-                return real_link_fd(fd, page_name, dir_fd,
-                                    expected_id)
-            if len(page_calls) == 2:
                 return False
             substituted.append(True)
             for name in os.listdir(dir_fd):
@@ -999,13 +1003,13 @@ class AuditPageTest(unittest.TestCase):
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
                 mock.patch.object(module, "_link_fd_into",
                                   substituting_link_fd), \
-                mock.patch.object(os, "replace",
-                                  renaming_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  renaming_exchange), \
                 mock.patch.object(os, "readlink",
                                   no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
-        self.assertEqual(len(page_calls), 3)
+        self.assertEqual(len(page_calls), 2)
         self.assertTrue(substituted)
         self.assertEqual(code, 4, buf.getvalue())
         self.assertNotIn("page_sha256", buf.getvalue())
@@ -1105,27 +1109,35 @@ class AuditPageTest(unittest.TestCase):
 
         proc_trash_links = []
 
-        def swapping_link(src, dst, **kwargs):
-            result = real_link(src, dst, **kwargs)
-            if not tampered and str(dst) == "eia-audit.md":
+        real_exchange = module._rename_exchange
+
+        def tampering_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not tampered:
                 # Tamper with the staged inode after
-                # the commit link: verification hashes
-                # the published entry, fails, and the
-                # rollback runs with the staged entry
-                # still at the destination.
+                # the commit exchange: verification
+                # hashes the published entry, fails,
+                # and the rollback runs with the
+                # staged entry still at the
+                # destination.
                 tampered.append(True)
-                fd = os.open(dst, os.O_WRONLY | os.O_TRUNC,
-                             dir_fd=kwargs["dst_dir_fd"])
+                fd = os.open("eia-audit.md",
+                             os.O_WRONLY | os.O_TRUNC,
+                             dir_fd=dir_fd)
                 os.write(fd, b"tampered\n")
                 os.close(fd)
+            return result
+
+        def swapping_link(src, dst, **kwargs):
+            result = real_link(src, dst, **kwargs)
             if str(src).startswith("/proc/self/fd/") \
                     and str(dst).startswith(".trash-"):
                 proc_trash_links.append(True)
             # The first descriptor link to a .trash-
-            # name is the commit's capture; the second
-            # is the rollback's. Swap only at the
-            # rollback's, so the run reaches the
-            # rollback this test is about.
+            # name is the commit's publish link; the
+            # second is the rollback's capture. Swap
+            # only at the rollback's, so the run
+            # reaches the rollback this test is about.
             if not swapped and len(proc_trash_links) == 2:
                 swapped.append(True)
                 dir_fd = kwargs["dst_dir_fd"]
@@ -1140,6 +1152,8 @@ class AuditPageTest(unittest.TestCase):
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
                 mock.patch.object(os, "link", swapping_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  tampering_exchange), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertTrue(tampered)
@@ -1176,7 +1190,7 @@ class AuditPageTest(unittest.TestCase):
         replaced = []
 
         def no_fd_link(fd, page_name, dir_fd, expected_id):
-            if page_name == "eia-audit.md" and not replaced:
+            if page_name.startswith(".trash-") and not replaced:
                 replaced.append(True)
                 for name in os.listdir(dir_fd):
                     if name.startswith(".tmp-"):
@@ -1233,11 +1247,14 @@ class AuditPageTest(unittest.TestCase):
         renamed = []
         removed = []
 
-        def renaming_replace(src, dst, **kwargs):
-            if not renamed:
+        real_exchange = module._rename_exchange
+
+        def renaming_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not renamed:
                 renamed.append(True)
                 out_dir.rename(moved)
-            return real_replace(src, dst, **kwargs)
+            return result
 
         def no_proc_readlink(path, *args, **kwargs):
             if str(path).startswith("/proc/self/fd/"):
@@ -1250,9 +1267,6 @@ class AuditPageTest(unittest.TestCase):
                                     expected_id)
             page_calls.append(True)
             if len(page_calls) == 1:
-                return real_link_fd(fd, page_name, dir_fd,
-                                    expected_id)
-            if len(page_calls) == 2:
                 return False
             result = real_link_fd(fd, page_name, dir_fd,
                                   expected_id)
@@ -1270,13 +1284,13 @@ class AuditPageTest(unittest.TestCase):
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
                 mock.patch.object(module, "_link_fd_into",
                                   removing_link_fd), \
-                mock.patch.object(os, "replace",
-                                  renaming_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  renaming_exchange), \
                 mock.patch.object(os, "readlink",
                                   no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
-        self.assertEqual(len(page_calls), 3)
+        self.assertEqual(len(page_calls), 2)
         self.assertTrue(removed)
         self.assertEqual(code, 4, buf.getvalue())
         self.assertNotIn("page_sha256", buf.getvalue())
@@ -1357,11 +1371,14 @@ class AuditPageTest(unittest.TestCase):
         real_readlink = os.readlink
         swapped = []
 
-        def renaming_replace(src, dst, **kwargs):
-            if not swapped:
+        real_exchange = module._rename_exchange
+
+        def renaming_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not swapped:
                 swapped.append(True)
                 out_dir.rename(moved)
-            return real_replace(src, dst, **kwargs)
+            return result
 
         def no_proc_readlink(path, *args, **kwargs):
             if str(path).startswith("/proc/self/fd/"):
@@ -1370,7 +1387,8 @@ class AuditPageTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "replace", renaming_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  renaming_exchange), \
                 mock.patch.object(os, "readlink", no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
@@ -2147,7 +2165,7 @@ class AuditPageTest(unittest.TestCase):
         substituted = []
 
         def flaky_link_fd(fd, page_name, dir_fd, expected_id):
-            if page_name == "eia-audit.md" and not failed_once:
+            if page_name.startswith(".trash-") and not failed_once:
                 failed_once.append(True)
                 return False
             return real_link_fd(fd, page_name, dir_fd, expected_id)
@@ -2192,11 +2210,12 @@ class AuditPageTest(unittest.TestCase):
         real_link = os.link
         replaced = []
 
-        def replacing_link(src, dst, **kwargs):
-            result = real_link(src, dst, **kwargs)
-            if str(dst) == "eia-audit.md" and not replaced:
+        real_exchange = module._rename_exchange
+
+        def replacing_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not replaced:
                 replaced.append(True)
-                dir_fd = kwargs["dst_dir_fd"]
                 for name in os.listdir(dir_fd):
                     if name.startswith(".bak-"):
                         os.unlink(name, dir_fd=dir_fd)
@@ -2209,7 +2228,8 @@ class AuditPageTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "link", replacing_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  replacing_exchange), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertTrue(replaced)
@@ -2264,27 +2284,20 @@ class AuditPageTest(unittest.TestCase):
             if page_name != "eia-audit.md":
                 return real_link_fd(fd, page_name, dir_fd,
                                     expected_id)
+            # The commit publishes by atomic exchange:
+            # the first page-name link is the
+            # rollback's backup link, the second is
+            # the copy's publication.
             page_calls.append(True)
-            if len(page_calls) == 1:
-                return real_link_fd(fd, page_name, dir_fd,
-                                    expected_id)
-            if len(page_calls) == 3:
+            if len(page_calls) == 2:
                 install_writer(dir_fd)
             return False
 
-        def racing_link(src, dst, **kwargs):
-            if str(src).startswith(".tmp-") and \
-                    str(dst) == "eia-audit.md":
-                dir_fd = kwargs["dst_dir_fd"]
-                try:
-                    os.unlink(dst, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-                result = real_link(src, dst, **kwargs)
-                install_writer(dir_fd)
-                return result
-            result = real_link(src, dst, **kwargs)
-            if not renamed and str(dst) == "eia-audit.md":
+        real_exchange = module._rename_exchange
+
+        def racing_exchange(dir_fd, name_a, name_b):
+            result = real_exchange(dir_fd, name_a, name_b)
+            if result and not renamed:
                 renamed.append(True)
                 out_dir.rename(moved)
             return result
@@ -2293,12 +2306,13 @@ class AuditPageTest(unittest.TestCase):
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
                 mock.patch.object(module, "_link_fd_into",
                                   racing_link_fd), \
-                mock.patch.object(os, "link", racing_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  racing_exchange), \
                 mock.patch.object(os, "readlink",
                                   no_proc_readlink), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
-        self.assertEqual(len(page_calls), 3)
+        self.assertEqual(len(page_calls), 2)
         self.assertEqual(code, 4, buf.getvalue())
         self.assertNotIn("page_sha256", buf.getvalue())
         self.assertEqual((moved / "eia-audit.md").read_text(),
@@ -2428,28 +2442,31 @@ class AuditPageTest(unittest.TestCase):
         real_replace = os.replace
         displaced = []
 
-        def displacing_replace(src, dst, **kwargs):
-            dir_fd = kwargs.get("src_dir_fd")
-            if dir_fd is not None and not displaced and \
-                    str(src) == "eia-audit.md" and \
-                    str(dst).startswith(".trash-"):
+        real_exchange = module._rename_exchange
+
+        def displacing_exchange(dir_fd, name_a, name_b):
+            if not displaced:
                 displaced.append(True)
-                os.unlink(src, dir_fd=dir_fd)
-                fd = os.open(src, os.O_CREAT | os.O_WRONLY,
+                os.unlink("eia-audit.md", dir_fd=dir_fd)
+                fd = os.open("eia-audit.md",
+                             os.O_CREAT | os.O_WRONLY,
                              0o600, dir_fd=dir_fd)
                 os.write(fd, b"competing entry\n")
                 os.close(fd)
-                result = real_replace(src, dst, **kwargs)
-                fd = os.open(src, os.O_CREAT | os.O_WRONLY,
+                result = real_exchange(dir_fd, name_a, name_b)
+                os.unlink("eia-audit.md", dir_fd=dir_fd)
+                fd = os.open("eia-audit.md",
+                             os.O_CREAT | os.O_WRONLY,
                              0o600, dir_fd=dir_fd)
                 os.write(fd, b"second writer\n")
                 os.close(fd)
                 return result
-            return real_replace(src, dst, **kwargs)
+            return real_exchange(dir_fd, name_a, name_b)
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(os, "replace", displacing_replace), \
+                mock.patch.object(module, "_rename_exchange",
+                                  displacing_exchange), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertTrue(displaced)
@@ -2585,7 +2602,7 @@ class AuditPageTest(unittest.TestCase):
         write_failed = []
 
         def flaky_link_fd(fd, page_name, dir_fd, expected_id):
-            if page_name == "eia-audit.md" and not failed_once:
+            if page_name.startswith(".trash-") and not failed_once:
                 failed_once.append(True)
                 return False
             return real_link_fd(fd, page_name, dir_fd, expected_id)
@@ -2682,13 +2699,211 @@ class AuditPageTest(unittest.TestCase):
             code = module.main(["run.py", "eia-audit"])
         self.assertTrue(restage_fds)
         self.assertEqual(code, 4, buf.getvalue())
+        # Rollback restores the canonical page itself:
+        # the previous bytes sit at self.page, not
+        # merely under some backup name in the folder.
+        self.assertTrue(self.page.is_file(),
+                        os.listdir(self.root / "audit-page"))
+        self.assertEqual(self.page.read_text(), "previous page\n")
+
+
+    def test_registry_fifo_fails_fast_and_operator_file_survives(self):
+        # A FIFO at the registry pathname must not hang
+        # a registry write, and an operator file there
+        # ("notes") is not this tool's registry: a run
+        # leaves both untouched instead of appending,
+        # truncating, or unlinking them.
+        import stat as stat_mod
+        (self.root / "audit-page").mkdir()
+        out = self.root / "audit-page"
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        registry = out / f".own-{tag}.tmp"
+        registry.write_text("notes\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertEqual(registry.read_text(), "notes\n")
+        registry.unlink()
+        os.mkfifo(registry)
+        result = subprocess.run(
+            [sys.executable, str(TOOL), "eia-audit"],
+            capture_output=True, text=True, timeout=30,
+            env=dict(os.environ,
+                     AUDIT_PAGE_WORK_ROOT=str(self.root)))
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertTrue(stat_mod.S_ISFIFO(registry.stat().st_mode))
+
+    def test_owned_empty_registry_is_cleaned_up(self):
+        # A registry this tool created (header only, no
+        # live records) is still removed by a run; an
+        # owned registry records scratch it created.
+        (self.root / "audit-page").mkdir()
+        out = self.root / "audit-page"
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        registry = out / f".own-{tag}.tmp"
+        registry.write_text(f"# audit-page registry {tag}\n")
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        self.assertFalse(registry.exists())
+
+    def test_restore_captured_rejects_a_swapped_capture(self):
+        # A capture name swapped before the restore is
+        # never installed when the caller names the
+        # identity it captured.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        captured = out / ".trash-x.tmp"
+        captured.write_text("previous page\n")
+        st = captured.stat()
+        expected = (st.st_dev, st.st_ino)
+        captured.unlink()
+        captured.write_text("substitute\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            restored = module._restore_captured(
+                dir_fd, ".trash-x.tmp", "eia-audit.md", expected)
+        finally:
+            os.close(dir_fd)
+        self.assertFalse(restored)
+        self.assertFalse((out / "eia-audit.md").exists())
+        self.assertEqual(captured.read_text(), "substitute\n")
+
+    def test_restore_captured_restores_the_symlink_itself(self):
+        # Restoring a captured symlink installs the
+        # link entry, not a hard link to its target.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        (out / "target.txt").write_text("target\n")
+        captured = out / ".trash-x.tmp"
+        os.symlink("target.txt", captured)
+        link_id = (captured.lstat().st_dev,
+                   captured.lstat().st_ino)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            restored = module._restore_captured(
+                dir_fd, ".trash-x.tmp", "eia-audit.md", link_id)
+        finally:
+            os.close(dir_fd)
+        self.assertTrue(restored)
+        page = out / "eia-audit.md"
+        self.assertTrue(page.is_symlink())
+        self.assertEqual(os.readlink(page), "target.txt")
+        self.assertFalse(captured.exists())
+
+    def test_rerun_replaces_page_without_an_absent_window(self):
+        # An ordinary rerun publishes by atomic
+        # exchange: the exchange is what installs the
+        # new page, and the previous page is exchanged
+        # out under the capture name.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        exchanges = []
+        real_exchange = module._rename_exchange
+
+        def recording_exchange(dir_fd, name_a, name_b):
+            exchanges.append((name_a, name_b))
+            return real_exchange(dir_fd, name_a, name_b)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_rename_exchange",
+                                  recording_exchange), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertTrue(exchanges)
+        self.assertNotEqual(self.page.read_text(), "previous page\n")
+
+    def test_competing_update_during_publish_is_preserved(self):
+        # A competing writer replaces the page between
+        # the backup and the atomic exchange: the
+        # exchange swaps the competing entry out, the
+        # publish swaps it back, and the run refuses
+        # without displacing it.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_exchange = module._rename_exchange
+        swapped = []
+
+        def competing_exchange(dir_fd, name_a, name_b):
+            if not swapped:
+                swapped.append(True)
+                staging = self.root / "audit-page" / ".peer.tmp"
+                staging.write_text("competing update\n")
+                os.replace(staging, self.page)
+            return real_exchange(dir_fd, name_a, name_b)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_rename_exchange",
+                                  competing_exchange), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertEqual(self.page.read_text(),
+                         "competing update\n")
         survivors = []
         for name in os.listdir(self.root / "audit-page"):
             path = self.root / "audit-page" / name
             if path.is_file() and \
                     path.read_text() == "previous page\n":
                 survivors.append(name)
-        self.assertTrue(survivors, os.listdir(self.root / "audit-page"))
+        self.assertTrue(survivors,
+                        os.listdir(self.root / "audit-page"))
+
+    def test_receipt_failure_after_backup_name_removed_restores(self):
+        # The backup name is removed after the commit
+        # and receipt validation then fails: rollback
+        # still restores the previous page at the
+        # canonical path instead of freeing it with
+        # the recovery descriptor.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        out = self.root / "audit-page"
+        real_effective = module._effective_dir_path
+
+        def removing_effective(dir_fd, fallback):
+            for name in os.listdir(out):
+                if name.startswith(".bak-"):
+                    os.unlink(out / name)
+            staging = out / ".peer.tmp"
+            staging.write_text("competing update\n")
+            os.replace(staging, self.page)
+            raise OSError("output folder cannot be named")
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  removing_effective), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        # The competing page stays; the previous page
+        # survives under a backup name the error
+        # truthfully names.
+        self.assertEqual(self.page.read_text(),
+                         "competing update\n")
+        kept = [name for name in os.listdir(out)
+                if name.startswith(".bak-")
+                and (out / name).read_text() == "previous page\n"]
+        self.assertEqual(len(kept), 1, os.listdir(out))
+        self.assertIn(kept[0], buf.getvalue())
 
     def test_superseded_restage_files_are_cleaned_before_return(self):
         # The descriptor link fails twice and then
@@ -2749,23 +2964,27 @@ class AuditPageTest(unittest.TestCase):
             return fd
 
         competed = []
+        real_exchange = module._rename_exchange
 
-        def competing_link(fd, page_name, dir_fd, expected_id):
+        def competing_exchange(dir_fd, name_a, name_b):
             if not competed:
-                # A peer takes the freed destination
-                # name, so restoration must refuse to
-                # overwrite it.
+                # A peer installs its page at the
+                # destination in the commit instant,
+                # so publication must preserve it
+                # instead of overwriting it.
                 competed.append(True)
-                peer = os.open(page_name, os.O_CREAT | os.O_WRONLY,
+                os.unlink("eia-audit.md", dir_fd=dir_fd)
+                peer = os.open("eia-audit.md",
+                               os.O_CREAT | os.O_WRONLY,
                                0o600, dir_fd=dir_fd)
                 os.write(peer, b"competing page\n")
                 os.close(peer)
-            return False
+            return real_exchange(dir_fd, name_a, name_b)
 
         with mock.patch.dict(os.environ,
                              {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
-                mock.patch.object(module, "_link_fd_into",
-                                  competing_link), \
+                mock.patch.object(module, "_rename_exchange",
+                                  competing_exchange), \
                 mock.patch.object(os, "open", replacing_open), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
