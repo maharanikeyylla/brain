@@ -2457,6 +2457,52 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["refused"])
         self.assertEqual(self.tick_module._load_deferred(), [])
 
+    def test_a_deadline_skip_whose_hold_expires_before_retention_is_refused(self):
+        # The hold is still inside its limit when
+        # the deadline skip is decided, then
+        # expires before the retention check: the
+        # skipped reply must meet the expiry
+        # refusal — never _landed() as sent.
+        item = {"tick": "t", "n": 0, "do": "reply_x",
+                "intent": {"do": "reply_x", "to": "111", "text": "words"},
+                "deferred_at": T0, "rule": "paced"}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([item])
+        self.at(3590)
+        clock = {"now": 1000.0}
+        real_save = self.tick_module._save_deferred
+
+        def slow_save(items):
+            real_save(items)
+            clock["now"] = 2000.0
+
+        reads = {"after_deadline": 0}
+
+        def now():
+            # Once the beat deadline has passed,
+            # the first clock read (the skip
+            # decision) still sees the hold inside
+            # its limit; the next read (the
+            # retention check) sees it expired.
+            if clock["now"] >= 2000.0:
+                reads["after_deadline"] += 1
+                if reads["after_deadline"] > 1:
+                    return T0 + 3610
+            return T0 + 3590
+
+        with mock.patch.object(self.tick_module.time, "monotonic", side_effect=lambda: clock["now"]), \
+                mock.patch.object(self.tick_module.hand, "now", side_effect=now), \
+                mock.patch.object(self.tick_module, "_save_deferred", side_effect=slow_save), \
+                mock.patch.object(self.tick_module, "_send") as send:
+            got = self.tick_module.resume(1500.0)
+        send.assert_not_called()
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertIn("too old to send", got[0]["result"]["refused"])
+        self.assertEqual(self.tick_module._load_deferred(), [])
+
     def test_a_held_replay_whose_reinsertion_fails_is_not_called_deferred(self):
         # Dispatch consumed the reply from the
         # queue; the hand holds it again, but the

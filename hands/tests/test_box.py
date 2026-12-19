@@ -334,6 +334,40 @@ class BrokerServeTest(Scratch):
         self.assertFalse(ready.exists())
         self.assertEqual(order, ["close"])
 
+    def test_a_failed_readiness_clear_exits_without_closing_the_socket(self):
+        # Both the readiness write and the
+        # unlink fallback fail: the record
+        # still names this live instance, so
+        # the socket must stay bound and the
+        # process exit — closing the socket
+        # while alive would let a new listener
+        # inherit a port the client's liveness
+        # check still passes for this instance.
+        import unittest.mock
+        import broker
+
+        class Exited(Exception):
+            pass
+
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        ready = self.root / "state" / "home" / ".broker-ready"
+        ready.mkdir(parents=True)
+        write = unittest.mock.Mock(side_effect=OSError("full"))
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker, "home", return_value=ready.parent), \
+                unittest.mock.patch.object(broker.mind_home, "write", write), \
+                unittest.mock.patch.object(broker.os, "_exit", side_effect=Exited) as exit_:
+            with self.assertRaises(Exited):
+                broker.serve()
+        self.assertEqual(write.call_count, 2)
+        exit_.assert_called_once_with(1)
+        server.server_close.assert_not_called()
+
 
 @unittest.skipUnless(jail.available(), "this kernel has no Landlock (ABI 3) to jail with")
 class JailTest(Scratch):

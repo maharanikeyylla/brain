@@ -3296,6 +3296,26 @@ def resume(deadline: float) -> list[Json]:
                         kept_item.pop("may_have_published", None)
                 kept.append(kept_item)
             else:
+                if paced and paced.get("deadline_skip"):
+                    # The hold expired between the
+                    # deadline-skip decision above and
+                    # this retention check: dispatch
+                    # never started, so the skip meets
+                    # the same expiry refusal the
+                    # decision check raises — never
+                    # _landed() as a sent reply.
+                    held_by_now = item.get("rule") or PACED.get(do)
+                    if create_uncertain:
+                        raise ValueError("held an hour and whether GitHub accepted it is still unknown: "
+                                         "the issue may already have been published, so it was not sent again")
+                    if held_by_now == JUDGE_OUTAGE:
+                        raise ValueError("held an hour: the content guard's judge could not be reached "
+                                         "(a model outage, not your words), so it was not sent")
+                    if held_by_now == "open_not_sent":
+                        raise ValueError("held an hour: the hand could not record its intent, "
+                                         "so the issue was not sent")
+                    raise ValueError(f"{held_by_now or 'held'}: held {keep // 60} minutes without going out; "
+                                     "too old to send as it was written")
                 entry["paced"].pop("deferred", None)
                 final = out.get("result") if isinstance(out.get("result"), dict) else out
                 preview = code == 0 and (bool(final.get("dry_run"))

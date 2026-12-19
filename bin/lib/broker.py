@@ -2579,19 +2579,38 @@ def serve() -> int:
         # port — so the record is cleared first,
         # and only then is the port released for
         # whatever binds it next. A failed clear
-        # falls back to unlinking the record; if
-        # even that fails the socket still closes
-        # (this process is ending either way), and
-        # the stale record names an instance the
-        # client's liveness check refuses.
-        try:
-            mind_home.write((), ".broker-ready", "", 0o644)
-        except OSError:
+        # falls back to unlinking the record and
+        # retries once; if readiness still cannot
+        # be invalidated, the socket stays bound
+        # and this process exits without
+        # server_close(): while the record names
+        # a live instance the client's liveness
+        # check passes, so the port must not be
+        # released for a new listener until the
+        # instance it names is gone. Exiting
+        # drops the socket and the port lock
+        # with the process, and the stale record
+        # then names an instance the liveness
+        # check refuses.
+        cleared = False
+        for _attempt in range(2):
             try:
-                (home() / ".broker-ready").unlink(missing_ok=True)
+                mind_home.write((), ".broker-ready", "", 0o644)
+                cleared = True
+                break
             except OSError:
-                print("[broker] could not clear .broker-ready before closing; "
-                      "clients fail closed on the dead instance", file=sys.stderr)
+                try:
+                    (home() / ".broker-ready").unlink(missing_ok=True)
+                    cleared = True
+                    break
+                except OSError:
+                    continue
+        if not cleared:
+            print("[broker] could not clear .broker-ready before closing; "
+                  "exiting with the socket still bound so no new listener "
+                  "inherits a live instance's port", file=sys.stderr)
+            sys.stderr.flush()
+            os._exit(1)
         server.server_close()
         # The record goes before the lock does, and
         # only while it still names this instance: a
