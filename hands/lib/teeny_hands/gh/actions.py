@@ -2802,7 +2802,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         back = None
                     confirmed = back is not None and back.get("state") == "closed"
                 if not confirmed:
-                    return _compensation_owed({"restore_failed": True}, target_state="unknown")
+                    # The readback did not confirm the compensation, but a
+                    # usable one did confirm the target's state: report
+                    # what it showed ("open") beside the failure, and
+                    # keep "unknown" only for a read that failed or
+                    # carries no usable state.
+                    observed = (back.get("state")
+                                if isinstance(back, dict)
+                                and isinstance(back.get("state"), str) and back.get("state")
+                                else "unknown")
+                    return _compensation_owed({"restore_failed": True}, target_state=observed)
                 _record("close-issue", repo, False, number, url=witness.get("html_url"))
                 _forget_issues()
                 return {**base, "reopened": True, "undo_unconfirmed": True,
@@ -3021,44 +3030,49 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if target_now is None or target_now.get("state") != "open":
                     return False
                 witness = effective_witness
+                # The ledger witness is probed by the
+                # standing closure's stamp, so an open
+                # target carries none yet. Probe by the
+                # caller witness's stamp when one was
+                # supplied, and let only this hand's own
+                # recorded witness — agreeing with the
+                # caller's — name the closure. When the
+                # original close response never reached
+                # the caller there is no caller witness
+                # to probe by: the event history below
+                # then names the candidate closures, and
+                # the ledger is probed at each closed
+                # event's stamp instead, accepting only
+                # a recorded witness whose own stamp
+                # matches that event. Either way only
+                # this hand's recorded witness settles;
+                # caller-supplied evidence alone never
+                # does.
+                recover_from_history = False
                 if witness is None:
-                    # The ledger witness is probed by
-                    # the standing closure's stamp, so
-                    # an open target carries none yet:
-                    # probe the ledger by the caller
-                    # witness's stamp instead, and let
-                    # only this hand's own recorded
-                    # witness — agreeing with the
-                    # caller's — name the closure. An
-                    # unbacked caller witness settles
-                    # nothing.
                     if caller_witness is None:
-                        return False
-                    try:
-                        probe = datetime.fromisoformat(
-                            str(caller_witness["witness_closed_at"]).replace("Z", "+00:00"))
-                    except ValueError:
-                        return False
-                    if probe.tzinfo is None:
-                        return False
-                    recorded = _close_intent_at(
-                        repo, number, survivor, probe.timestamp() + 300)[5]
-                    if not isinstance(recorded, dict) \
-                            or recorded.get("witness_title") != caller_witness["witness_title"] \
-                            or recorded.get("witness_closed_at") != caller_witness["witness_closed_at"]:
-                        return False
-                    witness = recorded
-                if target_now.get("title") != witness["witness_title"] \
+                        recover_from_history = True
+                    else:
+                        try:
+                            probe = datetime.fromisoformat(
+                                str(caller_witness["witness_closed_at"]).replace("Z", "+00:00"))
+                        except ValueError:
+                            return False
+                        if probe.tzinfo is None:
+                            return False
+                        recorded = _close_intent_at(
+                            repo, number, survivor, probe.timestamp() + 300)[5]
+                        if not isinstance(recorded, dict) \
+                                or recorded.get("witness_title") != caller_witness["witness_title"] \
+                                or recorded.get("witness_closed_at") != caller_witness["witness_closed_at"]:
+                            return False
+                        witness = recorded
+                if witness is not None and target_now.get("title") != witness["witness_title"] \
                         and not _reopen_witness_matches(target_now):
                     return False
                 try:
                     own_login = _own_identity(gh)
                 except Exception:  # noqa: BLE001 - unverified stays handed off
-                    return None
-                try:
-                    witness_t = datetime.fromisoformat(
-                        str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
-                except ValueError:
                     return None
                 sequence: list[tuple[float, str, str]] = []
                 complete = False
@@ -3094,6 +3108,40 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         break
                 if not complete:
                     return None
+                if recover_from_history:
+                    # No caller witness survived: recover
+                    # this hand's recorded witness from
+                    # the history itself. Each closed
+                    # event probes the ledger by the
+                    # checkpoint identity (repo, number,
+                    # survivor); only a recorded witness
+                    # whose stamp matches that event
+                    # names the closure.
+                    for at, kind, _login in sequence:
+                        if kind != "closed":
+                            continue
+                        recorded = _close_intent_at(
+                            repo, number, survivor, at + 300)[5]
+                        if not isinstance(recorded, dict):
+                            continue
+                        try:
+                            recorded_t = datetime.fromisoformat(
+                                str(recorded.get("witness_closed_at")).replace("Z", "+00:00")).timestamp()
+                        except (ValueError, AttributeError):
+                            continue
+                        if abs(recorded_t - at) <= 1:
+                            witness = recorded
+                            break
+                    if witness is None:
+                        return False
+                    if target_now.get("title") != witness["witness_title"] \
+                            and not _reopen_witness_matches(target_now):
+                        return False
+                try:
+                    witness_t = datetime.fromisoformat(
+                        str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return None
                 witness_idx = None
                 for j, (at, kind, _login) in enumerate(sequence):
                     if kind == "closed" and abs(at - witness_t) <= 1:
@@ -3114,9 +3162,35 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if len(sequence) - 1 <= witness_idx \
                         or last_login.lower() == own_login.lower():
                     return False
+                # The history is read after target_now:
+                # an operator who closed, retitled, and
+                # reopened inside that window leaves a
+                # history ending in a foreign reopen
+                # while the issue stands open under a
+                # title that is not the lane's ask.
+                # Read the target once more and settle
+                # only under a title this hand recorded
+                # (the witness title, or the persisted
+                # reopen witness the entry check already
+                # accepts); anything else stays pending.
+                try:
+                    current = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - unverified stays handed off
+                    return None
+                if current is None or current.get("state") != "open" \
+                        or (current.get("title") != witness["witness_title"]
+                            and not _reopen_witness_matches(current)):
+                    return None
                 return True
 
             def _left_open_settled() -> Json:
+                # The settled target stands open again:
+                # an ordinary listing cached while it
+                # stood closed would omit it for the
+                # rest of the cache TTL, so the listing
+                # is invalidated as on every other
+                # confirmed state change.
+                _forget_issues()
                 return {"operator_handoff_settled": True, "left_open": True,
                         "target_state": "open",
                         "number": number, "survivor": survivor}

@@ -1715,7 +1715,8 @@ class IssueTest(Scratch):
 
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
-                         reply_title=True, reply_empty=False, guard_fails_after_confirm=False):
+                         reply_title=True, reply_empty=False, guard_fails_after_confirm=False,
+                         readback_fails=False):
         # The retitle lands before the reopen PATCH
         # answers: the PATCH reply itself carries the
         # repurposed title at the reopen's stamp, and
@@ -1775,6 +1776,20 @@ class IssueTest(Scratch):
                           close_reply,
                           when=lambda seen: seen.json().get("state") == "closed"
                           and box["updated_at"].endswith("12:02:00Z"))
+        if readback_fails:
+            # The guard read of the reopened issue
+            # answers; the compensating close's
+            # readback (the next open read) fails.
+            open_reads = {"n": 0}
+
+            def readback_fails_now(seen):
+                if box["state"] != "open" or not box["updated_at"].endswith("12:02:00Z"):
+                    return False
+                open_reads["n"] += 1
+                return open_reads["n"] > 1
+
+            self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                          {"message": "Server Error"}, status=500, when=readback_fails_now)
         return actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                     "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
 
@@ -1999,7 +2014,25 @@ class IssueTest(Scratch):
         self.assertEqual((out["reopened"], out["undo_unconfirmed"],
                           out["classification_changed"], out["restore_failed"]),
                          (True, True, True, True))
-        self.assertEqual(out["target_state"], "unknown")
+        # The readback showed the issue open: that
+        # observed state rides the answer beside
+        # restore_failed, not "unknown".
+        self.assertEqual(out["target_state"], "open")
+        self.assertNotIn("reclosed", out)
+        self.assertNotIn("close-issue", [r["verb"] for r in ledger()])
+
+    def test_an_unconfirmed_compensating_close_with_an_unreadable_readback_stays_unknown(self):
+        # The compensating close is unconfirmed and
+        # its readback cannot be read either: no
+        # state was observed, so the answer keeps
+        # "unknown" beside restore_failed and still
+        # records no close.
+        out = self._retitled_reopen(
+            close_reply={"number": 41, "state": "open",
+                         "updated_at": "2026-12-16T12:02:00Z",
+                         "closed_at": None, "html_url": "u41"},
+            readback_fails=True)
+        self.assertEqual((out["restore_failed"], out["target_state"]), (True, "unknown"))
         self.assertNotIn("reclosed", out)
         self.assertNotIn("close-issue", [r["verb"] for r in ledger()])
 
@@ -3067,6 +3100,100 @@ class IssueTest(Scratch):
                                    "close_not_before": "2026-12-16T12:00:00Z"})
         self.assertEqual(out["operator_handoff"], True)
         self.assertNotIn("left_open", out)
+
+    def _left_open_call(self, **over):
+        body = {"repo": "tiny-terminal/brain", "number": 41, "survivor": 40,
+                "reopen_owed": True, "recovery_owner": "outage-asks",
+                "recovery_nonce": "0123456789abcdef0123456789abcdef",
+                "expect_title_prefix": "the standing ask",
+                "expect_creator": "tiny-terminal",
+                "close_not_before": "2026-12-16T12:00:00Z"}
+        body.update(over)
+        return actions.close_issue(body)
+
+    def _left_open_routes(self, closed_at="2026-12-16T12:01:00Z"):
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "repurposed by an operator",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z", "closed_at": None,
+                       "html_url": "u41", "body": "b"})
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": closed_at,
+                        "actor": {"login": "tiny-terminal"}},
+                       {"event": "reopened", "created_at": "2026-12-16T12:03:00Z",
+                        "actor": {"login": "an-operator"}}])
+
+    def test_a_left_open_handoff_settles_when_the_close_response_was_lost(self):
+        # The original close response never reached
+        # the caller, so the recovery carries no
+        # caller witness. The event history names
+        # the closure and this hand's own recorded
+        # witness matches it, so the left-open
+        # handoff still settles instead of
+        # deadlocking on the lost response.
+        self._witness_recovery_setup()
+        self._left_open_routes()
+        out = self._left_open_call()
+        self.assertEqual((out["operator_handoff_settled"], out["left_open"],
+                          out["target_state"]), (True, True, "open"))
+
+    def test_a_left_open_history_without_a_recorded_witness_settles_nothing(self):
+        # The history's closure matches no witness
+        # this hand recorded (its stamp is not the
+        # recorded closure's): recovery from
+        # history accepts only the hand's own
+        # recorded witness, so the pair keeps
+        # handing off.
+        self._witness_recovery_setup()
+        self._left_open_routes(closed_at="2026-12-16T12:04:00Z")
+        out = self._left_open_call()
+        self.assertNotIn("left_open", out)
+        self.assertNotIn("operator_handoff_settled", out)
+
+    def test_a_retitle_after_the_history_read_does_not_settle_left_open(self):
+        # The history ends in a foreign reopen, but
+        # by the time it was read the operator had
+        # retitled the issue again: it stands open
+        # under a third title this hand never
+        # recorded, so the left-open settlement
+        # must not land.
+        self._witness_recovery_setup()
+        self._left_open_routes()
+        seen_events = {"hit": False}
+
+        def mark_events(seen):
+            seen_events["hit"] = True
+            return False
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [], when=mark_events)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "a third title entirely",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:04:00Z", "closed_at": None,
+                       "html_url": "u41", "body": "b"},
+                      when=lambda seen: seen_events["hit"])
+        out = self._left_open_call(witness_title="repurposed by an operator",
+                                   witness_closed_at="2026-12-16T12:01:00Z")
+        self.assertNotIn("left_open", out)
+        self.assertEqual(out["operator_handoff"], True)
+
+    def test_a_left_open_settlement_invalidates_the_ordinary_listing(self):
+        # The settled target stands open again: a
+        # listing cached while it stood closed
+        # would omit it for the cache TTL, so the
+        # settlement forgets the ordinary listing
+        # like every other confirmed state change.
+        self._witness_recovery_setup()
+        self._left_open_routes()
+        with mock.patch.object(actions.cache, "forget",
+                               wraps=actions.cache.forget) as forget:
+            out = self._left_open_call(witness_title="repurposed by an operator",
+                                       witness_closed_at="2026-12-16T12:01:00Z")
+        self.assertEqual(out["left_open"], True)
+        forget.assert_called_with("issues", "tiny-terminal/brain")
 
     def test_a_witness_reopen_under_the_ask_title_stays_unconfirmed(self):
         # The witness undo's reopen PATCH answers

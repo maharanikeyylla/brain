@@ -1674,12 +1674,30 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 # ask and left it open under its new
                 # title: that decision settles the
                 # handoff, so the pair releases and a
-                # still-down lane may file its
-                # replacement ask this run instead of
-                # waiting on an acknowledgment that
-                # already happened.
+                # still-down lane files a replacement
+                # ask this run. The operator settled
+                # the repurposed issue, not the lane:
+                # this is the tool's own notification
+                # loss, never the person's
+                # acknowledgement of the outage, so —
+                # as on the restore path below — the
+                # retirement is recorded and the lane's
+                # one replacement is restored instead of
+                # letting the asked-state branch read
+                # the missing ask as acknowledged. The
+                # failed-open budget is untouched: a
+                # lane whose attempts are spent still
+                # stops at ask_failed.
+                record["dup_retired"] = {"target": owed, "survivor": survivor,
+                                         "reason": "operator_left_open", "at": fmt_time(now())}
                 clear_pair()
                 record["dup_pending"] = len(matches) > 1
+                record["reopens"] = 0
+                if checkpoint is not None:
+                    try:
+                        checkpoint()
+                    except OSError:
+                        pass  # the run's final save still carries it
                 errors.append(f"{lane}: ask #{owed} stands open under its new title "
                               "by an operator's decision; the pair is released")
                 return

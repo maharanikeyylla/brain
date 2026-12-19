@@ -1830,6 +1830,89 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(health._adopt_existing_notice(alarm, notice), "adopted")
         self.assertEqual(alarm["issue"], 41)
 
+    def _filler_page(self, n=100):
+        return [{"number": 1000 + i, "state": "open", "title": f"unrelated filing {i}",
+                 "user": {"login": "tiny-terminal"}, "html_url": "u",
+                 "body": "", "created_at": "2026-11-11T12:30:00Z"} for i in range(n)]
+
+    def test_adoption_pages_past_the_first_hundred(self):
+        # The same-incident filing sits beyond the
+        # first hundred creator listings: adoption
+        # pages the whole listing and adopts it
+        # instead of opening a second notice.
+        notice = health._issue({"first_failed_at": T0, "failures": 2,
+                                "last_error": "HTTP 401"}, 0, {})
+        self.gh.route("GET", ISSUES, self._filler_page(),
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open", "title": notice["title"],
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": f"- failing since: {health._when(T0)}\n",
+                        "created_at": "2026-11-11T12:05:00Z"}],
+                      when=lambda seen: seen.query.get("page") == "2")
+        alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0,
+                 "first_failed_at": T0, "recovered_at": T0 + 900}
+        self.assertEqual(health._adopt_existing_notice(alarm, notice), "adopted")
+        self.assertEqual(alarm["issue"], 41)
+        pages = [r.query.get("page") for r in self.gh.requests("GET", ISSUES)]
+        self.assertIn("2", pages)
+
+    def test_an_incomplete_adoption_listing_stays_pending(self):
+        # Page two cannot be read: the listing is
+        # incomplete, so absence is unproven and
+        # the record stays pending instead of a
+        # duplicate notice being opened.
+        notice = health._issue({"first_failed_at": T0, "failures": 2,
+                                "last_error": "HTTP 401"}, 0, {})
+        self.gh.route("GET", ISSUES, self._filler_page(),
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", ISSUES, {"message": "Server Error"}, status=500,
+                      when=lambda seen: seen.query.get("page") == "2")
+        alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0,
+                 "first_failed_at": T0, "recovered_at": T0 + 900}
+        self.assertEqual(health._adopt_existing_notice(alarm, notice), "unreadable")
+        self.assertNotIn("issue", alarm)
+
+    def _legacy_alarm_notice(self):
+        alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
+                 "stale_jobs": ["job-a"], "cron_roster": ["job-a"],
+                 "recovered_at": T0 + 900,
+                 "rollback_issue": {"number": 41, "repo": "tiny-terminal/brain",
+                                    "closed": True, "recovery_commented": True,
+                                    "close_attempted_at": T0 + 1200}}
+        notice = {"repo": "tiny-terminal/brain",
+                  "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
+                  "body": "stuck."}
+        return alarm, notice
+
+    def test_legacy_adoption_pages_past_the_first_hundred(self):
+        # The bound legacy filing sits on page
+        # two: legacy adoption pages the whole
+        # creator listing and adopts it.
+        alarm, notice = self._legacy_alarm_notice()
+        self.gh.route("GET", ISSUES, self._filler_page(),
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", ISSUES,
+                      [{"number": 41, "state": "open",
+                        "title": "Teeny's cron jobs stopped running (since 2026-11-11T11:30:00Z)",
+                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
+                        "body": "- stuck: job-a (next run was 2026-11-11T11:30:00Z)",
+                        "created_at": "2026-11-11T12:05:00Z"}],
+                      when=lambda seen: seen.query.get("page") == "2")
+        self.assertEqual(health._adopt_legacy_cron_notice(alarm, notice), "adopted")
+        self.assertEqual(alarm["issue"], 41)
+
+    def test_an_incomplete_legacy_listing_stays_pending(self):
+        # Page two cannot be read: legacy adoption
+        # proves no absence and stays pending.
+        alarm, notice = self._legacy_alarm_notice()
+        self.gh.route("GET", ISSUES, self._filler_page(),
+                      when=lambda seen: seen.query.get("page") == "1")
+        self.gh.route("GET", ISSUES, {"message": "Server Error"}, status=500,
+                      when=lambda seen: seen.query.get("page") == "2")
+        self.assertEqual(health._adopt_legacy_cron_notice(alarm, notice), "unreadable")
+        self.assertIsNone(alarm["issue"])
+
     def test_a_same_minute_model_filing_from_an_earlier_incident_does_not_bind(self):
         # Two incidents start inside one minute: the
         # first fails at 12:00:10 and its notice is

@@ -1609,6 +1609,43 @@ class OutageAsksTest(unittest.TestCase):
         self.assertTrue(any("stands open under its new title" in e for e in out["errors"]), out)
         self.assertTrue(any("pair is released" in e for e in out["errors"]), out)
 
+    def test_a_left_open_settlement_is_not_read_as_acknowledged(self):
+        # The operator settled the repurposed
+        # issue, not the lane: with the pair
+        # released and no matching ask standing,
+        # the still-down lane files a fresh ask
+        # instead of the missing ask being read
+        # as the person's acknowledgement (the
+        # lane had already spent its one reopen).
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator",
+                                     "witness_closed_at": "2026-12-16T12:01:00Z"},
+                        dup_handoff=True, reopens=1)
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="left_open")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertNotEqual(record["phase"], "acknowledged")
+        self.assertEqual(record["dup_retired"]["reason"], "operator_left_open")
+        self.assertEqual(record["reopens"], 1)
+        self.assertEqual(record["phase"], "asked")
+
+    def test_a_left_open_settlement_with_a_spent_budget_stops_at_ask_failed(self):
+        # The failed-open budget belongs to the
+        # outage: a left-open settlement does not
+        # refill it, so a spent lane stops at
+        # ask_failed instead of filing or being
+        # read as acknowledged.
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator",
+                                     "witness_closed_at": "2026-12-16T12:01:00Z"},
+                        dup_handoff=True, reopens=1, attempts=99)
+        self.issues_file.write_text(json.dumps([]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="left_open")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual(record["phase"], "ask_failed")
+
     def test_a_reopen_witness_is_presented_and_the_handoff_keeps_it(self):
         # An earlier undo reopened the target and
         # its compensating close is still owed: the

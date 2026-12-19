@@ -1860,6 +1860,31 @@ def _remember_model_incidents(state: Json, records: list[Json]) -> None:
     state["model_history"] = kept[-50:]
 
 
+def _all_creator_issues(api, owner: str, name: str, me: str | None) -> list | None:
+    """Every issue this account filed in the repository, read whole:
+    pages of the newest-first creator listing until a short page ends
+    it. None when any page cannot be read or the listing does not end
+    within the page bound — an incomplete read proves no absence, so
+    the caller stays pending instead of opening a second notice."""
+    found: list = []
+    for page in range(1, 51):
+        query = [("state", "all"), ("per_page", "100"), ("page", str(page)),
+                 ("sort", "created"), ("direction", "desc")]
+        if me:
+            query.append(("creator", me))
+        try:
+            batch = api.call("GET", api._path("repos", owner, name, "issues"),
+                             query=tuple(query))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing
+            return None
+        if not isinstance(batch, list):
+            return None
+        found.extend(batch)
+        if len(batch) < 100:
+            return found
+    return None
+
+
 def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ()) -> str:
     """Reconciles a checkpointed-but-unsent create
     against the repository before settlement sends
@@ -1871,8 +1896,8 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
     carrying the notice's exact title, filed by
     this account, is adopted as the incident's
     issue instead of a second one being opened:
-    "adopted", "none" (no such issue in the newest
-    hundred), or "unreadable" (the listing could
+    "adopted", "none" (no such issue in the whole
+    creator listing), or "unreadable" (the listing could
     not be read, or every exact-title filing in
     it proved neither incident, so nothing is
     proven and the record stays pending; an
@@ -1887,14 +1912,11 @@ def _adopt_existing_notice(alarm: Json, notice: Json | None, siblings: Any = ())
     try:
         owner, name = split_repo(repo)
         api = GitHubApi.from_settings()
-        query = [("state", "all"), ("per_page", "100"), ("sort", "created"), ("direction", "desc")]
         me = user()
-        if me:
-            query.append(("creator", me))
-        got = api.call("GET", api._path("repos", owner, name, "issues"), query=tuple(query))
     except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
         return "unreadable"
-    if not isinstance(got, list):
+    got = _all_creator_issues(api, owner, name, me)
+    if got is None:
         return "unreadable"
     ambiguous = False
     for raw in got:
@@ -2601,8 +2623,8 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
     recovery, hence its opening); a plain legacy title
     binds on its body naming one of this record's
     stuck jobs. The earliest bound filing is adopted:
-    "adopted", "none" (no bound filing in the newest
-    hundred), or "unreadable" (the listing, the local
+    "adopted", "none" (no bound filing in the whole
+    creator listing), or "unreadable" (the listing, the local
     identity, or a reopen check could not be read, so
     nothing is proven and the record stays pending).
     A rehearsal adopts nothing."""
@@ -2617,12 +2639,10 @@ def _adopt_legacy_cron_notice(alarm: Json, notice: Json | None) -> str:
         me = user()
         if not me:
             return "unreadable"
-        query = [("state", "all"), ("per_page", "100"), ("sort", "created"), ("direction", "desc"),
-                 ("creator", me)]
-        got = api.call("GET", api._path("repos", owner, name, "issues"), query=tuple(query))
     except Exception:  # noqa: BLE001 - unreadable proves nothing; the record stays pending
         return "unreadable"
-    if not isinstance(got, list):
+    got = _all_creator_issues(api, owner, name, me)
+    if got is None:
         return "unreadable"
     jobs = {n for n in alarm.get("stale_jobs") or [] if isinstance(n, str)}
     prefix = "Teeny's cron jobs stopped running (since "
