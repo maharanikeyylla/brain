@@ -265,6 +265,10 @@ class GhVerbsTest(GhCase):
         self.assertEqual(out["status"], "refused", out)
         self.assertIn("reopen_witness_title", out["reason"])
         self.assertEqual(len(self.hand_calls()), 1)
+        untitled = {k: v for k, v in recovery.items() if k != "reopen_witness_title"}
+        code, out = self.gh("close-issue", untitled, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertEqual(len(self.hand_calls()), 1)
 
     def test_a_survivor_close_needs_its_jobs_grant_not_just_its_principal(self):
         # Authentication is not authorization: a

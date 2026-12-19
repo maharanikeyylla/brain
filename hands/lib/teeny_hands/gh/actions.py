@@ -185,7 +185,7 @@ def _recovery_nonce_hash(nonce: str | None) -> str | None:
 
 
 def _record_close_intent(repo: str, number: int, survivor: int, owner: str | None = None,
-                         nonce: str | None = None) -> float | None:
+                         nonce: str | None = None, title_prefix: str | None = None) -> float | None:
     """Writes the close-intent row a survivor close's PATCH is
     about to need, before the PATCH is sent, and answers the
     ledger time it was written at. Recovery (`reopen_owed`)
@@ -213,6 +213,7 @@ def _record_close_intent(repo: str, number: int, survivor: int, owner: str | Non
                 "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
                 (at, "close-issue-intent", repo, 0, str(number),
                  json.dumps({"survivor": survivor, "sending_required": True,
+                             **({"title_prefix": title_prefix} if title_prefix else {}),
                              **({"recovery_owner": owner} if owner else {}),
                              **({"recovery_nonce_sha256": _recovery_nonce_hash(nonce)}
                                 if nonce else {})}, ensure_ascii=False)),
@@ -345,6 +346,60 @@ def _record_close_dispatched(repo: str, number: int, survivor: int, intent_at: f
     return True
 
 
+def _record_reopen_witness(repo: str, number: int, survivor: int, title: str, stamp: str) -> bool:
+    """Durable hand-side record of a reopen PATCH
+    reply's witness, written before the compensating
+    close is attempted: when the broker response
+    carrying that witness is lost, recovery can
+    still hand the open state to an operator
+    instead of retiring the pair over it. The
+    persisted witness only ever supports a handoff;
+    it never authorizes another PATCH."""
+    try:
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (hand.now(), "close-issue-reopen-witness", repo, 0, str(number),
+                 json.dumps({"survivor": survivor, "reopen_witness_title": title,
+                             "reopen_witness_updated_at": stamp}, ensure_ascii=False)),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"hands/gh: could not record a reopen witness on {repo}: {type(exc).__name__}", file=sys.stderr)
+        return False
+    return True
+
+
+def _persisted_reopen_witness(repo: str, number: int, survivor: int) -> Json | None:
+    """The newest reopen witness this hand persisted
+    for the pair, or None when none stands or the
+    ledger cannot be read."""
+    try:
+        conn = _db()
+        try:
+            rows = conn.execute(
+                "SELECT detail FROM gh_actions WHERE verb = 'close-issue-reopen-witness' "
+                "AND repo = ? COLLATE NOCASE AND ref = ? ORDER BY at DESC, rowid DESC",
+                (repo, str(number))).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - no persisted witness is the safe reading
+        return None
+    for (detail,) in rows:
+        try:
+            named = json.loads(detail or "{}")
+        except ValueError:
+            continue
+        if named.get("survivor") != survivor:
+            continue
+        if _valid_witness(named.get("reopen_witness_title"), named.get("reopen_witness_updated_at")):
+            return {"reopen_witness_title": named["reopen_witness_title"],
+                    "reopen_witness_updated_at": named["reopen_witness_updated_at"]}
+    return None
+
+
 def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: float) -> bool:
     """Durable cancellation of the close INTENT_AT
     prepared, written when the deadline refuses the
@@ -373,7 +428,7 @@ def _record_close_not_sent(repo: str, number: int, survivor: int, intent_at: flo
 
 
 def _close_intent_at(repo: str, number: int, survivor: int,
-                     not_after: float) -> tuple[str, float | None, str | None, float | None, str | None, Json | None]:
+                     not_after: float) -> tuple[str, float | None, str | None, float | None, str | None, Json | None, str | None]:
     """The newest close-intent time for this target and survivor
     at or before NOT_AFTER, with the recovery owner and
     checkpoint-nonce hash that row recorded, the time
@@ -415,7 +470,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         finally:
             conn.close()
     except Exception:  # noqa: BLE001 - reported as unreadable, never as absence
-        return "unreadable", None, None, None, None, None
+        return "unreadable", None, None, None, None, None, None
     # A cancellation excludes the exact intent it names, and
     # it is applied before the timestamp cutoff: a not-sent
     # row stamped after NOT_AFTER still cancels its intent,
@@ -433,7 +488,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     witnesses: dict[float, Json] = {}
     unattributable: dict[float, float] = {}
     not_standing: set[float] = set()
-    intents: list[tuple[float, bool, str | None, str | None]] = []
+    intents: list[tuple[float, bool, str | None, str | None, str | None]] = []
     legacy_cancelled: list[float] = []
     for at, verb, detail in rows:
         try:
@@ -445,9 +500,11 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         if verb == "close-issue-intent":
             owner = named.get("recovery_owner")
             nonce_hash = named.get("recovery_nonce_sha256")
+            recorded_prefix = named.get("title_prefix")
             intents.append((float(at), bool(named.get("sending_required")),
                             owner if isinstance(owner, str) and owner else None,
-                            nonce_hash if isinstance(nonce_hash, str) and nonce_hash else None))
+                            nonce_hash if isinstance(nonce_hash, str) and nonce_hash else None,
+                            recorded_prefix if isinstance(recorded_prefix, str) and recorded_prefix else None))
         elif verb == "close-issue-not-sent" and isinstance(named.get("intent_at"), (int, float)):
             cancelled.add(float(named["intent_at"]))
         elif verb == "close-issue-not-sent":
@@ -497,10 +554,10 @@ def _close_intent_at(repo: str, number: int, survivor: int,
         # A cancellation from before rows named their
         # intent followed the newest intent then standing,
         # so it cancels that one.
-        earlier = [t for t, _, _, _ in intents if t <= stamp]
+        earlier = [t for t, _, _, _, _ in intents if t <= stamp]
         if earlier:
             cancelled.add(max(earlier))
-    for at, sending_required, owner, nonce_hash in intents:
+    for at, sending_required, owner, nonce_hash, recorded_prefix in intents:
         if at in cancelled or at > not_after:
             continue
         if sending_required and at not in sending:
@@ -516,7 +573,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # The newest such intent decides, and
             # recovery restores by replacement instead
             # of reopening a closure it cannot own.
-            return "unattributable", at, owner, unattributable[at], nonce_hash, None
+            return "unattributable", at, owner, unattributable[at], nonce_hash, None, recorded_prefix
         if sending_required and at not in dispatched:
             # The sending row stands but no dispatch row
             # does: the hand may have stopped before the
@@ -525,9 +582,9 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # this send's. The newest such intent decides:
             # an older dispatched intent belongs to an
             # earlier checkpoint, not this close.
-            return "undispatched", at, owner, None, nonce_hash, None
-        return "found", at, owner, dispatched.get(at), nonce_hash, witnesses.get(at)
-    return "none", None, None, None, None, None
+            return "undispatched", at, owner, None, nonce_hash, None, recorded_prefix
+        return "found", at, owner, dispatched.get(at), nonce_hash, witnesses.get(at), recorded_prefix
+    return "none", None, None, None, None, None, None
 
 
 def _close_comment_key(repo: str, number: int, text: str) -> str:
@@ -2672,6 +2729,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 out: Json = {**base, "reopened": True, "undo_unconfirmed": True,
                              "classification_changed": True, "operator_handoff": True}
                 if _valid_witness(patched.get("title"), patched.get("updated_at")):
+                    _record_reopen_witness(repo, number, survivor,
+                                           patched["title"], patched["updated_at"])
                     out["reopen_witness_title"] = patched["title"]
                     out["reopen_witness_updated_at"] = patched["updated_at"]
                 if extra:
@@ -2702,6 +2761,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # owns the open state now, and closing
                 # it would overwrite their decision, so
                 # the undo answers unconfirmed instead.
+                if _valid_witness(patched.get("title"), patched.get("updated_at")):
+                    _record_reopen_witness(repo, number, survivor,
+                                           patched["title"], patched["updated_at"])
                 try:
                     current = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
@@ -2818,15 +2880,32 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         and issue.get("title") == caller_witness["witness_title"]
                         and issue.get("closed_at") == caller_witness["witness_closed_at"])
 
+            persisted_reopen_witness = _persisted_reopen_witness(repo, number, survivor)
+
             def _reopen_witness_matches(issue: Json | None) -> bool:
-                return (isinstance(issue, dict) and issue.get("state") == "open"
-                        and _valid_witness(reopen_witness_title, reopen_witness_updated_at)
+                if not (isinstance(issue, dict) and issue.get("state") == "open"):
+                    return False
+                if (_valid_witness(reopen_witness_title, reopen_witness_updated_at)
                         and issue.get("title") == reopen_witness_title
-                        and issue.get("updated_at") == reopen_witness_updated_at)
+                        and issue.get("updated_at") == reopen_witness_updated_at):
+                    return True
+                # The caller lost the broker response
+                # carrying the witness: the copy this
+                # hand persisted before the compensating
+                # close still names the open state this
+                # undo made. It supports a handoff only,
+                # never a PATCH.
+                return (persisted_reopen_witness is not None
+                        and issue.get("title") == persisted_reopen_witness["reopen_witness_title"]
+                        and issue.get("updated_at") == persisted_reopen_witness["reopen_witness_updated_at"])
 
             def _handoff() -> Json:
                 out: Json = {"undo_unconfirmed": True, "operator_handoff": True,
                              "classification_changed": True,
+                             "target_state": (target_now.get("state")
+                                              if isinstance(target_now, dict)
+                                              and isinstance(target_now.get("state"), str)
+                                              else "unknown"),
                              "number": number, "survivor": survivor}
                 if standing and classified:
                     out["survivor_stands"] = True
@@ -2896,17 +2975,28 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         break
                 if not complete:
                     return None
-                witness_at = [i for i, (at, kind) in enumerate(sequence)
-                              if kind == "closed" and abs(at - witness_t) <= 1]
-                standing_at = [i for i, (at, kind) in enumerate(sequence)
-                               if kind == "closed" and abs(at - standing_t) <= 1]
-                if not witness_at or not standing_at:
+                if not sequence:
                     return False
-                last = standing_at[-1]
-                if last != max(i for i, (_, kind) in enumerate(sequence) if kind == "closed"):
+                # The standing close must be the final
+                # close-or-reopen event: a trailing
+                # reopen means the issue does not stand
+                # closed by that close at all.
+                last_at, last_kind = sequence[-1]
+                if last_kind != "closed" or abs(last_at - standing_t) > 1:
                     return False
-                return any(sequence[j][1] == "reopened"
-                           for j in range(witness_at[-1] + 1, last))
+                standing_idx = len(sequence) - 1
+                # The witness close is a distinct
+                # earlier event, with a reopen strictly
+                # between it and the standing close:
+                # one event never matches both closures
+                # through the one-second tolerance.
+                for j in range(standing_idx):
+                    at, kind = sequence[j]
+                    if kind == "closed" and abs(at - witness_t) <= 1 and any(
+                            sequence[k][1] == "reopened"
+                            for k in range(j + 1, standing_idx)):
+                        return True
+                return False
 
             def _settled() -> Json:
                 return {"closed_issue": repo, "number": number, "already_closed": True,
@@ -2918,6 +3008,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # through to the attribution checks below
             # instead of retiring as a cleanup success or
             # waiting unconfirmed forever.
+            # The family that authorized the original
+            # close is part of the recovery identity:
+            # the intent row recorded it, and a
+            # recovery naming another granted family
+            # must not reclassify the genuine PATCH
+            # title out of family and reopen a valid
+            # close. A mismatched family hands off
+            # before any classification or wrong-close
+            # path runs. Rows from before prefixes
+            # were recorded carry none and keep the
+            # behavior they were written under.
+            recorded_prefix = ledger_lookup[6] if ledger_lookup is not None else None
+            if recorded_prefix and expect_prefix and recorded_prefix != expect_prefix:
+                return _handoff()
+
             witness_recovery = (target_now is not None and target_now.get("state") == "closed"
                                 and not _classified(target_now) and _witness_matches(target_now))
 
@@ -3013,7 +3118,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # cleanup success.
                     return {"survivor_stands": True, "undo_unconfirmed": True,
                             "operator_handoff": True, "classification_changed": True,
+                            "target_state": "open",
                             "number": number, "survivor": survivor}
+                if target_now is not None and target_now.get("state") == "open" \
+                        and (_reopen_witness_matches(target_now)
+                             or (caller_witness is not None
+                                 and target_now.get("title") == caller_witness["witness_title"])):
+                    # Open under a witness title beside
+                    # its standing survivor: the same
+                    # handoff the non-standing branch
+                    # gives, never a generic unconfirmed
+                    # a retry cannot settle — and the
+                    # witness authorizes no PATCH.
+                    return _handoff()
                 return {"survivor_stands": True, "undo_unconfirmed": True,
                         "number": number, "survivor": survivor}
             if target_now is not None and target_now.get("state") == "open":
@@ -3029,6 +3146,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # of retiring as a lost ask.
                         return {"survivor_closed": True, "undo_unconfirmed": True,
                                 "operator_handoff": True, "classification_changed": True,
+                                "target_state": "open",
                                 "number": number, "survivor": survivor}
                     if caller_witness is not None \
                             and target_now.get("title") == caller_witness["witness_title"]:
@@ -3156,6 +3274,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             if target_now.get("state") != "closed":
                 return _refuse(None)
             if not _classified(target_now) and not _witness_matches(target_now):
+                if ledger_lookup is not None and ledger_lookup[0] == "unreadable":
+                    # The witness lookup itself failed:
+                    # a terminal retitle refusal would
+                    # retire a restoration the ledger
+                    # may still name. Stay retryable.
+                    return _refuse(None)
                 # Closed out of the family, and the
                 # recorded witness does not name this
                 # closure. A caller witness naming it
@@ -3260,10 +3384,10 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # row is terminal, like a missing window.
             if ledger_lookup is not None:
                 (intent_status, intent_at, intent_owner, dispatched_at,
-                 intent_nonce_hash, _ledger_witness) = ledger_lookup
+                 intent_nonce_hash, _ledger_witness, _recorded_prefix) = ledger_lookup
             else:
                 (intent_status, intent_at, intent_owner, dispatched_at,
-                 intent_nonce_hash, _ledger_witness) = _close_intent_at(
+                 intent_nonce_hash, _ledger_witness, _recorded_prefix) = _close_intent_at(
                     repo, number, survivor, closed_t.timestamp() + skew_seconds)
             if intent_status == "unreadable":
                 return _refuse(None)
@@ -3565,7 +3689,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # check for closes that did land inside it.
             return {"close_not_sent": True, "deadline_passed": True,
                     "number": number, "survivor": survivor}
-        intent_at = _record_close_intent(repo, number, survivor, recovery_owner, recovery_nonce)
+        intent_at = _record_close_intent(repo, number, survivor, recovery_owner, recovery_nonce,
+                                         title_prefix=expect_prefix)
         if intent_at is None:
             # No intent row, no PATCH: a close sent without
             # one could never be attributed by recovery, and

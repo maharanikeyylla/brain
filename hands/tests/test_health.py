@@ -3818,6 +3818,57 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(out.get("retitled"))
         self.assertNotIn("undo_owed", out)
 
+    def test_a_saved_undo_stays_owed_in_rehearsal(self):
+        # DRY_RUN with a saved undo: the rehearsal
+        # must not fall into the ordinary identity
+        # read against the current repository,
+        # where another repository's open issue
+        # could retire the undo terminally.
+        self.configure(DRY_RUN="1")
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "open", "title": "Another incident entirely"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertEqual((out["preview"], out["undo_owed"]), (True, True))
+        self.assertIn("undo_owed", alarm)
+        api.issue.assert_not_called()
+        api.reopen_issue.assert_not_called()
+
+    def test_a_saved_retitle_outcome_decides_before_any_read(self):
+        # The retitle outcome stands saved: a
+        # restart must not re-read (and re-close)
+        # an issue an operator may have restored.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True, "close_superseded_by_retitle": True}
+        api = self._fake_api({"state": "open",
+                              "title": f"Teeny's model is not answering (since {health._when(T0)})"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        api.issue.assert_not_called()
+        api.reopen_issue.assert_not_called()
+
+    def test_a_failed_listing_invalidation_stays_owed_alone(self):
+        # The reopen stands confirmed but the
+        # listing invalidation does not commit:
+        # only the invalidation stays owed, and
+        # the next pass retries it alone — no
+        # second GitHub reopen.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "open", "title": "Another incident entirely"})
+        with mock.patch.object(health, "_forget_issue_listing", return_value=False):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual((out["retitled"], out["undo_owed"]), (True, True))
+        self.assertNotIn("undo_owed", alarm)
+        self.assertEqual(alarm["cache_forget_owed"], {"repo": "tiny-terminal/brain"})
+        api.reopen_issue.assert_not_called()
+        api.issue.reset_mock()
+        with mock.patch.object(health, "_forget_issue_listing", return_value=True):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        self.assertNotIn("undo_owed", out)
+        self.assertNotIn("cache_forget_owed", alarm)
+        api.issue.assert_not_called()
+        api.reopen_issue.assert_not_called()
+
     def test_an_undo_without_a_matching_stamp_stays_owed(self):
         # No exact stamp ties the standing closure to
         # the close that owes the undo: nothing is
@@ -3972,7 +4023,8 @@ class HealthTest(unittest.TestCase):
             out = health._close_issue(alarm, "Closing.")
         self.assertTrue(out.get("retitled"))
         self.assertNotIn("undo_owed", alarm)
-        self.assertEqual(api.issue.call_args.args, ("tiny-terminal", "brain", 41))
+        self.assertEqual([c.args for c in api.issue.call_args_list],
+                         [("tiny-terminal", "brain", 41)])
         self.assertEqual(api.reopen_issue.call_args.args, ("tiny-terminal", "brain", 41))
 
     def test_the_listing_is_invalidated_before_the_terminal_checkpoint(self):
@@ -4102,6 +4154,29 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out["act_alarm"], "closing")
         recovered = [s for s in self.inbox() if s.get("kind") == "recovered"]
         self.assertEqual([s["ref"] for s in recovered].count("act:100"), 1)
+
+    def test_settled_playbook_recoveries_report_cleared(self):
+        # Two retained closes both settle in one
+        # check: the first settle leaves the lane
+        # closing behind the second, and the last
+        # settle clears it — the status is settled
+        # after every retained close has run.
+        state = {"failures": {"provider": True}, "playbook_recovery": {"book": {
+            "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                "since": T0 - 3600, "issue": 41,
+                                "recovered_at": T0 - 900, "close_note": "Closing.",
+                                "pending": True},
+            "playbook:book:2": {"ref": "playbook:book:2", "opened_at": T0 - 1800,
+                                "since": T0 - 1800, "issue": 42,
+                                "recovered_at": T0 - 600, "close_note": "Closing.",
+                                "pending": True}}}}
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": False,
+                          "since": T0 - 1800, "last": T0 - 300, "error": "boom"}}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", return_value={}):
+            out = health._watch_playbooks(state, T0)
+        self.assertEqual(out["playbook_alarm"], {"book": "cleared"})
+        self.assertNotIn("book", state["playbook_recovery"])
 
     def test_the_playbook_recovery_transition_is_saved_before_the_close(self):
         # As the act lane: the playbook's recovery

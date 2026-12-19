@@ -311,6 +311,13 @@ class ReadsTest(Scratch):
         with mock.patch.object(cache, "open_db", side_effect=OSError("disk gone")):
             cache.forget("issues")  # a miss later, never a failed write now
 
+    def test_cache_forget_reports_whether_invalidation_committed(self):
+        from unittest import mock
+
+        self.assertTrue(cache.forget("issues", "a/b"))
+        with mock.patch.object(cache, "open_db", side_effect=OSError("disk gone")):
+            self.assertFalse(cache.forget("issues", "a/b"))
+
     def test_pr(self):
         self.gh.route(
             "GET",

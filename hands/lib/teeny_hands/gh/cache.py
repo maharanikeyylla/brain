@@ -112,7 +112,7 @@ def _write(key: str, kind: str, value: Any, scope: str | None = None,
         print(f"hands/gh: could not cache ({type(exc).__name__})", file=sys.stderr)
 
 
-def forget(kind: str, scope: str | None = None) -> None:
+def forget(kind: str, scope: str | None = None) -> bool:
     """Drop cached answers of KIND — only SCOPE's when one is
     named: a write just changed what the next read must see (an
     opened issue belongs in the next issues listing, not after
@@ -121,7 +121,12 @@ def forget(kind: str, scope: str | None = None) -> None:
     theirs. The filters inside a scope stay hashed into the key,
     so the whole scope is the narrowest cut the keys allow. A
     store that cannot be written is a miss later, never a failed
-    write now."""
+    write now. Answers True only once the invalidation has
+    committed, False when it rolled back or the store could
+    not be written, so a caller retiring work on the
+    invalidation can keep that work owed instead of
+    retiring it over a stale listing. Callers that do not
+    retire on it ignore the answer."""
     try:
         conn = open_db(_SCHEMA)
         try:
@@ -151,6 +156,8 @@ def forget(kind: str, scope: str | None = None) -> None:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
         print(f"hands/gh: cache forget failed ({type(exc).__name__})", file=sys.stderr)
+        return False
+    return True
 
 
 def cached(kind: str, parts: tuple[Any, ...], fetch: Callable[[], Any],

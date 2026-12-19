@@ -1616,8 +1616,17 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                 # never counts toward retirement.
                 record["dup_refusals"] = 0
                 record["dup_handoff"] = True
+                target_state = result.get("target_state")
+                if target_state == "closed":
+                    stands = ("stands closed under its new title; an operator must "
+                              "decide whether to reopen it")
+                elif target_state == "open":
+                    stands = "stands open under its new title"
+                else:
+                    stands = ("its current state could not be confirmed; an operator "
+                              "must verify whether it stands open or closed")
                 errors.append(f"{lane}: ask #{owed} was retitled as its duplicate close "
-                              f"landed and stands open under its new title; handed to an operator")
+                              f"landed and {stands}; handed to an operator")
                 return
             if result is not None and result.get("undo_unconfirmed") \
                     and not result.get("recovery_terminal") and not result.get("restore_owed"):
