@@ -20,6 +20,7 @@ notes/.keep/ (bin/lib/notes_keep.py) for when a file is replaced anyway.
 import datetime
 import difflib
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -618,8 +619,66 @@ def _pid_alive(pid: int) -> bool | None:
     return True
 
 
+def _socket_inode(local_port: int, remote_port: int) -> str | None:
+    """The kernel inode of the established TCP
+    connection between these loopback ports, from
+    /proc/net/tcp{,6}, or None when it cannot be
+    read (a jail may grant no /proc)."""
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = Path(f"/proc/net/{name}").read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "01":
+                continue
+            try:
+                local = int(fields[1].rsplit(":", 1)[1], 16)
+                remote = int(fields[2].rsplit(":", 1)[1], 16)
+            except (ValueError, IndexError):
+                continue
+            if local == local_port and remote == remote_port:
+                return fields[9]
+    return None
+
+
+def _peer_is_broker(sock, pid_number: int) -> bool | None:
+    """Whether the process at the far end of SOCK
+    is PID_NUMBER: the connection's kernel inode
+    must stand among that process's socket fds.
+    True when the peer is proven to be that
+    process, False when the connection's inode is
+    proven and that process does not hold it (a
+    successor bound the released port), None when
+    /proc cannot prove either way."""
+    try:
+        local_port = sock.getsockname()[1]
+        remote_port = sock.getpeername()[1]
+    except (OSError, IndexError, TypeError):
+        return None
+    inode = _socket_inode(local_port, remote_port)
+    if inode is None:
+        return None
+    try:
+        fds = list(Path(f"/proc/{pid_number}/fd").iterdir())
+    except OSError:
+        return None
+    for fd in fds:
+        try:
+            if os.readlink(fd) == f"socket:[{inode}]":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+
 def _call(path: str, body: dict) -> dict:
     url = _broker_file(".broker-url").read_text().strip()
+    bound_pid: int | None = None
+    bound_port: int | None = None
+    bound_instance: str | None = None
     token = _broker_file(".broker-token").read_text().strip()
     if os.environ.get("TEENY_BOX"):
         # A boxed tool's request goes to the
@@ -704,6 +763,15 @@ def _call(path: str, body: dict) -> dict:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}
+            # The checks above passed for this
+            # instance; the connection below is
+            # bound to it before any header is
+            # sent, so a broker that stops in
+            # between cannot hand the credentials
+            # to whatever binds the port next.
+            bound_pid = pid_number
+            bound_port = parts.port
+            bound_instance = instance
         if _recovery_bearing(path, body) and not os.environ.get("TEENY_BOX_TOKEN"):
             # Registration failed, so this run holds
             # no principal the broker could bind a
@@ -726,18 +794,77 @@ def _call(path: str, body: dict) -> dict:
         # a recovery to that principal, never to a
         # name the request merely asserts.
         headers["X-Teeny-Tool"] = f"{tool}:{tool_token}"
-    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
+    payload = json.dumps(body).encode()
+    if bound_pid is not None and bound_port is not None:
+        # Bound path: connect first, prove the
+        # peer is the verified broker instance,
+        # and only then send a header. The
+        # pre-connection checks alone cannot bind
+        # the connection: a broker that stops
+        # after them releases the port, and a
+        # successor binding it must never receive
+        # the bearer token, the tool token, or a
+        # recovery nonce.
+        conn = http.client.HTTPConnection("127.0.0.1", bound_port, timeout=TIMEOUT_SECS)
+        try:
+            conn.connect()
+        except ConnectionRefusedError:
+            return {"status": "error", "client_error": "not_sent",
+                    "error": f"the broker is not answering at {url}: connection refused"}
+        except OSError as exc:
+            return {"status": "error", "client_error": "unanswered",
+                    "error": f"the broker is not answering at {url}: {exc}"}
+        try:
+            peer = _peer_is_broker(conn.sock, bound_pid)
+            if peer is False:
+                return {"status": "error", "client_error": "not_sent",
+                        "error": "the process answering at the protected destination is not "
+                                 "the verified broker instance; the tool token was not sent"}
+            if peer is None:
+                # /proc cannot prove the peer (a
+                # /proc-less jail): the readiness
+                # and liveness the checks read must
+                # still stand, re-read on the open
+                # connection, before any header.
+                ready = _broker_ready()
+                if ready is None or ready[0] != bound_port or ready[1] != bound_instance \
+                        or _process_gone(bound_pid) is True:
+                    return {"status": "error", "client_error": "not_sent",
+                            "error": "the broker instance behind the protected destination "
+                                     "could not be verified; the tool token was not sent"}
+            conn.request("POST", path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except http.client.IncompleteRead:
+            return {"status": "error", "client_error": "unanswered",
+                    "error": f"the broker's answer at {url} was truncated"}
+        except (OSError, http.client.HTTPException) as exc:
+            return {"status": "error", "client_error": "unanswered",
+                    "error": f"the broker is not answering at {url}: {exc}"}
+        finally:
+            conn.close()
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            return {"status": "error", "client_error": "unanswered",
+                    "error": "the broker's answer is not JSON"}
+        return answer if isinstance(answer, dict) else {"status": "error", "client_error": "unanswered",
+                                                          "error": "the broker's answer is not an object"}
+    req = urllib.request.Request(url + path, data=payload, method="POST",
                                  headers=headers)
     # Never through a proxy: the token goes to the loopback broker only.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=TIMEOUT_SECS) as resp:
             raw = resp.read()
+    except http.client.IncompleteRead:
+        return {"status": "error", "client_error": "unanswered",
+                "error": f"the broker's answer at {url} was truncated"}
     except urllib.error.HTTPError as exc:
         try:
             with exc:
                 raw = exc.read()
-        except OSError:
+        except (OSError, http.client.IncompleteRead):
             # The broker answered with HTTP headers, so
             # the request was sent; a body that cannot
             # be read leaves its fate unknown, never

@@ -286,6 +286,48 @@ class LadderTest(unittest.TestCase):
         self.assertNotIn("rejected", str(caught.exception))
         self.assertEqual(self.pending_rows(), [])
 
+    def test_a_fresh_setup_error_releases_the_reservation_it_just_made(self):
+        # A fresh propose whose client setup
+        # fails before any POST (a missing token)
+        # raises after saving its reservation: the
+        # ledger's no_record proves nothing was
+        # published, so the fresh reservation is
+        # released with the original setup error —
+        # never kept for the next proposal to
+        # publish in its place.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        with mock.patch.object(actions, "open_issue",
+                               side_effect=hand.HandError("GITHUB_TOKEN is not set")), \
+                mock.patch.object(actions, "create_outcome", return_value={"outcome": "no_record"}):
+            with self.assertRaises(hand.HandError) as caught:
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertIn("GITHUB_TOKEN", str(caught.exception))
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_a_pending_replay_open_not_sent_releases_on_a_proven_outcome(self):
+        # The replay's send claim rolled back and
+        # the hand answered open_not_sent without
+        # writing a create record: the ledger
+        # lookup decides, and no_record releases
+        # the retained reservation. The same
+        # answer over an unreadable ledger keeps
+        # it — open_not_sent alone proves nothing.
+        from teeny_hands.gh import actions
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue", return_value={"open_not_sent": True}), \
+                mock.patch.object(actions, "create_outcome", return_value={"outcome": "no_record"}):
+            with self.assertRaises(hand.HandError):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue", return_value={"open_not_sent": True}), \
+                mock.patch.object(actions, "create_outcome", side_effect=RuntimeError("unreadable")):
+            with self.assertRaises(hand.HandError):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(len(self.pending_rows()), 1)
+
     def test_a_refusal_with_an_uncertain_create_keeps_the_reservation(self):
         # A cap refusal raises Refused before the
         # ledger is read, and the earlier create

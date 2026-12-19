@@ -2457,7 +2457,7 @@ def _issue_reopen_history(api: Any, owner: str, name: str,
     return None
 
 
-def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str) -> bool | None:
+def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str) -> bool | str | None:
     """Whether the issue's events carry a reopen
     after the named closure: True when one stands
     (the standing closure is a later one), False
@@ -2495,7 +2495,14 @@ def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str
                 if stamp == owed_stamp:
                     same_second = True
         if len(got) < 100:
-            return None if same_second else False
+            # A readable history whose reopen
+            # stands in the closure's own second
+            # is ambiguous, never a transient
+            # failure: retrying reads the same
+            # history and decides nothing, so the
+            # caller hands it to an operator
+            # instead of promising another try.
+            return "ambiguous" if same_second else False
     return None
 
 
@@ -3431,6 +3438,12 @@ def _verify_adopted_issue(alarm: Json, lane: str) -> None:
         # clears now, never beside the confirmed
         # issue.
         alarm.pop("issue_refusal", None)
+        # The verification just succeeded, so
+        # the provisional lookup error an earlier
+        # failed check recorded clears with it:
+        # a confirmed issue number never stands
+        # beside "could not be verified yet".
+        alarm.pop("issue_error", None)
         alarm["repo"] = repo
         alarm["issue_repo"] = repo
         # The binding verified above also binds the
@@ -4145,6 +4158,13 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
             # undone by this retry. Unreadable
             # history dispatches nothing.
             reopened_after = _reopened_after(api, owner, name, int(owed_number), str(owed_at))
+            if reopened_after == "ambiguous":
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "the alarm issue was retitled for another incident and "
+                                       "a reopen stands in the owed closure's own second, so "
+                                       "whether the standing closure is the owed one cannot be "
+                                       "told apart automatically; reopening it stays owed for "
+                                       "an operator to settle"}
             if reopened_after is None:
                 return {"retitled": True, "undo_owed": True,
                         "issue_error": "reopening the retitled alarm issue could not be "
@@ -4511,7 +4531,31 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                     # the witness above, before this reopen
                     # is sent: a stop or a rejected reopen
                     # leaves a retryable record, never a
-                    # retired one.
+                    # retired one. The first compensation
+                    # meets the same standing-closure
+                    # verification a saved undo meets: an
+                    # operator's reopen and reclose inside
+                    # the witness's own second can leave a
+                    # replacement closure under the same
+                    # title and stamp, and reopening by
+                    # number would undo their decision.
+                    # Only a readable history with no
+                    # reopen after the witness closure
+                    # authorizes the reopen; anything
+                    # else retains the obligation.
+                    standing_check = _reopened_after(api, owner, name, int(number), str(witness_at))
+                    if standing_check is not False:
+                        alarm["close_superseded_by_retitle"] = True
+                        return {"retitled": True, "undo_owed": True,
+                                "issue_error": "the alarm issue was retitled for another incident "
+                                               "as its recovery close landed and the closure "
+                                               "this close made can no longer be identified; "
+                                               "the issue may still be closed and reopening it "
+                                               "stays owed for an operator to settle"
+                                               if standing_check is True or standing_check == "ambiguous"
+                                               else "the alarm issue was retitled for another incident "
+                                               "as its recovery close landed, and reopening it "
+                                               "could not be confirmed"}
                     try:
                         reply = api.reopen_issue(owner, name, int(number))
                     except Exception:  # noqa: BLE001 - the wrong close is reported either way

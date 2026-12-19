@@ -2217,6 +2217,71 @@ class NotesAppendTest(BrokerCase):
         self.assertGreaterEqual(broker_client.TAIL_BYTES,
                                 (broker_client.BURST_ENTRIES + 1) * (broker_client.MAX_ENTRY + len("### 2026-11-30T00:00:00Z\n")))
 
+    def _broker_client_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("broker_client_under_test", REPO / "bin" / "lib" / "broker_client.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_a_truncated_broker_answer_is_unanswered_not_a_traceback(self):
+        # A response body cut short raises
+        # http.client.IncompleteRead, which is
+        # not an OSError: both readers answer
+        # the structured unanswered result
+        # instead of dying without a reply.
+        import http.client
+        from unittest import mock
+        module = self._broker_client_module()
+        home = Path(tempfile.mkdtemp())
+        (home / ".broker-url").write_text("http://127.0.0.1:9\n")
+        (home / ".broker-token").write_text("token\n")
+
+        class Truncated:
+            def read(self):
+                raise http.client.IncompleteRead(b"{", 10)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return Truncated()
+
+        with mock.patch.dict(os.environ, {"TEENY_BROKER_HOME": str(home)}), \
+                mock.patch.object(module.urllib.request, "build_opener", return_value=Opener()):
+            answer = module._call("/do", {"do": "x"})
+        self.assertEqual(answer["client_error"], "unanswered")
+
+    def test_the_peer_check_binds_the_connection_to_the_verified_process(self):
+        # The connection's kernel inode must
+        # stand among the verified pid's socket
+        # fds: this process's own listener
+        # proves True for its pid and False for
+        # a pid that holds no such socket.
+        import socket
+        module = self._broker_client_module()
+        if not Path("/proc/net/tcp").exists():
+            self.skipTest("no /proc")
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        client = socket.create_connection(server.getsockname())
+        accepted, _addr = server.accept()
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            self.assertIs(module._peer_is_broker(client, os.getpid()), True)
+            self.assertIs(module._peer_is_broker(client, sleeper.pid), False)
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+            client.close()
+            accepted.close()
+            server.close()
+
     def test_an_argument_nested_too_deeply_is_a_clean_error_not_a_traceback(self):
         # _object() parses the client's JSON argument with json.loads and
         # main() turns a ValueError into a clean {"status": "error"}: nested

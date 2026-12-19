@@ -2912,7 +2912,7 @@ class TickTest(unittest.TestCase):
                 return 0, {"outcome": "failed"}
             return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
 
-        def preview_send(do, name, argv, body, deadline, charge=True, env=None):
+        def preview_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             queued = self.tick_module._load_deferred()
             checkpoint.update(queued[0] if queued else {})
             return 0, {"status": "ok", "result": {"dry_run": True,
@@ -2962,7 +2962,7 @@ class TickTest(unittest.TestCase):
                 return 0, {"outcome": "failed"}
             raise AssertionError(f"a rehearsal sent {argv}")
 
-        def preview_send(do, name, argv, body, deadline, charge=True, env=None):
+        def preview_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -3278,7 +3278,7 @@ class TickTest(unittest.TestCase):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
@@ -3305,7 +3305,7 @@ class TickTest(unittest.TestCase):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def failing_send(do, name, argv, body, deadline, charge=True, env=None):
+        def failing_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             raise OSError("cannot spawn the hand")
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
@@ -3342,7 +3342,7 @@ class TickTest(unittest.TestCase):
                 raise tick.QueueUnreadable("the queue cannot be read")
             return real_save(items)
 
-        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None):
+        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
 
         with mock.patch.object(tick, "_send", side_effect=guard_refuses), \
@@ -3389,7 +3389,7 @@ class TickTest(unittest.TestCase):
                 raise tick.QueueUnreadable("the queue cannot be read")
             return real_save(items)
 
-        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None):
+        def guard_refuses(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 2, {"status": "refused", "result": {"refused": "the guard refused the words"}}, None
 
         with mock.patch.object(tick, "_send", side_effect=guard_refuses), \
@@ -3661,7 +3661,7 @@ class TickTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-        def times_out(do, name, argv, body, deadline, charge=True, env=None):
+        def times_out(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             raise subprocess.TimeoutExpired("gh", 300)
 
         with mock.patch.object(tick, "_send", side_effect=times_out):
@@ -3798,7 +3798,7 @@ class TickTest(unittest.TestCase):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "uncertain"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -3826,7 +3826,7 @@ class TickTest(unittest.TestCase):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"status": "ok", "result": {"outcome": "no_record"}}
 
-        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             return 0, {"status": "ok", "result": {"dry_run": True,
                                                   "would_open_issue": "tiny-terminal/brain"}}, None
 
@@ -3921,7 +3921,7 @@ class TickTest(unittest.TestCase):
             self.at(17 * 3600 + 600)
             sent = []
 
-            def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+            def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
                 sent.append(body)
                 return 0, {"result": {"opened_issue": "tiny-terminal/brain", "number": 7,
                                       "html_url": "u7"}}, None
@@ -3948,7 +3948,7 @@ class TickTest(unittest.TestCase):
                               "may_have_published": True}])
         self.at(3500)
 
-        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             self.at(3700)  # the hold expires while the send is in flight
             return 0, {"result": {"open_not_sent": True, "ledger_unavailable": True}}, \
                 {"rule": "open_not_sent", "deferred": True}
@@ -3998,7 +3998,7 @@ class TickTest(unittest.TestCase):
             self.assertEqual(argv, ["create-outcome"])
             return 0, {"outcome": "uncertain"}
 
-        def fake_send(do, name, argv, body, deadline, charge=True, env=None):
+        def fake_send(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
             bodies.append(body)
             return 0, {"status": "ok", "result": {"repo": body["repo"], "number": 7,
                                                   "html_url": "u7", "already_opened": True}}, None
@@ -6021,6 +6021,12 @@ class LastGoodTickLockTest(unittest.TestCase):
         self.last_good.record(self.root, self.state, self.good)
 
     def test_fallback_does_not_repair_while_a_beat_holds_the_tick_lock(self):
+        # SPINE_LAB=1 inherited from the runner
+        # would refuse the fallback before the
+        # tick lock is ever tried; both calls
+        # below exercise the lock, so the lab
+        # flag stands off for the whole test.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
         before = (self.queue_dir / "deferred.json").read_bytes()
         locks = self.state / "locks"
         locks.mkdir(parents=True, exist_ok=True)
@@ -6046,7 +6052,107 @@ class LastGoodTickLockTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.good)
         shared = json.loads((self.queue_dir / "deferred.json").read_text())
-        self.assertEqual([(item["do"], item["tick"]) for item in shared], [("post_x", "t3")])
+        # The undecided held post is fenced with
+        # the decided reply: the older reader
+        # dispatches held X writes before it
+        # checks their expiry, so neither may
+        # stand in the shared queue it reads.
+        self.assertEqual(shared, [])
+        fenced = json.loads((self.queue_dir / "deferred-fenced.json").read_text())
+        self.assertEqual(sorted((item["do"], item["tick"]) for item in fenced),
+                         [("post_x", "t3"), ("reply_x", "t1")])
+
+    def test_a_queue_nested_past_the_decoder_limit_is_unreadable(self):
+        # RecursionError from a deeply nested
+        # queue meets the queue-specific refusal,
+        # never a traceback out of the fallback.
+        (self.queue_dir / "deferred.json").write_text("[" * 5000 + "]" * 5000)
+        with mock.patch.object(self.last_good.json, "loads", side_effect=RecursionError):
+            with self.assertRaises(self.last_good._QueueUnreadable):
+                self.last_good._read_queue(self.queue_dir / "deferred.json")
+
+    def test_the_repair_preserves_the_admission_charge_proof(self):
+        # A fenced create's proven charge rides
+        # in admission-proof.json, where the
+        # older caps writer cannot replace it.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        op = "0123456789abcdef" * 2
+        (self.queue_dir / "deferred-fenced.json").write_text(json.dumps([
+            {"do": "open_issue_fenced", "tick": "t9", "n": 0, "op": op,
+             "intent": {"repo": "o/r", "title": "t", "text": "x"}}]))
+        (self.queue_dir / "deferred.json").write_text("[]")
+        (self.queue_dir / "caps.json").write_text(json.dumps(
+            {"day": "2026-09-14", "counts": {"open_issue": 1}, "charged": {op: "2026-09-14"}}))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
+        self.assertEqual(proof["charged"], {op: "2026-09-14"})
+
+
+class TickAdmissionReleaseTest(unittest.TestCase):
+    """The charge a terminal pre-dispatch refusal
+    created returns its slot; the proof sidecar
+    rejoins the caps state; a held reply expires
+    before the second paced dispatch; a terminal
+    record whose save fails rides as an orphan."""
+
+    def setUp(self):
+        self.tick = _tick_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+        secrets = Path(self.tmp.name) / "secrets"
+        secrets.mkdir(parents=True, exist_ok=True)
+        (secrets / "teeny.env").write_text("DRY_RUN=0\nMIND_ISSUES_PER_DAY=5\n")
+        hand._ENV_CACHE = None
+        self.addCleanup(setattr, hand, "_ENV_CACHE", None)
+        self.env = mock.patch.dict(os.environ, {"TEENY_ROOT": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_a_released_charge_returns_the_slot(self):
+        op = "ab" * 16
+        self.assertTrue(self.tick._charge_admission("open_issue", op))
+        self.assertTrue(self.tick._admission_charged(op))
+        self.assertTrue(self.tick._release_admission("open_issue", op))
+        self.assertFalse(self.tick._admission_charged(op))
+        self.assertEqual(self.tick._caps_today(), {"open_issue": 0})
+        self.assertFalse(self.tick._release_admission("open_issue", op))
+
+    def test_the_proof_sidecar_rejoins_the_caps_state(self):
+        op = "cd" * 16
+        tick_dir = self.state / "tick"
+        tick_dir.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.fromtimestamp(self.tick.hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        (tick_dir / "caps.json").write_text(json.dumps({"day": day, "counts": {"open_issue": 1}}))
+        (tick_dir / "admission-proof.json").write_text(json.dumps({"charged": {op: day}}))
+        self.assertTrue(self.tick._admission_charged(op))
+        self.assertFalse(self.tick._charge_admission("open_issue", op))
+
+    def test_the_second_paced_dispatch_rechecks_the_hold(self):
+        calls = []
+
+        def fake_run(name, argv, body, **kwargs):
+            calls.append(name)
+            return 0, {"rule": "paced", "wait_seconds": 0.01}
+
+        with mock.patch.object(self.tick, "_run_hand", side_effect=fake_run), \
+                mock.patch.object(self.tick, "_paced_wait", return_value=0.01), \
+                mock.patch.object(self.tick.time, "sleep", lambda _s: None):
+            _code, _out, paced = self.tick._send(
+                "reply_x", "x", [], {}, time.monotonic() + 60, charge=False,
+                hold_until=self.tick.hand.now() - 1)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(paced["hold_expired"])
+
+    def test_an_orphan_terminal_record_is_merged_by_the_next_load(self):
+        item = {"do": "reply_x", "tick": "t7", "n": 0, "intent": {"text": "hi"}}
+        self.assertTrue(self.tick._append_orphan(item, {"status": "refused"}))
+        loaded = self.tick._load_deferred()
+        self.assertEqual([(i["do"], i["tick"]) for i in loaded], [("reply_x", "t7")])
+        self.assertEqual(loaded[0]["terminal"], {"status": "refused"})
+        self.tick._save_deferred(loaded)
+        self.assertFalse(self.tick._orphan_path().exists())
 
 
 if __name__ == "__main__":

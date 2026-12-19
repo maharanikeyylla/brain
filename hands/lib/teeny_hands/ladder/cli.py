@@ -342,7 +342,29 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": send_repo, "label": LABEL, "fence": pfence,
                             "title": got["title"], "body": got["body"]}
-                if got.get("open_uncertain") or got.get("open_not_sent"):
+                if got.get("open_not_sent") and not got.get("open_uncertain"):
+                    # open_not_sent alone proves
+                    # nothing — an unreadable ledger
+                    # answers it too — so the ledger
+                    # decides, as on the exception
+                    # path: a proven unpublished
+                    # outcome releases the retained
+                    # reservation instead of letting
+                    # a later proposal publish it.
+                    outcome = _ledger_outcome(pop, prepo)
+                    if outcome in ("failed", "not_sent", "no_record"):
+                        with hand.transaction(conn):
+                            conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                        if outcome == "failed":
+                            raise hand.HandError(
+                                "GitHub rejected the pending fence proposal; its weekly slot is "
+                                "released, so a corrected proposal may go") from None
+                        raise hand.HandError(
+                            "the pending fence proposal was not sent; its weekly slot is "
+                            "released, so a corrected proposal may go") from None
+                    raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
+                                         "unknown; the weekly slot stays reserved until it reconciles")
+                if got.get("open_uncertain"):
                     raise hand.HandError("whether GitHub accepted the pending fence proposal is still "
                                          "unknown; the weekly slot stays reserved until it reconciles")
                 with hand.transaction(conn):
@@ -423,18 +445,28 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                             conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
                     raise
                 except Exception:
-                    # As on the replay path: a confirmed
-                    # rejection releases the reservation
-                    # this call just made; anything the
+                    # As on the replay path: a proven
+                    # unpublished outcome releases the
+                    # reservation this call just made —
+                    # a recorded rejection, a refusal
+                    # recorded unsent, or no ledger
+                    # row at all (client setup failing
+                    # before any request, a missing
+                    # token say, which returns the
+                    # original error correcting the
+                    # text cannot fix); anything the
                     # ledger cannot prove unpublished
                     # keeps it. A rehearsal releases
                     # nothing.
-                    if not hand.dry_run() and _confirmed_rejection(op, repo):
-                        with hand.transaction(conn):
-                            conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
-                        raise hand.HandError(
-                            "GitHub rejected the fence proposal; its weekly slot is released, "
-                            "so a corrected proposal may go") from None
+                    if not hand.dry_run():
+                        outcome = _ledger_outcome(op, repo)
+                        if outcome in ("failed", "not_sent", "no_record"):
+                            with hand.transaction(conn):
+                                conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                            if outcome == "failed":
+                                raise hand.HandError(
+                                    "GitHub rejected the fence proposal; its weekly slot is released, "
+                                    "so a corrected proposal may go") from None
                     raise
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],

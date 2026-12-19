@@ -1849,7 +1849,7 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
 
 
 
-def _recorded_create_by_op(repo: str, identity: str) -> tuple[str | None, Json, str | None]:
+def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = None) -> tuple[str | None, Json, str | None]:
     """The ledger's verdict on the create IDENTITY on
     REPO, matched by the operation name alone, with
     the admitted title its rows carry. Only the
@@ -1882,6 +1882,32 @@ def _recorded_create_by_op(repo: str, identity: str) -> tuple[str | None, Json, 
                         "ref": ref, "detail": named})
         if isinstance(named.get("title"), str):
             admitted = named["title"]
+    # One operation identity can carry two
+    # creates under different titles (the hand
+    # permits the reuse): their outcomes must
+    # never combine — the first create's issue
+    # beside the second's title names the wrong
+    # issue for the draft. Resolve the draft to
+    # the one recorded create its title names;
+    # a draft no recorded title distinguishes
+    # answers uncertain, and only a history
+    # identifying one create keeps the plain
+    # fallback.
+    intent_titles = [(row["rowid"], row["detail"]["title"]) for row in matched
+                     if row["verb"] == "open-issue-intent"
+                     and isinstance(row["detail"].get("title"), str)]
+    distinct_titles = {title for _rowid, title in intent_titles}
+    if len(distinct_titles) > 1:
+        if draft_title in distinct_titles:
+            start = min(rowid for rowid, title in intent_titles if title == draft_title)
+            later = [rowid for rowid, _title in intent_titles if rowid > start]
+            end = min(later) if later else None
+            segment = [row for row in matched
+                       if row["rowid"] >= start and (end is None or row["rowid"] < end)]
+            state, info = _create_state(segment)
+            return state, info, draft_title
+        at = min((row["at"] for row in matched), default=0.0)
+        return "uncertain", {"at": at, "sending": True}, draft_title
     state, info = _create_state(matched)
     return state, info, admitted
 
@@ -1908,7 +1934,7 @@ def _recorded_create_after_guard(repo: str, identity: str, title: str,
     answer."""
     state, recorded = _recorded_create(repo, identity, title)
     if state is None and guard_refused:
-        state, recorded, admitted = _recorded_create_by_op(repo, identity)
+        state, recorded, admitted = _recorded_create_by_op(repo, identity, title)
         if admitted:
             title = admitted
     return state, recorded, title
@@ -1942,7 +1968,7 @@ def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, na
         state, recorded = _recorded_create(repo, identity, title)
         admitted = title
         if state is None and "op" in body:
-            state, recorded, by_op_title = _recorded_create_by_op(repo, identity)
+            state, recorded, by_op_title = _recorded_create_by_op(repo, identity, title)
             admitted = by_op_title or title
     except Exception:  # noqa: BLE001 - an unreadable ledger is not an empty one
         return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, **ext}
@@ -3018,6 +3044,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             def finish(out: Json) -> Json:
                 if note is None:
                     out["comment_failed"] = True
+                    return out
+                # The explanation is a separate
+                # comment posted by number: the
+                # restored subject is rechecked
+                # first, so an operator's
+                # repurposing after the restoration
+                # never receives an account of a
+                # reopen that was not its own.
+                try:
+                    restored = gh.issue(owner, name, number)
+                except Exception:  # noqa: BLE001 - unverified subject: the note goes unsaid
+                    restored = None
+                if restored is None or restored.get("state") != "open" \
+                        or not _stands_as_selected(restored):
+                    out["comment_failed"] = True
+                    out["comment_skipped_subject_changed"] = True
                     return out
                 try:
                     made = gh.comment(owner, name, number, note)
@@ -4636,6 +4678,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # checkpoint pending, however the
             # survivor reads.
             verified_closed = target_now is not None and target_now.get("state") == "closed"
+            if verified_closed:
+                # The read-back proves the target
+                # closed, so the ordinary listing
+                # cached while it stood open is
+                # stale from this moment — exactly
+                # as on the confirmed-PATCH path.
+                # Attribution stays ambiguous: the
+                # GET proves closure, never which
+                # operation closed it.
+                _forget_issues()
             verified_absent = target_now is None and not read_failed and _repo_answers()
             if not (verified_closed or verified_absent):
                 return {"close_unconfirmed": True, "target_unverified": True,
@@ -5008,6 +5060,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     seen_witness_close = True
                 elif kind == "reopened" and seen_witness_close:
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            # The history read itself takes calls:
+            # a retitle during it leaves the closure
+            # stamp unchanged and the history check
+            # blind to it. The target is read once
+            # more, after the history, and must
+            # still stand closed under the exact
+            # witnessed title and stamp before the
+            # reopen is sent.
+            try:
+                after_history = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if (after_history is None or after_history.get("state") != "closed"
+                    or after_history.get("title") != patch_closed.get("title")
+                    or after_history.get("closed_at") != patch_closed.get("closed_at")):
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
                 reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
@@ -5027,6 +5095,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             out: Json = {**base, "reopened": True, "target_restored": True}
             if note is None:
                 out["comment_failed"] = True
+                return out
+            # The explanation posts by number, so
+            # the restored subject is rechecked:
+            # it must still stand open under the
+            # witnessed title, or the successor
+            # would receive an account of a
+            # reopen that was not its own.
+            try:
+                restored = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - unverified subject: the note goes unsaid
+                restored = None
+            if restored is None or restored.get("state") != "open" \
+                    or restored.get("title") != patch_closed.get("title"):
+                out["comment_failed"] = True
+                out["comment_skipped_subject_changed"] = True
                 return out
             try:
                 made = gh.comment(owner, name, number, note)

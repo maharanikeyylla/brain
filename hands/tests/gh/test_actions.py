@@ -24,6 +24,45 @@ def ledger() -> list[dict]:
     return [dict(r) for r in conn.execute("SELECT * FROM gh_actions ORDER BY id")]
 
 
+class RecordedCreateByOpTest(Scratch):
+    """One operation identity reused for two
+    creates under different titles: the
+    guard-refusal fallback resolves the draft
+    to its own recorded create and never
+    combines one create's issue with another's
+    title."""
+
+    def _rows(self):
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A"}),
+            ("open-issue", "41", {"op": "op1", "title": "Title A", "url": "https://x/41"}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title B"}),
+            ("open-issue", "42", {"op": "op1", "title": "Title B", "url": "https://x/42"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+
+    def test_the_draft_resolves_to_its_own_create(self):
+        self._rows()
+        state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title B")
+        self.assertEqual(state, "opened")
+        self.assertEqual(info["number"], 42)
+        self.assertEqual(admitted, "Title B")
+        state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title A")
+        self.assertEqual((state, info["number"], admitted), ("opened", 41, "Title A"))
+
+    def test_an_undistinguished_draft_answers_uncertain(self):
+        self._rows()
+        state, _info, _admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title C")
+        self.assertEqual(state, "uncertain")
+
+
 class CreateRepoTest(Scratch):
     def test_creates_under_teenys_account_and_records_it(self):
         self.me()

@@ -96,7 +96,11 @@ def _read_queue(path: Path) -> list[dict]:
         raise _QueueUnreadable(f"{path.name}: {type(exc).__name__}") from exc
     try:
         items = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # A queue nested past the decoder's
+        # recursion limit is unreadable, never a
+        # traceback: it meets the same refusal a
+        # malformed queue meets.
         raise _QueueUnreadable(f"{path.name}: not JSON") from exc
     if not isinstance(items, list):
         raise _QueueUnreadable(f"{path.name}: not a list")
@@ -234,8 +238,43 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             # record and would dispatch the work again.
             move_fenced(item, {**item, "fenced": True})
             continue
+        if item.get("do") in ("reply_x", "post_x"):
+            # An undecided held X write lives fenced
+            # too: the older reader dispatches it
+            # before it ever checks the hold's age,
+            # so a reply whose hold expires before
+            # its first beat would publish late.
+            # Fenced, it waits where only a reader
+            # that enforces expiry before dispatch
+            # can reach it — dispatching it fresh
+            # or refusing it expired.
+            move_fenced(item, {**item, "fenced": True})
+            continue
         queued.append(item)
+    # The admission-charge proof for every fenced
+    # create rides in its own file: the older
+    # writer rewrites the shared caps file without
+    # the per-operation charges, and a same-day
+    # forward deployment must still find the slot
+    # this create paid for. The queue's `counted`
+    # flag is no substitute — its checkpoint can
+    # precede the actual debit — so only charges
+    # the caps file itself records are copied.
+    proof_path = state / "tick" / "admission-proof.json"
+    caps = _read(state / "tick" / "caps.json") or {}
+    charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
+    proof = _read(proof_path) or {}
+    proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
+    proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
+    for item in [*fenced_raw, *moved]:
+        if item.get("do") not in ("open_issue", "open_issue_fenced"):
+            continue
+        op = _op_key(item) or _issue_op(item.get("tick"), item.get("n", 0), item.get("intent") or {})
+        if isinstance(charged.get(op), str):
+            proof_charged[op] = charged[op]
     try:
+        if proof_charged:
+            _write(proof_path, {"charged": proof_charged})
         # The fenced file lands first: a stop between the
         # writes leaves the shared copies beside the fenced
         # records that merge them away, never a record in

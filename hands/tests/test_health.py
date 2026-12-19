@@ -5366,7 +5366,13 @@ class HealthTest(unittest.TestCase):
         api._path.side_effect = lambda *parts: "/".join(parts)
         owed_at = "2026-11-11T12:15:00Z"
         api.call.return_value = [{"event": "reopened", "created_at": owed_at}]
-        self.assertIsNone(health._reopened_after(api, "tiny-terminal", "brain", 41, owed_at))
+        # Readable but ambiguous: distinct from
+        # an unreadable history (None), so the
+        # caller hands it to an operator instead
+        # of promising the next check a retry
+        # that reads the same history forever.
+        self.assertEqual(health._reopened_after(api, "tiny-terminal", "brain", 41, owed_at),
+                         "ambiguous")
         api.call.return_value = [{"event": "reopened", "created_at": "2026-11-11T12:15:01Z"}]
         self.assertTrue(health._reopened_after(api, "tiny-terminal", "brain", 41, owed_at))
         api.call.return_value = [{"event": "reopened", "created_at": "2026-11-11T12:14:59Z"}]
@@ -5409,6 +5415,13 @@ class HealthTest(unittest.TestCase):
                  "closed_at": "2026-11-11T12:15:00Z"}
         api = mock.Mock()
         api.issue.side_effect = [standing, standing, after]
+        # The first compensating reopen verifies
+        # the standing closure against the event
+        # history before dispatch: a readable
+        # history with no reopen after the
+        # witness closure authorizes it.
+        api._path.side_effect = lambda *parts: "/".join(parts)
+        api.call.return_value = []
         api.reopen_issue.return_value = {"state": "open"}
         from teeny_hands.gh.client import GitHubApi
         from teeny_hands.gh import cache as gh_cache
@@ -6262,6 +6275,38 @@ class FallbackRouteTest(unittest.TestCase):
         self.assertTrue(text.startswith("## notes\n"))
         self.assertIn("backup-model", text)
         self.assertIsNone(reflect.diary_notes(T0 + 3600, T0 + 7200))
+
+
+class ReopenedAfterTest(unittest.TestCase):
+    """_reopened_after: a readable history with a
+    reopen in the closure's own second is
+    ambiguous — distinct from a transient read
+    failure, which still answers None."""
+
+    def _api(self, events):
+        class Api:
+            def _path(self, *parts):
+                return "/".join(parts)
+
+            def call(self, method, path, query=()):
+                return events
+        return Api()
+
+    def test_a_same_second_reopen_is_ambiguous_not_unreadable(self):
+        import health
+        api = self._api([{"event": "reopened", "created_at": "2026-09-14T07:00:00Z"}])
+        self.assertEqual(
+            health._reopened_after(api, "o", "r", 1, "2026-09-14T07:00:00Z"), "ambiguous")
+
+    def test_a_later_reopen_still_proves_the_replacement(self):
+        import health
+        api = self._api([{"event": "reopened", "created_at": "2026-09-14T07:00:01Z"}])
+        self.assertIs(health._reopened_after(api, "o", "r", 1, "2026-09-14T07:00:00Z"), True)
+
+    def test_a_clean_history_still_proves_no_reopen(self):
+        import health
+        api = self._api([{"event": "closed", "created_at": "2026-09-14T07:00:00Z"}])
+        self.assertIs(health._reopened_after(api, "o", "r", 1, "2026-09-14T07:00:00Z"), False)
 
 
 if __name__ == "__main__":

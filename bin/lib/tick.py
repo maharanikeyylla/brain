@@ -759,6 +759,22 @@ def _caps_state(day: str) -> tuple[dict[str, int], dict[str, str]]:
     counts = {k: int(v) for k, v in counts.items() if isinstance(v, int)} if isinstance(counts, dict) else {}
     charged = saved.get("charged")
     charged = {str(k): str(v) for k, v in charged.items() if isinstance(v, str)} if isinstance(charged, dict) else {}
+    # The admission-charge proof a rollback
+    # preserved beside the caps file (bin/lib/
+    # last_good.py): an older writer rewrites
+    # caps.json keeping the counts and dropping
+    # the per-operation charges, so the proof
+    # identities rejoin here — the count was
+    # spent when the charge landed and is never
+    # spent twice for the same operation.
+    try:
+        proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
+    except (OSError, ValueError):
+        proof = {}
+    if isinstance(proof, dict) and isinstance(proof.get("charged"), dict):
+        for op, d in proof["charged"].items():
+            if isinstance(d, str):
+                charged.setdefault(str(op), d)
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     return counts, {op: d for op, d in charged.items() if d >= keep_from}
 
@@ -817,6 +833,31 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
             raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
         counts[key] = counts.get(key, 0) + 1
         charged[op] = day
+        _write_caps(day, counts, charged)
+    return True
+
+
+def _release_admission(do: str, op: str) -> bool:
+    """Releases the admission charge OP stands
+    under today, decrementing the day's count
+    with it in the same caps-file replace: the
+    charge this attempt created for a create
+    that provably never dispatched (a terminal
+    pre-dispatch refusal) returns its slot, so
+    the day counts calls that reached the hand,
+    never refusals before it. A charge dated
+    another day, or none, releases nothing."""
+    if hand.dry_run():
+        return False
+    key = _cap_key(do)
+    with _caps_lock():
+        day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        counts, charged = _caps_state(day)
+        if charged.get(op) != day:
+            return False
+        del charged[op]
+        if counts.get(key, 0) > 0:
+            counts[key] -= 1
         _write_caps(day, counts, charged)
     return True
 
@@ -2297,7 +2338,8 @@ def _rewrite(do: str, intent: Mapping[str, Any], length: int, limit: int, deadli
 
 
 def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
-          charge: bool = True, env: Mapping[str, str] | None = None) -> tuple[int, Json, Json | None]:
+          charge: bool = True, env: Mapping[str, str] | None = None,
+          hold_until: float | None = None) -> tuple[int, Json, Json | None]:
     """The hand call, and once more after a short pacing wait when the beat
     has the time. The third value says how it was held back (None when it
     was not): its `rule` (the pacing's, or JUDGE_OUTAGE), and `deferred` when
@@ -2334,6 +2376,15 @@ def _send(do: str, name: str, argv: list[str], body: Any, deadline: float,
         return code, out, {**paced, "deferred": True}
     time.sleep(pause)
     paced["waited"] = round(pause, 3)
+    if hold_until is not None and hand.now() >= hold_until:
+        # The pacing wait carried this held write
+        # past its hold's expiry: the first call
+        # was refused before publication, and the
+        # second dispatch would publish a reply
+        # whose hold has ended. The expiry
+        # refusal answers instead; the retry
+        # stands only while both deadlines allow.
+        return code, out, {**paced, "deferred": True, "hold_expired": True, "rule": "hold_expired"}
     code, out = _run_hand(name, argv, body, **({"env": env} if env is not None else {}))
     if do in RETRIED and _judge_failed(code, out):
         paced.update(rule=JUDGE_OUTAGE, deferred=True)
@@ -2348,6 +2399,30 @@ def _deferred_path() -> Path:
 
 def _fenced_path() -> Path:
     return hand.state_dir() / "tick" / "deferred-fenced.json"
+
+
+def _orphan_path() -> Path:
+    return hand.state_dir() / "tick" / "terminal-orphans.json"
+
+
+def _append_orphan(item: Mapping[str, Any], record: Json) -> bool:
+    """Preserves a decided item's terminal record
+    beside the queue when the queue save that
+    would persist it fails: the consume write
+    already removed the item, so without this
+    record the next beat has neither the write
+    nor its refusal to recover. The next load
+    merges orphans back and finalizes them
+    without dispatching."""
+    try:
+        try:
+            existing = _read_queue(_orphan_path())
+        except QueueUnreadable:
+            existing = []
+        _write_queue(_orphan_path(), [*existing, {**item, "terminal": record}])
+        return True
+    except (OSError, QueueUnreadable):
+        return False
 
 
 def _fenced_create(item: Mapping[str, Any]) -> bool:
@@ -2550,6 +2625,14 @@ def _load_deferred() -> list[Json]:
                 fenced.append(back)
         else:
             queued.append(item)
+    try:
+        orphans = _read_queue(_orphan_path())
+    except QueueUnreadable:
+        orphans = []
+    standing = {(i.get("tick"), i.get("n", 0), i.get("do")) for i in [*fenced, *queued]}
+    for orphan in orphans:
+        if (orphan.get("tick"), orphan.get("n", 0), orphan.get("do")) not in standing:
+            fenced.append({**orphan, "fenced": True})
     return [*fenced, *queued]
 
 
@@ -2584,6 +2667,10 @@ def _resides_fenced(item: Mapping[str, Any]) -> bool:
 
 def _save_deferred(items: list[Json]) -> None:
     stamped = [{**i, "fenced": True} if _fenced_create(i) else i for i in items]
+    # Orphan terminal records merged by the load
+    # ride in this snapshot; once a save lands
+    # they are durable in the queue files and
+    # the orphan file clears below.
     fenced = [{**i, "do": "open_issue_fenced"} if i.get("do") == "open_issue" else i
               for i in stamped if _resides_fenced(i)]
     queued = [i for i in stamped if not _resides_fenced(i)]
@@ -2624,6 +2711,7 @@ def _save_deferred(items: list[Json]) -> None:
     _write_queue(_fenced_path(), fenced)
     if not leaving:
         _write_queue(_deferred_path(), queued)
+    _orphan_path().unlink(missing_ok=True)
 
 
 def _defer(item: Json) -> None:
@@ -2819,6 +2907,8 @@ def resume(deadline: float) -> list[Json]:
         # outcome: a lookup that cannot be read proves
         # nothing, so the expiry and off-switch refusals
         # below must not re-report it as unsent.
+        charged_this_attempt = False
+        dispatched = False
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         create_rejected = False
         settled_unsent = False
@@ -3031,6 +3121,8 @@ def resume(deadline: float) -> list[Json]:
                 raise ValueError(f"{held_by or 'held'}: held {keep_limit // 60} minutes without going out; "
                                  "too old to send as it was written")
             counted = bool(item.get("counted"))
+            charged_this_attempt = False
+            dispatched = False
             if do == "open_issue":
                 # The replay exemption stands only on a
                 # durable charge under this operation: a
@@ -3153,7 +3245,8 @@ def resume(deadline: float) -> list[Json]:
                 # charge, not a flag, proves.
                 if not counted and not hand.dry_run():
                     try:
-                        _charge_admission(do, op, today_only=charge_required or create_uncertain)
+                        charged_this_attempt = _charge_admission(
+                            do, op, today_only=charge_required or create_uncertain)
                     except ValueError:
                         if not create_uncertain:
                             raise
@@ -3264,9 +3357,16 @@ def resume(deadline: float) -> list[Json]:
                     held_now = (0, {"kept": "the beat ran out of time before dispatch"},
                                 {"deferred": True, "deadline_skip": True,
                                  "rule": item.get("rule") or PACED.get(do) or "deadline"})
+            dispatched = held_now is None
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted,
-                                                 env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
+                                                 env=READ_ENV if hand.dry_run() and do == "open_issue" else None,
+                                                 hold_until=(deferred_at + keep_limit_now)
+                                                 if held_now is None else None)
+            if paced and paced.get("hold_expired"):
+                raise ValueError(f"{item.get('rule') or PACED.get(do) or 'held'}: held "
+                                 f"{keep_limit_now // 60} minutes without going out; "
+                                 "too old to send as it was written")
             entry["paced"] = {**(paced or {}), "resumed": True, "deferred_at": item.get("deferred_at"),
                               "held_by": item.get("rule") or PACED.get(do)}
             held = bool(paced and paced.get("deferred"))
@@ -3422,6 +3522,20 @@ def resume(deadline: float) -> list[Json]:
                                                  "the queue was left unchanged"}})
             break
         except (KeyError, ValueError) as exc:
+            if charged_this_attempt and not dispatched and do == "open_issue" \
+                    and not create_uncertain:
+                # This attempt charged the admission
+                # and the refusal is terminal before
+                # dispatch started: the slot returns,
+                # so the day never counts a create
+                # the hand never saw. A dispatched
+                # create — its result certain or
+                # not — keeps its write-ahead charge.
+                try:
+                    _release_admission(do, op)
+                except Exception:  # noqa: BLE001 - the refusal stands either way
+                    pass
+                charged_this_attempt = False
             entry.update(status="refused",
                          result={"refused": str(exc), **({"uncertain": True} if create_uncertain else {})})
         except subprocess.TimeoutExpired as exc:
@@ -3496,10 +3610,18 @@ def resume(deadline: float) -> list[Json]:
         # absorbs — never a dispatch repeated over an
         # outcome the mind already heard.
         if entry["status"] != "deferred":
+            terminal_record = _terminal_record(entry)
             try:
-                _save_deferred([{**item, "terminal": _terminal_record(entry)},
+                _save_deferred([{**item, "terminal": terminal_record},
                                 *items[index + 1:], *kept])
             except (OSError, QueueUnreadable) as exc:
+                # The consume write already removed
+                # this item, so a terminal save that
+                # fails before writing would lose
+                # both the write and its refusal:
+                # the record rides beside the queue
+                # until a load merges it back.
+                _append_orphan(item, terminal_record)
                 # The decision is not durable, so it
                 # is not reported: publishing it now
                 # could let a later beat dispatch

@@ -2583,7 +2583,17 @@ def serve() -> int:
         # with readiness still published. A broker
         # served off the main thread cannot take a
         # handler; it keeps the default action.
+        cleaning = [False]
+
         def _stop_on_term(_signum, _frame):
+            # Once cleanup has been entered the
+            # signal only asks; it never raises
+            # into the finally below, where the
+            # sibling except cannot catch it and
+            # the readiness clear would be skipped.
+            if cleaning[0]:
+                return
+            cleaning[0] = True
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             raise _Terminated
 
@@ -2598,8 +2608,9 @@ def serve() -> int:
         threading.Thread(target=_keep_notes, args=(threading.Event(),), daemon=True).start()
         server.serve_forever()
     except (KeyboardInterrupt, _Terminated):
-        pass
+        cleaning[0] = True
     finally:
+        cleaning[0] = True
         if previous_term is not None:
             # Cleanup runs to its end whatever
             # repeats arrive: further SIGTERMs are
