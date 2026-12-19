@@ -3856,7 +3856,8 @@ class HealthTest(unittest.TestCase):
         api = self._fake_api({"state": "open", "title": "Another incident entirely"})
         with mock.patch.object(health, "_forget_issue_listing", return_value=False):
             out = health._close_issue(alarm, "Closing.")
-        self.assertEqual((out["retitled"], out["undo_owed"]), (True, True))
+        self.assertEqual((out["retitled"], out["cache_pending"]), (True, True))
+        self.assertNotIn("undo_owed", out)
         self.assertNotIn("undo_owed", alarm)
         self.assertEqual(alarm["cache_forget_owed"], {"repo": "tiny-terminal/brain"})
         api.reopen_issue.assert_not_called()
@@ -3868,6 +3869,52 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("cache_forget_owed", alarm)
         api.issue.assert_not_called()
         api.reopen_issue.assert_not_called()
+
+    def test_a_cache_pending_settlement_names_only_the_cache_debt(self):
+        # The reopen stands confirmed and only the
+        # listing invalidation is owed: the recovery
+        # stimulus names the cache debt, never a
+        # reopen still owed, and the record stays
+        # pending so the next check retries the
+        # invalidation alone.
+        alarm = {"ref": "model:1", "issue": 41, "opened_at": T0 - 3600,
+                 "since": T0 - 3600,
+                 "recovered_at": T0 - 60, "pending": "close"}
+        owed = {"retitled": True, "cache_pending": True,
+                "issue_error": "the alarm issue was reopened; clearing the stale "
+                               "issue listing is still owed"}
+        with mock.patch.object(health, "_close_issue", return_value=owed):
+            settled = health._settle_model_record({}, alarm, T0, 0, {})
+        self.assertFalse(settled)
+        self.assertEqual(alarm["pending"], "close")
+        self.assertEqual(alarm["issue_error"], owed["issue_error"])
+        said = [str(item) for item in self.inbox()]
+        self.assertTrue(any("clearing the stale issue listing is still owed" in text
+                            for text in said), said)
+        self.assertFalse(any("reopening it is still owed" in text for text in said), said)
+
+    def test_a_cache_only_record_restores_after_health_json_is_lost(self):
+        # A checkpoint inside the close can leave a
+        # cache-only record: issue present, no
+        # pending or error yet, the undo replaced
+        # by the cache debt. It is unfinished work,
+        # so the sidecar restore brings it back
+        # when health.json is gone instead of
+        # retiring the invalidation retry.
+        record = {"ref": "model:1", "issue": 41, "opened_at": T0 - 3600,
+                  "since": T0 - 3600,
+                  "recovered_at": T0 - 60, "pending": None, "issue_error": None,
+                  "cache_forget_owed": {"repo": "tiny-terminal/brain"},
+                  "close_superseded_by_retitle": True}
+        self.assertTrue(health._unfinished(record))
+        state = {"pending_recovery": [record]}
+        health.save(state)
+        health._path().unlink()
+        restored = health.load()
+        self.assertEqual([r["ref"] for r in restored.get("pending_recovery") or []],
+                         ["model:1"])
+        self.assertEqual(restored["pending_recovery"][0]["cache_forget_owed"],
+                         {"repo": "tiny-terminal/brain"})
 
     def test_an_undo_without_a_matching_stamp_stays_owed(self):
         # No exact stamp ties the standing closure to
@@ -4177,6 +4224,46 @@ class HealthTest(unittest.TestCase):
             out = health._watch_playbooks(state, T0)
         self.assertEqual(out["playbook_alarm"], {"book": "cleared"})
         self.assertNotIn("book", state["playbook_recovery"])
+
+    def test_one_settled_playbook_recovery_reports_cleared(self):
+        # A single retained close settles: the lane
+        # cleared this check, so it reports cleared
+        # instead of nothing.
+        state = {"failures": {"provider": True}, "playbook_recovery": {"book": {
+            "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                "since": T0 - 3600, "issue": 41,
+                                "recovered_at": T0 - 900, "close_note": "Closing.",
+                                "pending": True}}}}
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": False,
+                          "since": T0 - 1800, "last": T0 - 300, "error": "boom"}}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", return_value={}):
+            out = health._watch_playbooks(state, T0)
+        self.assertEqual(out["playbook_alarm"], {"book": "cleared"})
+        self.assertNotIn("book", state["playbook_recovery"])
+
+    def test_a_cache_pending_playbook_recovery_stays_retained(self):
+        # The reopen stands confirmed and only the
+        # listing invalidation is owed: the retained
+        # record stays, with its error, so the next
+        # check retries the invalidation instead of
+        # the record retiring as settled.
+        state = {"failures": {"provider": True}, "playbook_recovery": {"book": {
+            "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                "since": T0 - 3600, "issue": 41,
+                                "recovered_at": T0 - 900, "close_note": "Closing.",
+                                "pending": True}}}}
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": False,
+                          "since": T0 - 1800, "last": T0 - 300, "error": "boom"}}
+        owed = {"retitled": True, "cache_pending": True,
+                "issue_error": "the alarm issue was reopened; clearing the stale "
+                               "issue listing is still owed"}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", return_value=owed):
+            out = health._watch_playbooks(state, T0)
+        self.assertEqual(out["playbook_alarm"], {"book": "closing"})
+        record = state["playbook_recovery"]["book"]["playbook:book:1"]
+        self.assertEqual(record["issue_error"], owed["issue_error"])
 
     def test_the_playbook_recovery_transition_is_saved_before_the_close(self):
         # As the act lane: the playbook's recovery

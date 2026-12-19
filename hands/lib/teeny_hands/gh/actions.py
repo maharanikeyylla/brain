@@ -2489,7 +2489,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # an operator settles what it is now,
                         # so the pair hands off instead of
                         # retiring as recovered.
-                        return {**base, "undo_unconfirmed": True, "operator_handoff": True}
+                        return {**base, "undo_unconfirmed": True, "operator_handoff": True,
+                                "target_state": "open"}
                     _forget_issues()
                     # Standing again, but not by this verb's
                     # hand: `already_open` says so without
@@ -2540,7 +2541,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 if not _stands_as_selected(pre):
                     return {**base, "reopen_failed": True, "undo_unconfirmed": True}
                 if witness_title is not None and not _classified(pre):
-                    return {**base, "undo_unconfirmed": True, "operator_handoff": True}
+                    return {**base, "undo_unconfirmed": True, "operator_handoff": True,
+                                "target_state": "open"}
                 _forget_issues()
                 return finish({**base, "already_open": True, "target_open": True})
             if pre.get("state") != "closed" or not _stands_as_selected(pre):
@@ -2659,7 +2661,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 seen = patched if patched.get("title") == witness_title else confirmed_by_read
                 if seen is not None and seen.get("title") == witness_title:
                     return {**base, "reopened": True, "undo_unconfirmed": True,
-                            "operator_handoff": True}
+                            "operator_handoff": True, "target_state": "open"}
                 # The reopen landed, but nothing that
                 # confirmed it carries the witness title:
                 # the reply shows another title (the
@@ -2714,7 +2716,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         and _out_of_family(fresh)):
                     return {**base, "reopened": True, "undo_unconfirmed": True,
                             "classification_changed": True}
-            def _compensation_owed(extra: Json | None = None) -> Json:
+            def _compensation_owed(extra: Json | None = None,
+                                   target_state: str = "unknown") -> Json:
                 # The reopen stands but its compensating
                 # close could not be attributed or
                 # confirmed: the open state this reopen
@@ -2727,7 +2730,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # retiring the pair over an open state
                 # replay cannot tell from an operator's.
                 out: Json = {**base, "reopened": True, "undo_unconfirmed": True,
-                             "classification_changed": True, "operator_handoff": True}
+                             "classification_changed": True, "operator_handoff": True,
+                             "target_state": target_state}
                 if _valid_witness(patched.get("title"), patched.get("updated_at")):
                     _record_reopen_witness(repo, number, survivor,
                                            patched["title"], patched["updated_at"])
@@ -2767,18 +2771,22 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 try:
                     current = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
-                    return _compensation_owed()
+                    return _compensation_owed(target_state="unknown")
                 stamp = witness.get("updated_at")
                 if (current is None or current.get("state") != "open"
                         or not isinstance(stamp, str) or not stamp
                         or current.get("updated_at") != stamp
                         or current.get("title") != witness.get("title")
                         or not _out_of_family(current)):
-                    return _compensation_owed()
+                    return _compensation_owed(
+                        target_state=(current.get("state")
+                                      if isinstance(current, dict)
+                                      and isinstance(current.get("state"), str)
+                                      else "unknown"))
                 try:
                     closed_reply = gh.close_issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - reported below; the caller re-lists
-                    return _compensation_owed({"restore_failed": True})
+                    return _compensation_owed({"restore_failed": True}, target_state="unknown")
                 # The compensation counts only when the
                 # close is confirmed, by its reply or a
                 # readback: recording a restore GitHub
@@ -2794,7 +2802,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         back = None
                     confirmed = back is not None and back.get("state") == "closed"
                 if not confirmed:
-                    return _compensation_owed({"restore_failed": True})
+                    return _compensation_owed({"restore_failed": True}, target_state="unknown")
                 _record("close-issue", repo, False, number, url=witness.get("html_url"))
                 _forget_issues()
                 return {**base, "reopened": True, "undo_unconfirmed": True,
@@ -2998,6 +3006,121 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         return True
                 return False
 
+            def _successor_left_open() -> bool | None:
+                # A verified left-open acknowledgment
+                # after a handoff: the witness closure
+                # was reopened by a different login and
+                # no close followed, so an operator
+                # decided the repurposed issue stands
+                # open under its witness title. True
+                # only when the complete event history
+                # proves that sequence; False when it
+                # proves another; None when the history,
+                # an actor, or this hand's identity
+                # cannot be read.
+                if target_now is None or target_now.get("state") != "open":
+                    return False
+                witness = effective_witness
+                if witness is None:
+                    # The ledger witness is probed by
+                    # the standing closure's stamp, so
+                    # an open target carries none yet:
+                    # probe the ledger by the caller
+                    # witness's stamp instead, and let
+                    # only this hand's own recorded
+                    # witness — agreeing with the
+                    # caller's — name the closure. An
+                    # unbacked caller witness settles
+                    # nothing.
+                    if caller_witness is None:
+                        return False
+                    try:
+                        probe = datetime.fromisoformat(
+                            str(caller_witness["witness_closed_at"]).replace("Z", "+00:00"))
+                    except ValueError:
+                        return False
+                    if probe.tzinfo is None:
+                        return False
+                    recorded = _close_intent_at(
+                        repo, number, survivor, probe.timestamp() + 300)[5]
+                    if not isinstance(recorded, dict) \
+                            or recorded.get("witness_title") != caller_witness["witness_title"] \
+                            or recorded.get("witness_closed_at") != caller_witness["witness_closed_at"]:
+                        return False
+                    witness = recorded
+                if target_now.get("title") != witness["witness_title"] \
+                        and not _reopen_witness_matches(target_now):
+                    return False
+                try:
+                    own_login = _own_identity(gh)
+                except Exception:  # noqa: BLE001 - unverified stays handed off
+                    return None
+                try:
+                    witness_t = datetime.fromisoformat(
+                        str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return None
+                sequence: list[tuple[float, str, str]] = []
+                complete = False
+                for page in range(1, 101):
+                    try:
+                        batch = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
+                                        query=(("per_page", "100"), ("page", str(page))))
+                    except Exception:  # noqa: BLE001 - unverified stays handed off
+                        return None
+                    if not isinstance(batch, list):
+                        return None
+                    for event in batch:
+                        if not isinstance(event, dict):
+                            continue
+                        kind = event.get("event")
+                        if kind not in ("closed", "reopened"):
+                            continue
+                        stamp = event.get("created_at")
+                        at = None
+                        if isinstance(stamp, str):
+                            try:
+                                at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                            except ValueError:
+                                at = None
+                        actor = event.get("actor")
+                        login = actor.get("login") if isinstance(actor, dict) else None
+                        if at is None or at.tzinfo is None \
+                                or not isinstance(login, str) or not login:
+                            return None
+                        sequence.append((at.timestamp(), kind, login))
+                    if len(batch) < 100:
+                        complete = True
+                        break
+                if not complete:
+                    return None
+                witness_idx = None
+                for j, (at, kind, _login) in enumerate(sequence):
+                    if kind == "closed" and abs(at - witness_t) <= 1:
+                        witness_idx = j
+                        break
+                if witness_idx is None:
+                    return False
+                # The standing open state must be the
+                # last close-or-reopen event, a reopen
+                # by a different login after the
+                # witness close: this hand's own
+                # reopen is no acknowledgment, and a
+                # close after a foreign reopen is the
+                # successor-closure case, not this one.
+                if not sequence or sequence[-1][1] != "reopened":
+                    return False
+                last_at, _last_kind, last_login = sequence[-1]
+                if len(sequence) - 1 <= witness_idx \
+                        or last_login.lower() == own_login.lower():
+                    return False
+                return True
+
+            def _left_open_settled() -> Json:
+                return {"operator_handoff_settled": True, "left_open": True,
+                        "target_state": "open",
+                        "number": number, "survivor": survivor}
+
             def _settled() -> Json:
                 return {"closed_issue": repo, "number": number, "already_closed": True,
                         "operator_handoff_settled": True, "survivor": survivor}
@@ -3056,6 +3179,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # the caller's word, never a terminal
                     # retirement over the disagreement.
                     return _handoff()
+                if target_now.get("state") == "open" and _successor_left_open() is True:
+                    # An operator reopened the handed-off
+                    # issue and left it open under its
+                    # witness title: the handoff is
+                    # settled by their decision, and the
+                    # pair clears without closing it.
+                    return _left_open_settled()
                 if target_now.get("state") == "closed" and _successor_settled() is True:
                     # An operator closed the handed-off
                     # issue again: the handoff is settled

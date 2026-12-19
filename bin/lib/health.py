@@ -439,8 +439,16 @@ def _unfinished(alarm: Mapping[str, Any] | None) -> bool:
         # the undo in the active slot and out of the
         # sidecar, and a rollback checker clearing the
         # slot would retire the obligation with it.
+        # A cache-only debt (the reopen stands
+        # confirmed, only the stale listing
+        # invalidation is owed) is unfinished work
+        # the same way: without it here, a
+        # checkpointed cache-only record restored
+        # after health.json is lost would be
+        # skipped as finished and the invalidation
+        # retry would never run.
         return bool(alarm.get("pending")) or not alarm.get("issue") or bool(alarm.get("issue_error")) \
-            or bool(alarm.get("undo_owed"))
+            or bool(alarm.get("undo_owed")) or bool(alarm.get("cache_forget_owed"))
     return not alarm.get("issue") and bool(alarm.get("issue_error"))
 
 
@@ -3123,7 +3131,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         "issue_error": "the alarm issue was retitled for another incident "
                                        "as its recovery close landed, so the close was "
                                        "undone and it is left open"}
-        return {"retitled": True, "undo_owed": True,
+        return {"retitled": True, "cache_pending": True,
                 "issue_error": "the alarm issue was reopened; clearing the stale "
                                "issue listing is still owed"}
     if alarm.get("close_superseded_by_retitle") and not isinstance(alarm.get("undo_owed"), Mapping):
@@ -3332,7 +3340,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 alarm["close_superseded_by_retitle"] = True
                 if checkpoint is not None:
                     checkpoint()
-                return {"retitled": True, "undo_owed": True,
+                return {"retitled": True, "cache_pending": True,
                         "issue_error": "the alarm issue was reopened; clearing the stale "
                                        "issue listing is still owed"}
             alarm.pop("undo_owed", None)
@@ -3371,7 +3379,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 alarm["close_superseded_by_retitle"] = True
                 if checkpoint is not None:
                     checkpoint()
-                return {"retitled": True, "undo_owed": True,
+                return {"retitled": True, "cache_pending": True,
                         "issue_error": "the alarm issue was reopened; clearing the stale "
                                        "issue listing is still owed"}
             alarm.pop("undo_owed", None)
@@ -3611,7 +3619,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         alarm["close_superseded_by_retitle"] = True
                         if checkpoint is not None:
                             checkpoint()
-                        return {"retitled": True, "undo_owed": True,
+                        return {"retitled": True, "cache_pending": True,
                                 "issue_error": "the alarm issue was reopened; clearing the stale "
                                                "issue listing is still owed"}
                     alarm.pop("undo_owed", None)
@@ -3637,7 +3645,7 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         alarm["close_superseded_by_retitle"] = True
                         if checkpoint is not None:
                             checkpoint()
-                        return {"retitled": True, "undo_owed": True,
+                        return {"retitled": True, "cache_pending": True,
                                 "issue_error": "the alarm issue was reopened; clearing the stale "
                                                "issue listing is still owed"}
                     alarm.pop("undo_owed", None)
@@ -3829,6 +3837,19 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
     _publish_owed_model_alarm(state, alarm, now, holds, errors)
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.",
                           checkpoint=lambda: save(state))
+    if closed.get("retitled") and closed.get("cache_pending"):
+        # The reopen stands confirmed; only the
+        # stale listing invalidation is owed, so
+        # the recovery stimulus names that debt —
+        # never a reopen still owed — and the
+        # record stays pending for the cache retry.
+        alarm["pending"] = "close"
+        alarm["issue_error"] = closed["issue_error"]
+        _recovered_once(alarm, first, recovered_at, holds, errors,
+                        "the alarm issue was retitled as its recovery close landed and "
+                        "reopened; clearing the stale issue listing is still owed; "
+                        "the next check tries again.")
+        return False
     if closed.get("retitled") and closed.get("undo_owed"):
         alarm["pending"] = "close"
         alarm["issue_error"] = closed["issue_error"]
@@ -4243,6 +4264,15 @@ def _settle_cron_record(alarm: Json, now: float, checkpoint: Callable[[], None] 
     else:
         close_comment = "Every enabled cron job is on schedule again. Closing."
     closed = _close_issue(alarm, close_comment, checkpoint=checkpoint)
+    if closed.get("retitled") and closed.get("cache_pending"):
+        alarm["pending"] = "close"
+        alarm["issue_error"] = closed["issue_error"]
+        _cron_recovered_once(alarm, recovered_at,
+                             " the alarm issue was retitled as its recovery close landed"
+                             " and reopened; clearing the stale issue listing is still"
+                             " owed; the next check tries again.",
+                             still_stale=others_stale)
+        return False
     if closed.get("retitled") and closed.get("undo_owed"):
         alarm["pending"] = "close"
         alarm["issue_error"] = closed["issue_error"]
@@ -4787,7 +4817,7 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         closed = _close_issue(recovery, str(recovery.get("close_note") or
                                             "A playbook draft was answered again. Closing."),
                               checkpoint=lambda: save(state))
-        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
+        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
             recovery["issue_error"] = closed["issue_error"]
         else:
             recovery_closed = closed or {"closed": True}
@@ -4829,7 +4859,7 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         save(state)
         closed = _close_issue(record, note, checkpoint=lambda: save(state))
         out.update(closed)
-        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
+        if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
             # The close could not be verified or
             # confirmed: the retained record keeps
             # the error and retries this close on
@@ -5000,7 +5030,7 @@ def _watch_memory(state: Json, now: float) -> Json:
             closed = _close_issue(alarm, f"An embedding worked again. Memory had none {down}. Closing.",
                                   checkpoint=lambda: save(state))
             out.update(closed)
-            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
                 state["memory_alarm"] = alarm
                 out["memory_alarm"] = "closing"
                 return out
@@ -5130,18 +5160,20 @@ def _watch_playbooks(state: Json, now: float) -> Json:
     out: dict[str, str] = {}
     problems: list[str] = []
     for book in sorted(set(alarms) | set(recoveries) | {b for b, f in found.items() if f["runs"] >= threshold}):
+        settled = False
         for _ref in sorted(recoveries.get(book) or {}):
             recovery = recoveries[book][_ref]
             state["playbook_recovery"] = recoveries
             closed = _close_issue(recovery, str(recovery.get("close_note") or
                                                 f"The {book} playbook had an ok run again. Closing."),
                                   checkpoint=lambda: save(state))
-            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
                 recovery["issue_error"] = closed["issue_error"]
                 out[book] = "closing"
                 problems += [f"{book}: {closed['issue_error']}"]
             else:
                 recoveries[book].pop(_ref, None)
+                settled = True
                 if closed:
                     problems += [f"{book}: {closed['issue_error']}"]
                 if recoveries.get(book):
@@ -5157,7 +5189,13 @@ def _watch_playbooks(state: Json, now: float) -> Json:
         # the last settle, leaves nothing closing.
         if recoveries.get(book):
             out[book] = "closing"
-        elif out.get(book) == "closing":
+        elif out.get(book) == "closing" or settled:
+            # A retained close that settled this
+            # check cleared the lane even when it
+            # was the only one: reporting nothing
+            # would read as a lane that never
+            # alarmed. A standing alarm below still
+            # overwrites this with its own status.
             out[book] = "cleared"
         now_found, alarm = found.get(book) or {"runs": 0, "ok_at": None, "recent": False}, alarms.get(book)
         if alarm and not now_found["runs"] and (now_found["ok_at"] is not None or not now_found["recent"]):
@@ -5198,7 +5236,7 @@ def _watch_playbooks(state: Json, now: float) -> Json:
             state["playbook_recovery"] = recoveries
             save(state)
             closed = _close_issue(record, note, checkpoint=lambda: save(state))
-            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed")) and not closed.get("reopened"):
+            if closed.get("issue_error") and not (closed.get("retitled") and not closed.get("undo_owed") and not closed.get("cache_pending")) and not closed.get("reopened"):
                 record["issue_error"] = closed["issue_error"]
                 out[book] = "closing"
                 problems += [f"{book}: {closed['issue_error']}"]

@@ -1668,6 +1668,21 @@ def cleanup_duplicates(lane, record, login, errors, checkpoint=None):
                     record["adopted_stale"] = False
                 errors.append(f"{lane}: ask #{owed} reopened; its duplicate close had lost its survivor")
                 return
+            if result is not None and result.get("operator_handoff_settled") \
+                    and result.get("left_open"):
+                # An operator reopened the repurposed
+                # ask and left it open under its new
+                # title: that decision settles the
+                # handoff, so the pair releases and a
+                # still-down lane may file its
+                # replacement ask this run instead of
+                # waiting on an acknowledgment that
+                # already happened.
+                clear_pair()
+                record["dup_pending"] = len(matches) > 1
+                errors.append(f"{lane}: ask #{owed} stands open under its new title "
+                              "by an operator's decision; the pair is released")
+                return
             if result is not None and result.get("already_closed"):
                 clear_pair()
             elif result is not None and result.get("restore_owed"):

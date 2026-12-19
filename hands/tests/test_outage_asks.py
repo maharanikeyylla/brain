@@ -162,6 +162,16 @@ if sys.argv[1] == "gh":
                                                              "classification_changed": True,
                                                              "number": body["number"],
                                                              "survivor": survivor}})); sys.exit(0)
+            if os.environ.get("FAKE_CLOSE") == "left_open":
+                # An operator reopened the repurposed
+                # target and left it open: the hand
+                # proves the acknowledgment from the
+                # event history and settles the pair.
+                print(json.dumps({"status": "ok", "result": {"operator_handoff_settled": True,
+                                                             "left_open": True,
+                                                             "target_state": "open",
+                                                             "number": body["number"],
+                                                             "survivor": survivor}})); sys.exit(0)
             if os.environ.get("FAKE_CLOSE") == "handoff":
                 # The repurposed target stands open under
                 # the witness title: an explicit operator
@@ -1581,6 +1591,23 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual((record["dup_undo"], record["dup_handoff"], record["dup_refusals"]),
                          (4243, True, 0))
         self.assertTrue(any("handed to an operator" in e for e in out["errors"]), out)
+
+    def test_a_left_open_acknowledgment_releases_the_pair(self):
+        # The operator left the repurposed ask open
+        # under its new title: the pair releases,
+        # the handoff clears, and the still-down
+        # lane files its replacement ask this run.
+        self._seed_pair(dup_witness={"target": 4243,
+                                     "witness_title": "repurposed by an operator",
+                                     "witness_closed_at": "2026-12-16T12:01:00Z"},
+                        dup_handoff=True)
+        self.issues_file.write_text(json.dumps([self._ask(4242)]))
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_CLOSE="left_open")
+        self.assertEqual(code, 0)
+        record = self.state()["lanes"]["x"]
+        self.assertEqual((record["dup_undo"], record["dup_handoff"]), (None, None))
+        self.assertTrue(any("stands open under its new title" in e for e in out["errors"]), out)
+        self.assertTrue(any("pair is released" in e for e in out["errors"]), out)
 
     def test_a_reopen_witness_is_presented_and_the_handoff_keeps_it(self):
         # An earlier undo reopened the target and
