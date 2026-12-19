@@ -992,10 +992,15 @@ an adopted ask refunds a pending create only when its title
 carries that create's own nonce (checkpointed with the
 attempt), so another writer's ask inside the pending window
 is adopted without refunding a create it did not come from;
-an adopted ask refunds a lost-answer create only when it was
-created inside the pending window just after the create was
-asked for, so another writer's ask cannot spend the budget
-back. When pulse itself cannot be read, the work copy
+an adopted ask whose title carries the pending create's
+own nonce refunds it on the lower time bound alone — the
+nonce proves provenance, so the ask may have been created
+after the pending window and still refund; the window's
+upper bound governs only legacy checkpoints without a
+nonce, so another writer's ask cannot spend the budget
+back. After the window, the hand's ledger may also refund
+a create it proves was never sent, or settle one it
+proves opened. When pulse itself cannot be read, the work copy
 says `unknown` rather than leaving a stale `up` standing. The tool
 publishes only when its verified login owns the destination
 repository; another installation's status is never sent here.

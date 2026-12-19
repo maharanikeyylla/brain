@@ -197,9 +197,19 @@ def code_folders() -> list[Path]:
 def broker_port() -> int | None:
     """The one TCP port a tool may connect to: the broker's, as
     secrets/teeny.env sets it (bin/lib/broker.py, port). Never read from
-    state/home/.broker-url, which the mind can write. None when it is 0 (an
-    ephemeral port, for tests of the broker): then no TCP at all."""
-    return hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535) or None
+    state/home/.broker-url, which the mind can write. When it is 0 the
+    broker bound an ephemeral port and recorded it in state/broker-port
+    (broker-written, outside the mind's grants): that record names the
+    destination, so boxed calls keep working on an ephemeral port. No
+    record, no TCP."""
+    configured = hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535)
+    if configured:
+        return configured
+    try:
+        recorded = int((hand.state_dir() / "broker-port").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return recorded if 1 <= recorded <= 65535 else None
 
 
 def network_closed() -> bool:

@@ -622,7 +622,11 @@ class IssueTest(Scratch):
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
         # The refusal is ledgered under its title, so a caller
         # whose answer was lost can still prove it unsent.
-        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-not-sent"])
+        # The refusal names its own attempt: the
+        # intent this call recorded, then its
+        # not-sent row — never an unnamed row that
+        # could settle another caller's preparation.
+        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue-not-sent"])
         out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
                                   "not_after": "2026-09-14T07:15:00Z"})
         self.assertEqual(out["number"], 41)

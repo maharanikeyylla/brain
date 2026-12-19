@@ -309,6 +309,13 @@ def _labels(item: Mapping[str, Any]) -> list[str]:
     return [str(x.get("name")) for x in item.get("labels") or [] if isinstance(x, Mapping)]
 
 
+class CheckpointError(GitHubError):
+    """A local pending-checkpoint failure: delivery
+    stops with the checkpoint untouched, and the CLI
+    names the local problem instead of reporting a
+    GitHub read failure."""
+
+
 def _github_error(error: Exception) -> str:
     """Why GitHub could not be read, in fixed words: never its message."""
     status = getattr(error, "status", None)
@@ -523,21 +530,21 @@ def _load_pending() -> Json | None:
         # absent could open a second issue beside
         # it. Stop with the structured delivery
         # error, leaving the file as it stands.
-        raise GitHubError(f"the pending digest checkpoint is malformed: {exc}") from None
+        raise CheckpointError(f"the pending digest checkpoint is malformed: {exc}") from None
     except OSError as exc:
         # An unreadable checkpoint is not an absent
         # one: treating it as absent could open a
         # second issue beside the create it records.
         # Stop with the structured delivery error the
         # CLI reports, before anything is written.
-        raise GitHubError(f"the pending digest checkpoint could not be read: {exc}") from None
+        raise CheckpointError(f"the pending digest checkpoint could not be read: {exc}") from None
     if isinstance(state, Mapping) and state.get("pending_create") is None and "pending_create" in state:
         return None  # the explicit empty checkpoint a settled create leaves
     pending = state.get("pending_create") if isinstance(state, Mapping) else None
     if isinstance(pending, Mapping) and all(isinstance(pending.get(k), str) and pending[k]
                                              for k in ("repo", "title", "op")):
         return {"repo": pending["repo"], "title": pending["title"], "op": pending["op"]}
-    raise GitHubError("the pending digest checkpoint is malformed: no usable pending_create record")
+    raise CheckpointError("the pending digest checkpoint is malformed: no usable pending_create record")
 
 
 def _save_pending(pending: Json | None) -> bool:
@@ -766,8 +773,15 @@ def deliver(full: str, short: str, repo: str, gh: GitHubApi | None) -> Json:
         # lock covers the pending lookup through
         # reconciliation, target selection, and the
         # final checkpoint update.
-        with hand.lock("operator-digest"):
-            return _deliver_locked(full, short, repo, gh, out, live)
+        try:
+            with hand.lock("operator-digest"):
+                return _deliver_locked(full, short, repo, gh, out, live)
+        except OSError as exc:
+            # Lock setup itself failed (an unwritable
+            # lock file): delivery does not continue
+            # without the lock, and the failure is a
+            # delivery error, never a traceback.
+            raise hand.HandError(f"the delivery lock could not be set up: {exc}") from None
     return _deliver_locked(full, short, repo, gh, out, live)
 
 
@@ -781,6 +795,16 @@ def _deliver_locked(full: str, short: str, repo: str, gh: GitHubApi | None,
         if not settled:
             return out
         if pending["repo"] != repo:
+            if not labelled and number is not None and _issue_state(gh, pending["repo"], number) == "closed":
+                # The recovered digest on its original
+                # repository is already closed: a label
+                # it will never carry must not block
+                # delivery to the current repository
+                # forever. A confirmed closed filing
+                # settles without its label, exactly as
+                # on the same-repository path; an open
+                # or unreadable one keeps waiting below.
+                labelled = True
             if not labelled:
                 # The old repository's issue still needs
                 # its label, and its checkpoint is the
@@ -898,6 +922,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         out = deliver(full, short, repo, gh)
+    except CheckpointError as error:
+        print(json.dumps({"sent": None, "error": str(error)}))
+        return 1
     except GitHubError as error:
         print(json.dumps({"sent": None, "error": _github_error(error)}))
         return 1

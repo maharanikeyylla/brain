@@ -21,7 +21,7 @@ and DRY_RUN itself.
   A  comment       {repo, number, body}
   A  fork          {repo}
   A  open-issue    {repo, title, body, labels?}         disclosure footer on others' repos (5 a day)
-  A  create-outcome {repo, nonce}                       ledger proof for one earlier create: opened, failed, not_sent, uncertain or no_record
+  A  create-outcome {repo, nonce, title?}                       ledger proof for one earlier create: opened, failed, not_sent, uncertain or no_record
   A  close-issue   {repo, number, comment?, survivor?, expect_title_prefix?, expect_creator?, reopen_owed?, close_not_before?, close_not_after?, recovery_owner?, recovery_nonce?}
                                                on an own repo only; survivor must still be open;
                                                a survivor close must carry close_not_before,

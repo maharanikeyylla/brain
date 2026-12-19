@@ -179,6 +179,21 @@ def _recent(conn) -> int:
     return conn.execute("SELECT COUNT(*) FROM fence_proposals WHERE at >= ?", (since,)).fetchone()[0]
 
 
+def _confirmed_rejection(op: str, repo: str) -> bool:
+    """Whether the hand ledger proves this operation
+    did not publish: its outcome is `failed` (GitHub
+    rejected the POST) or `not_sent`. An uncertain or
+    unreadable outcome proves nothing and keeps the
+    reservation."""
+    from ..gh import actions  # noqa: PLC0415
+
+    try:
+        outcome = actions.create_outcome({"repo": repo, "nonce": op})
+    except Exception:  # noqa: BLE001 - an unreadable ledger keeps the reservation
+        return False
+    return isinstance(outcome, dict) and outcome.get("outcome") in ("failed", "not_sent")
+
+
 def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     from ..gh import actions, client  # noqa: PLC0415
 
@@ -229,7 +244,24 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     pfingerprint == _fingerprint(fields) if pfingerprint
                     else pfence == fields["fence"] and ptitle == issue["title"])
                 send_body = issue["body"] if same else pbody
-                got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
+                try:
+                    got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
+                except Exception:
+                    # A confirmed rejection (the hand
+                    # ledgered open-issue-failed) proves
+                    # the pending proposal never
+                    # published: release the reservation
+                    # so corrected words can go, instead
+                    # of replaying the rejected text
+                    # forever. An uncertain outcome
+                    # keeps it reserved.
+                    if _confirmed_rejection(pop, prepo):
+                        with hand.transaction(conn):
+                            conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                        raise hand.HandError(
+                            "GitHub rejected the pending fence proposal; its weekly slot is "
+                            "released, so a corrected proposal may go") from None
+                    raise
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": prepo, "label": LABEL, "fence": pfence,
                             "title": got["title"], "body": got["body"]}
@@ -249,6 +281,20 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                                  (hand.now(), pfence, prepo, got.get("number")))
                     conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                 if not same:
+                    # The recovered proposal is the one
+                    # that stands: run its best-effort
+                    # label step before refusing the new
+                    # one, or no later run ever labels it
+                    # (each meets the weekly refusal
+                    # first).
+                    if got.get("number"):
+                        owner, name = client.split_repo(prepo)
+                        try:
+                            api = gh or client.GitHubApi.from_settings()
+                            api.call("POST", f"/repos/{owner}/{name}/issues/{int(got['number'])}/labels",
+                                     body={"labels": [LABEL]})
+                        except Exception:  # noqa: BLE001 - the issue is open either way
+                            pass
                     raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
                 fields = {**fields, "fence": pfence}
                 repo = prepo
@@ -286,6 +332,19 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # corrected proposal may go.
                     with hand.transaction(conn):
                         conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                    raise
+                except Exception:
+                    # As on the replay path: a confirmed
+                    # rejection releases the reservation
+                    # this call just made; anything the
+                    # ledger cannot prove unpublished
+                    # keeps it.
+                    if _confirmed_rejection(op, repo):
+                        with hand.transaction(conn):
+                            conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                        raise hand.HandError(
+                            "GitHub rejected the fence proposal; its weekly slot is released, "
+                            "so a corrected proposal may go") from None
                     raise
                 if got.get("dry_run"):
                     return {"dry_run": True, "would_open_issue": repo, "label": LABEL, "fence": fields["fence"],

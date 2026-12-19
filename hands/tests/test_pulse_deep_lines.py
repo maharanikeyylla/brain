@@ -44,14 +44,14 @@ class PulseDeepLines(unittest.TestCase):
             {"at": 1_795_910_400, "kind": "failed", "error": "boom"}) + "\n")
         got = pulse._tick_failures(T0 - 86400)
         self.assertEqual(got, {"failed": 1, "last_error": "boom",
-                               "last_failures": [{"at": "2026-11-29T00:00:00Z"}]})
+                               "last_failures": [{"at": "2026-11-29T00:00:00.000Z"}]})
 
     def test_an_act_run_line_nested_too_deeply_is_skipped_not_a_traceback(self):
         self.write("act", "mybook", "runs.jsonl", text=DEEP + "\n" + json.dumps(
             {"at": 1_795_910_400, "ok": False, "error": "bad"}) + "\n")
         got = pulse._act_failures(T0 - 86400)
         self.assertEqual(got, {"mybook": {"failed": 1, "last_error": "bad",
-                                          "last_failures": [{"at": "2026-11-29T00:00:00Z"}]}})
+                                          "last_failures": [{"at": "2026-11-29T00:00:00.000Z"}]}})
 
     def test_an_inbox_pass_line_nested_too_deeply_is_skipped_not_a_traceback(self):
         self.write("mind", "inbox-pass.jsonl", text=DEEP + "\n" + json.dumps(

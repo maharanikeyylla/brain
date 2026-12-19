@@ -470,12 +470,26 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
 
     if not hand.flag("LADDER_ISSUES", False):
         return {"opened": False, "why": "off (LADDER_ISSUES in secrets/teeny.env)", "title": issue["title"]}
-    repo = hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
+    # The destination and identity are persisted with
+    # the draft before the first live send and reused
+    # until it resolves: a retry after LADDER_ISSUE_REPO
+    # changes spelling (tiny-terminal/brain vs
+    # tiny-terminal/Brain) must reconcile the original
+    # create under its original op, not mint a new one
+    # the hand cannot match to the landed issue. A new
+    # draft still takes the current configuration.
+    repo = issue.get("repo") or hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
+    op = issue.get("op") or hashlib.sha256(
+        f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
+    ).hexdigest()[:32]
+    if not hand.dry_run() and (issue.get("repo") != repo or issue.get("op") != op):
+        issue = {**issue, "repo": repo, "op": op}
+        tmp = pending.with_suffix(".tmp")
+        tmp.write_text(json.dumps(issue, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(pending)
     try:
         got = actions.open_issue({"repo": repo, "title": issue["title"], "body": issue["body"],
-                                  "op": hashlib.sha256(
-                                      f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
-                                  ).hexdigest()[:32]}, gh, judge=False)
+                                  "op": op}, gh, judge=False)
     except (hand.Refused, hand.HandError) as exc:
         return {"opened": False, "why": f"refused: {getattr(exc, 'reason', exc)}", "title": issue["title"]}
     if got.get("dry_run"):

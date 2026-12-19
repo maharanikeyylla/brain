@@ -222,9 +222,15 @@ class RevertTest(RollbackScratch):
         import hashlib
 
         op = hashlib.sha256(f"{REPO}\n7\n{MERGE}".encode()).hexdigest()[:32]
+        # The listing returns the issue as posted:
+        # the hand's title-bound marker accepts an
+        # unbound listing row only when its title
+        # matches the original create's title.
+        posted = self.gh.requests("POST", f"/repos/{REPO}/issues")[0].json()
         self.gh.route("GET", f"/repos/{REPO}/issues",
                       [{"number": 99, "html_url": "https://github.com/i/99",
-                        "body": f"the notice\n\n<!-- oa-op:{op} -->", "created_at": iso(T0)}])
+                        "title": posted["title"], "body": posted["body"],
+                        "created_at": iso(T0)}])
         self.at(45 * 60)
         self.assertEqual(rollback.check()["reverts"][0]["number"], 99)
         self.assertEqual(len(self.gh.requests("POST", f"/repos/{REPO}/issues")), 1)

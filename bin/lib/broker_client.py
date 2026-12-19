@@ -567,8 +567,16 @@ def _call(path: str, body: dict) -> dict:
         with opener.open(req, timeout=TIMEOUT_SECS) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
-        with exc:
-            raw = exc.read()
+        try:
+            with exc:
+                raw = exc.read()
+        except OSError:
+            # The broker answered with HTTP headers, so
+            # the request was sent; a body that cannot
+            # be read leaves its fate unknown, never
+            # not_sent.
+            return {"status": "error", "client_error": "unanswered",
+                    "error": f"the broker's error answer at {url} could not be read"}
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         # A refused connection proves nothing was

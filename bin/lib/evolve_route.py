@@ -564,6 +564,21 @@ def issue_labels(route: Mapping[str, Any]) -> list[str]:
     return list(CONTRIBUTOR_LABELS) + ([FROZEN_LABEL] if fenced_route(route) else [])
 
 
+def _repo_from_issue_url(url: Any, number: Any) -> str | None:
+    """The repository a stored GitHub issue URL names,
+    when the URL's issue number is the record's own:
+    a pre-upgrade filing kept `issue` and `url` but no
+    repository field, and its URL is the only evidence
+    of where it was filed. Explicit repository fields
+    stay authoritative; this is the fallback."""
+    if not isinstance(url, str) or not isinstance(number, int):
+        return None
+    match = re.fullmatch(r"https://github\.com/([^/\s]+/[^/\s]+)/issues/(\d+)", url.strip())
+    if match is None or int(match.group(2)) != number:
+        return None
+    return match.group(1)
+
+
 def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
                labels: Iterable[str] | None = None, to: str = ISSUE,
                is_open: Callable[[str, int], bool] | None = None) -> Json:
@@ -585,7 +600,8 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
         # about that issue, not an unrelated one
         # sharing the number on the repository
         # EVOLVE_ISSUE_REPO names now.
-        seen_repo = seen.get("filing_repo") or seen.get("repo") or repo
+        seen_repo = seen.get("filing_repo") or seen.get("repo") or _repo_from_issue_url(
+            seen.get("url"), seen.get("issue")) or repo
         if is_open is None or is_open(seen_repo, int(seen["issue"])):
             return {"family": route["family"], "issue": seen["issue"], "url": seen.get("url"),
                     "repo": seen_repo, "already": True}

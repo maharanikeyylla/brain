@@ -720,7 +720,7 @@ class GhDoOpenIssueTest(GhCase):
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
                                       "title": "t", "text": "b", "op": "dddddddddddddddd"})
         self.assertEqual((code, out["status"]), (200, "ok"), out)
-        self.assertEqual(out["result"]["result"]["number"], 41)
+        self.assertEqual(out["result"]["number"], 41)
         self.assertEqual(out["op"], "dddddddddddddddd")
         after = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
         self.assertEqual(after, before)

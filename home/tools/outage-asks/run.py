@@ -1513,11 +1513,17 @@ def expired_unsent_refund(record):
     window plus skew — past the hand's own time limit —
     `create-outcome` settles it: `not_sent` refunds,
     `no_record` refunds (no intent row exists, so the
-    create never reached the hand), and `failed`,
-    `opened` or `uncertain` keeps the attempt charged
-    (sent and rejected, sent and since closed, or an
-    intent whose completion record was lost — the POST
-    may have been sent). Before the window passes the
+    create never reached the hand), and `failed` or
+    `uncertain` keeps the attempt charged (sent and
+    rejected, or an intent whose completion record
+    was lost — the POST may have been sent).
+    `opened` settles as the successful create it
+    proves, exactly as a received success reply
+    would: the attempt refunds, and the confirmed
+    issue is recorded so the normal closure and
+    acknowledgement rules judge its close — an issue
+    a person closed before the next listing is a
+    closure to answer, not a failed open. Before the window passes the
     create may still land, so an unanswered attempt is
     not settled at all yet. An answered create never
     refunds here: the hand attempted it and its attempt
@@ -1543,7 +1549,13 @@ def expired_unsent_refund(record):
             outcome = result.get("outcome") if isinstance(result, dict) else None
             if not answered or outcome not in ("opened", "failed", "not_sent", "no_record", "uncertain"):
                 return None  # unreadable: the marks stay; the next run asks again
-            refund = outcome in ("not_sent", "no_record")
+            refund = outcome in ("not_sent", "no_record", "opened")
+            if outcome == "opened":
+                number = result.get("number") if isinstance(result, dict) else None
+                if isinstance(number, int):
+                    record["issue"] = number
+                    record["phase"] = "asked"
+                    record["adopted_stale"] = False
     if refund:
         record["attempts"] = max(0, record.get("attempts", 0) - 1)
     record["pending_open"] = False
@@ -2076,6 +2088,21 @@ def try_ask(lane, record, evidence, facts, login, errors, opened, allow_write=Tr
             # the nonce the next run still needs.
             errors.append(f"{lane}: the lost create's outcome could not be read; nothing opened")
             return
+        if record.get("phase") == "asked":
+            # The ledger confirmed the lost create
+            # opened, and the listing proves it no
+            # longer stands: a person closed it while
+            # the lane is down. The normal closure
+            # rules judge it — one fresh ask, a
+            # second close is the acknowledgement —
+            # never the failed-open budget.
+            if record.get("attempts", 0) >= MAX_ATTEMPTS:
+                record["phase"] = "ask_failed"
+                return
+            if record.get("reopens", 0) >= 1:
+                record["phase"] = "acknowledged"
+                return
+            record.update(phase="down", issue=None, reopens=record.get("reopens", 0) + 1)
         if record.get("attempts", 0) >= MAX_ATTEMPTS:
             record["phase"] = "ask_failed"
             return
@@ -2407,6 +2434,22 @@ def run(dry_run=False):
     directory = own_dir()
     state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
     lane_order = _lane_order(state)
+    # Every lane is classified before the early
+    # checkpoint: an unknown lane's streak reset is
+    # saved with the rotated start, so a run stopped
+    # inside GitHub cleanup cannot lose the reset and
+    # let clean-unknown-clean read as consecutive
+    # clean runs. Classification is local (pulse
+    # only); duplicate cleanup below stays
+    # independent of lane health, as before.
+    judged = {}
+    for lane in lane_order:
+        record = state["lanes"].setdefault(lane, fresh_lane())
+        for key, value in fresh_lane().items():
+            record.setdefault(key, value)
+        judged[lane] = JUDGES[lane](pulse, at)
+        if judged[lane][0] == "unknown":
+            record["clean_runs"] = 0
     if not dry_run:
         # Checkpoint the rotated start before any listing
         # spends the run's budget: a run the box stops
@@ -2424,7 +2467,7 @@ def run(dry_run=False):
         record = state["lanes"].setdefault(lane, fresh_lane())
         for key, value in fresh_lane().items():
             record.setdefault(key, value)
-        status, evidence, facts = judge(pulse, at)
+        status, evidence, facts = judged[lane]
         if record.get("dup_pending"):
             # Duplicate cleanup is owed whatever the lane's
             # health: retry it before judging recovery, so a

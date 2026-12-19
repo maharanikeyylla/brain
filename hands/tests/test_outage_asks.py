@@ -2778,7 +2778,16 @@ class BrokerClientErrorTest(unittest.TestCase):
         self._env = dict(os.environ)
         os.environ.pop("TEENY_BOX", None)
         os.environ["TEENY_BROKER_HOME"] = str(self.home)
-        self.addCleanup(lambda: os.environ.update(self._env))
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        # Exact restore: keys setup added (a
+        # TEENY_BROKER_HOME that started unset) are
+        # removed again, not merely overwritten.
+        for key in list(os.environ):
+            if key not in self._env:
+                del os.environ[key]
+        os.environ.update(self._env)
 
     def test_a_refused_connection_is_not_sent_and_a_timeout_is_unanswered(self):
         import urllib.error
@@ -2896,3 +2905,46 @@ class LastGoodQueueRepairTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrokerClientHttpErrorBodyTest(unittest.TestCase):
+    """An HTTP error whose body cannot be read is
+    unanswered, never not_sent: the broker answered
+    with headers, so the request was sent."""
+
+    def test_unreadable_error_body_is_unanswered(self):
+        import importlib.util
+        import io
+        import urllib.error
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            "broker_client_524", REPO / "bin" / "lib" / "broker_client.py")
+        client = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        (home / ".broker-url").write_text("http://127.0.0.1:9")
+        (home / ".broker-token").write_text("tok")
+        env = dict(os.environ)
+        os.environ.pop("TEENY_BOX", None)
+        os.environ["TEENY_BROKER_HOME"] = str(home)
+        def restore():
+            for key in list(os.environ):
+                if key not in env:
+                    del os.environ[key]
+            os.environ.update(env)
+        self.addCleanup(restore)
+
+        class BrokenBody(io.BytesIO):
+            def read(self, *args):
+                raise OSError("body lost")
+
+        error = urllib.error.HTTPError("http://127.0.0.1:9/gh", 500, "boom", {}, BrokenBody())
+        opener = mock.Mock()
+        opener.open.side_effect = error
+        with mock.patch.object(client.urllib.request, "build_opener",
+                               mock.Mock(return_value=opener)):
+            out = client._call("/gh", {})
+        self.assertEqual(out["client_error"], "unanswered")

@@ -1741,6 +1741,22 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     return uncertain if sending else None
 
 
+def _record_deadline_refusal(repo: str, external: bool, title: str, identity: str | None) -> None:
+    """A deadline refusal ledgered against the exact
+    attempt it refuses: the call records its own
+    intent first and the not-sent row names it, so
+    the row can never settle another caller's
+    standing preparation by title. No intent row,
+    no not-sent row: the refusal still answers
+    open_not_sent, and the ledger keeps whatever
+    earlier attempts prove."""
+    intent_rowid = _record_intent(repo, external, title, identity)
+    if intent_rowid:
+        _record("open-issue-not-sent", repo, external, None, title=title,
+                intent_rowid=intent_rowid,
+                **({"op": identity} if identity else {}))
+
+
 def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
     """`judge=False` is for an operator script's own fixed text (the health
     alarm, bin/lib/health.py), never for anything the command line passes.
@@ -1841,11 +1857,17 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     if reconcile_only:
         return {"open_not_sent": True, "reconcile_only": True, "repo": repo}
     if _deadline_passed(deadline):
-        # Recorded like a landed write: a caller whose
-        # answer was lost can still find proof this create
-        # was refused unsent, by the title it sent.
-        _record("open-issue-not-sent", repo, False, None, title=fields["title"],
-                **({"op": identity} if identity else {}))
+        # The refusal is recorded against the exact
+        # attempt it refuses: this call first records
+        # its own intent, and the not-sent row names
+        # it. An unnamed row would settle by title
+        # and could retire another caller's standing
+        # preparation under the same words.
+        intent_rowid = _record_intent(repo, False, fields["title"], identity)
+        if intent_rowid:
+            _record("open-issue-not-sent", repo, False, None, title=fields["title"],
+                    intent_rowid=intent_rowid,
+                    **({"op": identity} if identity else {}))
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
     intent_rowid = _record_intent(repo, False, fields["title"], identity)
     if not intent_rowid:
@@ -2047,8 +2069,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # day's external allowance and POST.
             return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "external": True}
         if _deadline_passed(deadline):
-            _record("open-issue-not-sent", repo, True, None, title=fields["title"],
-                    **({"op": identity} if identity else {}))
+            _record_deadline_refusal(repo, True, fields["title"], identity)
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         _spend_external("issues", max_external_issues(), "GH_MAX_EXTERNAL_ISSUES_PER_DAY", external_issues_today())
         open_issues = gh.search_issues(f"repo:{repo} author:{user()} type:issue state:open", 5)
@@ -2064,8 +2085,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 f"{repo}'s contributing policy does not welcome AI contributions", rule="contributing", policy=verdict
             )
         if _deadline_passed(deadline):
-            _record("open-issue-not-sent", repo, True, None, title=fields["title"],
-                    **({"op": identity} if identity else {}))
+            _record_deadline_refusal(repo, True, fields["title"], identity)
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
         intent_rowid = _record_intent(repo, True, fields["title"], identity)
         if not intent_rowid:
@@ -2191,9 +2211,11 @@ def create_outcome(body: Any) -> Json:
     its deadline). An intent with no completion row is
     `uncertain`: the POST may have been sent and its
     completion record lost, so the attempt stays charged.
-    `no_record` — no intent and no completion — read after
-    the hand's own time limit has passed, proves the create
-    never reached the hand. A caller whose create answer
+    `no_record` — no intent and no completion — means no
+    matching ledger row exists; it does not by itself
+    prove the request never reached the hand, since the
+    guard can refuse a create before any intent row is
+    written. A caller whose create answer
     was lost reconciles its attempt against this instead of
     guessing from an empty listing, which cannot tell a
     rejected create from an unsent one."""

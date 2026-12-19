@@ -1392,7 +1392,20 @@ def _open_issue(alarm: Json, issue: Json, checkpoint: Callable[[], None] | None 
     try:
         got = gh.open_issue(notice, judge=False)
     except hand.Refused as refused:
-        alarm["issue_error"] = scrub(f"refused: {refused.reason}")
+        # The guard runs before the hand looks the
+        # operation up in its ledger, so a refusal
+        # proves only that this retry sent nothing:
+        # an earlier attempt the record still calls
+        # uncertain (or checkpointed and owed) keeps
+        # that standing, and the refusal is recorded
+        # beside it. A first attempt's refusal is
+        # its outcome.
+        prior = str(prior_error or "")
+        if prior.startswith("uncertain") or prior.startswith("not sent yet"):
+            alarm["issue_error"] = prior_error
+            alarm["issue_refusal"] = scrub(f"refused: {refused.reason}")
+        else:
+            alarm["issue_error"] = scrub(f"refused: {refused.reason}")
         alarm["issue_dry_run"] = False
         return
     except hand.HandError as error:

@@ -311,3 +311,19 @@ class Outcomes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectoryStoreTest(unittest.TestCase):
+    """hands.db as a directory is unavailable
+    evidence, not an empty store."""
+
+    def test_directory_store_reports_evidence_errors(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "hands.db"
+            store.mkdir()
+            db = ev.Ledgers(store)
+            self.assertTrue(db.errors)
+            db.close()

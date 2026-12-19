@@ -215,6 +215,19 @@ def install(port: int, token: str) -> None:
     mind_home.ensure("notes", "inbox")
     install_library()
     mind_home.write((), ".broker-url", f"http://{HOST}:{port}\n", 0o644)
+    # The bound port also lands where only the broker
+    # and bin/box read it (state/ is outside the mind's
+    # grants): with BROKER_PORT=0 the box derives its
+    # protected destination from this record, never
+    # from the mind-writable .broker-url above.
+    try:
+        port_path = hand.state_dir() / "broker-port"
+        port_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = port_path.with_suffix(".tmp")
+        tmp.write_text(f"{port}\n", encoding="utf-8")
+        tmp.replace(port_path)
+    except OSError:
+        pass  # a fixed configured port needs no record; an ephemeral one retries next start
 
 
 # --- state/home/library: the skills the mind opens when it needs them ------------------
@@ -511,7 +524,14 @@ def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = Tru
     return tick._admission_charged_today(op) if today_only else tick._admission_charged(op)
 
 
-def _record_admission(op: str, repo: Any, title: Any) -> None:
+def _record_admission(op: str, repo: Any, title: Any) -> bool:
+    """Persist the admission binding; False when it
+    could not be saved. The hand ledger cannot recover
+    a paid admission whose binding was never recorded,
+    so a new create stops before charging or
+    dispatching on a failed save; read-only
+    reconciliation of an operation the hand ledger
+    already holds stays available."""
     path = _admissions_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,7 +542,8 @@ def _record_admission(op: str, repo: Any, title: Any) -> None:
         tmp.write_text(json.dumps(got, sort_keys=True) + "\n")
         tmp.replace(path)
     except OSError:
-        pass  # best effort: the hand's ledger remains the backstop
+        return False
+    return True
 
 
 def _drop_admission(op: str) -> None:
@@ -603,7 +624,12 @@ def do(body: Json, entry: Json) -> Json:
                     raise Refused("that op already names a different create; "
                                   "a revised create needs a new op")
                 if landed is not None and landed.get("status") == "ok":
-                    answer = _hand_answer(0, landed, entry)
+                    # The confirmed issue rides at
+                    # landed["result"], the shape a fresh
+                    # success answers with: handing the
+                    # envelope over would bury the number
+                    # at result.result.number.
+                    answer = _hand_answer(0, landed.get("result") or landed, entry)
                     answer["op"] = create_op
                     return _say_filed(answer, entry, "gh", {"repo": repo, "op": create_op})
                 # No hand outcome is proof of today's
@@ -693,9 +719,21 @@ def do(body: Json, entry: Json) -> Json:
         # (the exemption reads tick's proof), and a
         # charge refused for a spent day drops the
         # binding it could not pay for.
-        _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"))
+        unrecorded = not _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"))
+        if unrecorded:
+            if landed is not None and (landed.get("uncertain") or landed.get("unreadable")):
+                # The hand ledger already holds this
+                # operation: reconciliation may still
+                # confirm it read-only, but no charge
+                # or POST rides an unrecorded binding.
+                hand_body = {**hand_body, "reconcile_only": True}
+                counted_retry = True
+            else:
+                raise Refused("the create's admission could not be recorded; nothing was charged or sent, "
+                              "retry it under the same op")
         try:
-            tick._charge_admission(verb, create_op, today_only=True)
+            if not unrecorded:
+                tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
                 _drop_admission(create_op)
@@ -715,6 +753,20 @@ def do(body: Json, entry: Json) -> Json:
         code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
     except ValueError as exc:  # the day's cap, spent between the check and the count
         raise Refused(str(exc)) from None
+    except subprocess.TimeoutExpired:
+        if verb != "open_issue" or create_op is None:
+            raise
+        # The hand subprocess timed out after launch:
+        # GitHub may have accepted the create, so the
+        # answer is the uncertain outcome under the
+        # same op, never an error without the identity
+        # a retry needs to reconcile it.
+        answer = {"status": "error", "exit": 1, "retry": True, "op": create_op,
+                  "result": {"open_uncertain": True, "op": create_op},
+                  "error": ("whether GitHub accepted the create is unknown (the hand timed out): "
+                            f'retry it with "op": "{create_op}" so the hand reconciles it '
+                            "instead of filing it twice")}
+        return _say_filed(answer, entry, name, hand_body)
     if not held:
         _settle_reply(verb, body, code, out)
     answer = _hand_answer(code, out, entry)

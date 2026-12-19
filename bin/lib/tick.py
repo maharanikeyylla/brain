@@ -3082,6 +3082,26 @@ def resume(deadline: float) -> list[Json]:
                 # outcome below re-queues it, since a hold
                 # sent nothing.
                 _save_deferred([*items[index + 1:], *kept])
+            if do == "open_issue" and held_now is None and time.monotonic() >= deadline:
+                # The create lookup above is read-only
+                # and may outlast the beat: a confirmed
+                # opening already returned, so what
+                # remains is an unconfirmed create.
+                # Charging or dispatching it now would
+                # let the hand subprocess run minutes
+                # past the beat budget (its not_after
+                # bounds the issue's hold, not the
+                # beat), so the item stays queued for
+                # the next beat.
+                entry.update(status="deferred", result={"kept": "the beat ran out of time"})
+                kept.append(item)
+                entry["intent"] = dict(intent)
+                results.append(entry)
+                try:
+                    _save_deferred([*items[index + 1:], *kept])
+                except (OSError, QueueUnreadable):
+                    pass  # the entry stands once; the queue is re-read next beat
+                continue
             if do == "open_issue" and held_now is None:
                 # Before every create retry sends, its
                 # charge is durable under the operation
@@ -3266,6 +3286,23 @@ def resume(deadline: float) -> list[Json]:
                         if landed_result.get("already_opened"):
                             entry["paced"] = {**entry["paced"], "reconciled": True}
                     _landed(entry, do, intent, code, out, [], [])
+        except QueueUnreadable as exc:
+            # A queue read failed after replay started
+            # (a pre-send save): stop the pass and
+            # return what already completed, with the
+            # failure as its own diagnostic. Replacing
+            # the whole pass with "nothing deferred
+            # was sent" would erase outcomes that
+            # already landed; that message stands only
+            # for the initial load in _beat, before
+            # any item runs. The current item was not
+            # dispatched past its failed save and
+            # stays queued on disk.
+            results.append({"do": "deferred_queue", "status": "error", "intent": {},
+                            "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                                 "replay stopped, completed outcomes stand and "
+                                                 "the queue was left unchanged"}})
+            break
         except (KeyError, ValueError) as exc:
             entry.update(status="refused",
                          result={"refused": str(exc), **({"uncertain": True} if create_uncertain else {})})
@@ -3569,18 +3606,39 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                                          **({"paused_at": hand.now()} if paced["rule"] == X_PAUSED else {}),
                                          **({"media_ids": media_ids} if media_ids else {}),
                                          **({"media_later": True} if media_later else {})}
-                        if checkpoint_op:
-                            queue = _load_deferred()
-                            replaced = False
-                            for pos, queued in enumerate(queue):
-                                if queued.get("tick") == tick and queued.get("n") == n \
-                                        and queued.get("op") == checkpoint_op:
-                                    queue[pos] = deferred_item
-                                    replaced = True
-                                    break
-                            _save_deferred(queue if replaced else [*queue, deferred_item])
-                        else:
-                            _defer(deferred_item)
+                        try:
+                            if checkpoint_op:
+                                queue = _load_deferred()
+                                replaced = False
+                                for pos, queued in enumerate(queue):
+                                    if queued.get("tick") == tick and queued.get("n") == n \
+                                            and queued.get("op") == checkpoint_op:
+                                        queue[pos] = deferred_item
+                                        replaced = True
+                                        break
+                                _save_deferred(queue if replaced else [*queue, deferred_item])
+                            else:
+                                _defer(deferred_item)
+                        except (OSError, QueueUnreadable) as exc:
+                            # The replacement write failed
+                            # after dispatch: the outcome
+                            # (an uncertain create above
+                            # all) is not a dispatch error.
+                            # The original checkpoint stands
+                            # on disk, the deferred result
+                            # stands as this entry, and the
+                            # write failure is reported
+                            # under the queue diagnostic
+                            # identity — never as this
+                            # intent's terminal error, which
+                            # a later save would finalize
+                            # and drop the operation.
+                            _report(tick, n,
+                                    {"do": do, "status": "error",
+                                     "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                                          "the outcome's checkpoint stands for "
+                                                          "the next beat"}},
+                                    identity=f"{tick}:{n}:queue")
                     else:
                         _landed(entry, do, intent, code, out, parked, set_now)
                     if do == "comment_moltbook" and entry["status"] == "done" and comments.get("left"):
@@ -4184,6 +4242,15 @@ def _terminal_charge_keys() -> list[str]:
             if isinstance(i.get("terminal"), dict)]
 
 
+#: Charge keys this beat already recorded inline.
+#: They stay protected through the beat's aggregate
+#: charge: an inline charge evicted by the next
+#: inline charge (the rhythm cap full of protected
+#: terminal keys) would be debited again by the
+#: aggregate call that follows.
+_INLINE_CHARGED: set[str] = set()
+
+
 def _charge_entry(entry: Mapping[str, Any]) -> bool:
     """Records one decided outcome's rhythm charge
     durably, while its terminal record still stands:
@@ -4194,8 +4261,10 @@ def _charge_entry(entry: Mapping[str, Any]) -> bool:
     intent nobody charged, and never a second charge
     (`spent_once` dedupes by key, and the beat-level
     call that follows is then a no-op for it)."""
+    keys = _sent_keys([entry])
     try:
-        rhythm.spent_once(_sent_keys([entry]), keep=_terminal_charge_keys())
+        rhythm.spent_once(keys, keep=_terminal_charge_keys() + sorted(_INLINE_CHARGED))
+        _INLINE_CHARGED.update(keys)
     except OSError:
         # An accounting failure is not a dispatch
         # outcome: the caller keeps the terminal
@@ -4251,7 +4320,7 @@ def _beat(deadline: float) -> Json:
         # remain, so the retry clears them without a
         # fresh charge.
         rhythm.spent_once(_sent_keys(resumed) + rhythm.owed_charges(),
-                          keep=_terminal_charge_keys())
+                          keep=_terminal_charge_keys() + sorted(_INLINE_CHARGED))
     except OSError:
         pass  # accounting failure never aborts the beat; the keys charge on a later pass
     more: Json = {"resumed": resumed} if resumed else {}
@@ -4329,7 +4398,8 @@ def _beat(deadline: float) -> Json:
     results = carry_out(intents, tick, items, deadline)
     accounting_failed = False
     try:
-        rhythm.spent_once(_sent_keys(results) + rhythm.owed_charges(), keep=_terminal_charge_keys())
+        rhythm.spent_once(_sent_keys(results) + rhythm.owed_charges(),
+                          keep=_terminal_charge_keys() + sorted(_INLINE_CHARGED))
     except OSError:
         # Accounting failure never aborts the beat and
         # never resends an action — but a fresh key

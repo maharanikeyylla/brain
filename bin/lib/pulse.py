@@ -55,7 +55,12 @@ def _iso(ms: Any) -> str | None:
     if not isinstance(ms, (int, float)):
         return None
     try:
-        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Millisecond precision: the outage judge
+        # compares successes and failures against the
+        # same 24-hour cutoff, and a success just
+        # inside it must not read as outside.
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z")
     except (OverflowError, ValueError, OSError):  # no date: a nan, or far out of range
         return None
 
@@ -259,6 +264,7 @@ def _x_refusals(since: float) -> Json:
     out: Json = {"codes": codes, "refused": 0, "deferred": 0, "paused": False}
     unreadable = False
     last_refusal: float | None = None
+    fresh_candidate: float | None = None
     post_proof_refusal: float | None = None
     last_ok: float | None = None
     last_probe_ok: float | None = None
@@ -291,8 +297,13 @@ def _x_refusals(since: float) -> Json:
                     if probe and isinstance(probe[0], (int, float)):
                         last_probe_ok = float(probe[0])
                         out["last_probe_ok_at"] = _iso(last_probe_ok * 1000)
-                for sql in ("SELECT max(created_at) FROM x_posts WHERE created_at >= ?",
-                            "SELECT max(seen_at) FROM x_mentions WHERE seen_at >= ?"):
+                # Landings and the credit probe prove X
+                # answered Teeny; mentions do not: the
+                # webhook queues them inbound without
+                # any successful call from Teeny to X,
+                # and the row carries no source proving
+                # an active read.
+                for sql in ("SELECT max(created_at) FROM x_posts WHERE created_at >= ?",):
                     try:
                         got = conn.execute(sql, (since,)).fetchone()
                     except sqlite3.Error as exc:
@@ -305,6 +316,12 @@ def _x_refusals(since: float) -> Json:
                 conn.close()
         except sqlite3.Error:
             unreadable = True
+    elif path.exists():
+        # The store exists but is not a readable
+        # file (a directory, say): that proves
+        # neither a wall nor its absence, unlike a
+        # missing store.
+        unreadable = True
     else:
         pause_known = True  # no store yet: the X hand never kept a pause
     settled_by = max((t for t in (last_ok, last_probe_ok) if t is not None), default=None)
@@ -328,12 +345,26 @@ def _x_refusals(since: float) -> Json:
         prev_when: float | None = None
         with fh:
             try:
-                for line in fh:
+                lines = fh.readlines()
+                for index, line in enumerate(lines):
                     try:
                         run = json.loads(line)
                     except (ValueError, RecursionError):
+                        # A malformed record can be the
+                        # only record of a refusal:
+                        # dropping it silently would let
+                        # an empty codes list read as
+                        # proof the wall is absent. A
+                        # final line with no newline may
+                        # be a concurrent append still in
+                        # flight; a malformed complete
+                        # record marks the scan
+                        # incomplete.
+                        if not (index == len(lines) - 1 and not line.endswith("\n")):
+                            unreadable = True
                         continue
                     if not isinstance(run, dict):
+                        unreadable = True
                         continue
                     when = next((w for w in (evolve_evidence.epoch(run.get(k)) for k in ("at", "ts", "date", "time"))
                                  if w is not None), None)
@@ -349,11 +380,30 @@ def _x_refusals(since: float) -> Json:
                         result = a.get("result") if isinstance(a.get("result"), dict) else {}
                         if result.get("rule") == "x_paused" or "x_paused" in str(result.get("refused") or ""):
                             out["refused"] += 1
+                            # The refusal's own time: the
+                            # action's timestamp when the
+                            # record keeps one, else the
+                            # previous run's completion as
+                            # its lower bound. This run's
+                            # completion (`when`) is only
+                            # the latest the refusal can
+                            # have happened; freshness
+                            # judged from it would call a
+                            # stale refusal fresh.
+                            action_at = next((w for w in (evolve_evidence.epoch(a.get(k))
+                                                           for k in ("at", "ts", "date", "time"))
+                                              if w is not None and w <= when), None)
+                            refusal_at = action_at if action_at is not None else (
+                                before if before is not None and before <= when else None)
+                            # Reporting keeps the run's
+                            # completion as the refusal's
+                            # latest possible time; only
+                            # freshness (below) judges by
+                            # refusal_at.
                             last_refusal = when if last_refusal is None else max(last_refusal, when)
+                            if refusal_at is not None:
+                                fresh_candidate = refusal_at if fresh_candidate is None else max(fresh_candidate, refusal_at)
                             if settled_by is not None:
-                                action_at = next((w for w in (evolve_evidence.epoch(a.get(k))
-                                                               for k in ("at", "ts", "date", "time"))
-                                                  if w is not None and w <= when), None)
                                 if action_at is not None:
                                     known = action_at > settled_by
                                 elif before is not None and before <= when:
@@ -363,15 +413,19 @@ def _x_refusals(since: float) -> Json:
                                     known = before >= settled_by
                                 else:
                                     known = False
-                                if known:
+                                if known and refusal_at is not None:
                                     # The newest refusal known to
                                     # postdate the proof, kept apart
                                     # from the newest refusal overall:
                                     # freshness below judges this
                                     # record, not whichever refusal
-                                    # happens to be newest.
-                                    post_proof_refusal = when if post_proof_refusal is None \
-                                        else max(post_proof_refusal, when)
+                                    # happens to be newest. Its
+                                    # time is the refusal's own
+                                    # (or its lower bound, which
+                                    # proves freshness only when
+                                    # the bound itself is fresh).
+                                    post_proof_refusal = refusal_at if post_proof_refusal is None \
+                                        else max(post_proof_refusal, refusal_at)
             except (OSError, UnicodeDecodeError):
                 unreadable = True
     deferred_path = hand.state_dir() / "tick" / "deferred.json"
@@ -391,7 +445,7 @@ def _x_refusals(since: float) -> Json:
     # With a proof standing, only a refusal known to postdate it
     # can be fresh evidence of a wall, and that record itself must
     # be fresh; without a proof, the newest refusal is the record.
-    qualifying = post_proof_refusal if settled_by is not None else last_refusal
+    qualifying = post_proof_refusal if settled_by is not None else fresh_candidate
     fresh_refusal = qualifying is not None and now - qualifying <= X_REFUSAL_FRESH_SECONDS
     if out["paused"] or fresh_refusal or (not pause_known and (out["refused"] or out["deferred"])):
         codes.append("x_paused")

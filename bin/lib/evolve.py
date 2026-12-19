@@ -5572,7 +5572,14 @@ def file_issue(cfg: Config, key: str, kind: str, title: str, body: str, publishe
                                               judge=judge, op=op)
             except TypeError:
                 opened = publisher.open_issue(send_repo or cfg["EVOLVE_ISSUE_REPO"], send_title, body, judge=judge)
-            entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"), filing_op=op)
+            # The repository the create was sent to
+            # rides the confirmed filing even when the
+            # answer carried no URL: refresh compares
+            # closures by repository, and a filing
+            # without one could be retired by a
+            # same-numbered issue elsewhere.
+            entry.update(filed=True, issue=opened.get("number"), url=opened.get("html_url"), filing_op=op,
+                         repo=send_repo or cfg["EVOLVE_ISSUE_REPO"])
         except Exception as exc:  # noqa: BLE001 - what asked for the issue holds whether or not it opens
             entry["issue_error"] = str(getattr(exc, "reason", None) or exc)[:300]
     append_jsonl(problems_log(), entry)
@@ -5704,6 +5711,17 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
     if numbers:
         stored = next((r.get("repo") for r in reversed(seen)
                        if r.get("issue") == numbers[-1] and isinstance(r.get("repo"), str)), None)
+        if stored is None:
+            # A pre-upgrade filing names its repository
+            # only in its URL: resolve from there
+            # before the configured default, so a
+            # changed EVOLVE_ISSUE_REPO cannot move
+            # this problem's updates to a same-numbered
+            # issue elsewhere.
+            stored = next((evolve_route._repo_from_issue_url(r.get("url"), numbers[-1])
+                           for r in reversed(seen)
+                           if r.get("issue") == numbers[-1]
+                           and evolve_route._repo_from_issue_url(r.get("url"), numbers[-1])), None)
         issue_repo = stored or repo
     if dry_run():
         entry["dry_run"] = True
@@ -5733,7 +5751,10 @@ def raise_problem(cfg: Config, problem: Problem, publisher: "Publisher | None") 
                              url=next((r.get("url") for r in reversed(seen) if _same_filing(r)), None))
                 # Told today: the issue opened, or a comment went through. One
                 # GitHub refused (issue_error) is tried again at the next run.
-                if any(r.get("issue") == number and r.get("repo") in (None, issue_repo)
+                if any(r.get("issue") == number
+                       and (r.get("repo") == issue_repo
+                            or (r.get("repo") is None
+                                and evolve_route._repo_from_issue_url(r.get("url"), number) in (None, issue_repo)))
                        and (r.get("filed") or r.get("update") == "commented")
                        and str(r.get("at", "")).startswith(day(now())) for r in seen):
                     entry["update"] = "already told today"

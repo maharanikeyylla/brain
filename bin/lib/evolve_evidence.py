@@ -86,6 +86,11 @@ class Ledgers:
     def __init__(self, path: Path):
         self.conn = None
         self.errors: list[str] = []
+        if path.exists() and not path.is_file():
+            # The store exists but is not a database
+            # file (a directory, say): unavailable
+            # evidence, not an empty store.
+            self.errors.append("IsADirectoryError" if path.is_dir() else "NotAFileError")
         if path.is_file():
             try:
                 self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
@@ -187,7 +192,8 @@ def x_outcomes(db: Ledgers, since: float, now: float) -> Json | None:
     # hold it whatever the row caps cut from the tail.
     landed_at = max([p["created_at"] for p in posts[:1]] + [r["created_at"] for r in replies[:1]])
     return {
-        "last_landed_at": dt.datetime.fromtimestamp(landed_at, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "last_landed_at": dt.datetime.fromtimestamp(landed_at, dt.timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"),
         "posts": {"made": len(rated), "drew_people": len(drew), "drew_replies": sum(1 for r in rated if r["replies"]),
                   "drew_nobody": len(nobody),
                   "best": strip(drew), "drew_nobody_examples": strip(nobody)},
@@ -219,6 +225,28 @@ MOLTBOOK_ACCEPTED = ("posted", "verified")
 
 
 def moltbook_outcomes(db: Ledgers, since: float) -> Json | None:
+    # One read snapshot for the display rows and the
+    # aggregates: read apart, an accepted post
+    # committing between the queries could make the
+    # count positive beside an empty display, and
+    # the empty-section guard below would discard
+    # the landing it just counted.
+    if db.conn is not None:
+        try:
+            db.conn.execute("BEGIN")
+        except sqlite3.Error:
+            pass
+    try:
+        return _moltbook_outcomes_snapshot(db, since)
+    finally:
+        if db.conn is not None:
+            try:
+                db.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+
+
+def _moltbook_outcomes_snapshot(db: Ledgers, since: float) -> Json | None:
     posts = db.rows("SELECT post_id, submolt, title, status, at FROM moltbook_posts WHERE at >= ? ORDER BY at DESC "
                     "LIMIT 20", (since,))
     comments = db.rows("SELECT comment_id, status, at FROM moltbook_comments WHERE at >= ?", (since,))
@@ -235,7 +263,8 @@ def moltbook_outcomes(db: Ledgers, since: float) -> Json | None:
                   "AND verb IN ('upvote-post', 'upvote-comment', 'follow')",
                   (since,))
     own_actions = own[0]["n"] if own else 0
-    if not posts and not comments and not own_actions:
+    landed_n = landed_posts[0]["n"] if landed_posts else 0
+    if not posts and not comments and not own_actions and not landed_n:
         return None
     landed_at = max([p["at"] for p in posts if p["status"] in MOLTBOOK_ACCEPTED]
                     + [c["at"] for c in comments if c["status"] in MOLTBOOK_ACCEPTED], default=None)
@@ -498,10 +527,25 @@ def outcomes(db_path: Path, since: float, now: float, cron_failures: Mapping[str
     missing = [k for k, v in sections.items() if not v]
     if missing:
         out["nothing_recorded"] = missing
-    fitted = fit(out)
     if db.errors:
-        # Added after the fit so the size cut can never drop it: a
-        # section above may be missing or short because its ledger
-        # could not be read, not because nothing happened.
-        fitted["evidence_errors"] = sorted(set(db.errors))
-    return fitted
+        # The error field's space is reserved before
+        # trimming, and the complete result is fitted
+        # again with the field protected: adding it
+        # after a full-budget fit would exceed the
+        # size budget the assertion covers. A
+        # section above may be missing or short
+        # because its ledger could not be read, not
+        # because nothing happened, so the signal
+        # survives even when display examples go.
+        errors = sorted(set(db.errors))
+        reserve = len(json.dumps({"evidence_errors": errors}, ensure_ascii=False).encode("utf-8")) + 2
+        fitted = fit(out, max(0, MAX_OUTCOMES_BYTES - reserve))
+        fitted["evidence_errors"] = errors
+        while len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")) > MAX_OUTCOMES_BYTES:
+            trimmed = fit({k: v for k, v in fitted.items() if k != "evidence_errors"},
+                          max(0, MAX_OUTCOMES_BYTES - reserve))
+            if trimmed == {k: v for k, v in fitted.items() if k != "evidence_errors"}:
+                break
+            fitted = {**trimmed, "evidence_errors": errors}
+        return fitted
+    return fit(out)
