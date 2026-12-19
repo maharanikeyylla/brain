@@ -127,6 +127,7 @@ request is one line in state/broker/ledger.jsonl.
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import hmac
 import json
 import os
@@ -288,6 +289,26 @@ def install_library() -> None:
 
 def port() -> int:
     return hand.number("BROKER_PORT", DEFAULT_PORT, 0, 65535)
+
+
+def _hold_port_lock():
+    """The flock bin/box checks before trusting the
+    broker-port record: held from before install()
+    writes the record until serve() returns, and
+    released by the kernel if the process dies any
+    other way. None when the lock file cannot be
+    opened — a fixed configured port needs no
+    record, and an ephemeral one then fails closed
+    in the box rather than trusting a record
+    nobody vouches for."""
+    try:
+        lock_path = hand.state_dir() / "broker-port.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(lock_path, "a+")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
+    except OSError:
+        return None
 
 
 # --- the ledger -----------------------------------------------------------------------
@@ -2505,6 +2526,15 @@ def serve() -> int:
               "makes it real)", file=sys.stderr)
     token = secrets.token_urlsafe(32)
     server = bind(port(), token)
+    # The port record install() writes is trusted by
+    # bin/box only while this lock is held: the flock
+    # is taken before the record lands and kept for
+    # the whole serve, so a broker that stops — clean
+    # or killed — releases it with the process and
+    # the stale record can never authorize boxed
+    # calls (which carry credentials) to whatever
+    # local process binds the released port next.
+    port_lock = _hold_port_lock()
     try:
         install(server.server_address[1], token)
         print(f"[broker] serving the mind on http://{HOST}:{server.server_address[1]}", file=sys.stderr)
@@ -2516,6 +2546,12 @@ def serve() -> int:
         pass
     finally:
         server.server_close()
+        if port_lock is not None:
+            port_lock.close()
+        try:
+            (hand.state_dir() / "broker-port").unlink(missing_ok=True)
+        except OSError:
+            pass  # the released lock already fails the record closed
     return 0
 
 

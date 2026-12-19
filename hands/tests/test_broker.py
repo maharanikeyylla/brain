@@ -1134,8 +1134,12 @@ class PulseTest(BrokerCase):
         self.assertIn("teeny.tick", json.dumps(answer["outcomes"]))
 
     def at(self, seconds_ago):
+        # Pulse stamps keep millisecond precision, so
+        # the times it answers carry .000Z; ledger
+        # rows written with them parse the same.
         import datetime
-        return datetime.datetime.fromtimestamp(T0 - seconds_ago, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.datetime.fromtimestamp(
+            T0 - seconds_ago, datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def ledger_of(self, name, rows):
         path = self.root / "state" / name / "runs.jsonl"
@@ -1273,11 +1277,11 @@ class PulseTest(BrokerCase):
         self.start()
         _, answer = self.post("/pulse")
         self.assertEqual(answer["audience"], [
-            {"metric": "x.followers", "value": 334, "read_at": "2026-09-14T05:00:00Z",
+            {"metric": "x.followers", "value": 334, "read_at": "2026-09-14T05:00:00.000Z",
              "day_before": 330, "change_1d": 4, "week_before": 300, "change_7d": 34},
-            {"metric": "moltbook.karma", "value": 19.5, "read_at": "2026-09-14T05:00:00Z",
+            {"metric": "moltbook.karma", "value": 19.5, "read_at": "2026-09-14T05:00:00.000Z",
              "day_before": None, "change_1d": None, "week_before": None, "change_7d": None},
-            {"metric": "github.stars", "value": 9, "read_at": "2026-09-14T05:00:00Z",
+            {"metric": "github.stars", "value": 9, "read_at": "2026-09-14T05:00:00.000Z",
              "day_before": 7, "change_1d": 2, "week_before": None, "change_7d": None},
         ])
         self.assertNotIn("audience_unread", answer)
@@ -1324,7 +1328,7 @@ class PulseTest(BrokerCase):
         self.start()
         _, answer = self.post("/pulse")
         self.assertEqual(answer["audience"], [
-            {"metric": "x.followers", "value": 334, "read_at": "2026-09-14T05:00:00Z",
+            {"metric": "x.followers", "value": 334, "read_at": "2026-09-14T05:00:00.000Z",
              "day_before": None, "change_1d": None, "week_before": 300, "change_7d": 34},
         ])
         self.assertNotIn("STRANGER", json.dumps(answer["audience"]))

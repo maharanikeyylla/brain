@@ -71,6 +71,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -579,6 +580,54 @@ def _repo_from_issue_url(url: Any, number: Any) -> str | None:
     return match.group(1)
 
 
+def _valid_filing_repo(repo: Any) -> bool:
+    """Whether REPO is an OWNER/REPO slug the hand
+    would accept, checked the hand's own way
+    (hands/gh split_repo): one slash, owner and
+    name in GitHub's alphabets, never `.`/`..` or a
+    `.git` suffix. A setting like `brain` fails
+    here, before it can be saved into a filing
+    reservation every retry would replay."""
+    if not isinstance(repo, str) or repo.count("/") != 1:
+        return False
+    owner, name = repo.split("/")
+    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", owner)
+                and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", name)
+                and name not in (".", "..") and not name.endswith(".git"))
+
+
+def _append_record(log_path: Path, record: Json) -> None:
+    """One record appended to the routed log, whole:
+    a short write can leave the log's tail torn —
+    a fragment with no trailing newline that
+    read_log skips. Appending onto it would join
+    the new record to the fragment and lose both,
+    so the fragment is first separated onto its
+    own (skipped) line. The write is flushed and
+    synced before it returns: a filing reservation
+    the publisher is about to rely on must be on
+    disk, not in a buffer a stop can drop. Raises
+    OSError when the record cannot be made whole;
+    the caller must not publish on a reservation
+    that never landed."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    torn = False
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, 2)
+            if fh.tell() > 0:
+                fh.seek(-1, 2)
+                torn = fh.read(1) != b"\n"
+    except FileNotFoundError:
+        pass
+    with open(log_path, "a", encoding="utf-8") as fh:
+        if torn:
+            fh.write("\n")
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
                labels: Iterable[str] | None = None, to: str = ISSUE,
                is_open: Callable[[str, int], bool] | None = None) -> Json:
@@ -621,14 +670,37 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
     pending = next((r for r in reversed(log)
                     if r.get("family") == route["family"] and r.get("filing")
                     and isinstance(r.get("filing_op"), str) and r.get("filing_op") not in settled_ops), None)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if pending is not None and not _valid_filing_repo(pending.get("filing_repo") or repo):
+        # A reservation saved under a repository the
+        # hand rejects before sending (a bare `brain`,
+        # say) never reached GitHub, so nothing of
+        # its create can have landed: discard it and
+        # let this run reserve under the corrected
+        # setting. A valid repository's reservation
+        # stands — its create may have landed.
+        pending = None
     if pending is None:
+        if not _valid_filing_repo(repo):
+            # Refused before any reservation is saved:
+            # pinning this slug into the log would make
+            # every later retry replay it past the
+            # operator's correction.
+            record["error"] = f"filing repository {repo!r} is not OWNER/REPO; nothing was filed"
+            _append_record(log_path, record)
+            return record
         seq = 1 + sum(1 for r in log if r.get("family") == route["family"] and r.get("filing"))
         op = hashlib.sha256(f"{repo}\nrouted:{route['family']}\n{seq}".encode()).hexdigest()[:32]
         pending = {"family": route["family"], "to": to, "filing": True, "filing_op": op,
                    "filing_title": route["title"], "filing_repo": repo, "at": at}
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(pending, sort_keys=True) + "\n")
+        try:
+            _append_record(log_path, pending)
+        except OSError as exc:
+            # No readable reservation, no publish: an
+            # uncertain publish without one could not
+            # be reconciled under its saved identity.
+            record["error"] = evolve_findings.scrub(
+                f"filing reservation could not be recorded ({exc}); nothing was filed", 300)
+            return record
     op = pending["filing_op"]
     send_repo = pending.get("filing_repo") or repo
     send_title = pending.get("filing_title") or route["title"]
@@ -645,9 +717,7 @@ def file_issue(route: Json, repo: str, publisher: Any, log_path: Path, at: str,
         record.update(issue=opened.get("number"), url=opened.get("html_url"))
     except Exception as exc:  # noqa: BLE001 - the finding stays routed; the next run tries again
         record["error"] = evolve_findings.scrub(str(getattr(exc, "reason", None) or exc), 300)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True) + "\n")
+    _append_record(log_path, record)
     return record
 
 

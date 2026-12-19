@@ -1974,6 +1974,39 @@ class TickTest(unittest.TestCase):
         self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
         self.assertEqual(len(json.loads(tick._fenced_path().read_text())), 1)
 
+    def test_a_departing_terminal_record_leaves_after_the_shared_write(self):
+        # A terminal record with no operation key
+        # suppresses its plain twin by admission
+        # identity while it stands fenced. When it
+        # leaves the queue it must stay fenced
+        # through the shared rewrite that removes
+        # the twin and leave last: dropping it
+        # first would let a stop resurrect work
+        # already decided.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        terminal = {"tick": "t", "n": 0, "do": "post_x",
+                    "intent": {"do": "post_x", "text": "hi"},
+                    "deferred_at": T0,
+                    "terminal": {"outcome": "refused"}}
+        tick._save_deferred([terminal])
+        self.assertEqual(len(json.loads(tick._fenced_path().read_text())), 1)
+        writes = []
+        real_write = tick._write_queue
+
+        def recording_write(path, items):
+            writes.append((path.name, len(items)))
+            return real_write(path, items)
+
+        with mock.patch.object(tick, "_write_queue", side_effect=recording_write):
+            tick._save_deferred([])
+        fenced_name = tick._fenced_path().name
+        shared_name = tick._deferred_path().name
+        self.assertEqual(writes, [(fenced_name, 1), (shared_name, 0), (fenced_name, 0)])
+        self.assertEqual(tick._load_deferred(), [])
+
     def _fenced_item(self, **over):
         item = {"tick": "t", "n": 0, "do": "open_issue",
                 "intent": {"do": "open_issue", "repo": "tiny-terminal/brain",
@@ -3014,6 +3047,106 @@ class TickTest(unittest.TestCase):
         outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
         self.assertEqual(len(outcomes), 1)
         self.assertNotIn("refused", outcomes[0]["text"])
+
+    def test_a_failed_first_queue_write_reports_the_outcome_not_kept(self):
+        # A fresh paced reply has no dispatch
+        # checkpoint: when its first queue write
+        # fails before the item reaches disk,
+        # nothing stands for the next beat to
+        # retry, so the entry says the outcome
+        # was not kept instead of calling it
+        # deferred — and the queue diagnostic
+        # itself is written (it carries the
+        # intent, so reporting it cannot crash).
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_save = tick._save_deferred
+
+        def save_failing_on_the_reply(items):
+            if any(i.get("rule") == "pacing" and not i.get("terminal") for i in items):
+                raise OSError("disk full")
+            return real_save(items)
+
+        paced = (2, {"refused": "pacing", "rule": "pacing", "wait_seconds": 600.0},
+                 {"rule": "pacing", "wait_seconds": 600.0, "deferred": True})
+        with mock.patch.object(tick, "_send", return_value=paced), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_the_reply):
+            got = tick.carry_out([{"do": "reply_x", "to": "111", "text": "gm"}], "t")
+        self.assertEqual([r["status"] for r in got], ["error"])
+        self.assertIn("not retained", got[0]["result"]["error"])
+        self.assertEqual([i for i in tick._load_deferred() if i.get("rule") == "pacing"], [])
+        outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
+        self.assertTrue(any("not kept" in r["text"] for r in outcomes))
+
+    def test_a_failed_replacement_keeps_the_deferred_outcome_and_its_checkpoint(self):
+        # An uncertain create's replacement write
+        # fails: the dispatch checkpoint stands
+        # on disk, so the outcome stays deferred
+        # and the queue diagnostic is reported
+        # under its own identity instead of
+        # crashing the beat.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_save = tick._save_deferred
+
+        def save_failing_on_replacement(items):
+            if any(i.get("rule") == "open_uncertain" for i in items):
+                raise OSError("disk full")
+            return real_save(items)
+
+        uncertain = (0, {"open_uncertain": True, "uncertain": True},
+                     {"rule": "open_uncertain", "deferred": True})
+        with mock.patch.object(tick, "_send", return_value=uncertain), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_replacement):
+            got = tick.carry_out([{"do": "open_issue", "repo": "tiny-terminal/brain",
+                                   "title": "a thing", "text": "words"}], "t")
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = tick._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("may_have_published"))
+        outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
+        self.assertTrue(any("checkpoint stands" in r["text"] for r in outcomes))
+
+    def test_a_slow_lookup_verdict_survives_the_beat_running_out_of_time(self):
+        # The lookup proves the earlier create was
+        # rejected, then the beat runs out of
+        # time before dispatch: the kept item
+        # carries the proven verdict (settled
+        # unsent, today's charge still required)
+        # instead of the old open_uncertain rule,
+        # so a later unreadable lookup cannot
+        # resurrect the publication uncertainty.
+        tick = self._two_held_issues()
+        self.at(600)
+        base = time.monotonic()
+        looked_up = []
+
+        def fake_run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                looked_up.append(body.get("nonce") or body.get("op"))
+                return 0, {"status": "ok", "result": {"repo": body["repo"],
+                                                      "outcome": "failed"}}
+            raise AssertionError("a create was dispatched after the beat ran out of time")
+
+        def slow_monotonic():
+            return base + 1000 if looked_up else base
+
+        with mock.patch.object(tick, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(tick.time, "monotonic", side_effect=slow_monotonic):
+            got = tick.resume(base + 300)
+        self.assertEqual(looked_up, ["aaaaaaaaaaaaaaaa"])
+        self.assertEqual([r["status"] for r in got], ["deferred", "deferred"])
+        kept = tick._load_deferred()
+        self.assertEqual([i["n"] for i in kept], [0, 1])
+        self.assertEqual(kept[0].get("rule"), "open_not_sent")
+        self.assertNotIn("may_have_published", kept[0])
+        self.assertTrue(kept[0].get("charge_required"))
 
     def _two_held_issues(self):
         (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=2\nDRY_RUN=0\n")

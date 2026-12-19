@@ -44,7 +44,9 @@ hand or the network; `models` is the only verb that writes, and only under
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -414,6 +416,40 @@ def fence_tests(root: Path) -> list[str]:
     return refs
 
 
+@contextlib.contextmanager
+def _pending_lock(folder: Path):
+    """The one lock over secrets/autonomy/issue-pending.json.
+
+    Two writers touch the draft with no other
+    serialization: the boot-time models check
+    (prepare_issue) and the hourly ladder-issue job
+    (open_issue). Without a shared lock a draft
+    prepared between open_issue's read and its
+    checkpoint write is overwritten by the stale
+    copy — and lost for good when the send then
+    answers uncertain, because record_models already
+    logged the change. Both writers also shared one
+    tmp name, so concurrent writes could interleave
+    and the second replace could raise outside any
+    handler. Every read, checkpoint and unlink of
+    the draft runs under this lock; the network
+    send itself stays outside it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / "issue-pending.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _write_pending(folder: Path, issue: Json, *, indent: int | None = None) -> None:
+    """The draft onto disk whole, under _pending_lock:
+    a tmp name unique to this writer, replaced over
+    the pending file so a reader never sees half a
+    draft."""
+    tmp = folder / f"issue-pending.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(issue, indent=indent, sort_keys=indent is None) + "\n", encoding="utf-8")
+    os.replace(tmp, folder / "issue-pending.json")
+
+
 def prepare_issue(root: Path, secrets: Path, changes: list[Json], at: str) -> Json:
     """The issue a model change asks for: which roles changed, which levels
     dropped, and the fence tests to run again before the operator confirms
@@ -447,10 +483,8 @@ def prepare_issue(root: Path, secrets: Path, changes: list[Json], at: str) -> Js
              "title": "Model changed: rerun the fence tests (" + ", ".join(sorted(changed)) + ")",
              "body": "\n".join(lines), "at": at}
     folder = secrets / "autonomy"
-    folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / "issue-pending.json.tmp"
-    tmp.write_text(json.dumps(issue, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, folder / "issue-pending.json")
+    with _pending_lock(folder):
+        _write_pending(folder, issue, indent=2)
     return {"title": issue["title"], "pending": True}
 
 
@@ -460,33 +494,39 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
     secrets/teeny.env; under DRY_RUN it says what it would open and keeps the
     issue pending."""
     pending = secrets / "autonomy" / "issue-pending.json"
-    try:
-        issue = json.loads(pending.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"opened": False, "why": "nothing pending"}
     sys.path.insert(0, str(HERE.parents[1] / "hands" / "lib"))
     from teeny_hands import hand  # noqa: PLC0415
     from teeny_hands.gh import actions  # noqa: PLC0415
 
-    if not hand.flag("LADDER_ISSUES", False):
-        return {"opened": False, "why": "off (LADDER_ISSUES in secrets/teeny.env)", "title": issue["title"]}
-    # The destination and identity are persisted with
-    # the draft before the first live send and reused
-    # until it resolves: a retry after LADDER_ISSUE_REPO
-    # changes spelling (tiny-terminal/brain vs
-    # tiny-terminal/Brain) must reconcile the original
-    # create under its original op, not mint a new one
-    # the hand cannot match to the landed issue. A new
-    # draft still takes the current configuration.
-    repo = issue.get("repo") or hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
-    op = issue.get("op") or hashlib.sha256(
-        f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
-    ).hexdigest()[:32]
-    if not hand.dry_run() and (issue.get("repo") != repo or issue.get("op") != op):
-        issue = {**issue, "repo": repo, "op": op}
-        tmp = pending.with_suffix(".tmp")
-        tmp.write_text(json.dumps(issue, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(pending)
+    # The read and the checkpoint below run under
+    # the same lock prepare_issue takes: the draft
+    # this call sends is the draft on disk when the
+    # lock was taken, and no newer draft can land
+    # between the read and the checkpoint to be
+    # overwritten by this call's stale copy. The
+    # send itself runs after the lock is released.
+    with _pending_lock(pending.parent):
+        try:
+            issue = json.loads(pending.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"opened": False, "why": "nothing pending"}
+        if not hand.flag("LADDER_ISSUES", False):
+            return {"opened": False, "why": "off (LADDER_ISSUES in secrets/teeny.env)", "title": issue["title"]}
+        # The destination and identity are persisted with
+        # the draft before the first live send and reused
+        # until it resolves: a retry after LADDER_ISSUE_REPO
+        # changes spelling (tiny-terminal/brain vs
+        # tiny-terminal/Brain) must reconcile the original
+        # create under its original op, not mint a new one
+        # the hand cannot match to the landed issue. A new
+        # draft still takes the current configuration.
+        repo = issue.get("repo") or hand.setting("LADDER_ISSUE_REPO", DEFAULT_ISSUE_REPO) or DEFAULT_ISSUE_REPO
+        op = issue.get("op") or hashlib.sha256(
+            f"{repo}\n{issue['key']}\n{issue['title']}\n{issue['body']}".encode()
+        ).hexdigest()[:32]
+        if not hand.dry_run() and (issue.get("repo") != repo or issue.get("op") != op):
+            issue = {**issue, "repo": repo, "op": op}
+            _write_pending(pending.parent, issue)
     try:
         got = actions.open_issue({"repo": repo, "title": issue["title"], "body": issue["body"],
                                   "op": op}, gh, judge=False)
@@ -511,7 +551,17 @@ def open_issue(root: Path, secrets: Path, gh: Any = None) -> Json:
     with (secrets / "autonomy" / "issues.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"key": issue["key"], "repo": repo, "number": got.get("number"),
                              "at": issue["at"]}) + "\n")
-    pending.unlink()
+    # Only this draft leaves: a newer draft prepared
+    # while the send was in flight stands for the
+    # next run instead of being unlinked with the
+    # one that just opened.
+    with _pending_lock(pending.parent):
+        try:
+            current = json.loads(pending.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            current = None
+        if isinstance(current, dict) and current.get("key") == issue["key"]:
+            pending.unlink(missing_ok=True)
     return {"opened": True, "repo": repo, "number": got.get("number"), "title": issue["title"]}
 
 

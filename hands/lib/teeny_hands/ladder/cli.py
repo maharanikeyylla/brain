@@ -229,6 +229,23 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 "ORDER BY id ASC LIMIT 1").fetchone()
             if pending is not None:
                 pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
+                try:
+                    client.split_repo(prepo)
+                except Exception:
+                    # A reservation saved under a repository
+                    # the hand rejects before sending (a bare
+                    # `brain`, say) could never have reached
+                    # GitHub: retire it here instead of
+                    # replaying the invalid slug forever, and
+                    # let this proposal reserve afresh under
+                    # the corrected setting below. A valid
+                    # repository's uncertain create keeps
+                    # its reservation.
+                    with hand.transaction(conn):
+                        conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
+                    pending = None
+            if pending is not None:
+                pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
                 # The same proposal retrying — every
                 # immutable cleaned field matching the
                 # reservation's fingerprint — sends its
@@ -254,8 +271,13 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # so corrected words can go, instead
                     # of replaying the rejected text
                     # forever. An uncertain outcome
-                    # keeps it reserved.
-                    if _confirmed_rejection(pop, prepo):
+                    # keeps it reserved. A rehearsal
+                    # releases nothing: deleting the row
+                    # would change stored state during a
+                    # preview, so the preview's own error
+                    # is the answer and a live retry does
+                    # the cleanup.
+                    if not hand.dry_run() and _confirmed_rejection(pop, prepo):
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                         raise hand.HandError(
@@ -298,7 +320,16 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
                 fields = {**fields, "fence": pfence}
                 repo = prepo
-            else:
+            if pending is None:
+                # The repository is validated before any
+                # pending row is inserted: a slug the hand
+                # would reject before sending must never
+                # become a reservation every retry replays.
+                try:
+                    client.split_repo(repo)
+                except Exception:
+                    raise hand.HandError(
+                        f"LADDER_ISSUE_REPO {repo!r} is not OWNER/REPO; no proposal was reserved") from None
                 if _recent(conn):
                     raise hand.Refused(f"one fence proposal in {PROPOSAL_DAYS} days", rule="weekly")
                 # One identity per proposal occasion: the
@@ -329,17 +360,21 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                 except hand.Refused:
                     # Refused before any POST: the
                     # reservation is released, so a
-                    # corrected proposal may go.
-                    with hand.transaction(conn):
-                        conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
+                    # corrected proposal may go. (A
+                    # rehearsal reserved nothing, so
+                    # there is nothing to release.)
+                    if not hand.dry_run():
+                        with hand.transaction(conn):
+                            conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
                     raise
                 except Exception:
                     # As on the replay path: a confirmed
                     # rejection releases the reservation
                     # this call just made; anything the
                     # ledger cannot prove unpublished
-                    # keeps it.
-                    if _confirmed_rejection(op, repo):
+                    # keeps it. A rehearsal releases
+                    # nothing.
+                    if not hand.dry_run() and _confirmed_rejection(op, repo):
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE op = ?", (op,))
                         raise hand.HandError(

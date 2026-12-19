@@ -2726,6 +2726,136 @@ class RunUnitTest(unittest.TestCase):
                 mod.run()
         self.assertEqual(order, [("cleanup", 1)])
 
+    def test_fractional_landing_stamps_parse_and_judge_at_the_cutoff(self):
+        # Landing stamps serialize with fractional
+        # seconds so a landing near the 24-hour
+        # cutoff is judged at its real moment:
+        # parse_time accepts them, and judge_x
+        # reads both sides of the cutoff through
+        # that serialization instead of reporting
+        # unknown or rounding the landing early.
+        mod = self.run_mod
+        stamp = mod.parse_time("2026-12-15T12:00:00.500000Z")
+        self.assertIsNotNone(stamp)
+        self.assertEqual(stamp.microsecond, 500000)
+        at = mod.parse_time("2026-12-16T12:00:00Z")
+
+        def pulse_with(landed_at):
+            # Refusal evidence stands, so a landing
+            # outside the window judges down instead
+            # of unknown-for-want-of-evidence.
+            return {"outcomes": {"x": x_section("2026-12-15", landed_at=landed_at)},
+                    "x_refusals": {"codes": ["x_paused"]}}
+
+        inside = mod.judge_x(pulse_with("2026-12-15T12:00:00.500000Z"), at)
+        self.assertEqual(inside[0], "up")
+        outside = mod.judge_x(pulse_with("2026-12-15T11:59:59.500000Z"), at)
+        self.assertEqual(outside[0], "down")
+
+    def test_fractional_receipts_failures_count_at_the_judge(self):
+        # Pulse serializes receipts failure stamps with
+        # milliseconds now: two recent .000Z failures
+        # and no ok run in 24 hours judge down, not up
+        # through a parser that cannot read them.
+        mod = self.run_mod
+        at = mod.parse_time("2026-12-16T12:00:00Z")
+        pulse = {"jobs": [{"job": "receipts", "last": "error",
+                           "last_at": "2026-12-16T10:00:00.000Z", "runs": 2, "failed": 2,
+                           "last_failures": [{"at": "2026-12-16T10:00:00.000Z"},
+                                             {"at": "2026-12-16T08:00:00.500Z"}]}]}
+        self.assertEqual(mod.judge_receipts(pulse, at)[0], "down")
+
+    def test_a_failed_checkpoint_stops_before_cleanup(self):
+        # The early checkpoint cannot replace
+        # state.json: the streak reset is not on
+        # disk, so duplicate cleanup must not run
+        # ahead of it — a stop inside cleanup
+        # would leave the old streak standing.
+        from unittest import mock
+        mod = self.run_mod
+        state = {"lanes": {"x": {"clean_runs": 3, "dup_pending": True,
+                                 "issue": 41, "attempts": 0}},
+                 "lane_order": ["x"]}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "read_pulse", return_value={}), \
+                mock.patch.object(mod, "load_state", return_value=(state, False)), \
+                mock.patch.object(mod, "_lane_order", return_value=["x"]), \
+                mock.patch.object(mod, "own_dir", return_value=Path(tmp)), \
+                mock.patch.object(mod, "save_state", side_effect=OSError("disk full")), \
+                mock.patch.object(mod, "write_work_copy", return_value=None), \
+                mock.patch.object(mod, "own_login", return_value="tiny-terminal"), \
+                mock.patch.object(mod, "cleanup_duplicates") as cleanup:
+            try:
+                mod.run()
+            except OSError:
+                pass
+        cleanup.assert_not_called()
+        self.assertEqual(state["lanes"]["x"]["clean_runs"], 0)
+
+    def test_an_unknown_pulse_streak_reset_survives_a_stop_inside_cleanup(self):
+        # A readable unknown pulse resets the
+        # streak and checkpoints before cleanup:
+        # a stop inside cleanup leaves the reset
+        # on disk, so the next clean run cannot
+        # count clean → unknown → clean as
+        # recovery.
+        from unittest import mock
+        mod = self.run_mod
+        state = {"lanes": {"x": {"clean_runs": 3, "dup_pending": True,
+                                 "issue": 41, "attempts": 0}},
+                 "lane_order": ["x"]}
+        saved = []
+
+        def cleanup(lane, record, login, errors, checkpoint=None):
+            raise RuntimeError("stop inside cleanup")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "read_pulse", return_value={}), \
+                mock.patch.object(mod, "load_state", return_value=(state, False)), \
+                mock.patch.object(mod, "_lane_order", return_value=["x"]), \
+                mock.patch.object(mod, "own_dir", return_value=Path(tmp)), \
+                mock.patch.object(mod, "save_state",
+                                  side_effect=lambda path, s: saved.append(json.loads(json.dumps(s)))), \
+                mock.patch.object(mod, "write_work_copy", return_value=None), \
+                mock.patch.object(mod, "own_login", return_value="tiny-terminal"), \
+                mock.patch.object(mod, "cleanup_duplicates", side_effect=cleanup):
+            with self.assertRaises(RuntimeError):
+                mod.run()
+        self.assertTrue(saved)
+        self.assertEqual(saved[0]["lanes"]["x"]["clean_runs"], 0)
+
+    def test_a_down_lane_streak_reset_survives_a_stop_inside_cleanup(self):
+        # A down verdict breaks the recovery
+        # streak exactly as an unknown one does:
+        # the reset checkpoints before cleanup,
+        # so a stop inside cleanup cannot leave
+        # clean → down → clean reading as
+        # consecutive clean runs.
+        from unittest import mock
+        mod = self.run_mod
+        state = {"lanes": {"x": {"clean_runs": 3, "dup_pending": True,
+                                 "issue": 41, "attempts": 0}},
+                 "lane_order": ["x"]}
+        saved = []
+
+        def cleanup(lane, record, login, errors, checkpoint=None):
+            raise RuntimeError("stop inside cleanup")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "read_pulse", return_value=x_down_pulse()), \
+                mock.patch.object(mod, "load_state", return_value=(state, False)), \
+                mock.patch.object(mod, "_lane_order", return_value=["x"]), \
+                mock.patch.object(mod, "own_dir", return_value=Path(tmp)), \
+                mock.patch.object(mod, "save_state",
+                                  side_effect=lambda path, s: saved.append(json.loads(json.dumps(s)))), \
+                mock.patch.object(mod, "write_work_copy", return_value=None), \
+                mock.patch.object(mod, "own_login", return_value="tiny-terminal"), \
+                mock.patch.object(mod, "cleanup_duplicates", side_effect=cleanup):
+            with self.assertRaises(RuntimeError):
+                mod.run()
+        self.assertTrue(saved)
+        self.assertEqual(saved[0]["lanes"]["x"]["clean_runs"], 0)
+
     def test_a_ledger_unwritable_cleanup_defers_the_second_reconcile(self):
         # The first reconciliation hits the
         # unwritable ledger and defers the lane;

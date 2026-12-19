@@ -934,9 +934,11 @@ class IssueTest(Scratch):
         out = actions.open_issue(body)
         self.assertEqual(out["number"], 41)
         self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+        # The claim writes its intent inside its own
+        # transaction and reuses the standing one: no
+        # second intent row appears beside the first.
         self.assertEqual([r["verb"] for r in ledger()],
-                         ["open-issue-intent", "open-issue-intent",
-                          "open-issue-sending", "open-issue"])
+                         ["open-issue-intent", "open-issue-sending", "open-issue"])
 
     def test_a_create_reply_without_a_number_stays_uncertain(self):
         # GitHub answers success with an empty reply:
@@ -1057,12 +1059,11 @@ class IssueTest(Scratch):
         self.assertEqual(actions.external_issues_today(), 1)
 
     def test_a_failed_allowance_reservation_settles_the_committed_intent(self):
-        # The claim transaction rolls its marker
-        # back, but the intent the call already
-        # committed must settle not-sent by name —
-        # nothing was sent, and a later lookup
-        # must not read it as a writer that died
-        # mid-send.
+        # The claim transaction writes the intent
+        # and its marker together, so a failed
+        # reservation rolls both back: nothing was
+        # sent and no intent stands reading as a
+        # writer that died mid-send.
         self.external_issue()
         conn = actions._db()
         try:
@@ -1077,10 +1078,10 @@ class IssueTest(Scratch):
                                   "op": "1212121212121212"})
         self.assertEqual((out["open_not_sent"], out["ledger_unavailable"]), (True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
-        settled = [r for r in ledger() if r["verb"] == "open-issue-not-sent"]
-        self.assertEqual(len(settled), 1)
+        settled = [r for r in ledger() if r["verb"] in ("open-issue-intent", "open-issue-not-sent")]
+        self.assertEqual(settled, [])
         self.assertEqual(actions.create_outcome(
-            {"repo": "a/b", "nonce": "1212121212121212"})["outcome"], "not_sent")
+            {"repo": "a/b", "nonce": "1212121212121212"})["outcome"], "no_record")
 
     def test_a_completion_recorded_without_a_number_reconciles_instead_of_answering(self):
         # A completion row with no usable number (an
@@ -1258,6 +1259,33 @@ class IssueTest(Scratch):
                                   "op": "5656565656565656", "reconcile_only": True})
         self.assertEqual((out["open_not_sent"], out["reconcile_only"]), (True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
+    def test_a_guard_refusal_does_not_block_a_read_only_reconciliation(self):
+        # The create already landed; the guard now
+        # refuses the saved draft. Confirming the
+        # landed issue publishes nothing, so the
+        # refusal must not block it — on the
+        # read-only path or on a plain retry, whose
+        # confirmation is the same read and still
+        # sends no POST. A retry that would have to
+        # POST (nothing landed) still meets the
+        # guard: see
+        # test_a_guard_refusal_with_nothing_sent_still_refuses.
+        repo = "tiny-terminal/brain"
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": "5656565656565656"})
+        self.assertEqual(out["number"], 41)
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                      "op": "5656565656565656", "reconcile_only": True})
+            self.assertEqual((out["number"], out["already_opened"]), (41, True))
+            out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                      "op": "5656565656565656"})
+            self.assertEqual((out["number"], out["already_opened"]), (41, True))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
 
     def test_a_failed_preparation_retirement_preserves_the_known_outcome(self):
         # A peer already opened the issue; this call's
@@ -1469,6 +1497,46 @@ class IssueTest(Scratch):
         self.assertEqual(scoped[5], {"witness_title": "repurposed by an operator",
                                      "witness_closed_at": "2026-12-16T12:01:00Z"})
         self.assertEqual(actions._close_intent_at(repo, 41, 40, 2000)[0], "undispatched")
+        # Unscoped, an undispatched peer still
+        # cannot retire the confirmed repair when
+        # the older witness names the standing
+        # closure: with the cutoff at that
+        # closure's stamp, attribution finds the
+        # witnessed dispatch instead of the
+        # peer's empty sending row.
+        import datetime as _dt
+        witness_at = _dt.datetime(2026, 12, 16, 12, 1, tzinfo=_dt.timezone.utc).timestamp()
+        unscoped = actions._close_intent_at(repo, 41, 40, witness_at + 300)
+        self.assertEqual(unscoped[0], "found")
+        self.assertEqual(unscoped[1], own)
+        self.assertEqual(unscoped[5], {"witness_title": "repurposed by an operator",
+                                       "witness_closed_at": "2026-12-16T12:01:00Z"})
+
+    def test_a_guard_refusal_still_confirms_a_create_that_landed(self):
+        # The guard now refuses the draft, but the
+        # earlier attempt under this identity already
+        # opened its issue: the refusal blocks every
+        # new POST, never the read-only confirmation,
+        # so the retry answers with the standing issue
+        # instead of stopping at uncertain forever.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "9999999999999999"}
+        self.assertEqual(actions.open_issue(body)["number"], 41)
+        with mock.patch.object(actions, "guarded", side_effect=hand.Refused("held", rule="test")):
+            out = actions.open_issue(body)
+        self.assertEqual((out["number"], out["already_opened"]), (41, True))
+        self.assertEqual(len(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues")), 1)
+
+    def test_a_guard_refusal_with_nothing_sent_still_refuses(self):
+        # No record names this identity and no issue
+        # stands: the read proves nothing was sent, so
+        # the guard's refusal is the answer and no
+        # POST goes out under it.
+        body = {"repo": "tiny-terminal/brain", "title": "t", "body": "b", "op": "8888888888888888"}
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        with mock.patch.object(actions, "guarded", side_effect=hand.Refused("held", rule="test")):
+            with self.assertRaises(hand.Refused):
+                actions.open_issue(body)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
     def test_a_rehearsal_refuses_the_op_the_live_call_refuses(self):
         self.configure(DRY_RUN="1")
@@ -1482,7 +1550,7 @@ class IssueTest(Scratch):
         # record were lost too. The answer is the not-sent
         # shape, no POST reaches GitHub, and the lookup
         # truthfully finds no record.
-        with mock.patch.object(actions, "_record_intent", return_value=False):
+        with mock.patch.object(actions, "_claim_create_send", return_value=("ledger_unavailable", {})):
             out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:ffffffffffffffff]",
                                       "body": "b"})
         self.assertEqual((out["open_not_sent"], out["ledger_unavailable"]), (True, True))
@@ -1495,7 +1563,7 @@ class IssueTest(Scratch):
         # lock, after the cap and policy reads: no intent,
         # no POST, the not-sent answer.
         self.external_issue()
-        with mock.patch.object(actions, "_record_intent", return_value=False):
+        with mock.patch.object(actions, "_claim_create_send", return_value=("ledger_unavailable", {})):
             out = actions.open_issue({"repo": "a/b", "title": "t [oa:1111111111111111]", "body": "b"})
         self.assertEqual((out["open_not_sent"], out["ledger_unavailable"], out["external"]), (True, True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/a/b/issues"), [])
@@ -1510,20 +1578,26 @@ class IssueTest(Scratch):
         # create unsent to a caller whose answer was lost.
         import os
 
-        real = actions._record_intent
+        real = actions._claim_create_send
 
-        def slow_intent(*args, **kwargs):
-            wrote = real(*args, **kwargs)
+        def slow_claim(*args, **kwargs):
+            claimed = real(*args, **kwargs)
             os.environ["TEENY_NOW"] = str(T0 + 3600)
-            return wrote
+            return claimed
 
         self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
-        with mock.patch.object(actions, "_record_intent", side_effect=slow_intent):
+        with mock.patch.object(actions, "_claim_create_send", side_effect=slow_claim):
             out = actions.open_issue({"repo": "tiny-terminal/brain", "title": "t [oa:2222222222222222]",
                                       "body": "b", "not_after": "2026-09-14T07:15:00Z"})
         self.assertEqual((out["open_not_sent"], out["deadline_passed"]), (True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
-        self.assertEqual([r["verb"] for r in ledger()], ["open-issue-intent", "open-issue-not-sent"])
+        # The claim is the intent write now: it lands
+        # the intent and its sending marker in one
+        # transaction, the deadline recheck after it
+        # settles that marker by name, and the named
+        # not-sent row still proves the create unsent.
+        self.assertEqual([r["verb"] for r in ledger()],
+                         ["open-issue-intent", "open-issue-sending", "open-issue-not-sent"])
         self.assertEqual(actions.create_outcome(
             {"repo": "tiny-terminal/brain", "nonce": "2222222222222222"})["outcome"], "not_sent")
 
@@ -1534,15 +1608,15 @@ class IssueTest(Scratch):
         import os
 
         self.external_issue()
-        real = actions._record_intent
+        real = actions._claim_create_send
 
-        def slow_intent(*args, **kwargs):
-            wrote = real(*args, **kwargs)
+        def slow_claim(*args, **kwargs):
+            claimed = real(*args, **kwargs)
             os.environ["TEENY_NOW"] = str(T0 + 3600)
-            return wrote
+            return claimed
 
         self.addCleanup(os.environ.__setitem__, "TEENY_NOW", str(T0))
-        with mock.patch.object(actions, "_record_intent", side_effect=slow_intent):
+        with mock.patch.object(actions, "_claim_create_send", side_effect=slow_claim):
             out = actions.open_issue({"repo": "a/b", "title": "t [oa:3333333333333333]", "body": "b",
                                       "not_after": "2026-09-14T07:15:00Z"})
         self.assertEqual((out["open_not_sent"], out["deadline_passed"], out["external"]), (True, True, True))
@@ -2147,12 +2221,21 @@ class IssueTest(Scratch):
         reads = {"n": 0}
 
         def reclosed(seen):
-            # The restore's first read still names
-            # the witness closure; by its at-write
-            # re-verification the operator's newer
-            # closure stands instead.
+            # Counted on closed-state reads only,
+            # and registered last so FakeX's
+            # newest-first matching reaches it: the
+            # restore's first closed read still
+            # names the witness closure; by its
+            # at-write re-verification the
+            # operator's newer closure stands
+            # instead. The events fixture keeps
+            # reporting the original closure, so the
+            # no-reopen assertion depends on the
+            # at-write GET alone.
+            if box["state"] != "closed":
+                return False
             reads["n"] += 1
-            return box["state"] == "closed" and reads["n"] >= 2
+            return reads["n"] >= 2
 
         def view(closed_at, updated_at):
             return {"number": 41, "state": "closed", "title": "repurposed by an operator",
@@ -2161,12 +2244,12 @@ class IssueTest(Scratch):
                     "closed_at": closed_at, "html_url": "u41", "body": "b"}
 
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
-                      view("2026-12-16T12:03:00Z", "2026-12-16T12:03:00Z"), when=reclosed)
-        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       view("2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
                       when=lambda seen: box["state"] == "closed")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("2026-12-16T12:03:00Z", "2026-12-16T12:03:00Z"), when=reclosed)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
-                      [{"event": "closed", "created_at": "2026-12-16T12:03:00Z",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
                         "actor": {"login": "tiny-terminal"}}],
                       when=lambda seen: box["state"] == "closed")
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
@@ -2177,6 +2260,81 @@ class IssueTest(Scratch):
         self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+
+    def _restore_scaffold(self, events_routes):
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_lands_retitled(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z",
+                       title="repurposed by an operator")
+            return True
+
+        def repurposed(state, updated_at, closed_at):
+            return {"number": 41, "state": state, "title": "repurposed by an operator",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed" and box.get("title") == "repurposed by an operator")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None),
+                      when=lambda seen: box["state"] == "open" and box.get("title") == "repurposed by an operator")
+        for body, when in events_routes:
+            self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", body, when=when)
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=close_lands_retitled)
+        return box
+
+    def _restore_close(self):
+        return actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+
+    def test_a_same_second_reopen_and_reclose_is_not_reopened(self):
+        # The witness closure, an operator reopen
+        # and their reclose share one second: the
+        # last event still reads as the witness
+        # closure, but the sequence proves the
+        # standing closure is the operator's, so
+        # the restore sends no reopen.
+        self._restore_scaffold([(
+            [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+              "actor": {"login": "tiny-terminal"}},
+             {"event": "reopened", "created_at": "2026-12-16T12:01:00Z",
+              "actor": {"login": "tiny-terminal"}},
+             {"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+              "actor": {"login": "tiny-terminal"}}],
+            lambda seen: True)])
+        out = self._restore_close()
+        self.assertEqual((out["reopen_failed"], out["undo_unconfirmed"]), (True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"}])
+
+    def test_the_restore_reads_beyond_the_first_event_page(self):
+        # The witness closure sits on page two of
+        # the event history: reading page one
+        # alone would hand the restore off
+        # unconfirmed, so the restore pages until
+        # the history is whole and then reopens.
+        filler = [{"event": "labeled", "created_at": "2026-12-16T11:59:00Z"}] * 100
+        self._restore_scaffold([
+            (filler, lambda seen: seen.query.get("page", "1") == "1"),
+            ([{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+               "actor": {"login": "tiny-terminal"}}],
+             lambda seen: seen.query.get("page") == "2"),
+        ])
+        out = self._restore_close()
+        self.assertEqual((out["classification_changed"], out["reopened"],
+                          out["target_restored"]), (True, True, True))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
 
     def test_an_already_closed_retitled_duplicate_is_not_a_cleanup_success(self):
         # The target stands closed but retitled

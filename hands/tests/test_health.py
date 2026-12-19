@@ -64,6 +64,185 @@ class HealthTest(unittest.TestCase):
         self.gh.route("POST", ISSUES, {"number": 41, "html_url": "https://github.com/tiny-terminal/brain/issues/41"}, status=201)
         self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 5, "html_url": "c"}, status=201)
         self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u"})
+        # The recovery close re-reads the issue's
+        # identity before its comment and its
+        # PATCH, and confirms the close after:
+        # by default issue 41 stands open under
+        # the active alarm's own title and reads
+        # closed once the PATCH lands, as GitHub
+        # would answer. A test proving a retitle
+        # or a failed read routes its own answer
+        # over this one.
+        def issue41(title, closed, number=41):
+            return {"number": number, "state": "closed" if closed else "open",
+                    "title": title,
+                    "closed_at": "2026-11-11T12:15:00Z" if closed else None,
+                    "html_url": f"https://github.com/tiny-terminal/brain/issues/{number}",
+                    "user": {"login": "tiny-terminal"}}
+
+        def patched(path):
+            # Only a PATCH the fake answered as a
+            # closed issue closes anything: a PATCH
+            # answered with an error leaves the
+            # issue standing open, exactly as
+            # GitHub would. Route match counts say
+            # which answers were actually served.
+            return any(route.method == "PATCH" and route.path == path
+                       and route.status < 300 and isinstance(route.body, dict)
+                       and route.body.get("state") == "closed"
+                       and route.times[0] > 0
+                       for route in self.gh.routes)
+
+        def state_records():
+            records = []
+            try:
+                state = json.loads((self.root / "state" / "health.json").read_text())
+            except Exception:
+                state = {}
+            records += [state.get("alarm"), state.get("cron_alarm"), state.get("act_alarm")]
+            for key in ("pending_recovery", "cron_pending_recovery", "act_recovery"):
+                records += state.get(key) or []
+            try:
+                sidecar = json.loads((self.root / "state" / "health-pending.json").read_text())
+            except Exception:
+                sidecar = {}
+            for key in ("model", "cron"):
+                records += sidecar.get(key) or []
+            return [record for record in records if isinstance(record, dict)]
+
+        def record_title(number=41):
+            for record in state_records():
+                if record.get("issue") == number:
+                    notice = record.get("notice") or {}
+                    return record.get("verified_issue_title") or notice.get("title")
+            return None
+
+        def noticed_titles():
+            # A record whose number is not bound yet
+            # (a rollback notice the ledger adopted)
+            # still names its issue by the title it
+            # filed under.
+            titles = set()
+            for record in state_records():
+                notice = record.get("notice") or {}
+                if isinstance(notice.get("title"), str):
+                    titles.add(notice["title"])
+                if isinstance(record.get("verified_issue_title"), str):
+                    titles.add(record["verified_issue_title"])
+            return titles
+
+        def posted_title(number):
+            # The create that answered this number
+            # carries its title: replay the fake's
+            # own matching over the POSTs it served
+            # to learn which number each one got.
+            for seen_req in self.gh.seen:
+                if seen_req.method != "POST" or not seen_req.path.endswith("/issues"):
+                    continue
+                for route in self.gh.routes:
+                    if route.method == "POST" and route.path == seen_req.path \
+                            and (route.when is None or route.when(seen_req)):
+                        if isinstance(route.body, dict) and route.body.get("number") == number:
+                            try:
+                                posted = seen_req.json()
+                            except Exception:
+                                return None
+                            if isinstance(posted, dict) and isinstance(posted.get("title"), str):
+                                return posted["title"]
+                        break
+            return None
+
+        def title_when(title, path, closed):
+            number = int(path.rsplit("/", 1)[1])
+
+            def when(seen):
+                if patched(path) != closed:
+                    return False
+                bound = record_title(number) or posted_title(number)
+                if bound is not None:
+                    return bound == title
+                if title in noticed_titles():
+                    return True
+                # A direct _close_issue test keeps its
+                # alarm out of the state file: the
+                # title its own GET route stands
+                # under is the issue's title then.
+                # Only routes the test itself added
+                # (newer than this setup's) count.
+                added = self.gh.routes[:len(self.gh.routes) - self._setup_route_count]
+                for route in added:
+                    if route.method == "GET" and route.path == path \
+                            and isinstance(route.body, dict) and route.body.get("title"):
+                        return route.body["title"] == title
+                # An adoption test stands its filing in
+                # the listing instead: the listed
+                # issue's title is the issue's title.
+                for route in added:
+                    if route.method == "GET" and isinstance(route.body, list):
+                        for row in route.body:
+                            if isinstance(row, dict) and row.get("number") == number \
+                                    and isinstance(row.get("title"), str):
+                                return row["title"] == title
+                # A notice filed this run carries its
+                # title in the POST that created it.
+                for seen_req in self.gh.seen:
+                    if seen_req.method == "POST" and seen_req.path.endswith("/issues"):
+                        try:
+                            posted = seen_req.json()
+                        except Exception:
+                            continue
+                        if isinstance(posted, dict) and isinstance(posted.get("title"), str):
+                            return posted["title"] == title
+                return False
+            return when
+
+        candidates = []
+        import datetime as _dt
+        for offset in range(-16, 9):
+            candidates.append(f"Teeny's model is not answering (since {health._when(T0 + offset * QUARTER)})")
+            candidates.append(f"Teeny's cron jobs stopped running (since {health._when(T0 + offset * QUARTER)})")
+            iso = _dt.datetime.fromtimestamp(T0 + offset * QUARTER, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            candidates.append(f"Teeny's cron jobs stopped running (since {iso})")
+            candidates.append(f"Teeny's model is not answering (since {iso})")
+        iso = _dt.datetime.fromtimestamp(T0 - 4500, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        candidates.append(f"Teeny's cron jobs stopped running (since {iso})")
+        for extra in (600, -600, 300, -300):
+            candidates.append(f"Teeny's model is not answering (since {health._when(T0 + extra)})")
+            candidates.append(f"Teeny's cron jobs stopped running (since {health._when(T0 + extra)})")
+        for extra in range(-4500, 4501, 300):
+            candidates.append(f"Teeny's playbook drafts fail on the model provider (since {health._when(T0 + extra)})")
+            candidates.append(f"Teeny's memory has no embeddings (since {health._when(T0 + extra)})")
+        candidates += [
+            "Teeny's cron jobs stopped running (since 2026-11-11T11:30:00Z)",
+            "Teeny's cron jobs stopped running (since 2026-11-11T11:45:00Z)",
+            "Teeny's cron jobs stopped running (since 2026-11-11T14:00:00Z)",
+            "Teeny's cron jobs stopped running (since 2026-11-12 09:00 UTC)",
+            "Teeny's cron jobs stopped running (since x)",
+            "Teeny's cron jobs stopped running",
+            "Teeny's model is not answering (since 2026-11-12 09:00 UTC)",
+            "Teeny's model is not answering (since x)",
+            "Teeny's model is not answering",
+            "Teeny's model stopped answering",
+            "Teeny's playbook studio has failed 3 runs in a row",
+            "Teeny's playbook drafts fail on the model provider (since 2026-11-11 12:00 UTC)",
+            "Teeny's memory has no embeddings (since 2026-11-11 12:00 UTC)",
+        ]
+        for issues in (ISSUES, "/repos/tiny-terminal/other/issues"):
+            for number in (41, 42, 43, 44, 45):
+                path = f"{issues}/{number}"
+                self.gh.route("GET", path, issue41(
+                    f"Teeny's model is not answering (since {health._when(T0)})", False, number))
+                self.gh.route("GET", path, issue41(
+                    f"Teeny's model is not answering (since {health._when(T0)})", True, number),
+                    when=lambda seen, p=path: patched(p))
+                for title in candidates:
+                    self.gh.route("GET", path, issue41(title, False, number),
+                                  when=title_when(title, path, False))
+                    self.gh.route("GET", path, issue41(title, True, number),
+                                  when=title_when(title, path, True))
+                    self.gh.route("PATCH", path, issue41(title, True, number),
+                                  when=title_when(title, path, False))
+        self._setup_route_count = len(self.gh.routes)
         # Adoption reads the issue's reopen history
         # and its comment progress before settling:
         # by default neither stands yet.
@@ -688,7 +867,8 @@ class HealthTest(unittest.TestCase):
                         "user": {"login": "tiny-terminal"}, "html_url": "u77",
                         "body": f"- failing since: {health._when(T0)}\n",
                         "created_at": "2026-11-11T12:05:00Z"}])
-        self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "html_url": "u77"})
+        self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "title": title, "closed_at": "2026-11-11T12:15:00Z", "html_url": "u77"})
+        self.gh.route("GET", f"{ISSUES}/77", {"number": 77, "state": "closed", "title": title, "closed_at": "2026-11-11T12:10:00Z", "user": {"login": "tiny-terminal"}, "html_url": "u77"})
         alarm = {"ref": f"outage:{int(T0)}", "opened_at": T0, "first_failed_at": T0,
                  "failures": 2, "last_error": "HTTP 401", "issue": None,
                  "issue_error": "not sent yet: the notice is checkpointed and its create is owed",
@@ -750,7 +930,7 @@ class HealthTest(unittest.TestCase):
                       {"number": 41, "state": "open", "title": title,
                        "user": {"login": "tiny-terminal"}, "html_url": "u41"})
         self.gh.route("POST", f"{ISSUES}/41/comments", {"id": 6, "html_url": "c41"}, status=201)
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": title, "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": 41,
                  "issue_repo_unverified": True, "stale_jobs": ["job-a"],
                  "alarm_noted": True, "recovered_at": T0 + 900,
@@ -761,6 +941,20 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("issue_repo_unverified", alarm)
         self.assertEqual(len(self.gh.requests("POST", ISSUES)), 0)
         self.assertEqual(len(self.gh.requests("PATCH", f"{ISSUES}/41")), 1)
+
+    def test_the_issue_line_names_a_standing_guard_refusal(self):
+        # A persistent guard refusal stands beside the
+        # unresolved create in the health line, not
+        # hidden inside it: the notice's words need
+        # changing, not just another reconciliation.
+        alarm = {"issue": None,
+                 "issue_error": "uncertain: GitHub may have accepted it; the next check reconciles it",
+                 "issue_refusal": "refused: held"}
+        line = health._issue_line(alarm)
+        self.assertIn("uncertain: GitHub may have accepted it", line)
+        self.assertIn("the guard currently refuses the notice (refused: held)", line)
+        alarm.pop("issue_refusal")
+        self.assertNotIn("guard currently refuses", health._issue_line(alarm))
 
     def test_a_refused_notice_adopts_the_older_checkers_exact_title(self):
         # This record's create was refused (nothing
@@ -774,7 +968,8 @@ class HealthTest(unittest.TestCase):
                       [{"number": 77, "state": "closed", "title": title,
                         "user": {"login": "tiny-terminal"}, "html_url": "u77",
                         "body": "- stuck: job-a (next run was 2026-11-11T11:30:00Z)"}])
-        self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "html_url": "u77"})
+        self.gh.route("PATCH", f"{ISSUES}/77", {"number": 77, "state": "closed", "title": title, "closed_at": "2026-11-11T12:15:00Z", "html_url": "u77"})
+        self.gh.route("GET", f"{ISSUES}/77", {"number": 77, "state": "closed", "title": title, "closed_at": "2026-11-11T12:10:00Z", "user": {"login": "tiny-terminal"}, "html_url": "u77"})
         alarm = {"ref": f"cron:{int(T0)}", "opened_at": T0, "issue": None,
                  "stale_jobs": ["job-a"], "cron_roster": ["job-a"],
                  "alarm_noted": True, "recovered_at": T0 + 900,
@@ -924,7 +1119,7 @@ class HealthTest(unittest.TestCase):
         self.gh.route("GET", f"{other}/41/events", [])
         self.gh.route("GET", f"{other}/41/comments", [])
         self.gh.route("POST", f"{other}/41/comments", {"id": 6, "html_url": "c41"}, status=201)
-        self.gh.route("PATCH", f"{other}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{other}/41", {"number": 41, "state": "closed", "title": f"Teeny's cron jobs stopped running (since {health._when(T0 + 600)})", "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         record = self.rollback_record(
             {"number": 41, "repo": "tiny-terminal/other", "slot_opened_at": T0 + 600})
         state = {"cron_alarm": None, "cron_pending_recovery": [record]}
@@ -990,7 +1185,7 @@ class HealthTest(unittest.TestCase):
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:10:00Z"})
         self.gh.route("GET", f"{ISSUES}/41/events", [])
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": f"Teeny's cron jobs stopped running (since {health._when(T0 + 600)})", "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         record = self.rollback_record(
             {"number": 41, "repo": "tiny-terminal/brain", "slot_opened_at": T0 + 600,
              "recovery_commented": True, "close_attempted_at": T0 + 1200})
@@ -1115,7 +1310,7 @@ class HealthTest(unittest.TestCase):
                        "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:05:00Z"})
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})", "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         records, settled = health._drive_cron_pendings(state, T0 + 3600)
         self.assertEqual(settled, [record])
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
@@ -2355,7 +2550,7 @@ class HealthTest(unittest.TestCase):
                        "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:05:00Z"})
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})", "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         records, settled = health._drive_cron_pendings(state, T0 + 3600)
         self.assertEqual(settled, [record])
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
@@ -2390,7 +2585,7 @@ class HealthTest(unittest.TestCase):
                        "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})",
                        "user": {"login": "tiny-terminal"}, "html_url": "u41",
                        "updated_at": "2026-11-11T12:05:00Z"})
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": f"Teeny's cron jobs stopped running (since {health._when(T0)})", "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         records, settled = health._drive_cron_pendings(state, T0 + 3600, still_stale=["teeny.dyor"])
         self.assertEqual(settled, [record])
         self.assertEqual(len(self.gh.requests("POST", f"{ISSUES}/41/comments")), 1)
@@ -2412,7 +2607,7 @@ class HealthTest(unittest.TestCase):
         self.gh.route("GET", f"{ISSUES}/41/comments",
                       [{"body": body, "user": {"login": "tiny-terminal"},
                         "created_at": "2026-11-11T12:20:00Z", "html_url": "c41"}])
-        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "html_url": "u41"})
+        self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed", "title": title, "closed_at": "2026-11-11T12:15:00Z", "html_url": "u41"})
         record = self.rollback_record(
             {"number": 41, "repo": "tiny-terminal/brain", "slot_opened_at": T0 + 600})
         slot = {"ref": f"cron:{int(T0 + 600)}", "opened_at": T0 + 600,
@@ -2914,7 +3109,7 @@ class HealthTest(unittest.TestCase):
         # nothing: the alarm records the failure and the
         # next check opens the issue, instead of the
         # alarm standing as though it had opened.
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             out = self.outage(2)[-1]
         self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
         self.assertIn("not sent", out["issue_error"])
@@ -2930,7 +3125,7 @@ class HealthTest(unittest.TestCase):
         # alarm files the notice first and closes it with
         # the recovery, instead of the incident reaching
         # nobody on GitHub.
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             out = self.outage(2)[-1]
         self.assertEqual((out["alarm"], out["issue"]), ("raised", None))
         self.model(ALIVE)
@@ -3006,7 +3201,7 @@ class HealthTest(unittest.TestCase):
         # recovery: the alarm is not cleared over an
         # unfiled notice. The next healthy check files
         # it and closes it with the recovery.
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             self.outage(2)
             self.model(ALIVE)
             self.at(2 * QUARTER)
@@ -3029,7 +3224,7 @@ class HealthTest(unittest.TestCase):
         # instead of reusing the old record, and the
         # first incident's notice is still filed and
         # closed under its original identity.
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             self.outage(2)
             self.model(ALIVE)
             self.at(2 * QUARTER)
@@ -3044,7 +3239,7 @@ class HealthTest(unittest.TestCase):
         self.gh.route("POST", f"{ISSUES}/42/comments", {"id": 6, "html_url": "c"}, status=201)
         self.gh.route("PATCH", f"{ISSUES}/42", {"number": 42, "state": "closed", "html_url": "u"})
         self.model(DEAD)
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             self.at(3 * QUARTER)
             self.assertEqual(health.check()["alarm"], None)
             self.at(4 * QUARTER)
@@ -3162,7 +3357,7 @@ class HealthTest(unittest.TestCase):
         # nothing — the error stands, recovery stays
         # pending, and the next live check files the
         # stored notice.
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             self.outage(2)
         self.configure(DRY_RUN="1")
         self.at(2 * QUARTER)
@@ -3554,7 +3749,7 @@ class HealthTest(unittest.TestCase):
         # the ledger still refuses, the alarm stays
         # pending and the next check retries.
         self.storage([("j1", "teeny.mail-inbound", -4500, True)])
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             out = health.check()
             self.assertEqual(out["cron_alarm"], "raised")
             self.assertEqual(self.gh.requests("POST", ISSUES), [])
@@ -3629,7 +3824,7 @@ class HealthTest(unittest.TestCase):
         # regenerating a title the hand would read as
         # a new operation.
         self.storage([("j1", "teeny.mail-inbound", -4500, True), ("j2", "teeny.tick", -3600, True)])
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             self.assertEqual(health.check()["cron_alarm"], "raised")
         self.storage([("j1", "teeny.mail-inbound", 7200, True), ("j2", "teeny.tick", -3600, True)])
         self.at(QUARTER)
@@ -4222,6 +4417,21 @@ class HealthTest(unittest.TestCase):
         self.assertFalse(alarm.get("close_superseded_by_retitle"))
         api.reopen_issue.assert_not_called()
         api.close_issue.assert_not_called()
+        # The retry reads the same standing
+        # closure — same title, same closed_at —
+        # and must reach the same pending answer:
+        # a read-back alone never authorizes a
+        # reopen, on the first check or any later
+        # one, and no second close is sent.
+        api.issue.side_effect = [after, after, after]
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue") as close_again:
+            retry = health._close_issue(alarm, "Closing.")
+        self.assertIn("unresolved", retry.get("issue_error") or "")
+        self.assertNotIn("undo_owed", retry)
+        self.assertNotIn("undo_owed", alarm)
+        api.reopen_issue.assert_not_called()
+        close_again.assert_not_called()
 
     def test_a_failed_confirmation_read_without_a_witness_stays_retryable(self):
         # A read-back-only confirmation carries no
@@ -4246,20 +4456,173 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("undo_owed", alarm)
         api.reopen_issue.assert_not_called()
 
+    def test_a_title_less_closed_reply_stays_pending_when_the_issue_reads_open(self):
+        # A PATCH reply that reports closed without
+        # its title carries no witness: when the
+        # confirmation read then shows the issue
+        # open, the close is unverified and stays
+        # retryable — never a verified success on
+        # a reply that named no closure.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, standing, standing]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain"}):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("next check tries again", out.get("issue_error") or "")
+        self.assertNotIn("undo_owed", alarm)
+        api.reopen_issue.assert_not_called()
+
+    def test_a_failed_identity_read_before_the_comment_posts_nothing(self):
+        # The binding read verified the title, but
+        # the identity read immediately before the
+        # recovery comment fails: the comment is a
+        # public write by number that cannot be
+        # withdrawn, so nothing posts and the
+        # close waits.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, None]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "comment") as comment, \
+                mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("recovery comment", out.get("issue_error") or "")
+        comment.assert_not_called()
+        close.assert_not_called()
+        self.assertFalse(alarm.get("recovery_commented"))
+
+    def test_a_pre_upgrade_cron_title_binds_by_its_iso_missed_slot(self):
+        # A pre-upgrade cron record's title carries
+        # the earliest missed slot in ISO form
+        # while its ref holds the check time: the
+        # ISO stamp at or before opened_at binds,
+        # so the recovery close runs instead of
+        # waiting for a person forever.
+        import datetime as dt
+        missed = dt.datetime.fromtimestamp(T0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alarm = {"issue": 41, "ref": f"cron:{int(T0 + 3600)}", "opened_at": T0 + 3600,
+                 "recovery_commented": True}
+        title = f"Teeny's cron jobs stopped running (since {missed})"
+        api = self._fake_api({"state": "open", "title": title})
+        with mock.patch.object(health.gh, "close_issue",
+                               return_value={"closed_issue": "tiny-terminal/brain",
+                                             "closed_title": title,
+                                             "closed_at": "2026-11-11T12:15:00Z"}):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        self.assertEqual(alarm.get("verified_issue_title"), title)
+        api.reopen_issue.assert_not_called()
+
+    def test_a_guard_styled_playbook_title_binds_its_legacy_record(self):
+        # The old hand published the playbook title
+        # through guard styling, which strips the
+        # `-dyor` disclaimer from the name the ref
+        # keeps raw: the styled title the guard
+        # actually emits binds the legacy record.
+        alarm = {"issue": 41, "ref": f"playbook:clean-dyor:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        title = f"Teeny's playbook clean has failed 4 runs in a row (since {health._when(T0)})"
+        api = self._fake_api({"state": "open", "title": title})
+        with mock.patch.object(health.gh, "close_issue",
+                               return_value={"closed_issue": "tiny-terminal/brain",
+                                             "closed_title": title,
+                                             "closed_at": "2026-11-11T12:15:00Z"}):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        self.assertEqual(alarm.get("verified_issue_title"), title)
+        api.reopen_issue.assert_not_called()
+
+    def test_an_ambiguous_reopen_names_the_operator_when_a_close_stands_in_the_window(self):
+        # A reopen inside the one-second tolerance
+        # whose followed close also stands inside
+        # the attempt window cannot be ordered
+        # automatically: the record asks for an
+        # operator instead of promising the next
+        # identical check will resolve it.
+        import datetime as dt
+        attempted = T0 + QUARTER
+        stamp = dt.datetime.fromtimestamp(attempted, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alarm = self._closed_alarm(close_attempted_at=attempted)
+        api = mock.Mock()
+        api.issue.return_value = {"state": "open", "title": alarm["verified_issue_title"]}
+        api.call.return_value = [
+            {"event": "closed", "created_at": stamp, "actor": {"login": "tiny-terminal"}},
+            {"event": "reopened", "created_at": stamp, "actor": {"login": "tiny-terminal"}},
+        ]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("operator must confirm", out.get("issue_error") or "")
+        self.assertTrue(alarm.get("close_ambiguity_operator"))
+        close.assert_not_called()
+
+    def test_an_ambiguous_reopen_after_an_older_close_still_sends_the_close(self):
+        # The reopen inside the tolerance followed
+        # a close from before the attempt window:
+        # no dispatch of ours landed in the
+        # window, so the close is still owed and
+        # the retry sends it instead of waiting
+        # forever on the same events.
+        import datetime as dt
+        attempted = T0 + QUARTER
+        reopen_stamp = dt.datetime.fromtimestamp(attempted, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        older_stamp = dt.datetime.fromtimestamp(attempted - 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        alarm = self._closed_alarm(close_attempted_at=attempted)
+        api = mock.Mock()
+        api.issue.return_value = {"state": "open", "title": alarm["verified_issue_title"]}
+        api.call.return_value = [
+            {"event": "closed", "created_at": older_stamp, "actor": {"login": "tiny-terminal"}},
+            {"event": "reopened", "created_at": reopen_stamp, "actor": {"login": "tiny-terminal"}},
+        ]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain",
+                                                "closed_title": alarm["verified_issue_title"],
+                                                "closed_at": reopen_stamp}) as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        close.assert_called_once()
+        self.assertFalse(alarm.get("close_ambiguity_operator"))
+
     def test_the_already_closed_disposition_survives_a_restart(self):
         # The already-closed-under-another-title
         # disposition persists distinctly: a later
         # check reading the saved record reports
         # the operator closure as it stands, not
         # as a close of ours undone and left open.
+        # The second call reads the record as a
+        # checkpoint saved it — a JSON round-trip,
+        # not the dictionary the first call
+        # mutated — so the restart path itself is
+        # what carries the disposition.
         alarm = self._closed_alarm(close_attempted_at=None)
+        before = json.loads(json.dumps(alarm))
         api = self._fake_api({"state": "closed", "title": "Another incident entirely",
                               "closed_at": "2026-11-11T12:15:00Z"})
         out = health._close_issue(alarm, "Closing.")
         self.assertTrue(out.get("already_closed_other_title"))
         self.assertTrue(alarm.get("already_closed_other_title"))
+        saved = json.loads(json.dumps(alarm))
+        # A newer terminal sidecar beside the older
+        # primary copy keeps the distinct
+        # disposition through the merge, not only
+        # the generic retitle mark.
+        merged = health._merge_sidecar_progress(before, saved)
+        self.assertTrue(merged.get("already_closed_other_title"))
+        self.assertTrue(merged.get("close_superseded_by_retitle"))
         api.issue.reset_mock()
-        again = health._close_issue(alarm, "Closing.")
+        again = health._close_issue(saved, "Closing.")
         self.assertTrue(again.get("already_closed_other_title"))
         self.assertIn("already closed under another title", again.get("issue_error") or "")
         self.assertNotIn("undone", again.get("issue_error") or "")

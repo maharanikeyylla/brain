@@ -620,19 +620,59 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             # successor's close fits the same window.
             # The newest such intent decides, and
             # recovery restores by replacement instead
-            # of reopening a closure it cannot own.
-            return "unattributable", at, rec_owner, unattributable[at], rec_nonce, None, recorded_prefix
+            # of reopening a closure it cannot own —
+            # unless an older intent's confirmed
+            # witness names the standing closure
+            # itself (below): a witness is proof of
+            # which close stands, and proof outranks
+            # a newer intent that proves nothing.
+            blocked = ("unattributable", at, rec_owner, unattributable[at],
+                       rec_nonce, None, recorded_prefix)
+            break
         if sending_required and at not in dispatched:
             # The sending row stands but no dispatch row
             # does: the hand may have stopped before the
             # PATCH, so the standing closure — however
             # well it fits the window — is not proven
-            # this send's. The newest such intent decides:
-            # an older dispatched intent belongs to an
-            # earlier checkpoint, not this close.
-            return "undispatched", at, rec_owner, None, rec_nonce, None, recorded_prefix
+            # this send's. The newest such intent
+            # decides unless an older confirmed
+            # witness names the standing closure: an
+            # undispatched peer stopped before its
+            # PATCH, and it must not retire the
+            # repair a witnessed close is owed.
+            blocked = ("undispatched", at, rec_owner, None, rec_nonce, None, recorded_prefix)
+            break
         return "found", at, rec_owner, dispatched.get(at), rec_nonce, witnesses.get(at), recorded_prefix
-    return "none", None, None, None, None, None, None
+    else:
+        return "none", None, None, None, None, None, None
+    # A newer intent that proves nothing stands in
+    # front of the older ones. It supersedes an older
+    # confirmed dispatch only when it can match the
+    # standing closure; an older witness whose stamp
+    # is the standing closure (at or before NOT_AFTER,
+    # which the caller sets from that stamp) names
+    # the close that stands, so that dispatch — and
+    # the caller's nonce check on it — decides
+    # instead. A confirmed foreign witness still
+    # prevents reopening through that same check.
+    for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
+        if at in cancelled or at > not_after or at in not_standing:
+            continue
+        if owner is not None and rec_owner is not None and rec_owner != owner:
+            continue
+        if nonce_hash is not None and rec_nonce is not None and rec_nonce != nonce_hash:
+            continue
+        witness = witnesses.get(at)
+        if witness is None or at not in dispatched:
+            continue
+        try:
+            witness_at = datetime.fromisoformat(
+                str(witness["witness_closed_at"]).replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if witness_at <= not_after:
+            return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
+    return blocked
 
 
 def _close_comment_key(repo: str, number: int, text: str) -> str:
@@ -1741,6 +1781,107 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     return uncertain if sending else None
 
 
+
+def _recorded_create_by_op(repo: str, identity: str) -> tuple[str | None, Json, str | None]:
+    """The ledger's verdict on the create IDENTITY on
+    REPO, matched by the operation name alone, with
+    the admitted title its rows carry. Only the
+    guard-refusal reconciliation below reads this
+    way: the guard's refusal withholds the cleaned
+    title the rows were written under, and an
+    explicit `op` is the caller's own name for this
+    one create, so its rows answer for it. The
+    title-exact `_recorded_create` stays the reader
+    every send path uses."""
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT rowid, at, verb, ref, detail FROM gh_actions WHERE repo = ? COLLATE NOCASE AND verb IN "
+            f"({', '.join('?' for _ in _CREATE_VERBS)}) ORDER BY rowid ASC",
+            (repo, *_CREATE_VERBS),
+        ).fetchall()
+    finally:
+        conn.close()
+    matched: list[Json] = []
+    admitted: str | None = None
+    for rowid, at, verb, ref, detail in rows:
+        try:
+            named = json.loads(detail or "{}")
+        except ValueError:
+            continue
+        if named.get("op") != identity:
+            continue
+        matched.append({"rowid": int(rowid), "at": float(at), "verb": verb,
+                        "ref": ref, "detail": named})
+        if isinstance(named.get("title"), str):
+            admitted = named["title"]
+    state, info = _create_state(matched)
+    return state, info, admitted
+
+
+def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, name: str,
+                              gh: GitHubApi, external: bool) -> Json | None:
+    """What a guard-refused create may still learn
+    read-only: whether its earlier attempt already
+    landed. The refusal blocks every new POST, but
+    it must not block confirmation of a notice
+    GitHub already accepted — recovery would stop
+    at `uncertain` forever, never adopting the
+    standing issue. Returns the reconciliation's
+    answer (opened, or uncertain while the proof
+    is incomplete), or None when the ledger and
+    listing together prove nothing was sent, so
+    the caller re-raises the refusal. An
+    unreadable ledger answers ledger_unavailable:
+    nothing is proven either way, and no POST may
+    go out on the refusal's say-so alone."""
+    title = _string(body, "title")
+    try:
+        identity = _create_identity(body, title)
+    except hand.HandError:
+        return None
+    if identity is None:
+        return None
+    ext = {"external": True} if external else {}
+    try:
+        state, recorded = _recorded_create(repo, identity, title)
+        admitted = title
+        if state is None and "op" in body:
+            state, recorded, by_op_title = _recorded_create_by_op(repo, identity)
+            admitted = by_op_title or title
+    except Exception:  # noqa: BLE001 - an unreadable ledger is not an empty one
+        return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, **ext}
+    if state == "opened":
+        return {"opened_issue": repo, "number": recorded.get("number"), "title": admitted,
+                "html_url": recorded.get("html_url"), "already_opened": True, **ext}
+    if state == "uncertain":
+        return _reconcile_uncertain_create(
+            gh, owner, name, repo, identity, admitted, recorded["at"],
+            bool(recorded.get("sending")), external)
+    return None
+
+
+def _guarded_for_create(body: Mapping[str, Any], repo: str, judge: bool) -> dict[str, str]:
+    """The fields a create publishes — or, for a
+    read-only reconciliation, the fields it looks
+    up. A reconciliation publishes nothing: it
+    asks the ledger and the listing whether an
+    earlier attempt landed, under the title that
+    attempt filed. The guard screening the draft
+    again must not block that read: a draft the
+    guard now refuses may already stand on
+    GitHub, and only the read can say so. A
+    refused reconciliation proceeds on the raw
+    fields for the lookup alone; every path that
+    can POST still goes through `guarded`."""
+    fields = {"title": _string(body, "title"), "body": _string(body, "body")}
+    if body.get("reconcile_only") is True:
+        try:
+            return guarded(fields, "issue", {"repo": repo}, judge)
+        except hand.Refused:
+            return fields
+    return guarded(fields, "issue", {"repo": repo}, judge)
+
 def _record_deadline_refusal(repo: str, external: bool, title: str, identity: str | None) -> None:
     """A deadline refusal ledgered against the exact
     attempt it refuses: the call records its own
@@ -1782,7 +1923,25 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     if labels is not None and not (isinstance(labels, list) and 1 <= len(labels) <= 5
                                    and all(isinstance(x, str) and 0 < len(x) <= 50 for x in labels)):
         raise hand.HandError('"labels" must be a list of 1 to 5 label names')
-    fields = guarded({"title": _string(body, "title"), "body": _string(body, "body")}, "issue", {"repo": repo}, judge)
+    try:
+        fields = _guarded_for_create(body, repo, judge)
+    except hand.Refused:
+        # The guard refuses this draft, so nothing new
+        # may POST — but an earlier attempt under this
+        # identity may already stand on GitHub, and
+        # only a read can say so. Confirm it read-only
+        # before answering: an opened or still-uncertain
+        # create is answered from that proof, and the
+        # refusal stands only when the read proves
+        # nothing was sent. A rehearsal reconciles
+        # nothing: it must refuse exactly what the
+        # live call refuses, without writing a
+        # completion row for a create it only previewed.
+        if not hand.dry_run():
+            settled = _reconcile_refused_create(body, repo, owner, name, gh or GitHubApi.from_settings(), False)
+            if settled is not None:
+                return settled
+        raise
     # The identity is validated before the rehearsal
     # preview: a preview that accepts what the live call
     # refuses teaches the caller a create it cannot make.
@@ -1869,16 +2028,29 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                     intent_rowid=intent_rowid,
                     **({"op": identity} if identity else {}))
         return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
-    intent_rowid = _record_intent(repo, False, fields["title"], identity)
-    if not intent_rowid:
-        # No intent row, no POST: without it a sent create
-        # whose completion row was lost would read back as
-        # `no_record` — proof it never arrived — and a
-        # caller could refund a create GitHub accepted.
-        # Nothing was sent, so the answer is the same
-        # not-sent shape a passed deadline returns.
-        return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
+    # An identified create records no intent of its
+    # own here: the claim below writes the intent and
+    # the sending marker in one transaction, so a
+    # ledger that fails between the two writes rolls
+    # both back and no intent stands reading
+    # `uncertain` for a create that was never sent.
+    # An unidentified create has no claim to ride,
+    # so its intent commits first, as before.
+    intent_rowid = None
+    if identity is None:
+        intent_rowid = _record_intent(repo, False, fields["title"], identity)
+        if not intent_rowid:
+            # No intent row, no POST: without it a sent create
+            # whose completion row was lost would read back as
+            # `no_record` — proof it never arrived — and a
+            # caller could refund a create GitHub accepted.
+            # Nothing was sent, so the answer is the same
+            # not-sent shape a passed deadline returns.
+            return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
     if _deadline_passed(deadline):
+        if identity is not None:
+            _record_deadline_refusal(repo, False, fields["title"], identity)
+            return {"open_not_sent": True, "deadline_passed": True, "repo": repo}
         # The intent write itself can wait on other
         # writers past the deadline: the POST is this
         # hand's to initiate, so it is rechecked here,
@@ -1917,12 +2089,13 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # the same identity records a fresh intent.
             return {"open_not_sent": True, "retired": True, "repo": repo, "op": identity}
         if claim != "send":
-            # As on the external path: the rolled-back
-            # claim settles its marker, and the intent
-            # this call committed settles not-sent by
-            # name beside it — nothing was sent.
-            _record("open-issue-not-sent", repo, False, None, title=fields["title"],
-                    intent_rowid=intent_rowid, op=identity)
+            # The claim's transaction rolled back:
+            # the intent it would have written rolled
+            # back with the marker, so nothing of
+            # this attempt stands in the ledger and
+            # nothing was sent — no not-sent row is
+            # owed, and an unnamed one could settle
+            # another caller's preparation by title.
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
         if _deadline_passed(deadline):
             # The claim's own ledger write can wait on
@@ -2003,7 +2176,18 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     repo = f"{owner}/{name}"
     if max_external_issues() == 0:
         _spend_external("issues", 0, "GH_MAX_EXTERNAL_ISSUES_PER_DAY", 0)  # refuses, saying so
-    fields = guarded({"title": _string(body, "title"), "body": _string(body, "body")}, "issue", {"repo": repo}, judge)
+    try:
+        fields = _guarded_for_create(body, repo, judge)
+    except hand.Refused:
+        # As on the own-repo path: the refusal blocks
+        # every new POST, never the read-only
+        # confirmation of a create that may already
+        # stand. A rehearsal refuses without reading.
+        if not hand.dry_run():
+            settled = _reconcile_refused_create(body, repo, owner, name, gh or GitHubApi.from_settings(), True)
+            if settled is not None:
+                return settled
+        raise
     # As on the own-repo path, the identity is validated
     # before the rehearsal preview, and it is recorded
     # here too: an external create's outcome resolves by
@@ -2087,14 +2271,24 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
         if _deadline_passed(deadline):
             _record_deadline_refusal(repo, True, fields["title"], identity)
             return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
-        intent_rowid = _record_intent(repo, True, fields["title"], identity)
-        if not intent_rowid:
-            # As on the own-repo path: no intent row, no
-            # POST, and the not-sent answer a caller can
-            # account for instead of a sent create the
-            # ledger cannot prove.
-            return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
+        # As on the own-repo path: an identified
+        # create's intent rides inside the claim's
+        # transaction below, so a failed claim rolls
+        # both back; only an unidentified create
+        # records its intent first.
+        intent_rowid = None
+        if identity is None:
+            intent_rowid = _record_intent(repo, True, fields["title"], identity)
+            if not intent_rowid:
+                # As on the own-repo path: no intent row, no
+                # POST, and the not-sent answer a caller can
+                # account for instead of a sent create the
+                # ledger cannot prove.
+                return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
         if _deadline_passed(deadline):
+            if identity is not None:
+                _record_deadline_refusal(repo, True, fields["title"], identity)
+                return {"open_not_sent": True, "deadline_passed": True, "repo": repo, "external": True}
             # As on the own-repo path: the intent write
             # can outlast the deadline, so the POST is
             # rechecked immediately before it is sent.
@@ -2129,15 +2323,10 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             if claim != "send":
                 # The claim's transaction rolled back
                 # (its allowance reservation could not
-                # be written), which settles the
-                # sending marker — but the intent this
-                # call already committed stands until
-                # it is settled by name, or a later
-                # reconciliation reads it as a writer
-                # that died mid-send. Nothing was
-                # sent, so the intent settles not-sent.
-                _record("open-issue-not-sent", repo, True, None, title=fields["title"],
-                        intent_rowid=intent_rowid, op=identity)
+                # be written): the intent it wrote
+                # rolled back with the marker and the
+                # reservation, so nothing of this
+                # attempt stands and nothing was sent.
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if _deadline_passed(deadline):
                 # As on the own-repo path: an expired
@@ -4644,20 +4833,50 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     or at_write.get("title") != patch_closed.get("title")
                     or at_write.get("closed_at") != patch_closed.get("closed_at")):
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
-            try:
-                events = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
-                                 query=(("per_page", "100"),))
-            except Exception:  # noqa: BLE001 - unverified stays handed off
-                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
-            last_change: tuple[str, str] | None = None
-            if isinstance(events, list):
+            # Every page, as recovery reads history:
+            # the witness closure may sit past the
+            # first hundred events, and a history
+            # that cannot be read whole proves
+            # nothing either way.
+            changes: list[tuple[str, str]] = []
+            complete = False
+            for page in range(1, 101):
+                try:
+                    events = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
+                                     query=(("per_page", "100"), ("page", str(page))))
+                except Exception:  # noqa: BLE001 - unverified stays handed off
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+                if not isinstance(events, list):
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
                 for event in events:
                     if isinstance(event, dict) and event.get("event") in ("closed", "reopened") \
                             and isinstance(event.get("created_at"), str):
-                        last_change = (event["event"], event["created_at"])
+                        changes.append((event["event"], event["created_at"]))
+                if len(events) < 100:
+                    complete = True
+                    break
+            if not complete:
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            last_change = changes[-1] if changes else None
             if last_change is None or last_change[0] != "closed" \
                     or last_change[1] != patch_closed.get("closed_at"):
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            # Order, not just the last entry: a
+            # reopen and a reclose inside the
+            # witness's one second leave the last
+            # entry reading as the witness closure,
+            # but the sequence closed → reopened →
+            # closed proves the standing closure is
+            # a successor's. Any reopened event
+            # after the first closed event carrying
+            # the witness stamp refuses the reopen.
+            witness_stamp = patch_closed.get("closed_at")
+            seen_witness_close = False
+            for kind, stamp in changes:
+                if kind == "closed" and stamp == witness_stamp:
+                    seen_witness_close = True
+                elif kind == "reopened" and seen_witness_close:
+                    return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
                 reply = gh.reopen_issue(owner, name, number)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
@@ -4730,6 +4949,30 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                               classification_changed=standing is True)
         comment_failed = False
         if text is not None:
+            # The comment is its own public write by
+            # number, naming the survivor: binding
+            # the close does not bind it. An operator
+            # who repurposed the target after the
+            # valid close would receive a direction
+            # to follow an unrelated ask, so the
+            # target is read once more immediately
+            # before the comment and must still
+            # stand closed as this classification's
+            # ask, under the closure this close
+            # made. Anything else leaves the comment
+            # unsent and the outcome unconfirmed for
+            # recovery, never a success with the
+            # notice skipped silently.
+            try:
+                target_now = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - unclassified target: never comment on a guess
+                target_now = None
+            if target_now is None or target_now.get("state") != "closed" \
+                    or not _classified(target_now) \
+                    or (patch_witness and target_now.get("closed_at") != patch_closed.get("closed_at")):
+                return {"close_unconfirmed": True, "classification_changed": True,
+                        "number": number, "survivor": survivor, "target_unverified": True,
+                        **_witness_fields()}
             try:
                 made = gh.comment(owner, name, number, text)
                 _record("comment", repo, False, made.get("id"), number=number, url=made.get("html_url"))

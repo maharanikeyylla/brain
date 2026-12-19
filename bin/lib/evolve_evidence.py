@@ -193,7 +193,7 @@ def x_outcomes(db: Ledgers, since: float, now: float) -> Json | None:
     landed_at = max([p["created_at"] for p in posts[:1]] + [r["created_at"] for r in replies[:1]])
     return {
         "last_landed_at": dt.datetime.fromtimestamp(landed_at, dt.timezone.utc).isoformat(
-            timespec="milliseconds").replace("+00:00", "Z"),
+            timespec="microseconds").replace("+00:00", "Z"),
         "posts": {"made": len(rated), "drew_people": len(drew), "drew_replies": sum(1 for r in rated if r["replies"]),
                   "drew_nobody": len(nobody),
                   "best": strip(drew), "drew_nobody_examples": strip(nobody)},
@@ -296,7 +296,8 @@ def _moltbook_outcomes_snapshot(db: Ledgers, since: float) -> Json | None:
         statuses[str(c["status"])] = statuses.get(str(c["status"]), 0) + 1
     return {"posts": shown[:8],
             "landed_posts": landed_posts[0]["n"] if landed_posts else 0,
-            "last_landed_at": (dt.datetime.fromtimestamp(landed_at, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            "last_landed_at": (dt.datetime.fromtimestamp(landed_at, dt.timezone.utc).isoformat(
+                                   timespec="microseconds").replace("+00:00", "Z")
                                if landed_at is not None else None),
             "own_actions": own_actions,
             "comments": {"made": len(comments), "drew_a_reply": replied, "upvoted_only": upvoted,

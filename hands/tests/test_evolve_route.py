@@ -375,6 +375,66 @@ class RoutedLogLinesThatDoNotParse(unittest.TestCase):
                             + '{"family": "refusals:x:other", "issue": 2}\n')
             self.assertEqual([r["issue"] for r in evolve_route.read_log(path)], [1, 2])
 
+    def test_a_torn_tail_is_separated_before_the_reservation_lands(self):
+        # A short write left the log without a trailing
+        # newline: the reservation append must not join
+        # the fragment (both records would be lost and
+        # the publisher called with no readable identity
+        # on disk). The reservation lands whole, the
+        # fragment stays skipped, and the issue files.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routed.jsonl"
+            path.write_bytes(b'{"family": "refusals:x:duplicate", "filing": tru')
+            publisher = LabelPublisher()
+            route = {"family": "refusals:x:duplicate", "findings": ["f:refusals:x:duplicate"],
+                     "frozen": ["hands/x"], "title": "t", "text": "b"}
+            got = evolve_route.file_issue(route, "tiny-terminal/brain", publisher, path,
+                                          "2026-12-03T00:00:00Z")
+            self.assertEqual(got["issue"], 101)
+            records = evolve_route.read_log(path)
+            self.assertTrue(any(r.get("filing") and r.get("filing_op") == got["filing_op"] for r in records))
+            self.assertEqual(len(publisher.issues), 1)
+
+    def test_an_invalid_filing_repository_is_refused_before_any_reservation(self):
+        # `brain` is not OWNER/REPO: nothing is
+        # reserved under it and the publisher is never
+        # called, so correcting the setting lets the
+        # next run file instead of replaying the slug.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routed.jsonl"
+            publisher = LabelPublisher()
+            route = {"family": "refusals:x:duplicate", "findings": ["f:refusals:x:duplicate"],
+                     "frozen": ["hands/x"], "title": "t", "text": "b"}
+            got = evolve_route.file_issue(route, "brain", publisher, path, "2026-12-03T00:00:00Z")
+            self.assertIn("not OWNER/REPO", got["error"])
+            self.assertEqual(publisher.issues, [])
+            self.assertFalse(any(r.get("filing") for r in evolve_route.read_log(path)))
+            got = evolve_route.file_issue(route, "tiny-terminal/brain", publisher, path,
+                                          "2026-12-03T01:00:00Z")
+            self.assertEqual(got["issue"], 101)
+
+    def test_a_reservation_under_an_invalid_repository_is_discarded(self):
+        # A reservation saved before validation existed
+        # names `brain`: it never reached GitHub, so
+        # the retry discards it and files under the
+        # corrected repository instead of replaying it.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routed.jsonl"
+            path.write_text('{"family": "refusals:x:duplicate", "filing": true, '
+                            '"filing_op": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", '
+                            '"filing_repo": "brain", "filing_title": "t", "to": "issue"}\n')
+            publisher = LabelPublisher()
+            route = {"family": "refusals:x:duplicate", "findings": ["f:refusals:x:duplicate"],
+                     "frozen": ["hands/x"], "title": "t", "text": "b"}
+            got = evolve_route.file_issue(route, "tiny-terminal/brain", publisher, path,
+                                          "2026-12-03T00:00:00Z")
+            self.assertEqual(got["issue"], 101)
+            self.assertEqual(publisher.issues[-1]["repo"], "tiny-terminal/brain")
+            self.assertNotEqual(got["filing_op"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
     def test_a_missing_log_reads_as_no_records_and_a_non_object_line_is_skipped(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

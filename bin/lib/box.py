@@ -201,7 +201,16 @@ def broker_port() -> int | None:
     broker bound an ephemeral port and recorded it in state/broker-port
     (broker-written, outside the mind's grants): that record names the
     destination, so boxed calls keep working on an ephemeral port. No
-    record, no TCP."""
+    record, no TCP.
+
+    The record alone never authorizes the port: the
+    broker holds state/broker-port.lock flocked for
+    its whole serve, and a record whose lock this
+    call can take names a broker that is gone —
+    its port may by now belong to any local process,
+    and boxed calls carry credentials. Fail closed:
+    only a lock held by a live broker lets the
+    recorded port through."""
     configured = hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535)
     if configured:
         return configured
@@ -209,7 +218,18 @@ def broker_port() -> int | None:
         recorded = int((hand.state_dir() / "broker-port").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
-    return recorded if 1 <= recorded <= 65535 else None
+    if not 1 <= recorded <= 65535:
+        return None
+    try:
+        with open(hand.state_dir() / "broker-port.lock", "a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return recorded  # a live broker holds it
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return None  # nobody holds it: the record is stale
+    except OSError:
+        return None
 
 
 def network_closed() -> bool:

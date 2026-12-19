@@ -2600,9 +2600,20 @@ def _save_deferred(items: list[Json]) -> None:
     # write and leave last, so a stop never
     # resurrects one as a plain record.
     new_ops = {op for i in fenced if (op := _op_key(i)) is not None}
+    # A departing terminal record leaves last like
+    # an op-bearing one, key or no key: while it
+    # stands fenced it suppresses its plain twin
+    # by admission identity, and dropping it from
+    # the fenced file before the shared rewrite
+    # removes that twin would resurrect work
+    # already decided. It stays through the
+    # shared write and leaves in the final fenced
+    # write below.
     leaving = [i for i in _read_queue(_fenced_path())
-               if (op := _op_key(i)) is not None and op not in new_ops
-               and all(_op_key(q) != op for q in queued)]
+               if ((op := _op_key(i)) is not None and op not in new_ops
+                   and all(_op_key(q) != op for q in queued))
+               or (isinstance(i.get("terminal"), dict)
+                   and _queue_key(i) not in {_queue_key(f) for f in fenced})]
     if leaving:
         _write_queue(_fenced_path(), [*fenced, *leaving])
         _write_queue(_deferred_path(), queued)
@@ -3094,6 +3105,22 @@ def resume(deadline: float) -> list[Json]:
                 # beat), so the item stays queued for
                 # the next beat.
                 entry.update(status="deferred", result={"kept": "the beat ran out of time"})
+                if settled_unsent:
+                    # The lookup just proved the earlier
+                    # attempt unsent (a rejection rides
+                    # as charge_required): persist that
+                    # verdict on the kept item, or a
+                    # later beat whose lookup cannot be
+                    # read resurrects the old
+                    # open_uncertain rule and tells the
+                    # mind the issue may already have
+                    # been published. No dispatch
+                    # starts here, so no new
+                    # publication uncertainty is set.
+                    item = {**item, "rule": "open_not_sent"}
+                    item.pop("may_have_published", None)
+                    if charge_required:
+                        item["charge_required"] = True
                 kept.append(item)
                 entry["intent"] = dict(intent)
                 results.append(entry)
@@ -3620,24 +3647,46 @@ def carry_out(intents: list[Json], tick: str, batch: list[Mapping[str, Any]] = (
                             else:
                                 _defer(deferred_item)
                         except (OSError, QueueUnreadable) as exc:
-                            # The replacement write failed
-                            # after dispatch: the outcome
-                            # (an uncertain create above
-                            # all) is not a dispatch error.
-                            # The original checkpoint stands
-                            # on disk, the deferred result
-                            # stands as this entry, and the
-                            # write failure is reported
-                            # under the queue diagnostic
-                            # identity — never as this
-                            # intent's terminal error, which
-                            # a later save would finalize
-                            # and drop the operation.
+                            # The queue write failed after
+                            # dispatch: the outcome (an
+                            # uncertain create above all)
+                            # is not a dispatch error. A
+                            # failed replacement leaves
+                            # the original checkpoint on
+                            # disk and the deferred result
+                            # stands; a failed first
+                            # insertion retains nothing
+                            # unless the item reached disk
+                            # anyway, and only a retained
+                            # item may be called deferred.
+                            # Either way the write failure
+                            # is reported under the queue
+                            # diagnostic identity — never
+                            # as this intent's terminal
+                            # error, which a later save
+                            # would finalize and drop the
+                            # operation.
+                            retained = bool(checkpoint_op)
+                            if not retained:
+                                try:
+                                    retained = any(i.get("tick") == tick and i.get("n") == n
+                                                   and i.get("do") == do
+                                                   for i in _load_deferred())
+                                except (OSError, QueueUnreadable):
+                                    retained = False
+                            if retained:
+                                detail = ("the outcome's checkpoint stands for "
+                                          "the next beat")
+                            else:
+                                entry.update(status="error",
+                                             result={"error": "the deferred queue could not keep "
+                                                              "this outcome; it was not retained "
+                                                              "for the next beat"})
+                                detail = "the outcome was not kept for the next beat"
                             _report(tick, n,
-                                    {"do": do, "status": "error",
+                                    {"do": do, "status": "error", "intent": dict(intent),
                                      "result": {"error": f"the deferred queue cannot be read ({exc}); "
-                                                          "the outcome's checkpoint stands for "
-                                                          "the next beat"}},
+                                                          f"{detail}"}},
                                     identity=f"{tick}:{n}:queue")
                     else:
                         _landed(entry, do, intent, code, out, parked, set_now)

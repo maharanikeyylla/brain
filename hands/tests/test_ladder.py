@@ -134,6 +134,70 @@ class LadderTest(unittest.TestCase):
             os.environ.pop("TEENY_NOW")
         self.assertEqual(len(gh.opened), 2)
 
+    def pending_rows(self):
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            return conn.execute("SELECT repo, op FROM fence_proposal_pending").fetchall()
+        finally:
+            conn.close()
+
+    def seed_pending(self, repo: str):
+        conn = hand.open_db(cli._SCHEMA)
+        try:
+            cli._ensure_fingerprint(conn)
+            with hand.transaction(conn):
+                conn.execute(
+                    "INSERT INTO fence_proposal_pending (at, fence, repo, title, body, op, fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (hand.now(), PROPOSAL["fence"], repo, "fence-proposal: seeded", "seeded body",
+                     "cccccccccccccccccccccccccccccccc", cli._fingerprint(cli._clean(dict(PROPOSAL)))))
+        finally:
+            conn.close()
+
+    def test_an_invalid_issue_repository_reserves_nothing(self):
+        # LADDER_ISSUE_REPO=brain is not OWNER/REPO:
+        # the proposal is refused before any pending
+        # row exists, so correcting the setting lets
+        # the next proposal go instead of replaying
+        # the invalid slug.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\nLADDER_ISSUE_REPO=brain\n")
+        with self.assertRaises(hand.HandError):
+            cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_a_pending_row_under_an_invalid_repository_is_retired(self):
+        # A reservation saved under `brain` could never
+        # have reached GitHub: the next proposal
+        # retires it and files under the corrected
+        # repository instead of replaying the slug.
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        self.seed_pending("brain")
+        gh = FakeGitHub()
+        out = cli.propose(None, dict(PROPOSAL), gh)
+        self.assertEqual(out["number"], 41)
+        self.assertEqual(gh.opened[0][:2], ("tiny-terminal", "brain"))
+        self.assertEqual(self.pending_rows(), [])
+
+    def test_a_dry_run_never_releases_a_pending_reservation(self):
+        # The hand refuses the replayed proposal and an
+        # old confirmed rejection stands in the ledger:
+        # a rehearsal still changes no stored state —
+        # the reservation survives the preview and only
+        # a live retry releases it.
+        from teeny_hands.gh import actions
+        self.seed_pending("tiny-terminal/brain")
+        with mock.patch.object(actions, "open_issue", side_effect=hand.Refused("held", rule="test")), \
+                mock.patch.object(cli, "_confirmed_rejection", return_value=True):
+            with self.assertRaises(hand.Refused):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(len(self.pending_rows()), 1)
+        self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
+        with mock.patch.object(actions, "open_issue", side_effect=hand.Refused("held", rule="test")), \
+                mock.patch.object(cli, "_confirmed_rejection", return_value=True):
+            with self.assertRaises(hand.HandError):
+                cli.propose(None, dict(PROPOSAL), FakeGitHub())
+        self.assertEqual(self.pending_rows(), [])
+
     def test_a_different_fence_under_the_same_title_is_not_the_pending_proposals_success(self):
         # Proposal A was reserved, then the process
         # stopped. Proposal B shares A's title but
@@ -222,12 +286,13 @@ class LadderTest(unittest.TestCase):
         self.assertEqual(len(gh.opened), 1)
 
     def test_a_create_the_hand_did_not_send_records_no_proposal(self):
-        # The hand could not record its intent, so it sent
+        # The hand could not record its create (the
+        # claim transaction rolled back), so it sent
         # nothing: the proposal is not recorded, the
         # weekly cap is not spent, and a retry opens.
         self.secrets("SAFETY_JUDGE=0\nDRY_RUN=0\nGITHUB_TOKEN=<redacted>\n")
         gh = FakeGitHub()
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             with self.assertRaises(hand.HandError):
                 cli.propose(None, dict(PROPOSAL), gh)
         self.assertEqual(gh.opened, [])

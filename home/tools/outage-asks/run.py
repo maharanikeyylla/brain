@@ -425,7 +425,17 @@ def parse_time(value):
     try:
         return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     except ValueError:
+        pass
+    # Landing stamps carry fractional seconds now
+    # (the X evidence serializes them so a landing
+    # near the 24-hour cutoff is judged at its real
+    # moment): accept them instead of reading the
+    # stamp as unknown.
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
 
 
 def fmt_time(moment):
@@ -2448,8 +2458,15 @@ def run(dry_run=False):
         for key, value in fresh_lane().items():
             record.setdefault(key, value)
         judged[lane] = JUDGES[lane](pulse, at)
-        if judged[lane][0] == "unknown":
+        if judged[lane][0] in ("unknown", "down"):
+            # A down verdict breaks the recovery
+            # streak exactly as an unknown one does:
+            # reset it before the checkpoint too, or
+            # a stop between the checkpoint and the
+            # lane loop leaves clean → down → clean
+            # reading as consecutive clean runs.
             record["clean_runs"] = 0
+    checkpoint_failed = False
     if not dry_run:
         # Checkpoint the rotated start before any listing
         # spends the run's budget: a run the box stops
@@ -2459,7 +2476,17 @@ def run(dry_run=False):
         try:
             save_state(directory / "state.json", state)
         except OSError:
-            pass  # the run's final save still carries it and reports its own failure
+            # The streak resets above are not on disk:
+            # GitHub cleanup must not run ahead of
+            # them, or a stop inside cleanup leaves
+            # the old streak standing and a later
+            # clean run counts clean → unknown →
+            # clean as recovery. Cleanup waits for
+            # a run whose checkpoint lands; the
+            # final save still reports its own
+            # failure.
+            checkpoint_failed = True
+            errors.append("state checkpoint failed before cleanup; duplicate cleanup deferred")
     login = own_login(errors)
     lanes_out = {}
     for lane in lane_order:
@@ -2475,6 +2502,8 @@ def run(dry_run=False):
             # run only reports the debt; it closes nothing.
             if dry_run:
                 evidence += "; duplicate cleanup is pending (dry run: nothing closed)"
+            elif checkpoint_failed:
+                evidence += "; duplicate cleanup deferred (state checkpoint failed)"
             else:
                 cleanup_duplicates(lane, record, login, errors,
                                    checkpoint=lambda: save_state(directory / "state.json", state))
@@ -2507,6 +2536,14 @@ def run(dry_run=False):
                             # ask.
                             errors.append(f"{lane}: duplicate cleanup deferred this run "
                                           f"(ledger unwritable); cleanup still pending")
+                            record["dup_pending"] = True
+                        elif checkpoint_failed:
+                            # As at the owed-cleanup gate
+                            # above: no duplicate closes
+                            # while this run's streak
+                            # resets are not on disk.
+                            errors.append(f"{lane}: duplicate cleanup deferred this run "
+                                          f"(state checkpoint failed); cleanup still pending")
                             record["dup_pending"] = True
                         elif settle_pending_refund(
                                 record, matches,

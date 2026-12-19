@@ -107,6 +107,42 @@ print(json.dumps(out))
 '''
 
 
+class BrokerPortTest(Scratch):
+    """An ephemeral broker port is trusted only while
+    a live broker vouches for its record: the broker
+    holds state/broker-port.lock flocked for its
+    whole serve, so a record left behind by a dead
+    broker fails closed instead of sending boxed
+    credentials to whatever binds the port next."""
+
+    def setUp(self):
+        super().setUp()
+        import unittest.mock
+        self.settings(BOX="1", BROKER_PORT="0")
+        self.env = unittest.mock.patch.dict(os.environ, {"TEENY_ROOT": str(self.root)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        box.hand._ENV_CACHE = None
+        self.addCleanup(setattr, box.hand, "_ENV_CACHE", None)
+        (self.root / "state" / "broker-port").write_text("45678\n")
+
+    def test_a_stale_port_record_authorizes_nothing(self):
+        self.assertIsNone(box.broker_port())
+
+    def test_a_live_brokers_record_names_the_port(self):
+        import fcntl
+        with open(self.root / "state" / "broker-port.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(box.broker_port(), 45678)
+        # The broker is gone: its record is stale again.
+        self.assertIsNone(box.broker_port())
+
+    def test_a_configured_port_needs_no_record(self):
+        self.settings(BOX="1", BROKER_PORT="7790")
+        box.hand._ENV_CACHE = None
+        self.assertEqual(box.broker_port(), 7790)
+
+
 @unittest.skipUnless(jail.available(), "this kernel has no Landlock (ABI 3) to jail with")
 class JailTest(Scratch):
     def run_probe(self) -> dict:
