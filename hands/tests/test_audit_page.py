@@ -4243,8 +4243,8 @@ class AuditPageTest(unittest.TestCase):
                 mock.patch.object(module, "_retain_captured",
                                   return_value=None), \
                 mock.patch.object(
-                    module, "_previous_page_recovery_name",
-                    return_value=None), \
+                    module, "_previous_page_recovery",
+                    return_value=(None, None)), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             code = module.main(["run.py", "eia-audit"])
         self.assertEqual(code, 4, buf.getvalue())
@@ -4546,32 +4546,250 @@ class AuditPageTest(unittest.TestCase):
     def test_published_record_write_leaves_evidence_unchanged(self):
         # CR21: a publication record that is itself
         # verified evidence must not be rewritten.
+        # CR26: prove it with a genuine record this
+        # tool wrote — a header-only fixture is
+        # rejected by the ownership guard whether
+        # or not the evidence guard exists, so it
+        # cannot show the evidence guard working.
         module = self._load_module()
         out = self.root / "audit-page"
         out.mkdir()
         tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         record = out / f".audit-page-published-{tag}"
-        before = (f"# audit-page published {tag}\n"
-                  + "a" * 64 + "\n")
-        record.write_text(before)
-        st = record.stat()
         dir_fd = os.open(out, os.O_RDONLY)
         try:
             module._published_record_write(
-                dir_fd, tag, "b" * 64,
-                input_ids={(st.st_dev, st.st_ino)})
-            self.assertEqual(record.read_text(), before)
-            # An ordinary record this tool wrote (valid
-            # MAC, CR25 ownership parity) still
-            # updates; the header-only occupant above
-            # never does.
-            record.unlink()
-            module._published_record_write(
                 dir_fd, tag, "b" * 64, input_ids=set())
-            self.assertIn("b" * 64, record.read_text())
+            genuine = record.read_text()
+            self.assertEqual(
+                module._published_record_read(dir_fd, tag),
+                "b" * 64)
+            st = record.stat()
+            module._published_record_write(
+                dir_fd, tag, "c" * 64,
+                input_ids={(st.st_dev, st.st_ino)})
+            self.assertEqual(record.read_text(), genuine)
+            # Without the record's inode in the
+            # evidence set the same update lands
+            # and the recorded digest changes.
             module._published_record_write(
                 dir_fd, tag, "c" * 64, input_ids=set())
-            self.assertIn("c" * 64, record.read_text())
+            self.assertNotEqual(record.read_text(), genuine)
+            self.assertEqual(
+                module._published_record_read(dir_fd, tag),
+                "c" * 64)
+        finally:
+            os.close(dir_fd)
+
+    def test_a_key_close_failure_makes_the_key_unavailable(self):
+        # CR26: a close failure on the existing-key
+        # read path must report the key unavailable,
+        # like the creation path, instead of
+        # returning the decoded key: the record
+        # read then trusts nothing and the record
+        # write updates nothing.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record = out / f".audit-page-published-{tag}"
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            self.assertIsNotNone(
+                module._record_key(create=True))
+            module._published_record_write(
+                dir_fd, tag, "b" * 64, input_ids=set())
+            genuine = record.read_text()
+            real_close = os.close
+
+            def flaky_close(fd):
+                real_close(fd)
+                raise OSError("close failed")
+
+            with mock.patch.object(os, "close", flaky_close):
+                self.assertIsNone(
+                    module._record_key(create=False))
+                self.assertIsNone(
+                    module._published_record_read(
+                        dir_fd, tag))
+                module._published_record_write(
+                    dir_fd, tag, "c" * 64, input_ids=set())
+            self.assertEqual(record.read_text(), genuine)
+        finally:
+            os.close(dir_fd)
+
+    def test_a_partial_record_write_preserves_the_valid_record(self):
+        # CR26: the replacement record is written
+        # and verified before it is installed, so
+        # a write fault mid-replacement leaves the
+        # previous valid record intact (and no
+        # temporary litter), and a later write
+        # still updates it.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record = out / f".audit-page-published-{tag}"
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._published_record_write(
+                dir_fd, tag, "b" * 64, input_ids=set())
+            genuine = record.read_text()
+            real_write = os.write
+            calls = []
+
+            def short_then_failing_write(fd, data):
+                calls.append(True)
+                if len(calls) == 1:
+                    return real_write(fd, data[:10])
+                raise OSError("write limit")
+
+            with mock.patch.object(
+                    os, "write", short_then_failing_write):
+                module._published_record_write(
+                    dir_fd, tag, "c" * 64, input_ids=set())
+            self.assertEqual(record.read_text(), genuine)
+            self.assertEqual(
+                module._published_record_read(dir_fd, tag),
+                "b" * 64)
+            self.assertEqual(
+                [name for name in os.listdir(out)
+                 if ".tmp-" in name], [])
+            module._published_record_write(
+                dir_fd, tag, "c" * 64, input_ids=set())
+            self.assertEqual(
+                module._published_record_read(dir_fd, tag),
+                "c" * 64)
+        finally:
+            os.close(dir_fd)
+
+    def test_a_record_from_another_workspace_proves_nothing(self):
+        # CR26 architecture: the record binds to
+        # the workspace it was published in. The
+        # same authentic record bytes in another
+        # output directory prove nothing there,
+        # and the write side leaves that foreign
+        # record exactly as it sits.
+        module = self._load_module()
+        out_a = self.root / "audit-page"
+        out_b = self.root / "other-audit-page"
+        out_a.mkdir()
+        out_b.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record_a = out_a / f".audit-page-published-{tag}"
+        record_b = out_b / f".audit-page-published-{tag}"
+        fd_a = os.open(out_a, os.O_RDONLY)
+        fd_b = os.open(out_b, os.O_RDONLY)
+        try:
+            module._published_record_write(
+                fd_a, tag, "b" * 64, input_ids=set())
+            self.assertEqual(
+                module._published_record_read(fd_a, tag),
+                "b" * 64)
+            carried = record_a.read_text()
+            record_b.write_text(carried)
+            self.assertIsNone(
+                module._published_record_read(fd_b, tag))
+            module._published_record_write(
+                fd_b, tag, "c" * 64, input_ids=set())
+            self.assertEqual(record_b.read_text(), carried)
+        finally:
+            os.close(fd_a)
+            os.close(fd_b)
+
+    def test_rollback_keeps_a_withdrawn_draft_out_of_the_slot(self):
+        # CR26: when the canonical slot was empty
+        # at publication start and the backup is a
+        # recovered capture, rollback removes only
+        # the failed page and leaves the draft
+        # under its capture name; with a page
+        # present at the start, rollback restores
+        # it as before.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        page = out / "eia-audit.md"
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        capture.write_text("withdrawn draft\n")
+        capture_id = (capture.stat().st_dev,
+                      capture.stat().st_ino)
+        page.write_text("failed page\n")
+        page_id = (page.stat().st_dev, page.stat().st_ino)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            backup_fd = os.open(
+                capture.name, os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=dir_fd)
+            note = module._rollback_publication(
+                dir_fd, page.name, page_id, capture.name,
+                capture_id, backup_fd, input_ids=set(),
+                restore_previous=False)
+            self.assertFalse(page.exists())
+            self.assertEqual(capture.read_text(),
+                             "withdrawn draft\n")
+            self.assertIn("not reinstated", note)
+            page.write_text("failed page\n")
+            page_id = (page.stat().st_dev,
+                       page.stat().st_ino)
+            backup_fd = os.open(
+                capture.name, os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=dir_fd)
+            note = module._rollback_publication(
+                dir_fd, page.name, page_id, capture.name,
+                capture_id, backup_fd, input_ids=set(),
+                restore_previous=True)
+            self.assertEqual(page.read_text(),
+                             "withdrawn draft\n")
+            self.assertIn("restored", note)
+        finally:
+            os.close(dir_fd)
+
+    def test_recovery_carries_the_verified_identity(self):
+        # CR26: recovery returns the identity it
+        # verified — the backup inode for a named
+        # backup, the copy's own identity for a
+        # descriptor copy — so receipt checks
+        # compare against that identity instead of
+        # adopting a later stat.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        backup = out / f".bak-{tag}-abcdef012345.tmp"
+        backup.write_text("previous page\n")
+        backup_id = (backup.stat().st_dev,
+                     backup.stat().st_ino)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            name, verified_id = module._previous_page_recovery(
+                dir_fd, backup.name, backup_id, None, tag)
+            self.assertEqual(name, backup.name)
+            self.assertEqual(verified_id, backup_id)
+            # The inode loses every name: recovery
+            # copies from the descriptor and the
+            # verified identity is the copy's.
+            backup_fd = os.open(
+                backup.name, os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=dir_fd)
+            try:
+                backup.unlink()
+                name, verified_id = \
+                    module._previous_page_recovery(
+                        dir_fd, backup.name, backup_id,
+                        backup_fd, tag)
+            finally:
+                os.close(backup_fd)
+            self.assertIsNotNone(name)
+            self.assertNotEqual(verified_id, backup_id)
+            kept = out / name
+            self.assertEqual(
+                (kept.stat().st_dev, kept.stat().st_ino),
+                verified_id)
+            self.assertEqual(kept.read_text(),
+                             "previous page\n")
         finally:
             os.close(dir_fd)
 
@@ -4912,22 +5130,26 @@ class AuditPageTest(unittest.TestCase):
 
 
     def test_a_malformed_mac_record_proves_nothing_and_never_crashes(self):
-        # CR24: a three-line record whose MAC field
-        # is not 64 lowercase hex (here non-ASCII)
-        # must be rejected before compare_digest,
-        # which raises TypeError on non-ASCII str:
+        # CR24: a record whose MAC field is not 64
+        # lowercase hex (here non-ASCII) must be
+        # rejected before compare_digest, which
+        # raises TypeError on non-ASCII str:
         # publication proceeds with a structured
-        # result and retains the predecessor.
+        # result and retains the predecessor. The
+        # workspace line is genuine (CR26), so the
+        # malformed MAC is the only defect.
         first = self.run_tool("eia-audit")
         self.assertEqual(first.returncode, 0,
                          first.stdout + first.stderr)
         tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         record = (self.root / "audit-page"
                   / f".audit-page-published-{tag}")
+        out_stat = (self.root / "audit-page").stat()
         record.write_bytes(
             f"# audit-page published {tag}\n".encode()
             + hashlib.sha256(self.page.read_bytes()).hexdigest().encode()
-            + "\n".encode() + "é".encode() * 64 + b"\n")
+            + f"\n{out_stat.st_dev}:{out_stat.st_ino}\n".encode()
+            + "é".encode() * 64 + b"\n")
         second = self.run_tool("eia-audit")
         self.assertEqual(second.returncode, 0,
                          second.stdout + second.stderr)
@@ -5221,6 +5443,108 @@ class AuditPageTest(unittest.TestCase):
                      if p.read_bytes() == b"peer file\n"]
         self.assertEqual(len(peer_kept), 1)
         self.assertNotEqual(kept, peer_kept[0])
+
+    def test_failed_install_names_a_verified_recovery_path(self):
+        # CR26: when the recovered capture is
+        # removed after the backup descriptor opens
+        # and every staged link fails, the error
+        # must not name the removed capture: the
+        # previous page is retained from the
+        # descriptor and the retained name is
+        # reported instead.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        out = self.root / "audit-page"
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        published = self.page.read_bytes()
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        os.link(capture, out / f".bak-{tag}-abcdef012345.tmp")
+        st = capture.stat()
+        (out / f".own-{tag}.tmp").write_text(
+            f"# audit-page registry {tag}\n"
+            f"{capture.name} {st.st_dev} {st.st_ino}\n")
+        removed = []
+
+        def removing_links(*args, **kwargs):
+            if not removed:
+                removed.append(True)
+                capture.unlink()
+            return False
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  removing_links), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertFalse(self.page.exists())
+        self.assertNotIn(capture.name, buf.getvalue())
+        error = json.loads(buf.getvalue())["error"]
+        kept_name = error.rsplit("kept as ", 1)[1]
+        self.assertTrue(kept_name.startswith(".bak-"))
+        self.assertEqual((out / kept_name).read_bytes(),
+                         published)
+
+    def test_page_edited_during_late_recovery_fails_the_receipt(self):
+        # CR26: late recovery of a moved retained
+        # backup runs after the final content
+        # check, so the canonical page is
+        # re-verified before the receipt: an
+        # in-place peer edit during recovery
+        # withholds the success receipt.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        foreign = b"foreign predecessor\n"
+        self.page.write_bytes(foreign)
+        real_prune = module._registry_prune
+        real_resolve = module._effective_dir_path
+        armed = []
+        out = self.root / "audit-page"
+
+        def arming_prune(dir_fd, tag, input_ids=None):
+            real_prune(dir_fd, tag, input_ids)
+            armed.append(True)
+
+        def swapping_and_editing_resolve(dir_fd, fallback):
+            resolved = real_resolve(dir_fd, fallback)
+            if armed:
+                armed.clear()
+                peer = self.root / "peer.md"
+                peer.write_bytes(b"peer file\n")
+                for candidate in sorted(out.glob(".bak-*")):
+                    if candidate.read_bytes() == foreign:
+                        os.rename(peer, candidate)
+                        break
+                with open(self.page, "r+b") as handle:
+                    handle.write(b"peer edit")
+            return resolved
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_registry_prune",
+                                  arming_prune), \
+                mock.patch.object(
+                    module, "_effective_dir_path",
+                    swapping_and_editing_resolve), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
 
 
 if __name__ == "__main__":
