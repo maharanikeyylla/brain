@@ -2516,6 +2516,31 @@ def _record_mac(key: bytes, tag: str, digest: str,
         hashlib.sha256).hexdigest()
 
 
+def _record_id_pair(text):
+    """(dev, ino) from a record id field, or None.
+
+    Record id fields are written as ASCII decimal
+    pairs. ``str.isdigit`` also accepts other
+    Unicode digits (for example "²"), which
+    ``int`` then rejects with ValueError: a
+    malformed record must simply prove nothing,
+    never abort the publication that read it.
+    Each field is bounded to the width of a
+    64-bit device or inode number.
+    """
+    parts = text.split(":")
+    if len(parts) != 2:
+        return None
+    values = []
+    for part in parts:
+        if not 1 <= len(part) <= 20 or any(
+                char not in "0123456789"
+                for char in part):
+            return None
+        values.append(int(part))
+    return values[0], values[1]
+
+
 def _published_record_parse(dir_fd, tag):
     """(digest, instance_id) of the last recorded publication.
 
@@ -2575,9 +2600,7 @@ def _published_record_parse(dir_fd, tag):
     # a record bound to this workspace's own
     # identity vouches for a predecessor.
     workspace = lines[2].strip()
-    parts = workspace.split(":")
-    if len(parts) != 2 or not all(
-            part.isdigit() for part in parts):
+    if _record_id_pair(workspace) is None:
         return None
     if workspace != _record_workspace_id(dir_fd):
         return None
@@ -2586,11 +2609,9 @@ def _published_record_parse(dir_fd, tag):
     mac = lines[-1].strip()
     if len(lines) == 5:
         instance = lines[3].strip()
-        iparts = instance.split(":")
-        if len(iparts) != 2 or not all(
-                part.isdigit() for part in iparts):
+        instance_id = _record_id_pair(instance)
+        if instance_id is None:
             return None
-        instance_id = (int(iparts[0]), int(iparts[1]))
     # Provenance: the record's last line is an
     # HMAC under a key held outside the output
     # folder. A forged, legacy, or unverifiable
@@ -2699,9 +2720,7 @@ def _published_record_write(dir_fd, tag, digest,
                 for char in occupant_mac):
             return False
         if occupant_instance:
-            iparts = occupant_instance.split(":")
-            if len(iparts) != 2 or not all(
-                    part.isdigit() for part in iparts):
+            if _record_id_pair(occupant_instance) is None:
                 return False
         return hmac.compare_digest(
             occupant_mac,
@@ -3730,9 +3749,64 @@ def main(argv) -> int:
                                     handled = False
                                     if held_fd is not None:
                                         try:
-                                            if os.fstat(
-                                                    held_fd
-                                                    ).st_nlink > 1:
+                                            # Bind a
+                                            # protective
+                                            # name to the
+                                            # captured
+                                            # inode before
+                                            # the capture
+                                            # name is
+                                            # unlinked: the
+                                            # second link
+                                            # can vanish
+                                            # between the
+                                            # redundancy
+                                            # check and
+                                            # the unlink,
+                                            # and recovery
+                                            # then must
+                                            # not depend
+                                            # on copying
+                                            # bytes from
+                                            # the descriptor
+                                            # (a copy can
+                                            # fail exactly
+                                            # when the
+                                            # folder is in
+                                            # trouble).
+                                            # With the
+                                            # protective
+                                            # name bound,
+                                            # the inode is
+                                            # never
+                                            # nameless:
+                                            # redundancy
+                                            # that survives
+                                            # lets the
+                                            # protective
+                                            # name drop,
+                                            # and redundancy
+                                            # that vanished
+                                            # restores the
+                                            # capture under
+                                            # its original
+                                            # name by
+                                            # rename.
+                                            protective = None
+                                            for _try in range(3):
+                                                candidate = (
+                                                    f".bak-{tag}-"
+                                                    f"{os.urandom(6).hex()}"
+                                                    ".tmp")
+                                                if _link_fd_into(
+                                                        held_fd,
+                                                        candidate,
+                                                        dir_fd,
+                                                        held_id):
+                                                    protective = \
+                                                        candidate
+                                                    break
+                                            if protective is not None:
                                                 handled = True
                                                 try:
                                                     os.unlink(
@@ -3740,7 +3814,16 @@ def main(argv) -> int:
                                                         dir_fd=dir_fd)
                                                 except OSError:
                                                     pass
-                                                else:
+                                                links = os.fstat(
+                                                    held_fd
+                                                    ).st_nlink
+                                                if links >= 2:
+                                                    _remove_if_id(
+                                                        dir_fd,
+                                                        protective,
+                                                        held_id,
+                                                        tag,
+                                                        input_ids)
                                                     if os.fstat(
                                                             held_fd
                                                             ).st_nlink == 0:
@@ -3754,6 +3837,64 @@ def main(argv) -> int:
                                                                 held_fd,
                                                                 held_id,
                                                                 tag)
+                                                elif links == 1:
+                                                    # Restore
+                                                    # by link,
+                                                    # never by
+                                                    # rename: a
+                                                    # name a
+                                                    # peer
+                                                    # recreated
+                                                    # at the
+                                                    # entry must
+                                                    # not be
+                                                    # overwritten.
+                                                    restored = False
+                                                    try:
+                                                        os.link(
+                                                            protective,
+                                                            entry,
+                                                            src_dir_fd=dir_fd,
+                                                            dst_dir_fd=dir_fd)
+                                                        named = os.stat(
+                                                            entry,
+                                                            dir_fd=dir_fd,
+                                                            follow_symlinks=False)
+                                                        if _stat_id(named) == held_id:
+                                                            restored = True
+                                                            _remove_if_id(
+                                                                dir_fd,
+                                                                protective,
+                                                                held_id,
+                                                                tag,
+                                                                input_ids)
+                                                        else:
+                                                            _remove_if_id(
+                                                                dir_fd,
+                                                                entry,
+                                                                _stat_id(named),
+                                                                tag,
+                                                                input_ids)
+                                                    except OSError:
+                                                        restored = False
+                                                    if not restored:
+                                                        _registry_add(
+                                                            dir_fd,
+                                                            tag,
+                                                            protective,
+                                                            held_id,
+                                                            input_ids)
+                                                else:
+                                                    if not _link_fd_into(
+                                                            held_fd,
+                                                            entry,
+                                                            dir_fd,
+                                                            held_id):
+                                                        _retain_backup_name(
+                                                            dir_fd,
+                                                            held_fd,
+                                                            held_id,
+                                                            tag)
                                         except OSError:
                                             handled = False
                                         finally:
@@ -5257,39 +5398,22 @@ def main(argv) -> int:
                         dir_path = resolve_folder()
                         recheck_retained()
                     check_final_page()
-                    if pending_retire:
-                        retired_now = _retire_backup_name(
-                            dir_fd, backup_name,
-                            backup_id, tag, input_ids,
-                            expected_digest=previous_digest)
-                        if retired_now:
-                            if extra_capture is not None:
-                                _remove_if_id(
-                                    dir_fd, extra_capture,
-                                    backup_id, tag,
-                                    input_ids)
-                        else:
-                            retained_name, retained_id = \
-                                _previous_page_recovery(
-                                    dir_fd, backup_name,
-                                    backup_id, backup_fd,
-                                    tag,
-                                    captured_name=extra_capture,
-                                    input_ids=input_ids)
-                            if retained_name is None:
-                                raise OSError(
-                                    "page published but "
-                                    "the previous page "
-                                    "could not be "
-                                    "retained under a "
-                                    "verified name")
-                    # Pair the final observations:
-                    # a retained name or the page
+                    # Pair the final observations
+                    # before any retirement: a
+                    # retained name or the page
                     # itself can move during any one
                     # check, so repeat the pairing
                     # until resolution, retained
                     # identity, and page bytes are
-                    # all verified in one pass.
+                    # all verified in one pass. The
+                    # predecessor keeps its verified
+                    # name through every one of
+                    # these checks: retirement runs
+                    # only after a pass succeeds, so
+                    # a check that refuses the
+                    # receipt never has to recover
+                    # the predecessor from the
+                    # descriptor alone.
                     for _pair in range(3):
                         dir_path = resolve_folder()
                         if recheck_retained():
@@ -5305,18 +5429,144 @@ def main(argv) -> int:
                         dir_path = resolve_folder()
                         if recheck_retained():
                             continue
+                        # The page can also be
+                        # edited in place during
+                        # that last lookup, after
+                        # the hash: re-read it
+                        # before accepting the
+                        # pass, or the receipt
+                        # vouches for bytes the
+                        # reported path no longer
+                        # holds.
+                        check_final_page()
                         if retained_holds():
                             break
                     else:
+                        # Retry exhaustion is not a
+                        # pass: a recovery here runs
+                        # after the last resolution,
+                        # so resolve, recheck, and
+                        # re-read the page from
+                        # post-recovery observations,
+                        # and refuse the receipt if
+                        # the observations still do
+                        # not pair.
                         dir_path = resolve_folder()
-                        recheck_retained()
+                        recovered = recheck_retained()
                         check_final_page()
+                        if recovered:
+                            dir_path = resolve_folder()
+                            recovered = recheck_retained()
+                            check_final_page()
+                        if recovered:
+                            dir_path = resolve_folder()
+                            check_final_page()
                         if not retained_holds():
                             raise OSError(
                                 "page published but the "
                                 "previous page could not "
                                 "be retained under a "
                                 "verified name")
+                    if pending_retire:
+                        # Bind a protective name to
+                        # the predecessor before
+                        # retiring its backup name:
+                        # the post-retirement checks
+                        # below can still refuse
+                        # the receipt, and naming
+                        # the predecessor then must
+                        # not depend on copying its
+                        # bytes from the descriptor.
+                        protective_name = None
+                        if backup_fd is not None \
+                                and backup_id is not None:
+                            for _try in range(3):
+                                candidate = (
+                                    f".bak-{tag}-"
+                                    f"{os.urandom(6).hex()}"
+                                    ".tmp")
+                                if _link_fd_into(
+                                        backup_fd,
+                                        candidate,
+                                        dir_fd,
+                                        backup_id):
+                                    protective_name = \
+                                        candidate
+                                    break
+                        retired_now = _retire_backup_name(
+                            dir_fd, backup_name,
+                            backup_id, tag, input_ids,
+                            expected_digest=previous_digest)
+                        if retired_now:
+                            if extra_capture is not None:
+                                _remove_if_id(
+                                    dir_fd, extra_capture,
+                                    backup_id, tag,
+                                    input_ids)
+                            if protective_name is not None:
+                                retained_name = \
+                                    protective_name
+                                retained_id = backup_id
+                        else:
+                            if protective_name is not None:
+                                _remove_if_id(
+                                    dir_fd,
+                                    protective_name,
+                                    backup_id, tag,
+                                    input_ids)
+                            retained_name, retained_id = \
+                                _previous_page_recovery(
+                                    dir_fd, backup_name,
+                                    backup_id, backup_fd,
+                                    tag,
+                                    captured_name=extra_capture,
+                                    input_ids=input_ids)
+                            if retained_name is None:
+                                raise OSError(
+                                    "page published but "
+                                    "the previous page "
+                                    "could not be "
+                                    "retained under a "
+                                    "verified name")
+                        # Retirement and any late
+                        # recovery are themselves
+                        # windows: an in-place edit
+                        # or a folder move during
+                        # either must not ride the
+                        # receipt. Re-read the page,
+                        # resolve after the read,
+                        # recheck the retained name,
+                        # and re-read once more
+                        # before the receipt paths
+                        # are built.
+                        check_final_page()
+                        dir_path = resolve_folder()
+                        if recheck_retained():
+                            dir_path = resolve_folder()
+                        check_final_page()
+                        if not retained_holds():
+                            raise OSError(
+                                "page published but the "
+                                "previous page could not "
+                                "be retained under a "
+                                "verified name"
+                                f"{verified_kept()}")
+                        if retired_now \
+                                and protective_name is not None:
+                            # Every receipt check has
+                            # passed and the receipt
+                            # paths are paired: the
+                            # protective name is the
+                            # verified predecessor's
+                            # last name, and retiring
+                            # it completes the
+                            # retirement the record
+                            # authorized.
+                            _remove_if_id(
+                                dir_fd, protective_name,
+                                backup_id, tag, input_ids)
+                            retained_name = None
+                            retained_id = None
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(

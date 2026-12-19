@@ -6150,5 +6150,263 @@ class AuditPageTest(unittest.TestCase):
         self.assertTrue((out / capture_name).exists())
 
 
+    def test_malformed_instance_number_is_rejected_not_fatal(self):
+        # A five-line record whose instance field
+        # carries a non-ASCII digit passes
+        # str.isdigit but int() rejects it: parsing
+        # must treat the record as proving nothing
+        # (return None), never raise into the
+        # publication that read it.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            workspace = module._record_workspace_id(dir_fd)
+            self.assertIsNotNone(workspace)
+            name = module._published_record_name(tag)
+            payload = (
+                f"# audit-page published {tag}\n"
+                f"{'a' * 64}\n"
+                f"{workspace}\n"
+                "1:\u00b2\n"
+                f"{'b' * 64}\n")
+            fd = os.open(name, os.O_CREAT | os.O_EXCL
+                         | os.O_WRONLY, 0o600,
+                         dir_fd=dir_fd)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            self.assertIsNone(
+                module._published_record_parse(dir_fd, tag))
+            # The writer's occupant check applies the
+            # same parsing: a malformed occupant is
+            # simply not ours and is left in place.
+            module._published_record_write(
+                dir_fd, tag, "c" * 64)
+            with open(out / name, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), payload)
+        finally:
+            os.close(dir_fd)
+
+    def test_page_edited_during_last_folder_lookup_fails_receipt(self):
+        # The pairing pass hashes the page, then
+        # resolves the folder again: an in-place
+        # edit during that last lookup keeps the
+        # inode, so identity checks still pass.
+        # The pass must re-read the page after the
+        # lookup and withhold the receipt instead
+        # of vouching for the pre-edit digest.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        real_resolve = module._effective_dir_path
+        state = {"calls": 0, "edited": False}
+
+        def editing_resolve(dir_fd, fallback):
+            resolved = real_resolve(dir_fd, fallback)
+            state["calls"] += 1
+            if state["calls"] == 4 and not state["edited"]:
+                state["edited"] = True
+                fd = os.open(self.page, os.O_WRONLY)
+                try:
+                    os.write(fd, b"peer in-place edit\n")
+                    os.ftruncate(
+                        fd, len(b"peer in-place edit\n"))
+                finally:
+                    os.close(fd)
+            return resolved
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  editing_resolve), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["edited"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertEqual(self.page.read_bytes(),
+                         b"peer in-place edit\n")
+        out = self.root / "audit-page"
+        kept = [n for n in os.listdir(out)
+                if (out / n).is_file()
+                and (out / n).read_bytes() == published]
+        self.assertTrue(kept, os.listdir(out))
+        self.assertTrue(
+            any(name in buf.getvalue() for name in kept),
+            buf.getvalue())
+
+    def test_retained_backup_swapped_at_final_pairing_lookup_is_recovered(self):
+        # Coverage for the final pairing pass: the
+        # backup swap lands during the post-hash
+        # folder lookup, after the pre-loop and
+        # first pairing checks have already passed
+        # with the backup intact. The retained
+        # revalidation after that lookup must
+        # recover the predecessor, and the receipt
+        # must name the recovered file, not the
+        # swapped one.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        foreign = b"foreign predecessor\n"
+        self.page.write_bytes(foreign)
+        real_resolve = module._effective_dir_path
+        out = self.root / "audit-page"
+        state = {"calls": 0, "swapped": False}
+
+        def swapping_resolve(dir_fd, fallback):
+            resolved = real_resolve(dir_fd, fallback)
+            state["calls"] += 1
+            if state["calls"] == 4 and not state["swapped"]:
+                state["swapped"] = True
+                peer = self.root / "peer.md"
+                peer.write_bytes(b"peer file\n")
+                for candidate in sorted(out.glob(".bak-*")):
+                    if candidate.read_bytes() == foreign:
+                        os.rename(peer, candidate)
+                        break
+            return resolved
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  swapping_resolve), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["swapped"])
+        self.assertGreaterEqual(state["calls"], 5)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), foreign)
+        peer_kept = [p for p in out.glob(".bak-*")
+                     if p.read_bytes() == b"peer file\n"]
+        self.assertEqual(len(peer_kept), 1)
+        self.assertNotEqual(kept, peer_kept[0])
+
+    def test_retry_sweep_keeps_capture_when_second_link_vanishes_at_unlink(self):
+        # The second link vanishes after the
+        # sweep's final redundancy observation, at
+        # the unlink itself, and descriptor-copy
+        # recovery is forced to fail: the capture
+        # must still survive under its original
+        # name, because a protective name bound
+        # before the unlink keeps the inode named
+        # throughout.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        self.page.write_text("previous page\n")
+        tag = module._scratch_tag("eia-audit.md")
+        trash = out / f".trash-{tag}-abc123def456.tmp"
+        trash.write_text("captured draft\n")
+        second = out / ".bak-second.tmp"
+        os.link(trash, second)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._registry_add(
+                dir_fd, tag, trash.name,
+                module._stat_id(os.stat(trash)))
+        finally:
+            os.close(dir_fd)
+        real_unlink = os.unlink
+        real_link_fd = module._link_fd_into
+        state = {"dropped": False}
+
+        def dropping_unlink(path, *args, **kwargs):
+            name = os.fspath(path)
+            if isinstance(name, str) \
+                    and name.startswith(".trash-") \
+                    and name != trash.name \
+                    and not state["dropped"]:
+                state["dropped"] = True
+                real_unlink(second)
+            return real_unlink(path, *args, **kwargs)
+
+        def failing_entry_link(fd, page_name, dir_fd_,
+                               expected_id):
+            if page_name == trash.name:
+                return False
+            return real_link_fd(fd, page_name, dir_fd_,
+                                expected_id)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  dropping_unlink), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_entry_link), \
+                mock.patch.object(module, "_retain_backup_name",
+                                  lambda *a, **k: (None, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["dropped"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn("page_sha256", buf.getvalue())
+        self.assertTrue(trash.exists(), os.listdir(out))
+        self.assertEqual(trash.read_text(), "captured draft\n")
+
+    def test_predecessor_named_through_final_checks_when_resolution_fails(self):
+        # Retirement runs only after the pairing
+        # checks pass: when folder resolution
+        # fails during pairing and descriptor-copy
+        # recovery is forced to fail, the verified
+        # predecessor still holds its backup name,
+        # so the error report names it and its
+        # bytes survive.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        real_resolve = module._effective_dir_path
+        state = {"calls": 0}
+
+        def failing_resolve(dir_fd, fallback):
+            state["calls"] += 1
+            if state["calls"] == 4:
+                raise OSError("folder cannot be named")
+            return real_resolve(dir_fd, fallback)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  failing_resolve), \
+                mock.patch.object(module, "_retain_backup_name",
+                                  lambda *a, **k: (None, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        out = self.root / "audit-page"
+        kept = [n for n in os.listdir(out)
+                if (out / n).is_file()
+                and (out / n).read_bytes() == published]
+        self.assertTrue(kept, os.listdir(out))
+        self.assertTrue(
+            any(name in buf.getvalue() for name in kept),
+            buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
