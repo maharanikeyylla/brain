@@ -4192,14 +4192,16 @@ class HealthTest(unittest.TestCase):
         close.assert_not_called()
         api.close_issue.assert_not_called()
 
-    def test_a_readback_confirmed_close_under_another_title_owes_the_undo(self):
+    def test_a_readback_confirmed_close_under_another_title_stays_pending(self):
         # The hand confirmed the closure only by
         # read-back (no PATCH witness), and the
         # confirmation read finds the issue
-        # closed under another title: no fast
-        # path settles it, nothing reopens on a
-        # GET title alone, and the undo stays
-        # owed explicitly.
+        # closed under another title: a GET title
+        # can only hold the close pending, never
+        # authorize a reopen — persisting an undo
+        # from it would let the next check reopen
+        # a closure an operator may have made
+        # after a valid close.
         alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
                  "recovery_commented": True}
         expected = f"Teeny's model is not answering (since {health._when(T0)})"
@@ -4214,11 +4216,132 @@ class HealthTest(unittest.TestCase):
                                   return_value={"closed_issue": "tiny-terminal/brain",
                                                 "confirmed_by_readback": True}):
             out = health._close_issue(alarm, "Closing.")
-        self.assertTrue(out.get("undo_owed"))
-        self.assertEqual(alarm["undo_owed"]["title"], "Another incident entirely")
-        self.assertEqual(alarm["undo_owed"]["closed_at"], "2026-11-11T12:15:00Z")
+        self.assertIn("unresolved", out.get("issue_error") or "")
+        self.assertNotIn("undo_owed", out)
+        self.assertNotIn("undo_owed", alarm)
+        self.assertFalse(alarm.get("close_superseded_by_retitle"))
         api.reopen_issue.assert_not_called()
         api.close_issue.assert_not_called()
+
+    def test_a_failed_confirmation_read_without_a_witness_stays_retryable(self):
+        # A read-back-only confirmation carries no
+        # PATCH witness: when the confirmation
+        # read itself fails, nothing proves the
+        # close hit this incident's issue, so the
+        # outcome stays retryable instead of
+        # retiring as a verified success.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, standing, RuntimeError("down")]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain",
+                                                "confirmed_by_readback": True}):
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("next check tries again", out.get("issue_error") or "")
+        self.assertNotIn("undo_owed", alarm)
+        api.reopen_issue.assert_not_called()
+
+    def test_the_already_closed_disposition_survives_a_restart(self):
+        # The already-closed-under-another-title
+        # disposition persists distinctly: a later
+        # check reading the saved record reports
+        # the operator closure as it stands, not
+        # as a close of ours undone and left open.
+        alarm = self._closed_alarm(close_attempted_at=None)
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("already_closed_other_title"))
+        self.assertTrue(alarm.get("already_closed_other_title"))
+        api.issue.reset_mock()
+        again = health._close_issue(alarm, "Closing.")
+        self.assertTrue(again.get("already_closed_other_title"))
+        self.assertIn("already closed under another title", again.get("issue_error") or "")
+        self.assertNotIn("undone", again.get("issue_error") or "")
+        api.issue.assert_not_called()
+
+    def test_a_legacy_playbook_close_binds_by_name_and_incident_time(self):
+        # A pre-upgrade per-playbook record binds
+        # no exact title: its ref names the
+        # playbook and the incident moment, and
+        # only the title shape that record filed
+        # binds — never every title that merely
+        # starts with the playbook family words.
+        alarm = {"issue": 41, "ref": f"playbook:studio:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        title = f"Teeny's playbook studio has failed 4 runs in a row (since {health._when(T0)})"
+        api = self._fake_api({"state": "open", "title": title})
+        with mock.patch.object(health.gh, "close_issue",
+                               return_value={"closed_issue": "tiny-terminal/brain",
+                                             "closed_title": title,
+                                             "closed_at": "2026-11-11T12:15:00Z"}) as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertEqual(out, {})
+        self.assertEqual(alarm["verified_issue_title"], title)
+        close.assert_called_once()
+        api.close_issue.assert_not_called()
+
+    def test_a_legacy_playbook_close_under_another_playbooks_title_waits(self):
+        # The standing title names a different
+        # playbook's incident: the family prefix
+        # matches, but this record's name-and-time
+        # evidence does not, so nothing binds and
+        # nothing is written.
+        alarm = {"issue": 41, "ref": f"playbook:studio:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        other = f"Teeny's playbook self-improve has failed 9 runs in a row (since {health._when(T0)})"
+        api = self._fake_api({"state": "open", "title": other})
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("next check tries again", out.get("issue_error") or "")
+        self.assertNotIn("verified_issue_title", alarm)
+        close.assert_not_called()
+        api.close_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_legacy_cron_close_under_another_incidents_stamp_waits(self):
+        # A family-matching cron title whose
+        # "(since …)" stamp no stored moment of
+        # this record reproduces is another
+        # incident's filing: the prefix alone
+        # never binds it as this incident's.
+        alarm = {"issue": 41, "ref": f"cron:{int(T0)}", "opened_at": T0,
+                 "recovery_commented": True}
+        other = f"Teeny's cron jobs stopped running (since {health._when(T0 + QUARTER)})"
+        api = self._fake_api({"state": "open", "title": other})
+        with mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertIn("next check tries again", out.get("issue_error") or "")
+        self.assertNotIn("verified_issue_title", alarm)
+        close.assert_not_called()
+        api.close_issue.assert_not_called()
+        self.assertEqual(self.gh.requests("PATCH"), [])
+
+    def test_a_retitle_before_the_recovery_comment_posts_nothing(self):
+        # The recovery comment is a write by
+        # number that cannot be taken back: an
+        # issue repurposed after the binding read
+        # must not receive this incident's words.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        api = mock.Mock()
+        api.issue.side_effect = [
+            {"state": "open", "title": expected},
+            {"state": "open", "title": "Another incident entirely"}]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "comment") as comment, \
+                mock.patch.object(health.gh, "close_issue") as close:
+            out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("retitled"))
+        comment.assert_not_called()
+        close.assert_not_called()
+        api.reopen_issue.assert_not_called()
 
     def test_a_close_found_closed_under_another_title_at_dispatch_stays_unresolved(self):
         # The binding read sees the issue open under
@@ -5141,6 +5264,23 @@ class RestoreValidationTest(unittest.TestCase):
             def call(self, method, path, query=None):
                 return [{"pull_request": True, "number": 42,
                          "title": "x", "state": "open"}]
+
+        self.assertIsNone(health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me"))
+
+    def test_an_empty_pull_request_marker_makes_the_listing_unreadable(self):
+        # An empty pull_request mapping identifies
+        # nothing: consumers read the marker by
+        # truthiness, so the row could be dropped
+        # from a listing still called complete.
+        # Only a marker naming the pull request
+        # by its own URLs skips issue validation.
+        class Listing:
+            def _path(self, *parts):
+                return "/" + "/".join(parts)
+
+            def call(self, method, path, query=None):
+                return [{"pull_request": {}},
+                        {"number": 41, "title": "x", "state": "closed"}]
 
         self.assertIsNone(health._all_creator_issues(Listing(), "tiny-terminal", "brain", "me"))
 

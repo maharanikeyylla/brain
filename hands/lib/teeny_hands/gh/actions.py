@@ -783,6 +783,7 @@ def external_issues_today() -> int:
     for group in groups.values():
         settled = _settled_intent_ids(group)
         charge_at: float | None = None
+        reservation_at: float | None = None
         for row in group:
             if row["verb"] == "open-issue":
                 # A completion row proves the POST was
@@ -790,9 +791,27 @@ def external_issues_today() -> int:
                 # usable number, sent with its outcome
                 # unnameable): the slot is spent.
                 charge_at = row["at"] if charge_at is None else min(charge_at, row["at"])
-            elif row["verb"] in ("open-issue-allowance", "open-issue-sending"):
+            elif row["verb"] == "open-issue-allowance":
+                # The explicit reservation names the
+                # day this create spent its slot: it
+                # decides the charge day whenever one
+                # stands, so a sending marker claimed
+                # before midnight cannot pull a slot
+                # reserved after it into yesterday.
+                if row["detail"].get("intent_rowid") not in settled:
+                    reservation_at = row["at"] if reservation_at is None else min(reservation_at, row["at"])
+            elif row["verb"] == "open-issue-sending":
+                # A sending row charges only for a
+                # legacy create with no reservation
+                # row of its own (below).
                 if row["detail"].get("intent_rowid") not in settled:
                     charge_at = row["at"] if charge_at is None else min(charge_at, row["at"])
+        if reservation_at is not None:
+            # The reservation is the day's evidence:
+            # it decides the charge day outright, so
+            # a reservation and its completion still
+            # charge the group exactly once.
+            charge_at = reservation_at
         if charge_at is not None and charge_at >= day:
             charges += 1
     return charges
@@ -1669,6 +1688,17 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
             # so the intent stands and the outcome stays
             # uncertain.
             return uncertain
+        # The marker confirms a create whose own
+        # send returned before its cache
+        # invalidation: ordinary listings cached
+        # since must not omit the issue for the
+        # rest of their TTL. Best-effort, as after
+        # a fresh create — a cache failure never
+        # replaces the confirmed result.
+        try:
+            cache.forget("issues", f"{owner.lower()}/{name.lower()}")
+        except Exception:  # noqa: BLE001 - the issue stands either way
+            pass
         _record("open-issue", repo, external, number, url=issue.get("html_url"),
                 title=title, op=identity, reconciled=True)
         # The admitted title rides the answer, as on
@@ -1865,6 +1895,12 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # the same identity records a fresh intent.
             return {"open_not_sent": True, "retired": True, "repo": repo, "op": identity}
         if claim != "send":
+            # As on the external path: the rolled-back
+            # claim settles its marker, and the intent
+            # this call committed settles not-sent by
+            # name beside it — nothing was sent.
+            _record("open-issue-not-sent", repo, False, None, title=fields["title"],
+                    intent_rowid=intent_rowid, op=identity)
             return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo}
         if _deadline_passed(deadline):
             # The claim's own ledger write can wait on
@@ -2071,6 +2107,17 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 return {"open_not_sent": True, "retired": True, "repo": repo,
                         "external": True, "op": identity}
             if claim != "send":
+                # The claim's transaction rolled back
+                # (its allowance reservation could not
+                # be written), which settles the
+                # sending marker — but the intent this
+                # call already committed stands until
+                # it is settled by name, or a later
+                # reconciliation reads it as a writer
+                # that died mid-send. Nothing was
+                # sent, so the intent settles not-sent.
+                _record("open-issue-not-sent", repo, True, None, title=fields["title"],
+                        intent_rowid=intent_rowid, op=identity)
                 return {"open_not_sent": True, "ledger_unavailable": True, "repo": repo, "external": True}
             if _deadline_passed(deadline):
                 # As on the own-repo path: an expired
@@ -3057,7 +3104,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     _closed_probe = None
                 if _closed_probe is not None and _closed_probe.tzinfo is not None:
                     ledger_lookup = _close_intent_at(
-                        repo, number, survivor, _closed_probe.timestamp() + 300)
+                        repo, number, survivor, _closed_probe.timestamp() + 300,
+                        owner=recovery_owner,
+                        nonce_hash=_recovery_nonce_hash(recovery_nonce))
                     ledger_witness = ledger_lookup[5]
             caller_witness: Json | None = None
             if _valid_witness(witness_title, witness_closed_at):
@@ -3911,13 +3960,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # nothing. A ledger that cannot be read stays
             # retryable; a readable ledger with no matching
             # row is terminal, like a missing window.
-            if ledger_lookup is not None:
-                (intent_status, intent_at, intent_owner, dispatched_at,
-                 intent_nonce_hash, _ledger_witness, _recorded_prefix) = ledger_lookup
-            else:
-                (intent_status, intent_at, intent_owner, dispatched_at,
-                 intent_nonce_hash, _ledger_witness, _recorded_prefix) = _close_intent_at(
-                    repo, number, survivor, closed_t.timestamp() + skew_seconds)
+            # Attribution reads the ledger unscoped:
+            # it must see another checkpoint's intent
+            # to refuse it as foreign, and a newer
+            # undispatched intent still restores by
+            # replacement rather than reopening. Only
+            # the witness selection above is scoped
+            # to this checkpoint, so another
+            # caller's intent can never supply (or
+            # mask) the witness this recovery uses.
+            (intent_status, intent_at, intent_owner, dispatched_at,
+             intent_nonce_hash, _ledger_witness, _recorded_prefix) = _close_intent_at(
+                repo, number, survivor, closed_t.timestamp() + skew_seconds)
             if intent_status == "unreadable":
                 return _refuse(None)
             if intent_status == "none" or intent_at is None:
@@ -4193,6 +4247,13 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # stays unverified, never already closed.
             return {"close_unconfirmed": True, "target_unverified": True,
                     "number": number, "survivor": survivor, "survivor_closed": False}
+        if target is not None and target.get("state") == "closed" and not _classified(target):
+            # Closed, but no longer the selected
+            # ask: an operator retitled and closed
+            # it, and claiming duplicate cleanup
+            # succeeded would retire the pair over
+            # a closure this verb never verified.
+            return {"classification_changed": True, "number": number, "survivor": survivor}
         if target is None or target.get("state") == "closed":
             _forget_issues()
             standing, classified = survivor_read()
@@ -4353,6 +4414,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             _record_close_not_sent(repo, number, survivor, intent_at)
             return {"close_unconfirmed": True, "target_unverified": True,
                     "number": number, "survivor": survivor}
+        if target_last is not None and target_last.get("state") == "closed" \
+                and not _classified(target_last):
+            # As at the first pre-PATCH read: a
+            # closed target outside the selected
+            # family is a classification change,
+            # never a successful duplicate cleanup.
+            _record_close_not_sent(repo, number, survivor, intent_at)
+            return {"classification_changed": True, "number": number, "survivor": survivor}
         if target_last is None or target_last.get("state") == "closed":
             _record_close_not_sent(repo, number, survivor, intent_at)
             _forget_issues()
@@ -4442,10 +4511,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
         except Exception:  # noqa: BLE001 - an ambiguous close is reconciled, never assumed
             _record_close_dispatched(repo, number, survivor, intent_at, "ambiguous")
             return _reconcile_ambiguous_close(intent_at)
+        # The witness is persisted only once the
+        # PATCH reply itself proved the close: its
+        # own state said closed and its title is
+        # the title the confirmed close stands
+        # under. A reply that never said closed —
+        # confirmed only by the read-back above —
+        # records the dispatch without a witness,
+        # so an unconfirmed reply's words can
+        # never authorize a later reopen.
+        _reply_title = patch_closed.get("title")
+        _witness = ({"witness_title": _reply_title,
+                     "witness_closed_at": patch_closed.get("closed_at")}
+                    if patch_witness and isinstance(_reply_title, str)
+                    and _reply_title == closed.get("title") else None)
         _record_close_dispatched(repo, number, survivor, intent_at, "confirmed",
                                  close_mark if isinstance(close_mark, str) else None,
-                                 witness={"witness_title": patch_closed.get("title"),
-                                          "witness_closed_at": patch_closed.get("closed_at")})
+                                 witness=_witness)
         _forget_issues()
         # The success path verifies the target, not
         # only the survivor: the close reply is the
@@ -4520,6 +4602,39 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # retitled again, while the note was
                 # screened): reopening would undo a
                 # newer decision, so nothing is sent.
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            # Re-verify the witness at the write
+            # itself: the read above and this PATCH
+            # are two calls, and an operator's
+            # reopen-and-reclose between them would
+            # make the reopen by number undo their
+            # newer closure. A fresh read must still
+            # name the witness closure — same title,
+            # same stamp — and the event history's
+            # last close-or-reopen entry must still
+            # be that closure; anything else hands
+            # off unconfirmed and sends nothing.
+            try:
+                at_write = gh.issue(owner, name, number)
+            except Exception:  # noqa: BLE001 - cannot attribute the closure; do not reopen on a guess
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            if (at_write is None or at_write.get("state") != "closed"
+                    or at_write.get("title") != patch_closed.get("title")
+                    or at_write.get("closed_at") != patch_closed.get("closed_at")):
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            try:
+                events = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
+                                 query=(("per_page", "100"),))
+            except Exception:  # noqa: BLE001 - unverified stays handed off
+                return {**base, "reopen_failed": True, "undo_unconfirmed": True}
+            last_change: tuple[str, str] | None = None
+            if isinstance(events, list):
+                for event in events:
+                    if isinstance(event, dict) and event.get("event") in ("closed", "reopened") \
+                            and isinstance(event.get("created_at"), str):
+                        last_change = (event["event"], event["created_at"])
+            if last_change is None or last_change[0] != "closed" \
+                    or last_change[1] != patch_closed.get("closed_at"):
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
                 reply = gh.reopen_issue(owner, name, number)
