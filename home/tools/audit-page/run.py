@@ -24,6 +24,7 @@ Exit codes: 0 rendered; 2 bad folder or summary.json missing/invalid;
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import stat
@@ -819,7 +820,12 @@ def _scratch_tag(page_name: str) -> str:
     names in one output directory cannot share recovery
     state through a truncated-tag collision.
     """
-    return hashlib.sha256(page_name.encode("utf-8")).hexdigest()
+    # Hash the name's filesystem bytes, not its
+    # UTF-8 encoding: a page name carrying bytes
+    # UTF-8 cannot encode (surrogateescape) must
+    # still tag deterministically instead of
+    # crashing the run.
+    return hashlib.sha256(os.fsencode(page_name)).hexdigest()
 
 
 def _stat_id(st) -> tuple:
@@ -2334,6 +2340,70 @@ def _published_record_name(tag: str) -> str:
     return f".audit-page-published-{tag}"
 
 
+def _record_key_path() -> Path:
+    configured = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(configured) if configured else Path.home() / ".config"
+    return base / "audit-page" / "record.key"
+
+
+def _record_key(create: bool):
+    """The publication record's HMAC key, held outside the output dir.
+
+    The record lives in a shared output folder, so
+    its digest alone proves nothing: a participant
+    who can write the folder could forge a record
+    matching a foreign draft and have its backup
+    retired. The key lives in the operator's config
+    directory instead, where folder writers cannot
+    reach it. None when the key cannot be read (or,
+    with create, cannot be created): callers fail
+    safe and retain predecessors.
+    """
+    path = _record_key_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o600)
+        except FileExistsError:
+            return _record_key(create=False)
+        except OSError:
+            return None
+        try:
+            os.write(fd, (os.urandom(32).hex() + "\n").encode("ascii"))
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        return _record_key(create=False)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = _read_fd_limited(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if data is None:
+        return None
+    text = data.decode("ascii", "replace").strip()
+    if len(text) != 64 or any(
+            char not in "0123456789abcdef" for char in text):
+        return None
+    return bytes.fromhex(text)
+
+
+def _record_mac(key: bytes, tag: str, digest: str) -> str:
+    return hmac.new(key, f"{tag}\n{digest}".encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
 def _published_record_read(dir_fd, tag):
     """The sha256 of the last page this tool published.
 
@@ -2364,12 +2434,21 @@ def _published_record_read(dir_fd, tag):
     lines = [line for line in
              data.decode("utf-8", "replace").splitlines()
              if line.strip()]
-    if len(lines) != 2 or \
+    if len(lines) != 3 or \
             lines[0] != f"# audit-page published {tag}":
         return None
     digest = lines[1].strip()
     if len(digest) != 64 or any(
             char not in "0123456789abcdef" for char in digest):
+        return None
+    # Provenance: the record's third line is an
+    # HMAC under a key held outside the output
+    # folder. A forged, legacy, or unverifiable
+    # record proves nothing, so the predecessor
+    # is retained instead of retired.
+    key = _record_key(create=False)
+    if key is None or not hmac.compare_digest(
+            lines[2].strip(), _record_mac(key, tag, digest)):
         return None
     return digest
 
@@ -2384,6 +2463,11 @@ def _published_record_write(dir_fd, tag, digest,
     An existing file without this tool's header is
     another workflow's file and is never clobbered.
     """
+    key = _record_key(create=True)
+    if key is None:
+        # Without the key no verifiable record can
+        # be written; the next run retains instead.
+        return
     name = _published_record_name(tag)
     fd = None
     try:
@@ -2421,6 +2505,8 @@ def _published_record_write(dir_fd, tag, digest,
         os.write(fd, f"# audit-page published {tag}\n"
                  .encode("utf-8"))
         os.write(fd, f"{digest}\n".encode("utf-8"))
+        os.write(fd, f"{_record_mac(key, tag, digest)}\n"
+                 .encode("utf-8"))
     except OSError:
         pass
     finally:
@@ -2546,12 +2632,20 @@ def _retire_backup_name(dir_fd, backup_name, backup_id,
     try:
         named = os.stat(scratch, dir_fd=dir_fd,
                         follow_symlinks=False)
-    except OSError:
+    except FileNotFoundError:
         # The captured entry is already gone from the
         # scratch name: nothing verified remains to
         # retire, and the backup name no longer holds
         # the backup either.
         return True
+    except OSError:
+        # Any other stat failure proves nothing about
+        # the captured entry: retirement is
+        # unconfirmed, so the caller keeps its
+        # capture and establishes the recovery name
+        # from the bound backup descriptor instead of
+        # reporting success over a stranded page.
+        return False
     if _stat_id(named) == backup_id:
         if expected_digest is not None and not \
                 _captured_bytes_match(
@@ -2695,30 +2789,50 @@ def _rollback_publication(dir_fd, page_name, owned_id,
 
     retained_id = None
 
-    def backup_name_holds() -> bool:
-        if backup_name is None or backup_id is None:
+    def protected_holds(candidate) -> bool:
+        # A candidate name counts as keeping the
+        # previous page only while it holds the
+        # backup inode — and, when it is a
+        # registered .trash- capture, only once its
+        # sweep record is verified gone and the
+        # name still holds the inode: reporting a
+        # still-registered capture would name a
+        # path the next run's sweep can unlink.
+        # Mirrors _previous_page_recovery_name.
+        if candidate is None or backup_id is None:
             return False
         try:
-            named = os.stat(backup_name, dir_fd=dir_fd,
+            named = os.stat(candidate, dir_fd=dir_fd,
                             follow_symlinks=False)
         except OSError:
             return False
-        return _stat_id(named) == backup_id
+        if _stat_id(named) != backup_id:
+            return False
+        if _is_scratch_name(candidate, ".trash-", tag):
+            if not _registry_drop(dir_fd, tag, candidate,
+                                  input_ids):
+                return False
+            try:
+                named = os.stat(candidate, dir_fd=dir_fd,
+                                follow_symlinks=False)
+            except OSError:
+                return False
+            if _stat_id(named) != backup_id:
+                return False
+        return True
+
+    def backup_name_holds() -> bool:
+        return protected_holds(backup_name)
 
     def recovery_holds() -> bool:
         # The caller's extra capture name is a second
         # name for the previous page: while it holds
-        # the backup inode, the page stays reachable
-        # even when the backup name was removed and
-        # retention from the descriptor fails.
-        if recovery_name is None or backup_id is None:
-            return False
-        try:
-            named = os.stat(recovery_name, dir_fd=dir_fd,
-                            follow_symlinks=False)
-        except OSError:
-            return False
-        return _stat_id(named) == backup_id
+        # the backup inode (protected from the
+        # retry sweep, as above), the page stays
+        # reachable even when the backup name was
+        # removed and retention from the descriptor
+        # fails.
+        return protected_holds(recovery_name)
 
     def ensure_backup_name() -> None:
         """Keep the previous page reachable by name.
@@ -3906,6 +4020,39 @@ def main(argv) -> int:
                         raise OSError(
                             "published page was displaced "
                             f"after commit{kept}")
+                    # Identity alone is not enough: an
+                    # in-place edit during retention
+                    # keeps the inode, so re-read the
+                    # published bytes and require the
+                    # staged digest before a success
+                    # receipt vouches for them. A
+                    # mismatch is reported without
+                    # undoing the foreign edit.
+                    try:
+                        pub_fd = os.open(
+                            page_name,
+                            os.O_RDONLY | os.O_NOFOLLOW
+                            | os.O_NONBLOCK, dir_fd=dir_fd)
+                        try:
+                            published = os.fstat(pub_fd)
+                            changed = not stat.S_ISREG(
+                                published.st_mode) or \
+                                _stat_id(published) != staged_id or \
+                                _hash_fd(pub_fd) != hashlib.sha256(
+                                    page_bytes).hexdigest()
+                        finally:
+                            os.close(pub_fd)
+                    except OSError:
+                        changed = True
+                    if changed:
+                        kept = (
+                            f"; the previous page is kept "
+                            f"as {retained_name}"
+                            if retained_name is not None
+                            else "")
+                        raise OSError(
+                            "published page changed after "
+                            f"commit{kept}")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(

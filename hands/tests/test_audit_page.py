@@ -4665,6 +4665,193 @@ class AuditPageTest(unittest.TestCase):
             os.close(dir_fd)
 
 
+    def test_scratch_tag_hashes_filesystem_bytes(self):
+        # CR22: a page name whose bytes UTF-8 cannot
+        # encode (surrogateescape) must still tag
+        # deterministically instead of raising
+        # UnicodeEncodeError.
+        module = self._load_module()
+        name = os.fsdecode(b"eia-\xff.md")
+        self.assertEqual(
+            module._scratch_tag(name),
+            hashlib.sha256(b"eia-\xff.md").hexdigest())
+
+    def test_retire_stat_error_is_not_proof_the_entry_is_gone(self):
+        # CR22: only FileNotFoundError proves the
+        # captured entry is gone; any other stat
+        # failure leaves retirement unconfirmed.
+        import errno
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        backup = out / f".bak-{tag}-abcdef012345.tmp"
+        backup.write_text("previous page\n")
+        st = backup.stat()
+        backup_id = (st.st_dev, st.st_ino)
+        real_stat = os.stat
+
+        def failing_stat(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith(".trash-"):
+                raise OSError(errno.EIO, "injected")
+            return real_stat(path, *args, **kwargs)
+
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            with mock.patch.object(os, "stat", failing_stat):
+                self.assertFalse(module._retire_backup_name(
+                    dir_fd, backup.name, backup_id, tag))
+        finally:
+            os.close(dir_fd)
+
+    def test_rollback_names_a_capture_only_after_its_sweep_record_drops(self):
+        # CR22: a registered .trash- recovery
+        # capture is named as the kept previous page
+        # only once its sweep record is verified
+        # gone; while the record cannot be dropped,
+        # the note must not name the capture path.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        capture = out / f".trash-{tag}-0123456789ab.tmp"
+        capture.write_text("previous page\n")
+        st = capture.stat()
+        capture_id = (st.st_dev, st.st_ino)
+        (out / "eia-audit.md").write_text("peer page\n")
+        (out / f".own-{tag}.tmp").write_text(
+            f"# audit-page registry {tag}\n"
+            f"{capture.name} {capture_id[0]} {capture_id[1]}\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            backup_fd = os.open(capture, os.O_RDONLY)
+            note = module._rollback_publication(
+                dir_fd, "eia-audit.md", None,
+                f".bak-{tag}-abcdef012345.tmp", capture_id,
+                backup_fd, recovery_name=capture.name)
+            self.assertIn(capture.name, note)
+            registry = out / f".own-{tag}.tmp"
+            self.assertTrue(
+                not registry.exists()
+                or capture.name not in registry.read_text())
+        finally:
+            os.close(dir_fd)
+
+    def test_rollback_keeps_an_unprotected_capture_unnamed(self):
+        # CR22: when the registry cannot be read, a
+        # .trash- capture's record cannot be proven
+        # gone, so the rollback note names a
+        # retained .bak- path instead of the capture.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        capture = out / f".trash-{tag}-0123456789ab.tmp"
+        capture.write_text("previous page\n")
+        st = capture.stat()
+        capture_id = (st.st_dev, st.st_ino)
+        (out / "eia-audit.md").write_text("peer page\n")
+        (out / f".own-{tag}.tmp").mkdir()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            backup_fd = os.open(capture, os.O_RDONLY)
+            note = module._rollback_publication(
+                dir_fd, "eia-audit.md", None,
+                f".bak-{tag}-abcdef012345.tmp", capture_id,
+                backup_fd, recovery_name=capture.name)
+            self.assertNotIn(capture.name, note)
+            self.assertIn(".bak-", note)
+            self.assertTrue(capture.exists())
+        finally:
+            os.close(dir_fd)
+
+    def test_an_in_place_edit_after_commit_gets_no_receipt(self):
+        # CR22: a peer edit that keeps the published
+        # inode during retention must fail the final
+        # check on bytes, not pass on identity: no
+        # success receipt, and the peer's bytes are
+        # left exactly where they sit.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_write = module._published_record_write
+
+        def editing_write(dir_fd, tag, digest, input_ids=None):
+            real_write(dir_fd, tag, digest, input_ids)
+            fd = os.open("eia-audit.md", os.O_WRONLY | os.O_TRUNC,
+                         dir_fd=dir_fd)
+            try:
+                os.write(fd, b"peer edit\n")
+            finally:
+                os.close(fd)
+
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root),
+                 "XDG_CONFIG_HOME": str(self.root / "config")}), \
+                mock.patch.object(module, "_published_record_write",
+                                  editing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertEqual(self.page.read_bytes(), b"peer edit\n")
+
+    def test_a_forged_publication_record_retires_nothing(self):
+        # CR22 architecture: a two-line record forged
+        # in the shared output folder to match a
+        # foreign draft proves nothing without the
+        # HMAC key held outside the folder, so the
+        # foreign draft's backup is retained.
+        from unittest import mock
+        with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(self.root / "config")}):
+            first = self.run_tool("eia-audit")
+            self.assertEqual(first.returncode, 0,
+                             first.stdout + first.stderr)
+            self.write_summary(summary(
+                title="A different audit entirely"))
+            second = self.run_tool("eia-audit")
+            self.assertEqual(second.returncode, 0,
+                             second.stdout + second.stderr)
+            foreign = self.page.read_bytes()
+            self.write_summary(summary())
+            tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+            record = (self.root / "audit-page"
+                      / f".audit-page-published-{tag}")
+            record.write_text(
+                f"# audit-page published {tag}\n"
+                + hashlib.sha256(foreign).hexdigest() + "\n")
+            third = self.run_tool("eia-audit")
+            self.assertEqual(third.returncode, 0,
+                             third.stdout + third.stderr)
+            out = json.loads(third.stdout)
+            self.assertIn("previous_page_backup", out)
+            kept = Path(out["previous_page_backup"])
+            self.assertEqual(kept.read_bytes(), foreign)
+
+    def test_a_genuine_record_still_retires_its_own_predecessor(self):
+        # CR22 architecture: the HMAC record this
+        # tool itself wrote still verifies, so a
+        # genuine predecessor draft retires as
+        # before.
+        from unittest import mock
+        with mock.patch.dict(
+                os.environ,
+                {"XDG_CONFIG_HOME": str(self.root / "config")}):
+            first = self.run_tool("eia-audit")
+            self.assertEqual(first.returncode, 0,
+                             first.stdout + first.stderr)
+            second = self.run_tool("eia-audit")
+            self.assertEqual(second.returncode, 0,
+                             second.stdout + second.stderr)
+            self.assertNotIn("previous_page_backup",
+                             json.loads(second.stdout))
+
+
 
 if __name__ == "__main__":
     unittest.main()
