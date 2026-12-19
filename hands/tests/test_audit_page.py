@@ -2989,9 +2989,13 @@ class AuditPageTest(unittest.TestCase):
         attempts = []
 
         def flaky_link_fd(fd, page_name, dir_fd, expected_id):
-            attempts.append(True)
-            if len(attempts) < 3:
-                return False
+            # Count only publication attempts: the
+            # record write also links from its
+            # descriptor now.
+            if page_name == "eia-audit.md":
+                attempts.append(True)
+                if len(attempts) < 3:
+                    return False
             return real_link_fd(fd, page_name, dir_fd,
                                 expected_id)
 
@@ -5545,6 +5549,261 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(code, 4, buf.getvalue())
         self.assertIn("changed after commit", buf.getvalue())
         self.assertNotIn("page_sha256", buf.getvalue())
+
+    def test_page_edited_during_backup_recovery_fails_the_receipt(self):
+        # An edit landing while the moved retained
+        # backup is recovered must still fail the
+        # receipt: the recovery wrapper records
+        # that it ran, edits the canonical page,
+        # and the run withholds success.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        foreign = b"foreign predecessor\n"
+        self.page.write_bytes(foreign)
+        real_resolve = module._effective_dir_path
+        real_recovery = module._previous_page_recovery
+        armed = []
+        recovery_ran = []
+        out = self.root / "audit-page"
+
+        def swapping_resolve(dir_fd, fallback):
+            resolved = real_resolve(dir_fd, fallback)
+            if not armed:
+                armed.append(True)
+                peer = self.root / "peer.md"
+                peer.write_bytes(b"peer file\n")
+                for candidate in sorted(out.glob(".bak-*")):
+                    if candidate.read_bytes() == foreign:
+                        os.rename(peer, candidate)
+                        break
+            return resolved
+
+        def editing_recovery(*args, **kwargs):
+            result = real_recovery(*args, **kwargs)
+            recovery_ran.append(True)
+            with open(self.page, "r+b") as handle:
+                handle.write(b"peer edit")
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  swapping_resolve), \
+                mock.patch.object(module, "_previous_page_recovery",
+                                  editing_recovery), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(recovery_ran)
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("changed after commit", buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        self.assertIn(b"peer edit", self.page.read_bytes())
+
+    def test_restage_failure_recovers_the_predecessor(self):
+        # A failure inside restaging is an install
+        # failure: the predecessor is recovered
+        # (restored or kept under a verified
+        # name), the canonical slot never holds
+        # unverified bytes, and the original
+        # restage error is preserved.
+        import contextlib
+        import io
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_link = module._link_fd_into
+        real_hash = module._hash_fd
+        state = {"link_failed": False, "raised": False}
+
+        def failing_link(fd, page_name, dir_fd, expected_id):
+            if page_name == "eia-audit.md":
+                state["link_failed"] = True
+                return False
+            return real_link(fd, page_name, dir_fd, expected_id)
+
+        def failing_hash(fd):
+            if state["link_failed"] and not state["raised"]:
+                state["raised"] = True
+                raise OSError("restage boom")
+            return real_hash(fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_rename_exchange",
+                                  lambda *a: False), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_link), \
+                mock.patch.object(module, "_hash_fd",
+                                  failing_hash), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["raised"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("restage boom", buf.getvalue())
+        out = self.root / "audit-page"
+        restored = self.page.exists() and \
+            self.page.read_text() == "previous page\n"
+        kept = [n for n in os.listdir(out)
+                if (out / n).is_file()
+                and (out / n).read_bytes() == b"previous page\n"]
+        self.assertTrue(restored or kept,
+                        os.listdir(out))
+        if kept and not restored:
+            self.assertIn(kept[0], buf.getvalue())
+
+    def test_rollback_does_not_reinstate_after_withdrawal(self):
+        # The installed entry vanished before
+        # rollback: an empty slot cannot prove a
+        # peer deletion over a deliberate
+        # withdrawal, so the previous page stays
+        # under its backup name for an operator.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        backup = out / ".bak-test.tmp"
+        backup.write_text("previous page\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            backup_fd = os.open(backup, os.O_RDONLY)
+            backup_id = module._stat_id(os.fstat(backup_fd))
+            note = module._rollback_publication(
+                dir_fd, "eia-audit.md", (0, 0),
+                backup.name, backup_id, backup_fd,
+                restore_previous=True)
+        finally:
+            os.close(dir_fd)
+        self.assertIn("not reinstated", note)
+        self.assertFalse(self.page.exists())
+        self.assertEqual(backup.read_text(), "previous page\n")
+
+    def test_record_install_restores_a_swapped_occupant(self):
+        # A record occupant swapped in after the
+        # ownership check is exchanged back, not
+        # replaced: the foreign file stays at
+        # the record name.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record = out / f".audit-page-published-{tag}"
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            self.assertIsNotNone(
+                module._record_key(create=True))
+            module._published_record_write(
+                dir_fd, tag, "b" * 64, input_ids=set())
+            genuine = record.read_text()
+            real_exchange = module._rename_exchange
+
+            def swapping_exchange(fd, name_a, name_b):
+                peer = out / ".peer-record"
+                peer.write_text("foreign record\n")
+                os.replace(peer, record)
+                return real_exchange(fd, name_a, name_b)
+
+            with mock.patch.object(module, "_rename_exchange",
+                                   swapping_exchange):
+                module._published_record_write(
+                    dir_fd, tag, "c" * 64, input_ids=set())
+            self.assertEqual(record.read_text(),
+                             "foreign record\n")
+            self.assertNotEqual(genuine, "foreign record\n")
+        finally:
+            os.close(dir_fd)
+
+    def test_verified_predecessor_survives_displacement_at_retirement(self):
+        # Retirement runs after the final checks;
+        # a displacement found right after it
+        # recovers the predecessor from the open
+        # recovery descriptor under a name the
+        # error truthfully reports.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        real_retire = module._retire_backup_name
+
+        def displacing_retire(*args, **kwargs):
+            result = real_retire(*args, **kwargs)
+            peer = self.root / "peer.md"
+            peer.write_bytes(b"peer file\n")
+            os.replace(peer, self.page)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_retire_backup_name",
+                                  displacing_retire), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertIn("displaced after commit", buf.getvalue())
+        self.assertEqual(self.page.read_bytes(), b"peer file\n")
+        out = self.root / "audit-page"
+        kept = [n for n in os.listdir(out)
+                if (out / n).is_file()
+                and (out / n).read_bytes() == published]
+        self.assertTrue(kept, os.listdir(out))
+        self.assertIn(kept[0], buf.getvalue())
+
+    def test_retry_sweep_keeps_a_capture_whose_second_link_vanished(self):
+        # The sweep drops a redundant .trash-
+        # capture only while another link still
+        # holds its inode at capture time: a
+        # second link removed after the sweep's
+        # stat must not turn the drop into the
+        # deletion of the last link.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        self.page.write_text("previous page\n")
+        tag = module._scratch_tag("eia-audit.md")
+        trash = out / f".trash-{tag}-abc123def456.tmp"
+        trash.write_text("captured draft\n")
+        second = out / ".bak-second.tmp"
+        os.link(trash, second)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._registry_add(
+                dir_fd, tag, trash.name,
+                module._stat_id(os.stat(trash)))
+        finally:
+            os.close(dir_fd)
+        real_scratch = module._is_scratch_name
+        state = {"dropped": False}
+
+        def dropping_scratch(entry, prefix, entry_tag):
+            result = real_scratch(entry, prefix, entry_tag)
+            if result and prefix == ".trash-" \
+                    and not state["dropped"]:
+                state["dropped"] = True
+                os.unlink(second)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_is_scratch_name",
+                                  dropping_scratch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["dropped"])
+        self.assertTrue(trash.exists(), os.listdir(out))
+        self.assertEqual(trash.read_text(), "captured draft\n")
+
 
 
 if __name__ == "__main__":
