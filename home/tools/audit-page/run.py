@@ -979,7 +979,16 @@ def _registry_open_owned(dir_fd, tag):
             os.close(fd)
             return None, None
         data = _read_fd_limited(fd)
-        if data is None or not _registry_owned(data, tag):
+        if data is None or \
+                _registry_header_entries(data, tag) is None:
+            # Only a registry carrying the header this
+            # tool writes at creation may be appended
+            # to, rewritten, or pruned. A headerless
+            # file that merely parses as records is
+            # workspace content: writing the header
+            # over its records would promote them to
+            # deletion authority on the next run, so
+            # it is left exactly as it sits.
             os.close(fd)
             return None, None
         return fd, _stat_id(bound)
@@ -1098,7 +1107,7 @@ def _registry_prune(dir_fd, tag, input_ids=None) -> None:
     exists (a retained copy, an interrupted run's
     staging) stay recorded for the next sweep.
     """
-    own = _registry_read(dir_fd, tag)
+    own = _registry_read(dir_fd, tag, sweep=True)
     _registry_rewrite(dir_fd, tag, {
         name: entry_id
         for name, entry_id in own.items()
@@ -1199,6 +1208,44 @@ def _publish_replacement(dir_fd, staged_fd, staged_id,
         except OSError:
             pass
 
+    # The exchange acts on names, so both names
+    # must still hold their bound inodes at the
+    # swap: re-verify them as the last step
+    # before exchanging. A scratch name a peer
+    # already replaced is a failed staging (the
+    # caller's restage mints a fresh name), never
+    # a substitute to exchange in; a destination
+    # a peer already replaced is a competing
+    # update that stays where it sits, with the
+    # previous page under its backup name. The
+    # one-syscall window between this verify and
+    # the swap cannot be closed by name-based
+    # exchange, and an entry appearing at the
+    # canonical path inside it is indistinguishable
+    # from a competing update installed just after
+    # the swap — both are another writer's entry
+    # and are preserved as such below, with no
+    # success receipt issued for either.
+    try:
+        named = os.stat(publish_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+        staged_named = _stat_id(named) == staged_id
+    except OSError:
+        staged_named = False
+    if not staged_named:
+        drop_publish_name()
+        return "failed", None
+    try:
+        named = os.stat(page_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+        destination_moved = _stat_id(named) != backup_id
+    except FileNotFoundError:
+        destination_moved = False
+    except OSError:
+        destination_moved = True
+    if destination_moved:
+        drop_publish_name()
+        return "foreign", None
     if not _rename_exchange(dir_fd, publish_name, page_name):
         try:
             os.stat(page_name, dir_fd=dir_fd,
@@ -1224,7 +1271,136 @@ def _publish_replacement(dir_fd, staged_fd, staged_id,
         pub_id = _stat_id(os.stat(publish_name, dir_fd=dir_fd,
                                   follow_symlinks=False))
     except OSError:
-        return "foreign_moved", publish_name
+        return "foreign_moved", _retain_captured(
+            dir_fd, publish_name, tag)
+    _registry_add(dir_fd, tag, publish_name, pub_id,
+                  input_ids)
+    if page_id == staged_id and pub_id == backup_id:
+        return "published", publish_name
+    if pub_id == backup_id:
+        # The destination holds a foreign entry: a
+        # competing update installed after the swap
+        # (or a substitute swapped under the publish
+        # name in the residual window before it —
+        # the two are indistinguishable, and both
+        # are another writer's entry). It stays
+        # where it sits; the previous page is under
+        # the publish name and its backup name, and
+        # no success receipt is issued.
+        return "foreign", publish_name
+    if page_id == staged_id:
+        # A competing update was exchanged out: put
+        # it back at the canonical path. Reversing
+        # the exchange would swap whatever the
+        # canonical name holds at that later instant
+        # — a newer page installed after the stat
+        # above would be displaced to the publish
+        # name — so the competing entry is bound by
+        # descriptor and verified restorable before
+        # the staged page is captured, then restored
+        # without replacing anything: regular files
+        # link back from the bound descriptor, and
+        # entries that cannot be linked (a
+        # directory) return by no-replace rename
+        # while the canonical name is free.
+        competing_id = pub_id
+        try:
+            competing_fd = os.open(
+                publish_name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd)
+        except OSError:
+            competing_fd = None
+        competing_reg = False
+        if competing_fd is not None:
+            try:
+                bound = os.fstat(competing_fd)
+                if _stat_id(bound) != competing_id:
+                    os.close(competing_fd)
+                    competing_fd = None
+                else:
+                    competing_reg = stat.S_ISREG(bound.st_mode)
+            except OSError:
+                os.close(competing_fd)
+                competing_fd = None
+        if competing_fd is None:
+            # A symlink cannot be opened without
+            # following it: bind it by the identity
+            # its name still holds, which the
+            # restore below re-verifies before
+            # installing anything. An entry that
+            # cannot be bound either way keeps the
+            # staged page installed and is retained
+            # rather than freed for an unverified
+            # restore.
+            try:
+                named = os.stat(publish_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                bound_by_name = _stat_id(named) == competing_id
+            except OSError:
+                bound_by_name = False
+            if not bound_by_name:
+                return "foreign_moved", _retain_captured(
+                    dir_fd, publish_name, tag)
+        try:
+            cap_status, cap_name = _capture_owned(
+                dir_fd, page_name, staged_id, tag, input_ids)
+            restored = False
+            if cap_status in ("captured", "gone"):
+                if competing_reg:
+                    restored = _link_fd_into(
+                        competing_fd, page_name, dir_fd,
+                        competing_id)
+                else:
+                    restored = _restore_captured(
+                        dir_fd, publish_name, page_name,
+                        competing_id)
+                if not restored:
+                    # The competing entry could not go
+                    # back (a newer entry took the
+                    # canonical name, or the restore
+                    # is unavailable): re-link the
+                    # staged page so the canonical
+                    # path is not left absent, and
+                    # retain the competing entry. The
+                    # link is no-replace, so a newer
+                    # entry is never overwritten.
+                    _link_fd_into(staged_fd, page_name,
+                                  dir_fd, staged_id)
+        finally:
+            if competing_fd is not None:
+                os.close(competing_fd)
+        if cap_status in ("captured", "gone") and restored:
+            try:
+                named = os.stat(publish_name,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) == competing_id:
+                    os.unlink(publish_name,
+                              dir_fd=dir_fd)
+            except OSError:
+                pass
+            if cap_name is not None:
+                try:
+                    named = os.stat(cap_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                    if _stat_id(named) == staged_id:
+                        os.unlink(cap_name,
+                                  dir_fd=dir_fd)
+                except OSError:
+                    pass
+            return "foreign", None
+        return "foreign_moved", _retain_captured(
+            dir_fd, publish_name, tag)
+    # The destination holds a third entry and the
+    # publish name holds the exchanged-out one:
+    # moving the destination now could displace
+    # the newest update, so it stays and the
+    # exchanged-out entry is retained under an
+    # operator recovery name.
+    return "foreign_moved", _retain_captured(
+        dir_fd, publish_name, tag)
     _registry_add(dir_fd, tag, publish_name, pub_id,
                   input_ids)
     if page_id == staged_id and pub_id == backup_id:
@@ -1764,6 +1940,138 @@ def _restore_from_copy(dir_fd, page_name, backup_fd, tag,
                 pass
 
 
+def _unlink_backup_if_redundant(dir_fd, page_name,
+                                backup_name, backup_id,
+                                tag,
+                                page_must_hold_backup=True) -> bool:
+    """Drop the backup name only while it is redundant.
+
+    The backup link is redundant only while the
+    previous page still sits at the destination:
+    by default the destination must still hold
+    the backup inode itself. A rollback that
+    restored the previous page through a verified
+    copy has already established redundancy and
+    passes page_must_hold_backup=False; the
+    rename-verify-unlink below still binds the
+    removal to the inspected backup inode.
+    Stating the backup name and then unlinking
+    that same name would delete a substitute
+    planted between the two calls, so the name is
+    first renamed to a random scratch name: the
+    entry verified there is the entry unlinked,
+    and a mismatch is renamed back without
+    replacing anything (or retained under a
+    recovery name when the backup name was taken
+    meanwhile). True only when the verified
+    backup entry was the one removed.
+    """
+    if backup_name is None or backup_id is None:
+        return False
+    if page_must_hold_backup:
+        try:
+            named = os.stat(page_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if _stat_id(named) != backup_id:
+                return False
+        except OSError:
+            return False
+    scratch = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
+    if not _rename_noreplace(dir_fd, backup_name, scratch):
+        # No-replace rename unavailable (or the
+        # scratch name is taken): a plain rename
+        # onto a verified-absent random name moves
+        # the same entry atomically.
+        try:
+            os.stat(scratch, dir_fd=dir_fd,
+                    follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        try:
+            os.rename(backup_name, scratch,
+                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except OSError:
+            return False
+    try:
+        held = os.stat(scratch, dir_fd=dir_fd,
+                       follow_symlinks=False)
+        verified = _stat_id(held) == backup_id
+        if verified and page_must_hold_backup:
+            named = os.stat(page_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            verified = _stat_id(named) == backup_id
+    except OSError:
+        verified = False
+    if verified:
+        try:
+            os.unlink(scratch, dir_fd=dir_fd)
+            return True
+        except OSError:
+            return False
+    # The renamed entry is not the backup, or the
+    # destination no longer holds the previous
+    # page and this entry may be its last name:
+    # put it back without replacing anything, or
+    # keep it under a recovery name.
+    if not _rename_noreplace(dir_fd, scratch, backup_name):
+        try:
+            os.stat(backup_name, dir_fd=dir_fd,
+                    follow_symlinks=False)
+            _retain_captured(dir_fd, scratch, tag)
+        except FileNotFoundError:
+            try:
+                os.rename(scratch, backup_name,
+                          src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError:
+                _retain_captured(dir_fd, scratch, tag)
+        except OSError:
+            _retain_captured(dir_fd, scratch, tag)
+    return False
+
+
+def _previous_page_recovery_name(dir_fd, backup_name,
+                                 backup_id, backup_fd, tag,
+                                 captured_name=None):
+    """A verified name holding the previous page, or None.
+
+    The backup name and a capture name are named
+    only while they still hold the backup inode;
+    when both are lost, the previous page is
+    retained from its recovery descriptor and the
+    retained name is verified against the
+    retention's own identity. None means the
+    previous page could not be kept under a
+    verified name, and callers must say so
+    instead of naming a file that is not there.
+    """
+    if backup_id is not None:
+        for candidate in (backup_name, captured_name):
+            if candidate is None:
+                continue
+            try:
+                named = os.stat(candidate, dir_fd=dir_fd,
+                                follow_symlinks=False)
+            except OSError:
+                continue
+            if _stat_id(named) == backup_id:
+                return candidate
+    if backup_fd is not None and backup_id is not None:
+        retained, retained_id = _retain_backup_name(
+            dir_fd, backup_fd, backup_id, tag)
+        if retained is not None:
+            try:
+                named = os.stat(retained, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) == retained_id:
+                    return retained
+            except OSError:
+                pass
+    return None
+
+
 def _rollback_publication(dir_fd, page_name, owned_id,
                           backup_name, backup_id,
                           backup_fd=None, input_ids=None) -> str:
@@ -1885,14 +2193,14 @@ def _rollback_publication(dir_fd, page_name, owned_id,
             os.close(backup_fd)
 
     def drop_backup_name():
-        if backup_name is not None:
-            try:
-                named = os.stat(backup_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                if _stat_id(named) == backup_id:
-                    os.unlink(backup_name, dir_fd=dir_fd)
-            except OSError:
-                pass
+        # Called only after the previous page was
+        # restored at the destination (by link or
+        # by verified copy), so redundancy is
+        # established; the helper still binds the
+        # unlink to the inspected backup inode.
+        _unlink_backup_if_redundant(
+            dir_fd, page_name, backup_name, backup_id, tag,
+            page_must_hold_backup=False)
 
     if owned_id is None:
         close_backup()
@@ -2104,7 +2412,6 @@ def main(argv) -> int:
                 try:
                     own = _registry_read(dir_fd, tag,
                                          sweep=True)
-                    recorded = _registry_read(dir_fd, tag)
                     for entry in os.listdir(dir_fd):
                         try:
                             st = os.stat(
@@ -2146,7 +2453,7 @@ def main(argv) -> int:
                                 pass
                     _registry_rewrite(dir_fd, tag, {
                         name: entry_id
-                        for name, entry_id in recorded.items()
+                        for name, entry_id in own.items()
                         if _registry_entry_live(
                             dir_fd, name, entry_id)},
                         input_ids)
@@ -2333,47 +2640,39 @@ def main(argv) -> int:
                                     break
                                 if status == "foreign":
                                     # The previous page must
-                                    # stay reachable by name:
-                                    # under the capture name
-                                    # while the backup name
-                                    # holds it, as the backup
-                                    # itself when that name
-                                    # was lost, or re-linked
-                                    # from the recovery
-                                    # descriptor.
-                                    backup_holds = False
-                                    if backup_name is not None:
-                                        try:
-                                            named = os.stat(
-                                                backup_name,
-                                                dir_fd=dir_fd,
-                                                follow_symlinks=False)
-                                            backup_holds = \
-                                                _stat_id(named) == \
-                                                backup_id
-                                        except OSError:
-                                            pass
-                                    if not backup_holds:
-                                        if captured_name is \
-                                                not None:
-                                            backup_name = \
-                                                captured_name
-                                            captured_name = None
-                                        elif backup_fd is not None:
-                                            retained, _rid = \
-                                                _retain_backup_name(
-                                                    dir_fd,
-                                                    backup_fd,
-                                                    backup_id,
-                                                    tag)
-                                            if retained is not None:
-                                                backup_name = \
-                                                    retained
+                                    # stay reachable by a
+                                    # verified name: its
+                                    # backup name, the
+                                    # capture name while it
+                                    # holds the backup
+                                    # inode, or a copy
+                                    # retained from the
+                                    # recovery descriptor.
+                                    # When none can be
+                                    # verified, the error
+                                    # says so instead of
+                                    # naming a missing file.
+                                    recovery_name = \
+                                        _previous_page_recovery_name(
+                                            dir_fd, backup_name,
+                                            backup_id, backup_fd,
+                                            tag, captured_name)
+                                    if recovery_name is not None:
+                                        backup_name = \
+                                            recovery_name
+                                        kept = ("the previous "
+                                                "page is kept "
+                                                f"as {recovery_name}")
+                                    else:
+                                        kept = ("the previous "
+                                                "page could not "
+                                                "be retained "
+                                                "under a "
+                                                "verified name")
                                     raise OSError(
                                         "destination changed "
                                         "before publication; "
-                                        "the previous page is "
-                                        f"kept as {backup_name}")
+                                        f"{kept}")
                                 if status == "foreign_moved":
                                     # The captured name
                                     # may hold the
@@ -2389,29 +2688,11 @@ def main(argv) -> int:
                                     # from the recovery
                                     # descriptor before
                                     # it closes.
-                                    recovery_name = None
-                                    if backup_name is not None:
-                                        try:
-                                            named = os.stat(
-                                                backup_name,
-                                                dir_fd=dir_fd,
-                                                follow_symlinks=False)
-                                            if _stat_id(named) == \
-                                                    backup_id:
-                                                recovery_name = \
-                                                    backup_name
-                                        except OSError:
-                                            pass
-                                    if recovery_name is None \
-                                            and backup_fd \
-                                            is not None:
-                                        retained, _rid = \
-                                            _retain_backup_name(
-                                                dir_fd,
-                                                backup_fd,
-                                                backup_id,
-                                                tag)
-                                        recovery_name = retained
+                                    recovery_name = \
+                                        _previous_page_recovery_name(
+                                            dir_fd, backup_name,
+                                            backup_id, backup_fd,
+                                            tag)
                                     if recovery_name is not None:
                                         backup_name = \
                                             recovery_name
@@ -2447,6 +2728,23 @@ def main(argv) -> int:
                                         captured_name = \
                                             attempt_name
                                     if status != "captured":
+                                        recovery_name = \
+                                            _previous_page_recovery_name(
+                                                dir_fd, backup_name,
+                                                backup_id,
+                                                backup_fd, tag)
+                                        if recovery_name is not None:
+                                            backup_name = \
+                                                recovery_name
+                                            kept = ("the previous "
+                                                    "page is kept "
+                                                    f"as {recovery_name}")
+                                        else:
+                                            kept = ("the previous "
+                                                    "page could not "
+                                                    "be retained "
+                                                    "under a "
+                                                    "verified name")
                                         if status == \
                                                 "foreign_moved":
                                             raise OSError(
@@ -2456,15 +2754,11 @@ def main(argv) -> int:
                                                 "competing entry "
                                                 "is kept as "
                                                 f"{captured_name} "
-                                                "and the previous "
-                                                "page as "
-                                                f"{backup_name}")
+                                                f"and {kept}")
                                         raise OSError(
                                             "destination changed "
                                             "before publication; "
-                                            "the previous page "
-                                            "is kept as "
-                                            f"{backup_name}")
+                                            f"{kept}")
                                     if _link_fd_into(
                                             staged_fd, page_name,
                                             dir_fd, staged_id):
@@ -2801,20 +3095,9 @@ def main(argv) -> int:
                         # substitution that made the
                         # backup validation fail and
                         # sent execution here.
-                        try:
-                            named = os.stat(
-                                page_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                            held = os.stat(
-                                backup_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                            if _stat_id(named) == backup_id \
-                                    and _stat_id(held) == \
-                                    backup_id:
-                                os.unlink(backup_name,
-                                          dir_fd=dir_fd)
-                        except OSError:
-                            pass
+                        _unlink_backup_if_redundant(
+                            dir_fd, page_name, backup_name,
+                            backup_id, tag)
                     _registry_prune(dir_fd, tag, input_ids)
                     raise
                 finally:
