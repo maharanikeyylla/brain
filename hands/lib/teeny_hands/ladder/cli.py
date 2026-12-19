@@ -194,6 +194,23 @@ def _confirmed_rejection(op: str, repo: str) -> bool:
     return isinstance(outcome, dict) and outcome.get("outcome") in ("failed", "not_sent")
 
 
+def _proven_unpublished(op: Any, repo: Any) -> bool:
+    """Whether the create ledger proves this
+    operation never published: a recorded
+    rejection, a refusal recorded unsent, or no
+    ledger row at all — every create the hand
+    sends first writes its intent row, so a
+    readable ledger without one proves no POST
+    was sent. An uncertain or opened outcome, or
+    an unreadable ledger, proves nothing."""
+    from ..gh import actions  # noqa: PLC0415
+    try:
+        outcome = actions.create_outcome({"repo": repo, "nonce": op})
+    except Exception:  # noqa: BLE001 - an unreadable ledger proves nothing
+        return False
+    return isinstance(outcome, dict) and outcome.get("outcome") in ("failed", "not_sent", "no_record")
+
+
 def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
     from ..gh import actions, client  # noqa: PLC0415
 
@@ -227,6 +244,7 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
             pending = conn.execute(
                 "SELECT id, at, fence, repo, title, body, op, fingerprint FROM fence_proposal_pending "
                 "ORDER BY id ASC LIMIT 1").fetchone()
+            send_repo = None
             if pending is not None:
                 pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
                 try:
@@ -243,13 +261,16 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     # its reservation. A rehearsal retires
                     # nothing: deleting the row would change
                     # stored state during a preview, so the
-                    # preview reconciles the row as stored
-                    # (and meets the same rejection) while a
-                    # live retry does the cleanup.
+                    # preview reconciles the proposal under
+                    # the corrected repository the live
+                    # retry would use, while the row stands
+                    # for that retry's cleanup.
                     if not hand.dry_run():
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                         pending = None
+                    else:
+                        send_repo = repo
             if pending is not None:
                 pid, pat, pfence, prepo, ptitle, pbody, pop, pfingerprint = pending
                 # The same proposal retrying — every
@@ -267,34 +288,36 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                     pfingerprint == _fingerprint(fields) if pfingerprint
                     else pfence == fields["fence"] and ptitle == issue["title"])
                 send_body = issue["body"] if same else pbody
+                if send_repo is None:
+                    send_repo = prepo
                 try:
-                    got = actions.open_issue({"repo": prepo, "title": ptitle, "body": send_body, "op": pop}, gh)
+                    got = actions.open_issue({"repo": send_repo, "title": ptitle, "body": send_body, "op": pop}, gh)
                 except Exception as exc:
-                    # A confirmed rejection (the hand
-                    # ledgered open-issue-failed) proves
-                    # the pending proposal never
-                    # published: release the reservation
-                    # so corrected words can go, instead
-                    # of replaying the rejected text
-                    # forever. A guard refusal is just
-                    # as definitive on this path: the
-                    # hand re-raises Refused only after
-                    # its read-only reconciliation
-                    # proves no earlier create stands,
-                    # so the refused draft published
-                    # nothing and no ledger row will
-                    # ever confirm it — keeping the
-                    # reservation would replay the same
-                    # refused words forever. An
-                    # uncertain outcome keeps it
-                    # reserved. A rehearsal releases
+                    # Only a proven unpublished outcome
+                    # releases the reservation: the
+                    # exception class alone proves
+                    # nothing — a cap refusal raises
+                    # Refused before the ledger is even
+                    # read, and a guard refusal whose
+                    # reconciliation stayed uncertain
+                    # re-raises with the earlier create
+                    # still possibly standing. The
+                    # ledger reconciliation decides: a
+                    # recorded rejection, a refusal
+                    # recorded unsent, or no intent row
+                    # at all (every sent create writes
+                    # one first) proves nothing
+                    # published, so corrected words can
+                    # go instead of replaying the
+                    # refused text forever. An uncertain
+                    # or opened outcome keeps the
+                    # reservation. A rehearsal releases
                     # nothing: deleting the row would
                     # change stored state during a
                     # preview, so the preview's own error
                     # is the answer and a live retry does
                     # the cleanup.
-                    if not hand.dry_run() and (isinstance(exc, hand.Refused)
-                                               or _confirmed_rejection(pop, prepo)):
+                    if not hand.dry_run() and _proven_unpublished(pop, prepo):
                         with hand.transaction(conn):
                             conn.execute("DELETE FROM fence_proposal_pending WHERE id = ?", (pid,))
                         raise hand.HandError(
@@ -302,7 +325,7 @@ def propose(_args: Any, body: Any, gh: Any = None) -> Mapping[str, Any]:
                             "released, so a corrected proposal may go") from None
                     raise
                 if got.get("dry_run"):
-                    return {"dry_run": True, "would_open_issue": prepo, "label": LABEL, "fence": pfence,
+                    return {"dry_run": True, "would_open_issue": send_repo, "label": LABEL, "fence": pfence,
                             "title": got["title"], "body": got["body"]}
                 if got.get("open_uncertain") or got.get("open_not_sent"):
                     raise hand.HandError("whether GitHub accepted the pending fence proposal is still "

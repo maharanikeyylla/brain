@@ -535,6 +535,25 @@ def _starttime_of(pid: str) -> str | None:
         return None
 
 
+def _pid_alive(pid: int) -> bool | None:
+    """Whether a process exists, without /proc:
+    signal 0 reaches no handler, it only asks the
+    kernel — a jailed client can ask it where a
+    jail grants no /proc. True when the process
+    stands (or stands beyond this uid's reach),
+    False when it is gone, None when even that
+    cannot be told."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
 def _call(path: str, body: dict) -> dict:
     url = _broker_file(".broker-url").read_text().strip()
     token = _broker_file(".broker-token").read_text().strip()
@@ -588,6 +607,23 @@ def _call(path: str, body: dict) -> dict:
                 return {"status": "error", "client_error": "not_sent",
                         "error": "the broker instance behind the protected destination "
                                  "is gone; the tool token was not sent"}
+            if live is None:
+                # No start time could be read — the
+                # process is gone, or this jail grants
+                # no /proc. Liveness decides without
+                # /proc: a dead broker's stale
+                # readiness must never pass, while a
+                # live broker in a /proc-less jail
+                # still serves. Anything unverifiable
+                # refuses before any header is set.
+                try:
+                    alive = _pid_alive(int(pid))
+                except ValueError:
+                    alive = None
+                if alive is not True:
+                    return {"status": "error", "client_error": "not_sent",
+                            "error": "the broker instance behind the protected destination "
+                                     "could not be verified; the tool token was not sent"}
         if _recovery_bearing(path, body) and not os.environ.get("TEENY_BOX_TOKEN"):
             # Registration failed, so this run holds
             # no principal the broker could bind a

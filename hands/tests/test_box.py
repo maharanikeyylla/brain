@@ -168,6 +168,26 @@ class BrokerPortTest(Scratch):
         box.hand._ENV_CACHE = None
         self.assertEqual(box.broker_port(), 7790)
 
+    def test_the_destination_comes_from_one_verified_record(self):
+        # Port and instance are one record's two
+        # fields: a broker that stops between two
+        # reads must never leave its port behind
+        # without the instance, and an
+        # unverifiable record names no destination
+        # at all. The fixed-port path keeps its
+        # instance None by design.
+        import unittest.mock
+        instance = f"{os.getpid()}:{box._starttime(os.getpid())}"
+        with unittest.mock.patch.object(box, "_broker_record",
+                                        side_effect=[(45678, instance), None]) as record:
+            self.assertEqual(box.broker_destination(), (45678, instance))
+            record.assert_called_once()
+        with unittest.mock.patch.object(box, "_broker_record", return_value=None):
+            self.assertEqual(box.broker_destination(), (None, None))
+        self.settings(BOX="1", BROKER_PORT="7790")
+        box.hand._ENV_CACHE = None
+        self.assertEqual(box.broker_destination(), (7790, None))
+
 
 class BrokerClientInstanceTest(Scratch):
     """At send time the boxed client re-verifies
@@ -215,6 +235,45 @@ class BrokerClientInstanceTest(Scratch):
         self.assertEqual(out["client_error"], "not_sent")
         opener.assert_not_called()
 
+    def test_a_dead_brokers_stale_readiness_receives_no_token(self):
+        # The broker died without clearing its
+        # readiness: the record still names its
+        # port and instance, but the process is
+        # gone — with no /proc to read a start
+        # time from, liveness alone must refuse
+        # the call before any header is set, so
+        # whatever bound the released port next
+        # receives nothing.
+        import subprocess as sp
+        proc = sp.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        dead = f"{proc.pid}:1"
+        os.environ["TEENY_BROKER_INSTANCE"] = dead
+        self.ready(f"45678 {proc.pid} 1\n")
+        with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
+                unittest.mock.patch.object(self.client.urllib.request, "build_opener") as opener:
+            out = self.client._call("/gh", {"verb": "whoami", "args": {"recovery_nonce": "n"}})
+        self.assertEqual(out["client_error"], "not_sent")
+        opener.assert_not_called()
+
+    def test_a_live_broker_without_proc_still_sends(self):
+        # The control: a live broker in a jail
+        # that grants no /proc still serves — the
+        # start time is unreadable, but the
+        # process stands, so the call goes out.
+        pid, starttime = self.instance.split(":")
+        self.ready(f"45678 {pid} {starttime}\n")
+        reply = unittest.mock.Mock()
+        reply.read.return_value = b'{"status": "ok"}'
+        reply.__enter__ = unittest.mock.Mock(return_value=reply)
+        reply.__exit__ = unittest.mock.Mock(return_value=False)
+        opener = unittest.mock.Mock()
+        opener.open.return_value = reply
+        with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
+                unittest.mock.patch.object(self.client.urllib.request, "build_opener", return_value=opener):
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out, {"status": "ok"})
+
     def test_the_verified_instance_still_sends(self):
         pid, starttime = self.instance.split(":")
         self.ready(f"45678 {pid} {starttime}\n")
@@ -228,6 +287,52 @@ class BrokerClientInstanceTest(Scratch):
             out = self.client._call("/gh", {"verb": "whoami"})
         self.assertEqual(out, {"status": "ok"})
 
+
+
+class BrokerServeTest(Scratch):
+    """serve() clears .broker-ready before it
+    closes the listening socket: while readiness
+    still names the live instance, a boxed client
+    passes its checks and sends credentials to
+    the port, so the port is released only after
+    the record naming it is gone."""
+
+    def test_readiness_clears_before_the_socket_closes(self):
+        import unittest.mock
+        import broker
+        order = []
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        server.server_close.side_effect = lambda: order.append("close")
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker.mind_home, "write",
+                                           side_effect=lambda *a: order.append("ready")):
+            self.assertEqual(broker.serve(), 0)
+        self.assertEqual(order, ["ready", "close"])
+
+    def test_a_failed_readiness_write_falls_back_to_unlink(self):
+        import unittest.mock
+        import broker
+        order = []
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        server.server_close.side_effect = lambda: order.append("close")
+        ready = self.root / "state" / "home" / ".broker-ready"
+        ready.write_text("45678 1 1\n")
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker, "home", return_value=ready.parent), \
+                unittest.mock.patch.object(broker.mind_home, "write", side_effect=OSError("full")):
+            self.assertEqual(broker.serve(), 0)
+        self.assertFalse(ready.exists())
+        self.assertEqual(order, ["close"])
 
 
 @unittest.skipUnless(jail.available(), "this kernel has no Landlock (ABI 3) to jail with")

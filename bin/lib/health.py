@@ -2433,20 +2433,15 @@ def _issue_reopen_history(api: Any, owner: str, name: str,
     return None
 
 
-def _issue_was_renamed(repo: str, number: int) -> bool | None:
-    """Whether the issue's events carry a rename:
-    True when one stands, False when the whole
-    history reads without one, None when the
-    events cannot be read and nothing is proven.
-    A rename is how an issue is repurposed for
-    another incident; where two incidents' titles
-    can read identically, it is the evidence that
-    tells this incident's issue from theirs."""
-    from teeny_hands.gh.client import GitHubApi, split_repo
-    try:
-        owner, name = split_repo(repo)
-        api = GitHubApi.from_settings()
-    except Exception:  # noqa: BLE001 - unreadable proves nothing
+def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str) -> bool | None:
+    """Whether the issue's events carry a reopen
+    after the named closure: True when one stands
+    (the standing closure is a later one), False
+    when the whole history reads without one,
+    None when the events cannot be read and
+    nothing is proven."""
+    owed_stamp = _iso_stamp(closed_at)
+    if owed_stamp is None:
         return None
     for page in range(1, 101):
         try:
@@ -2456,11 +2451,71 @@ def _issue_was_renamed(repo: str, number: int) -> bool | None:
             return None
         if not isinstance(got, list):
             return None
-        if any(isinstance(event, Mapping) and event.get("event") == "renamed" for event in got):
-            return True
+        for event in got:
+            if isinstance(event, Mapping) and event.get("event") == "reopened":
+                stamp = _iso_stamp(event.get("created_at"))
+                if stamp is None:
+                    return None
+                if stamp > owed_stamp:
+                    return True
         if len(got) < 100:
             return False
     return None
+
+
+def _issue_rename_verdict(repo: str, number: int, raw_name: str, styled_name: str,
+                          since_stamp: str, current_title: str) -> str:
+    """What the issue's rename history proves:
+    "none" when the whole history reads without a
+    rename, "harmless" when renames stand but none
+    ties the issue to another incident and the
+    last one restored the standing title,
+    "repurposed" when a rename carried the issue
+    from another incident's alarm title, and
+    "unknown" when the events cannot be read or
+    cannot distinguish a harmless edit from a
+    repurposing. A rename alone is no proof: an
+    operator may edit a title and restore it, and
+    the issue still belongs to its incident."""
+    from teeny_hands.gh.client import GitHubApi, split_repo
+    try:
+        owner, name = split_repo(repo)
+        api = GitHubApi.from_settings()
+    except Exception:  # noqa: BLE001 - unreadable proves nothing
+        return "unknown"
+    renames: list[tuple[str, str]] = []
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
+                           query=(("per_page", "100"), ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing
+            return "unknown"
+        if not isinstance(got, list):
+            return "unknown"
+        for event in got:
+            if isinstance(event, Mapping) and event.get("event") == "renamed":
+                rename = event.get("rename")
+                if not isinstance(rename, Mapping):
+                    return "unknown"
+                renames.append((str(rename.get("from") or ""), str(rename.get("to") or "")))
+        if len(got) < 100:
+            break
+    else:
+        return "unknown"
+    if not renames:
+        return "none"
+    pattern = re.compile(r"Teeny's playbook (\S+) has failed \d+ runs in a row \(since (.+)\)")
+    for before, _after in renames:
+        match = pattern.fullmatch(before)
+        if match and (match.group(1) not in (raw_name, styled_name)
+                      or match.group(2) != since_stamp):
+            # The issue once stood under another
+            # incident's alarm title: it was
+            # repurposed, whatever it is called now.
+            return "repurposed"
+    if renames[-1][1] != current_title:
+        return "unknown"
+    return "harmless"
 
 
 # The openings of the recovery comments the health
@@ -3653,15 +3708,43 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         if ambiguous:
                             created = _iso_stamp(found.get("created_at"))
                             opened = alarm.get("opened_at")
-                            filed_here = (created is not None and _usable_stamp(opened)
-                                          and float(opened) - 300 <= created <= float(opened) + 3600)
-                            renamed = _issue_was_renamed(repo, int(number))
-                            if renamed:
+                            # The filing ties to this
+                            # incident by evidence, never
+                            # by assuming the first create
+                            # landed on time: a prompt
+                            # filing inside the alarm's
+                            # first hour, or the notice
+                            # body itself naming this
+                            # record's raw playbook and
+                            # its failing-since stamp — a
+                            # retry that filed hours later
+                            # carries that body still. A
+                            # late filing with neither is
+                            # not rejected forever in
+                            # silence: an operator must
+                            # confirm it.
+                            prompt = (created is not None and _usable_stamp(opened)
+                                      and float(opened) - 300 <= created <= float(opened) + 3600)
+                            body = found.get("body") if isinstance(found.get("body"), str) else ""
+                            body_ties = (f"of the {parts[1]} playbook" in body
+                                         and f"failing since: {_when(since)}" in body)
+                            filed_here = prompt or (body_ties and (created is None
+                                                                   or not _usable_stamp(opened)
+                                                                   or created >= float(opened) - 300))
+                            verdict = _issue_rename_verdict(repo, int(number), parts[1],
+                                                            styled_name, _when(since), title)
+                            if verdict == "repurposed":
                                 alarm["close_superseded_by_retitle"] = True
                                 return {"retitled": True,
                                         "issue_error": "the alarm issue was retitled for another incident "
                                                        "before its recovery close was sent, so it is left open"}
-                            bound = filed_here and renamed is False
+                            if (not filed_here and created is not None and _usable_stamp(opened)
+                                    and created > float(opened) + 3600):
+                                return {"issue_error": "the alarm issue was filed after this alarm opened "
+                                                       "and its filing cannot be tied to this incident; "
+                                                       "an operator must confirm it is this incident's issue "
+                                                       "before its recovery close"}
+                            bound = filed_here and verdict in ("none", "harmless")
         elif ref.startswith("cron:"):
             stamps = [alarm.get("opened_at")]
             try:
@@ -3929,6 +4012,35 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         and standing.get("closed_at") == owed_at) if isinstance(standing, Mapping) else False
         if (isinstance(standing, Mapping) and standing.get("state") == "closed"
                 and standing.get("title") == owed.get("title") and same_closure):
+            # The saved title and stamp alone never
+            # authorize this delayed dispatch: the
+            # event history must prove the standing
+            # closure is still the owed one — no
+            # reopen stands after it, so no later
+            # closure (an operator's, say) can be
+            # undone by this retry. Unreadable
+            # history dispatches nothing.
+            reopened_after = _reopened_after(api, owner, name, int(owed_number), str(owed_at))
+            if reopened_after is None:
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "reopening the retitled alarm issue could not be "
+                                       "verified; the next check tries again"}
+            if reopened_after:
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "the alarm issue was retitled for another incident and "
+                                       "the closure this close made can no longer be identified; "
+                                       "the issue may still be closed and reopening it stays "
+                                       "owed for an operator to settle"}
+            try:
+                fresh = api.issue(owner, name, int(owed_number))
+            except Exception:  # noqa: BLE001 - unverifiable: the obligation stands
+                fresh = None
+            if not (isinstance(fresh, Mapping) and fresh.get("state") == "closed"
+                    and fresh.get("title") == owed.get("title")
+                    and fresh.get("closed_at") == owed_at):
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "reopening the retitled alarm issue could not be "
+                                       "verified; the next check tries again"}
             try:
                 reply = api.reopen_issue(owner, name, int(owed_number))
             except Exception:  # noqa: BLE001 - the obligation stands for the next check
@@ -4538,7 +4650,9 @@ def _settle_model_record(state: Json, alarm: Json, now: float, holds: int, error
             _publish_owed_model_alarm(state, alarm, now, holds, errors)
             _recovered_once(alarm, first, recovered_at, holds, errors,
                             f"the alarm's GitHub notice could not be filed ({alarm['issue_error']});"
-                            " the next check tries again.")
+                            + (f" the guard currently refuses the notice ({alarm['issue_refusal']});"
+                               if alarm.get("issue_refusal") else "")
+                            + " the next check tries again.")
             return False
     _publish_owed_model_alarm(state, alarm, now, holds, errors)
     closed = _close_issue(alarm, f"The model answers again. It was not answering for {down}. Closing.",
@@ -5431,9 +5545,11 @@ def _watch_crons(state: Json, now: float, provider_back: bool = False) -> Json:
         out["cron_pending_recovery"] = len(pending)
     state["cron_alarm"] = alarm
     if alarm:
-        out.update(cron_issue=_confirmed_issue(alarm), cron_issue_error=alarm.get("issue_error"))
+        out.update(cron_issue=_confirmed_issue(alarm), cron_issue_error=alarm.get("issue_error"),
+                   cron_issue_refusal=alarm.get("issue_refusal"))
     elif pending:
-        out.update(cron_issue=_confirmed_issue(pending[0]), cron_issue_error=pending[0].get("issue_error"))
+        out.update(cron_issue=_confirmed_issue(pending[0]), cron_issue_error=pending[0].get("issue_error"),
+                   cron_issue_refusal=pending[0].get("issue_refusal"))
     return out
 
 
@@ -6404,14 +6520,16 @@ def check() -> Json:
                     # retries it instead of the incident
                     # ending unrecorded.
                     out.update(alarm="clear_pending", issue=_confirmed_issue(alarm),
-                               issue_error=alarm.get("issue_error"))
+                               issue_error=alarm.get("issue_error"),
+                               issue_refusal=alarm.get("issue_refusal"))
             state["alarm"] = alarm
             _, pending, settled = _drive_model_pendings(state, now, holds, errors, include_slot=False)
             if pending:
                 out["pending_recovery"] = len(pending)
                 if not alarm:
                     out.update(alarm="clear_pending", issue=_confirmed_issue(pending[0]),
-                               issue_error=pending[0].get("issue_error"))
+                               issue_error=pending[0].get("issue_error"),
+                               issue_refusal=pending[0].get("issue_refusal"))
             elif slot_settled:
                 out.update(alarm="cleared", issue=settled_issue)
             elif settled:

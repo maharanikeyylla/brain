@@ -273,6 +273,25 @@ def _broker_record() -> tuple[int, str] | None:
     return recorded, f"{pid}:{starttime}"
 
 
+def broker_destination() -> tuple[int | None, str | None]:
+    """The (port, instance) a boxed run may reach,
+    captured from one verified record: on the
+    ephemeral path the port and the instance are
+    the same _broker_record() result, so a broker
+    that stops between two reads can never leave
+    its port behind without the instance the
+    client re-verifies — an unverifiable record
+    names no destination at all, and boxed calls
+    are refused before anything is sent. The
+    fixed-port path needs no record: its instance
+    is None by design."""
+    configured = hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535)
+    if configured:
+        return configured, None
+    record = _broker_record()
+    return record if record is not None else (None, None)
+
+
 def broker_instance() -> str | None:
     """The verified broker instance ("pid:starttime")
     behind broker_port()'s ephemeral record, for
@@ -459,7 +478,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         jail._filter(network=closed)
     except jail.Unavailable as exc:
         return 1, {"ok": False, "error": f"{exc}: nothing was run"}
-    port = broker_port()
+    port, instance = broker_destination()
     ports = (() if port is None else (port,)) if closed else None
     limit = hand.number("BOX_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS, 1, MAX_TIMEOUT_SECS)
     locks = hand.state_dir() / "locks"
@@ -570,7 +589,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                # successor's predecessor record, and not
                # whatever bound the port after a stop.
                **({"TEENY_BROKER_URL": f"http://127.0.0.1:{port}"} if port else {}),
-               **({"TEENY_BROKER_INSTANCE": instance} if (instance := broker_instance()) else {})}
+               **({"TEENY_BROKER_INSTANCE": instance} if instance else {})}
         # An orphan of the tool is handed to this process, so it can be found.
         ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         old = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}

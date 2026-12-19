@@ -659,10 +659,12 @@ def _close_intent_at(repo: str, number: int, survivor: int,
     # retire a repair another checkpoint's witness
     # proves, so when the caller names the standing
     # closure the witness must match its stamp
-    # (within the same five-minute skew the callers
-    # allow), never merely predate the cutoff. A
-    # confirmed foreign witness still prevents
-    # reopening through that same check.
+    # exactly — both stamps are GitHub's closed_at,
+    # so no clock skew separates two closures a
+    # tolerance could confuse — never merely
+    # predate the cutoff. A confirmed foreign
+    # witness still prevents reopening through
+    # that same check.
     for at, sending_required, rec_owner, rec_nonce, recorded_prefix in intents:
         if at in cancelled or at > not_after or at in not_standing:
             continue
@@ -680,7 +682,7 @@ def _close_intent_at(repo: str, number: int, survivor: int,
             continue
         if witness_at > not_after:
             continue
-        if standing_closed_at is not None and abs(witness_at - standing_closed_at) > 300:
+        if standing_closed_at is not None and witness_at != standing_closed_at:
             continue
         return "found", at, rec_owner, dispatched.get(at), rec_nonce, witness, recorded_prefix
     return blocked

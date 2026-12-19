@@ -3073,7 +3073,7 @@ def resume(deadline: float) -> list[Json]:
                 # this beat still permits.
                 body = {**body, "op": op, "not_after": dt.datetime.fromtimestamp(
                     deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).isoformat(
-                    timespec="milliseconds").replace("+00:00", "Z")}
+                    timespec="microseconds").replace("+00:00", "Z")}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
             held_now = None
@@ -3140,6 +3140,7 @@ def resume(deadline: float) -> list[Json]:
                 except (OSError, QueueUnreadable):
                     pass  # the entry stands once; the queue is re-read next beat
                 continue
+            may_before = create_uncertain or bool(item.get("may_have_published"))
             if do == "open_issue" and held_now is None:
                 # Before every create retry sends, its
                 # charge is durable under the operation
@@ -3233,8 +3234,30 @@ def resume(deadline: float) -> list[Json]:
             # unsent for the next beat, exactly as a
             # hold retains it, uncertainty intact.
             if held_now is None and time.monotonic() >= deadline:
+                # The deadline skip is decided here,
+                # before any result is interpreted: a
+                # hold that expired during the writes
+                # above meets the same expiry refusal
+                # the pre-dispatch check raises — the
+                # skipped dispatch is never read as a
+                # success the mind already heard.
+                keep_limit_now = X_PAUSE_MAX_AGE_SECS if item.get("rule") == X_PAUSED else DEFERRED_MAX_AGE_SECS
+                if hand.now() - deferred_at >= keep_limit_now:
+                    held_by_now = item.get("rule") or PACED.get(do)
+                    if create_uncertain:
+                        raise ValueError("held an hour and whether GitHub accepted it is still unknown: "
+                                         "the issue may already have been published, so it was not sent again")
+                    if held_by_now == JUDGE_OUTAGE:
+                        raise ValueError("held an hour: the content guard's judge could not be reached "
+                                         "(a model outage, not your words), so it was not sent")
+                    if held_by_now == "open_not_sent":
+                        raise ValueError("held an hour: the hand could not record its intent, "
+                                         "so the issue was not sent")
+                    raise ValueError(f"{held_by_now or 'held'}: held {keep_limit_now // 60} minutes without going out; "
+                                     "too old to send as it was written")
                 held_now = (0, {"kept": "the beat ran out of time before dispatch"},
-                            {"deferred": True, "rule": item.get("rule") or PACED.get(do) or "deadline"})
+                            {"deferred": True, "deadline_skip": True,
+                             "rule": item.get("rule") or PACED.get(do) or "deadline"})
             code, out, paced = held_now or _send(do, name, argv, body, deadline,
                                                  charge=False if do == "open_issue" else not counted,
                                                  env=READ_ENV if hand.dry_run() and do == "open_issue" else None)
@@ -3245,7 +3268,7 @@ def resume(deadline: float) -> list[Json]:
             if held and hand.now() - deferred_at < keep:
                 entry.update(status="deferred", result=out)
                 since = _paused_since(item) if paced["rule"] != X_PAUSED else (_paused_since(item) or hand.now())
-                kept.append({**item, "rule": paced["rule"],
+                kept_item = {**item, "rule": paced["rule"],
                              **({"counted": True} if held_now is None and do in MIND_CAPS else {}),
                              **({"paused_at": since} if since is not None else {}),
                              # A retry that sent nothing does
@@ -3254,7 +3277,24 @@ def resume(deadline: float) -> list[Json]:
                              # the new deferral reason until
                              # the ledger proves an outcome.
                              **({"may_have_published": True}
-                                if create_uncertain or paced["rule"] == "open_uncertain" else {})})
+                                if create_uncertain or paced["rule"] == "open_uncertain" else {})}
+                if paced.get("deadline_skip"):
+                    # Dispatch never started, so the
+                    # kept item carries the publication
+                    # state from before this dispatch —
+                    # never the write-ahead uncertainty
+                    # the checkpoint set for a send that
+                    # did not happen. Earlier
+                    # uncertainty and the durable
+                    # admission charge ride unchanged.
+                    if settled_unsent:
+                        kept_item["rule"] = "open_not_sent"
+                        kept_item.pop("may_have_published", None)
+                    elif may_before:
+                        kept_item["may_have_published"] = True
+                    else:
+                        kept_item.pop("may_have_published", None)
+                kept.append(kept_item)
             else:
                 entry["paced"].pop("deferred", None)
                 final = out.get("result") if isinstance(out.get("result"), dict) else out
@@ -3482,8 +3522,24 @@ def resume(deadline: float) -> list[Json]:
                     retained = any(i.get("tick") == item.get("tick") and i.get("n") == item.get("n")
                                    and i.get("do") == do for i in _load_deferred())
                 except (OSError, QueueUnreadable):
-                    retained = False
-                if not retained:
+                    # An unreadable readback proves
+                    # neither retention nor absence: the
+                    # checkpoint may stand intact for
+                    # the next beat. The outcome stays
+                    # deferred and only its retention
+                    # is reported unverified — the
+                    # definite not-retained error below
+                    # stands only on a read that
+                    # confirms the item absent.
+                    retained = None
+                if retained is None:
+                    _report(str(item.get("tick")), item.get("n", 0),
+                            {"do": do, "status": "deferred", "intent": dict(intent),
+                             "result": {"error": f"the deferred queue cannot be read ({exc}); "
+                                                 "whether the outcome was kept for the next beat "
+                                                 "could not be verified"}},
+                            identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                elif not retained:
                     entry.update(status="error",
                                  result={"error": "the deferred queue could not keep "
                                                   "this outcome; it was not retained "
@@ -3494,6 +3550,17 @@ def resume(deadline: float) -> list[Json]:
                              "result": {"error": f"the deferred queue cannot be read ({exc}); "
                                                  "the outcome was not kept for the next beat"}},
                             identity=f"{item.get('tick')}:{item.get('n', 0)}:queue")
+                    # The error is final and absence is
+                    # confirmed: the item leaves `kept`,
+                    # so no later item's successful save
+                    # writes it back for a retry the
+                    # mind was told will not happen.
+                    for _kept_at in range(len(kept) - 1, -1, -1):
+                        if (kept[_kept_at].get("tick") == item.get("tick")
+                                and kept[_kept_at].get("n") == item.get("n")
+                                and kept[_kept_at].get("do") == do):
+                            del kept[_kept_at]
+                            break
     return results
 
 

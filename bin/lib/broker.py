@@ -2572,6 +2572,26 @@ def serve() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # Readiness dies before the socket does:
+        # while .broker-ready still names this
+        # instance, a boxed client passes its
+        # checks and sends credentials to the
+        # port — so the record is cleared first,
+        # and only then is the port released for
+        # whatever binds it next. A failed clear
+        # falls back to unlinking the record; if
+        # even that fails the socket still closes
+        # (this process is ending either way), and
+        # the stale record names an instance the
+        # client's liveness check refuses.
+        try:
+            mind_home.write((), ".broker-ready", "", 0o644)
+        except OSError:
+            try:
+                (home() / ".broker-ready").unlink(missing_ok=True)
+            except OSError:
+                print("[broker] could not clear .broker-ready before closing; "
+                      "clients fail closed on the dead instance", file=sys.stderr)
         server.server_close()
         # The record goes before the lock does, and
         # only while it still names this instance: a
@@ -2587,10 +2607,6 @@ def serve() -> int:
                 port_path.unlink(missing_ok=True)
         except OSError:
             pass  # the released lock already fails the record closed
-        try:
-            mind_home.write((), ".broker-ready", "", 0o644)
-        except OSError:
-            pass  # a stale readiness names a dead instance; clients fail closed on it
         if port_lock is not None:
             port_lock.close()
     return 0

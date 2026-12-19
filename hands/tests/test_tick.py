@@ -2335,15 +2335,18 @@ class TickTest(unittest.TestCase):
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["done"])
-        self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00.000Z")
+        self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00.000000Z")
         self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
 
     def test_the_replay_deadline_keeps_its_fractional_seconds(self):
         # A hold starting at a fractional moment
         # expires at that fractional moment: the
-        # hand receives the full timestamp, not a
-        # whole-second cutoff a fraction early.
-        item = self.held_issue(T0 + 0.75)
+        # hand receives the full timestamp to the
+        # microsecond, not a millisecond cutoff a
+        # fraction early — .750500 must not become
+        # .750, or the hand refuses a replay this
+        # beat still permits.
+        item = self.held_issue(T0 + 0.7505)
         self.at(600)
         seen = {}
 
@@ -2353,7 +2356,7 @@ class TickTest(unittest.TestCase):
 
         with mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand):
             self.tick_module.resume(time.monotonic() + 300)
-        self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00.750Z")
+        self.assertEqual(seen["body"]["not_after"], "2026-09-14T08:00:00.750500Z")
 
     def test_the_beat_deadline_is_rechecked_immediately_before_dispatch(self):
         # Admission and the checkpoint writes can
@@ -2385,6 +2388,75 @@ class TickTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in got], ["deferred"])
         self.assertEqual(len(self.tick_module._load_deferred()), 1)
 
+    def test_the_issue_deadline_is_rechecked_after_its_checkpoint(self):
+        # The live-issue twin of the reply deadline
+        # case: reconciliation returns normally,
+        # and the clock runs out only when the
+        # pre-send checkpoint is saved. No
+        # open-issue dispatch may start, and the
+        # same operation stays queued — without
+        # the write-ahead uncertainty a dispatch
+        # that never started must not carry.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op(item["tick"], item["n"], item["intent"])
+        self.tick_module._charge_admission("open_issue", op)
+        self.at(600)
+        clock = {"now": 1000.0}
+        real_save = self.tick_module._save_deferred
+
+        def slow_save(items):
+            real_save(items)
+            clock["now"] = 2000.0
+
+        def fake_run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "no_record"}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module.time, "monotonic", side_effect=lambda: clock["now"]), \
+                mock.patch.object(self.tick_module, "_save_deferred", side_effect=slow_save), \
+                mock.patch.object(self.tick_module, "_run_hand", side_effect=fake_run_hand), \
+                mock.patch.object(self.tick_module, "_send") as send:
+            got = self.tick_module.resume(1500.0)
+        send.assert_not_called()
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        queued = self.tick_module._load_deferred()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0].get("op"), op)
+        self.assertEqual(queued[0].get("rule"), "open_not_sent")
+        self.assertNotIn("may_have_published", queued[0])
+
+    def test_a_reply_whose_hold_expires_during_the_checkpoint_is_refused(self):
+        # The consume write crosses both the beat
+        # deadline and the reply's hold expiry:
+        # dispatch is skipped, and the skipped
+        # reply must meet the expiry refusal —
+        # never a done the mind reads as sent.
+        item = {"tick": "t", "n": 0, "do": "reply_x",
+                "intent": {"do": "reply_x", "to": "111", "text": "words"},
+                "deferred_at": T0, "rule": "paced"}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([item])
+        self.at(3590)
+        clock = {"now": 1000.0}
+        real_save = self.tick_module._save_deferred
+
+        def slow_save(items):
+            real_save(items)
+            clock["now"] = 2000.0
+            self.at(3610)
+
+        with mock.patch.object(self.tick_module.time, "monotonic", side_effect=lambda: clock["now"]), \
+                mock.patch.object(self.tick_module, "_save_deferred", side_effect=slow_save), \
+                mock.patch.object(self.tick_module, "_send") as send:
+            got = self.tick_module.resume(1500.0)
+        send.assert_not_called()
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(self.tick_module._load_deferred(), [])
+
     def test_a_held_replay_whose_reinsertion_fails_is_not_called_deferred(self):
         # Dispatch consumed the reply from the
         # queue; the hand holds it again, but the
@@ -2415,6 +2487,81 @@ class TickTest(unittest.TestCase):
             got = self.tick_module.resume(time.monotonic() + 300)
         self.assertEqual([r["status"] for r in got], ["error"])
         self.assertIn("not retained", got[0]["result"]["error"])
+
+    def test_a_reply_reported_not_retained_is_not_requeued_by_a_later_save(self):
+        # The first reply's reinsertion fails and
+        # its absence is confirmed: the error is
+        # final, so the reply leaves the kept list
+        # and the second item's successful save
+        # must not write it back for a retry the
+        # mind was told will not happen.
+        first = {"tick": "t", "n": 0, "do": "reply_x",
+                 "intent": {"do": "reply_x", "to": "111", "text": "words"},
+                 "deferred_at": T0, "rule": "paced"}
+        second = {"tick": "t", "n": 1, "do": "reply_x",
+                  "intent": {"do": "reply_x", "to": "222", "text": "more"},
+                  "deferred_at": T0, "rule": "paced"}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([first, second])
+        self.at(60)
+        real_save = self.tick_module._save_deferred
+        calls = {"n": 0}
+
+        def failing_save(items):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            real_save(items)
+
+        held = (0, {"held": True}, {"deferred": True, "rule": "paced"})
+        with mock.patch.object(self.tick_module, "_save_deferred", side_effect=failing_save), \
+                mock.patch.object(self.tick_module, "_send", return_value=held):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["error", "deferred"])
+        queued = self.tick_module._load_deferred()
+        self.assertEqual([(i["n"], i["do"]) for i in queued], [(1, "reply_x")])
+
+    def test_an_unreadable_readback_keeps_the_outcome_deferred(self):
+        # The final save fails and the readback
+        # cannot be read either: retention is
+        # unverified, not disproven — the outcome
+        # stays deferred for the next beat instead
+        # of being reported not retained.
+        item = {"tick": "t", "n": 0, "do": "reply_x",
+                "intent": {"do": "reply_x", "to": "111", "text": "words"},
+                "deferred_at": T0, "rule": "paced"}
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tick_module._save_deferred([item])
+        self.at(60)
+        real_save = self.tick_module._save_deferred
+        real_load = self.tick_module._load_deferred
+        saves = {"n": 0}
+        loads = {"n": 0}
+
+        def failing_save(items):
+            saves["n"] += 1
+            if saves["n"] >= 2:
+                raise OSError("disk full")
+            real_save(items)
+
+        def failing_load():
+            loads["n"] += 1
+            if loads["n"] >= 2:
+                raise self.tick_module.QueueUnreadable("torn")
+            return real_load()
+
+        held = (0, {"held": True}, {"deferred": True, "rule": "paced"})
+        with mock.patch.object(self.tick_module, "_save_deferred", side_effect=failing_save), \
+                mock.patch.object(self.tick_module, "_load_deferred", side_effect=failing_load), \
+                mock.patch.object(self.tick_module, "_send", return_value=held):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["deferred"])
 
     def test_a_checkpoint_counted_without_a_charge_is_charged_on_replay(self):
         # A beat stopped between the dispatch checkpoint
