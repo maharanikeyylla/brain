@@ -923,7 +923,7 @@ class AuditPageTest(unittest.TestCase):
             summary(files=[".tmp-evidence.tmp", "notes.txt"])))
         (folder / ".bak-operator.tmp").write_text("kept\n")
         (folder / ".tmp-otherscratch.tmp").write_text("other\n")
-        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()
         abandoned = folder / f".tmp-{tag}-0123456789ab.tmp"
         abandoned.write_text("own\n")
         st = abandoned.stat()
@@ -1045,7 +1045,7 @@ class AuditPageTest(unittest.TestCase):
         # entry whose inode survives under another name
         # is reconciled.
         (self.root / "audit-page").mkdir()
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         out = self.root / "audit-page"
         (out / f".tmp-{tag}-notes.tmp").write_text("foreign\n")
         (out / f".tmp-{tag}-abcdef012345.tmp").write_text("planted\n")
@@ -1665,7 +1665,7 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in bound_files),
             [".audit-page-published-"
-             + hashlib.sha256(b"eia-audit.md").hexdigest()[:8],
+             + hashlib.sha256(b"eia-audit.md").hexdigest(),
              "eia-audit.md"])
 
     def test_fifo_manifest_exits_3_without_blocking(self):
@@ -2374,7 +2374,7 @@ class AuditPageTest(unittest.TestCase):
         # pathname: registry writes check identity
         # first, so the evidence bytes survive the
         # run untouched.
-        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()
         registry_name = f".own-{tag}.tmp"
         folder = self.root / "audit-page"
         folder.mkdir()
@@ -2402,7 +2402,7 @@ class AuditPageTest(unittest.TestCase):
         # the evidence guard too, so the verified
         # bytes survive and a third run still passes
         # its hash gate.
-        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()
         registry_name = f".own-{tag}.tmp"
         folder = self.root / "audit-page"
         folder.mkdir()
@@ -2436,7 +2436,7 @@ class AuditPageTest(unittest.TestCase):
         # the empty-registry rewrite must not unlink
         # the link, and the next run's hash gate
         # still passes.
-        tag = hashlib.sha256(b"audit-page.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"audit-page.md").hexdigest()
         registry_name = f".own-{tag}.tmp"
         folder = self.root / "audit-page"
         folder.mkdir()
@@ -2615,7 +2615,7 @@ class AuditPageTest(unittest.TestCase):
         # registry proof is not this tool's scratch
         # to reconcile: the sweep leaves both names
         # in place.
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         out = self.root / "audit-page"
         out.mkdir()
         trash = out / f".trash-{tag}-abcdef012345.tmp"
@@ -2761,7 +2761,7 @@ class AuditPageTest(unittest.TestCase):
         import stat as stat_mod
         (self.root / "audit-page").mkdir()
         out = self.root / "audit-page"
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         registry = out / f".own-{tag}.tmp"
         registry.write_text("notes\n")
         result = self.run_tool("eia-audit")
@@ -2785,7 +2785,7 @@ class AuditPageTest(unittest.TestCase):
         # owned registry records scratch it created.
         (self.root / "audit-page").mkdir()
         out = self.root / "audit-page"
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         registry = out / f".own-{tag}.tmp"
         registry.write_text(f"# audit-page registry {tag}\n")
         result = self.run_tool("eia-audit")
@@ -3067,7 +3067,7 @@ class AuditPageTest(unittest.TestCase):
         # identity. Only a registry carrying the
         # header this tool writes at creation does.
         (self.root / "audit-page").mkdir()
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         out = self.root / "audit-page"
         victim = out / f".tmp-{tag}-abcdef012345.tmp"
         victim.write_text("another audit's evidence\n")
@@ -3182,7 +3182,7 @@ class AuditPageTest(unittest.TestCase):
         module = self._load_module()
         out = self.root / "audit-page"
         out.mkdir()
-        tag = hashlib.sha256(b"eia-audit.md").hexdigest()[:8]
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
         registry = out / f".own-{tag}.tmp"
         registry.write_text(
             f"# audit-page registry {tag}\n"
@@ -4480,6 +4480,190 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(third.returncode, 0,
                          third.stdout + third.stderr)
         self.assertEqual(self.page.read_bytes(), published)
+
+    def test_registry_drop_fails_when_registry_unreadable(self):
+        # CR21: an unreadable registry must not prove a
+        # record is gone. A directory at the registry
+        # pathname opens but is not a regular file, so
+        # absence cannot be confirmed and the drop must
+        # report failure instead of claiming the record
+        # is gone.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        (out / f".own-{tag}.tmp").mkdir()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            self.assertFalse(module._registry_drop(
+                dir_fd, tag, f".trash-{tag}-0123456789ab.tmp"))
+            entries, confirmed = \
+                module._registry_read_confirmed(
+                    dir_fd, tag, sweep=True)
+            self.assertFalse(confirmed)
+            self.assertEqual(entries, {})
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_drop_confirms_missing_registry(self):
+        # A missing registry is confirmed absence: the
+        # drop succeeds and the read is confirmed.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            self.assertTrue(module._registry_drop(
+                dir_fd, tag, f".trash-{tag}-0123456789ab.tmp"))
+            entries, confirmed = \
+                module._registry_read_confirmed(
+                    dir_fd, tag, sweep=True)
+            self.assertTrue(confirmed)
+            self.assertEqual(entries, {})
+        finally:
+            os.close(dir_fd)
+
+    def test_published_record_write_leaves_evidence_unchanged(self):
+        # CR21: a publication record that is itself
+        # verified evidence must not be rewritten.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        record = out / f".audit-page-published-{tag}"
+        before = (f"# audit-page published {tag}\n"
+                  + "a" * 64 + "\n")
+        record.write_text(before)
+        st = record.stat()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._published_record_write(
+                dir_fd, tag, "b" * 64,
+                input_ids={(st.st_dev, st.st_ino)})
+            self.assertEqual(record.read_text(), before)
+            # An ordinary record still updates.
+            module._published_record_write(
+                dir_fd, tag, "b" * 64, input_ids=set())
+            self.assertIn("b" * 64, record.read_text())
+        finally:
+            os.close(dir_fd)
+
+    def test_scratch_tag_is_full_publication_identity(self):
+        # CR21 architecture: recovery state is keyed by
+        # the full page-name digest, so two page names
+        # in one directory cannot share it.
+        module = self._load_module()
+        tag = module._scratch_tag("eia-audit.md")
+        self.assertEqual(len(tag), 64)
+        self.assertEqual(
+            tag, hashlib.sha256(b"eia-audit.md").hexdigest())
+        self.assertNotEqual(
+            tag, module._scratch_tag("other-audit.md"))
+
+    def test_recovery_name_not_reported_while_sweep_record_stands(self):
+        # CR21: a registered .trash- capture must not
+        # be reported as the recovery path while its
+        # sweep record cannot be dropped (here the
+        # registry pathname holds a directory, so the
+        # drop is unconfirmed).
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        capture = out / f".trash-{tag}-0123456789ab.tmp"
+        capture.write_text("previous page\n")
+        st = capture.stat()
+        (out / f".own-{tag}.tmp").mkdir()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            result = module._previous_page_recovery_name(
+                dir_fd, None, (st.st_dev, st.st_ino), None,
+                tag, captured_name=capture.name)
+            self.assertNotEqual(result, capture.name)
+            self.assertTrue(capture.exists())
+        finally:
+            os.close(dir_fd)
+
+    def test_retire_rechecks_bytes_after_inplace_edit(self):
+        # CR21: an in-place edit after verification
+        # changes the bytes behind the hard link
+        # without changing the inode; retirement must
+        # re-check the digest and preserve the edited
+        # version instead of retiring it.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        backup = out / f".bak-{tag}-0123456789ab.tmp"
+        backup.write_bytes(published)
+        st = backup.stat()
+        digest = hashlib.sha256(published).hexdigest()
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            # Bytes edited in place: same inode, new bytes.
+            backup.write_text("edited draft\n")
+            self.assertFalse(module._retire_backup_name(
+                dir_fd, backup.name, (st.st_dev, st.st_ino),
+                tag, expected_digest=digest))
+            self.assertEqual(backup.read_text(), "edited draft\n")
+            # Unedited bytes retire normally.
+            backup.write_bytes(published)
+            self.assertTrue(module._retire_backup_name(
+                dir_fd, backup.name, (st.st_dev, st.st_ino),
+                tag, expected_digest=digest))
+            self.assertFalse(backup.exists())
+        finally:
+            os.close(dir_fd)
+
+    def test_previous_page_verdict_distinguishes_unconfirmed(self):
+        # CR21: a missing publication record confirms
+        # no mismatch (None), while bytes without the
+        # own-draft structure are a confirmed mismatch.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        page = out / "captured.md"
+        page.write_text("foreign bytes\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        fd = os.open(page, os.O_RDONLY)
+        try:
+            self.assertIs(
+                module._previous_page_verdict(fd, dir_fd, tag),
+                False)
+        finally:
+            os.close(fd)
+            os.close(dir_fd)
+
+    def test_rollback_keeps_extra_capture_as_recovery_name(self):
+        # CR21: when rollback cannot retain the
+        # previous page under the backup name, the
+        # caller's extra capture name is the recovery
+        # path and the note names it.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = hashlib.sha256(b"eia-audit.md").hexdigest()
+        capture = out / f".trash-{tag}-0123456789ab.tmp"
+        capture.write_text("previous page\n")
+        st = capture.stat()
+        (out / "eia-audit.md").write_text("peer page\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            note = module._rollback_publication(
+                dir_fd, "eia-audit.md", None, None,
+                (st.st_dev, st.st_ino), None,
+                recovery_name=capture.name)
+            self.assertIn(capture.name, note)
+            self.assertTrue(capture.exists())
+        finally:
+            os.close(dir_fd)
+
 
 
 if __name__ == "__main__":
