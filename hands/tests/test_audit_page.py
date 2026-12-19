@@ -6408,5 +6408,313 @@ class AuditPageTest(unittest.TestCase):
             buf.getvalue())
 
 
+    def _sweep_capture_setup(self, module):
+        out = self.root / "audit-page"
+        out.mkdir()
+        self.page.write_text("previous page\n")
+        tag = module._scratch_tag("eia-audit.md")
+        trash = out / f".trash-{tag}-abc123def456.tmp"
+        trash.write_text("captured draft\n")
+        second = out / ".bak-second.tmp"
+        os.link(trash, second)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._registry_add(
+                dir_fd, tag, trash.name,
+                module._stat_id(os.stat(trash)))
+        finally:
+            os.close(dir_fd)
+        return out, trash, second
+
+    def test_sweep_restore_mismatch_leaves_peer_entry(self):
+        # A peer swaps the restored entry between
+        # the restore link and the identity read:
+        # the mismatch must leave the peer's entry
+        # in place and keep the capture under its
+        # protective name, never delete the peer.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out, trash, second = self._sweep_capture_setup(module)
+        real_unlink = os.unlink
+        real_link = os.link
+        state = {"dropped": False, "swapped": False}
+
+        def dropping_unlink(path, *args, **kwargs):
+            name = os.fspath(path)
+            if isinstance(name, str) \
+                    and name.startswith(".trash-") \
+                    and name != trash.name \
+                    and not state["dropped"]:
+                state["dropped"] = True
+                real_unlink(second)
+            return real_unlink(path, *args, **kwargs)
+
+        def swapping_link(src, dst, *args, **kwargs):
+            result = real_link(src, dst, *args, **kwargs)
+            if os.fspath(dst) == trash.name \
+                    and not state["swapped"]:
+                state["swapped"] = True
+                real_unlink(trash)
+                trash.write_text("peer draft\n")
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  dropping_unlink), \
+                mock.patch.object(module.os, "link",
+                                  swapping_link), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["swapped"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(trash.read_text(), "peer draft\n")
+        kept = [n for n in os.listdir(out)
+                if n.startswith(".bak-")
+                and (out / n).read_text() == "captured draft\n"]
+        self.assertTrue(kept, os.listdir(out))
+
+    def test_sweep_keeps_protective_name_on_stale_link_count(self):
+        # The second link vanishes while the sweep
+        # removes the protective name on a stale
+        # link count, and copy recovery fails: the
+        # protective name must survive instead, so
+        # the capture keeps a name.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        out, trash, second = self._sweep_capture_setup(module)
+        real_unlink = os.unlink
+        real_link_fd = module._link_fd_into
+        state = {"capture_unlinked": False, "dropped": False}
+
+        def dropping_unlink(path, *args, **kwargs):
+            name = os.fspath(path)
+            if isinstance(name, str) \
+                    and name.startswith(".trash-") \
+                    and name != trash.name:
+                if not state["capture_unlinked"]:
+                    state["capture_unlinked"] = True
+                elif not state["dropped"]:
+                    state["dropped"] = True
+                    real_unlink(second)
+            return real_unlink(path, *args, **kwargs)
+
+        def failing_entry_link(fd, page_name, dir_fd_,
+                               expected_id):
+            if page_name == trash.name:
+                return False
+            return real_link_fd(fd, page_name, dir_fd_,
+                                expected_id)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  dropping_unlink), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_entry_link), \
+                mock.patch.object(module, "_retain_backup_name",
+                                  lambda *a, **k: (None, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        kept = [n for n in os.listdir(out)
+                if n.startswith(".bak-") and n != second.name
+                and (out / n).is_file()
+                and (out / n).read_text() == "captured draft\n"]
+        self.assertTrue(kept, os.listdir(out))
+
+    def test_folder_moved_during_final_hash_names_new_path(self):
+        # The folder moves during the final page
+        # hash, after its path was resolved: the
+        # receipt must name the page under the
+        # folder's new path, not the stale one.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_resolve = module._effective_dir_path
+        real_hash = module._hash_fd
+        state = {"calls": 0, "armed": False, "moved": False}
+        out = self.root / "audit-page"
+        moved = self.root / "audit-page-moved"
+
+        def arming_resolve(dir_fd, fallback):
+            resolved = real_resolve(dir_fd, fallback)
+            state["calls"] += 1
+            if state["calls"] == 4:
+                state["armed"] = True
+            return resolved
+
+        def moving_hash(fd):
+            digest = real_hash(fd)
+            if state["armed"] and not state["moved"]:
+                state["moved"] = True
+                os.rename(out, moved)
+            return digest
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  arming_resolve), \
+                mock.patch.object(module, "_hash_fd",
+                                  moving_hash), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["moved"])
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        page_path = Path(receipt["page"])
+        self.assertEqual(page_path.parent, moved)
+        self.assertTrue(page_path.is_file())
+
+    def test_page_edited_during_protective_cleanup_fails_receipt(self):
+        # An in-place edit lands during the final
+        # protective-name cleanup, after the last
+        # page check: the receipt must be withheld.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        real_remove = module._remove_if_id
+        state = {"edited": False}
+
+        def editing_remove(dir_fd, name, expected_id, tag,
+                           input_ids=None):
+            result = real_remove(dir_fd, name, expected_id,
+                                 tag, input_ids)
+            if name.startswith(".bak-") and result \
+                    and not state["edited"]:
+                state["edited"] = True
+                fd = os.open(self.page, os.O_WRONLY)
+                try:
+                    os.write(fd, b"peer in-place edit\n")
+                    os.ftruncate(
+                        fd, len(b"peer in-place edit\n"))
+                finally:
+                    os.close(fd)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_remove_if_id",
+                                  editing_remove), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["edited"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+
+    def test_incomplete_retirement_names_surviving_predecessor(self):
+        # The protective-name unlink fails after
+        # retirement: the receipt must name the
+        # surviving predecessor instead of
+        # reporting a completed retirement.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        real_retire = module._retire_backup_name
+        real_unlink = os.unlink
+        state = {"armed": False, "failed": False}
+
+        def arming_retire(*args, **kwargs):
+            result = real_retire(*args, **kwargs)
+            if result:
+                state["armed"] = True
+            return result
+
+        def failing_unlink(path, *args, **kwargs):
+            name = os.fspath(path)
+            if state["armed"] \
+                    and isinstance(name, str) \
+                    and name.startswith(".trash-"):
+                state["failed"] = True
+                raise OSError("unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_retire_backup_name",
+                                  arming_retire), \
+                mock.patch.object(module.os, "unlink",
+                                  failing_unlink), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["failed"])
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), published)
+
+    def test_failed_protective_link_keeps_backup_name(self):
+        # Every protective-link attempt fails and
+        # folder resolution then fails with copy
+        # recovery forced to fail: the verified
+        # backup name must survive and be named,
+        # not retired into descriptor-only reach.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        published = self.page.read_bytes()
+        real_link_fd = module._link_fd_into
+        real_resolve = module._effective_dir_path
+        state = {"resolve_calls": 0, "armed": False}
+
+        def failing_protective(fd, page_name, dir_fd_,
+                               expected_id):
+            # The protective binding runs after the
+            # pairing resolutions: fail its .bak-
+            # links, and only those.
+            if page_name.startswith(".bak-") \
+                    and state["resolve_calls"] >= 3:
+                state["armed"] = True
+                return False
+            return real_link_fd(fd, page_name, dir_fd_,
+                                expected_id)
+
+        def failing_resolve(dir_fd, fallback):
+            if state["armed"]:
+                raise OSError("folder cannot be named")
+            state["resolve_calls"] += 1
+            return real_resolve(dir_fd, fallback)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_protective), \
+                mock.patch.object(module, "_effective_dir_path",
+                                  failing_resolve), \
+                mock.patch.object(module, "_retain_backup_name",
+                                  lambda *a, **k: (None, None)), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["armed"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertNotIn("page_sha256", buf.getvalue())
+        out = self.root / "audit-page"
+        kept = [n for n in os.listdir(out)
+                if (out / n).is_file()
+                and (out / n).read_bytes() == published]
+        self.assertTrue(kept, os.listdir(out))
+        self.assertTrue(
+            any(name in buf.getvalue() for name in kept),
+            buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
