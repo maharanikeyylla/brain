@@ -1638,9 +1638,18 @@ def _retain_captured(dir_fd, captured_name, tag) -> str:
     inode, checked against the captured identity before
     the capture name is dropped, so the entry the note
     names is the entry that was captured. When no
-    retained link can be made the capture name itself
-    is kept: it is a sole-name .trash- entry, which
-    the scratch sweep preserves.
+    retained link can be made the captured entry itself
+    is moved to a .bak- name instead: a .trash- capture
+    name is registered scratch, and the retry sweep
+    drops a registered .trash- entry whose inode has
+    another link, so reporting the capture name would
+    name a recovery path the next run deletes. A .bak-
+    name is never swept. The move is a no-replace
+    rename verified against the captured identity; an
+    entry swapped in during the move is put back when
+    its name is free, or kept under the .bak- name it
+    now holds — preserved and named truthfully either
+    way, never deleted.
     """
     try:
         captured_id = _stat_id(os.stat(
@@ -1648,24 +1657,45 @@ def _retain_captured(dir_fd, captured_name, tag) -> str:
     except OSError:
         return captured_name
     retained = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
+    linked = False
     try:
         os.link(captured_name, retained,
                 src_dir_fd=dir_fd, dst_dir_fd=dir_fd,
                 follow_symlinks=False)
         named = os.stat(retained, dir_fd=dir_fd,
                         follow_symlinks=False)
-        if _stat_id(named) != captured_id:
-            return captured_name
+        linked = _stat_id(named) == captured_id
     except OSError:
+        linked = False
+    if linked:
+        try:
+            named = os.stat(captured_name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+            if _stat_id(named) == captured_id:
+                os.unlink(captured_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return retained
+    # No retained link: move the captured entry itself
+    # under a .bak- name so the reported recovery path
+    # survives the retry sweep even when the inode has
+    # another hard link.
+    moved = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
+    if not _rename_noreplace(dir_fd, captured_name, moved):
         return captured_name
     try:
-        named = os.stat(captured_name, dir_fd=dir_fd,
+        named = os.stat(moved, dir_fd=dir_fd,
                         follow_symlinks=False)
         if _stat_id(named) == captured_id:
-            os.unlink(captured_name, dir_fd=dir_fd)
+            return moved
     except OSError:
-        pass
-    return retained
+        return moved
+    # The entry moved was swapped in after the identity
+    # check: put it back without replacing anything, or
+    # keep it under the .bak- name it now holds.
+    if _rename_noreplace(dir_fd, moved, captured_name):
+        return captured_name
+    return moved
 
 
 def _remove_if_id(dir_fd, name, expected_id, tag,
@@ -1952,19 +1982,30 @@ def _unlink_backup_if_redundant(dir_fd, page_name,
     the backup inode itself. A rollback that
     restored the previous page through a verified
     copy has already established redundancy and
-    passes page_must_hold_backup=False; the
-    rename-verify-unlink below still binds the
-    removal to the inspected backup inode.
-    Stating the backup name and then unlinking
-    that same name would delete a substitute
-    planted between the two calls, so the name is
-    first renamed to a random scratch name: the
-    entry verified there is the entry unlinked,
-    and a mismatch is renamed back without
-    replacing anything (or retained under a
-    recovery name when the backup name was taken
-    meanwhile). True only when the verified
-    backup entry was the one removed.
+    passes page_must_hold_backup=False; the removal
+    below still binds to the inspected backup inode.
+
+    The removal is bound to the verified inode, not
+    to a name checked earlier: the backup name is
+    captured under a fresh scratch name with a
+    no-replace rename (never a plain rename onto a
+    name merely observed absent), the captured entry
+    is bound by descriptor and its identity verified
+    from the descriptor, then captured again under
+    another fresh name and re-verified there before
+    that name is unlinked. The unlink is confirmed
+    against the descriptor's link count: only a
+    removal that drops the backup inode's link count
+    removed the backup entry. Any mismatch restores
+    the entry — back to the backup name with a
+    no-replace rename, or retained under a .bak-
+    recovery name when that name was taken meanwhile
+    (a plain rename after an absence check would
+    replace an entry created in between) — and a
+    removal the link count does not confirm restores
+    the backup name from the bound descriptor. True
+    only when the verified backup entry was the one
+    removed.
     """
     if backup_name is None or backup_id is None:
         return False
@@ -1976,60 +2017,122 @@ def _unlink_backup_if_redundant(dir_fd, page_name,
                 return False
         except OSError:
             return False
-    scratch = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
-    if not _rename_noreplace(dir_fd, backup_name, scratch):
-        # No-replace rename unavailable (or the
-        # scratch name is taken): a plain rename
-        # onto a verified-absent random name moves
-        # the same entry atomically.
-        try:
-            os.stat(scratch, dir_fd=dir_fd,
-                    follow_symlinks=False)
-            return False
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return False
-        try:
-            os.rename(backup_name, scratch,
-                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except OSError:
-            return False
+    scratch = None
+    for _ in range(8):
+        candidate = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
+        if _rename_noreplace(dir_fd, backup_name, candidate):
+            scratch = candidate
+            break
+    if scratch is None:
+        # No no-replace capture: the backup name is
+        # left exactly as it sits rather than moved
+        # with a plain rename.
+        return False
+
+    def restore(entry_name):
+        # Put a captured entry back without replacing
+        # anything; when the backup name was taken
+        # meanwhile, retain it under a .bak- recovery
+        # name instead of renaming over the occupant.
+        if not _rename_noreplace(dir_fd, entry_name,
+                                 backup_name):
+            _retain_captured(dir_fd, entry_name, tag)
+
+    held_fd = None
     try:
-        held = os.stat(scratch, dir_fd=dir_fd,
-                       follow_symlinks=False)
-        verified = _stat_id(held) == backup_id
-        if verified and page_must_hold_backup:
-            named = os.stat(page_name, dir_fd=dir_fd,
-                            follow_symlinks=False)
-            verified = _stat_id(named) == backup_id
-    except OSError:
-        verified = False
-    if verified:
         try:
-            os.unlink(scratch, dir_fd=dir_fd)
-            return True
-        except OSError:
-            return False
-    # The renamed entry is not the backup, or the
-    # destination no longer holds the previous
-    # page and this entry may be its last name:
-    # put it back without replacing anything, or
-    # keep it under a recovery name.
-    if not _rename_noreplace(dir_fd, scratch, backup_name):
-        try:
-            os.stat(backup_name, dir_fd=dir_fd,
-                    follow_symlinks=False)
-            _retain_captured(dir_fd, scratch, tag)
-        except FileNotFoundError:
             try:
-                os.rename(scratch, backup_name,
-                          src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                held_fd = os.open(scratch,
+                                  os.O_RDONLY | os.O_NOFOLLOW,
+                                  dir_fd=dir_fd)
             except OSError:
-                _retain_captured(dir_fd, scratch, tag)
+                # A write-only previous page cannot be
+                # opened for reading; an O_PATH
+                # descriptor still binds its identity
+                # and link count for verification.
+                held_fd = os.open(scratch,
+                                  os.O_PATH | os.O_NOFOLLOW,
+                                  dir_fd=dir_fd)
+            verified = _stat_id(os.fstat(held_fd)) == backup_id
+            if verified and page_must_hold_backup:
+                named = os.stat(page_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                verified = _stat_id(named) == backup_id
         except OSError:
-            _retain_captured(dir_fd, scratch, tag)
-    return False
+            verified = False
+        if not verified:
+            restore(scratch)
+            return False
+        # Capture again under a fresh name so the
+        # unlink targets the entry verified at that
+        # name, bound by the descriptor opened on it.
+        final = None
+        for _ in range(8):
+            candidate = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
+            if _rename_noreplace(dir_fd, scratch, candidate):
+                final = candidate
+                break
+        if final is None:
+            restore(scratch)
+            return False
+        final_fd = None
+        try:
+            try:
+                try:
+                    final_fd = os.open(final,
+                                       os.O_RDONLY | os.O_NOFOLLOW,
+                                       dir_fd=dir_fd)
+                except OSError:
+                    final_fd = os.open(final,
+                                       os.O_PATH | os.O_NOFOLLOW,
+                                       dir_fd=dir_fd)
+                held = os.fstat(final_fd)
+                named = os.stat(final, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                verified = _stat_id(held) == backup_id \
+                    and _stat_id(named) == backup_id
+                if verified and page_must_hold_backup:
+                    named = os.stat(page_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                    verified = _stat_id(named) == backup_id
+                links_before = held.st_nlink
+            except OSError:
+                verified = False
+            if not verified:
+                restore(final)
+                return False
+            try:
+                os.unlink(final, dir_fd=dir_fd)
+            except OSError:
+                restore(final)
+                return False
+            try:
+                removed = os.fstat(final_fd).st_nlink \
+                    == links_before - 1
+            except OSError:
+                removed = False
+            if removed:
+                return True
+            # The unlink did not drop the backup
+            # inode's link count, so the name removed
+            # was not the backup entry: restore the
+            # backup name from the bound descriptor
+            # (or a .bak- recovery name when the
+            # backup name is occupied) so the previous
+            # page stays reachable under a verified
+            # name.
+            if not _link_fd_into(final_fd, backup_name,
+                                 dir_fd, backup_id):
+                retained = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
+                _link_fd_into(final_fd, retained,
+                              dir_fd, backup_id)
+            return False
+        finally:
+            if final_fd is not None:
+                os.close(final_fd)
+    finally:
+        if held_fd is not None:
+            os.close(held_fd)
 
 
 def _previous_page_recovery_name(dir_fd, backup_name,

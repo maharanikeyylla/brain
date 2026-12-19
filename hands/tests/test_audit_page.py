@@ -3604,5 +3604,181 @@ class AuditPageTest(unittest.TestCase):
             os.close(dir_fd)
 
 
+    def test_retain_fallback_path_survives_retry_sweep(self):
+        # When the .bak- hard link cannot be made, the
+        # retained entry must not stay under its
+        # registered .trash- capture name: with a second
+        # hard link on the inode, the retry sweep would
+        # delete the very recovery path the error
+        # reported. The entry is moved to a .bak- name
+        # instead and survives the rerun.
+        import contextlib
+        import io
+        import re
+        from unittest import mock
+        (self.root / "audit-page").mkdir()
+        self.page.write_text("previous page\n")
+        module = self._load_module()
+        real_exchange = module._rename_exchange
+        real_link = os.link
+        displaced = []
+        out = self.root / "audit-page"
+
+        def displacing_exchange(dir_fd, name_a, name_b):
+            if not displaced:
+                displaced.append(True)
+                staging = out / ".peer.tmp"
+                staging.write_text("competing entry\n")
+                os.link(staging, out / "peer-copy.md")
+                os.replace(staging, self.page)
+                result = real_exchange(dir_fd, name_a, name_b)
+                second = out / ".second.tmp"
+                second.write_text("second writer\n")
+                os.replace(second, self.page)
+                return result
+            return real_exchange(dir_fd, name_a, name_b)
+
+        def failing_retain_link(src, dst, **kwargs):
+            if str(src).startswith(".trash-") and \
+                    str(dst).startswith(".bak-"):
+                raise OSError("link refused")
+            return real_link(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_rename_exchange",
+                                  displacing_exchange), \
+                mock.patch.object(os, "link", failing_retain_link), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(displaced)
+        self.assertEqual(code, 4, buf.getvalue())
+        match = re.search(r"competing entry is kept as (\S+)",
+                          buf.getvalue())
+        self.assertIsNotNone(match, buf.getvalue())
+        self.assertTrue(match.group(1).startswith(".bak-"),
+                        buf.getvalue())
+        kept = out / match.group(1)
+        self.assertEqual(kept.read_text(), "competing entry\n")
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertEqual(kept.read_text(), "competing entry\n")
+        self.assertEqual((out / "peer-copy.md").read_text(),
+                         "competing entry\n")
+
+    def test_backup_unlink_swap_at_final_capture_preserves_foreign(self):
+        # The scratch entry is swapped after the
+        # descriptor verification, at the final
+        # capture: the entry verified at the final
+        # name is not the backup, so it is restored
+        # to the backup name untouched and the
+        # cleanup reports failure. Unlinking the
+        # name verified earlier would delete the
+        # foreign entry instead.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        page = out / "eia-audit.md"
+        page.write_text("previous page\n")
+        backup = out / ".bak-testtag1-abcdef012345.tmp"
+        os.link(page, backup)
+        page_id = (page.stat().st_dev, page.stat().st_ino)
+        real_noreplace = module._rename_noreplace
+        captures = []
+
+        def swapping_noreplace(dir_fd_, src, dst):
+            result = real_noreplace(dir_fd_, src, dst)
+            if result and str(src).startswith(".trash-") and \
+                    str(dst).startswith(".trash-") and \
+                    not captures:
+                captures.append(True)
+                os.unlink(out / dst)
+                (out / dst).write_text("foreign swap\n")
+            return result
+
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            with mock.patch.object(module, "_rename_noreplace",
+                                   swapping_noreplace):
+                self.assertFalse(
+                    module._unlink_backup_if_redundant(
+                        dir_fd, "eia-audit.md", backup.name,
+                        page_id, "testtag1"))
+            self.assertTrue(captures)
+            self.assertEqual(backup.read_text(),
+                             "foreign swap\n")
+            self.assertEqual(page.read_text(),
+                             "previous page\n")
+        finally:
+            os.close(dir_fd)
+
+    def test_backup_unlink_recovery_never_replaces_occupant(self):
+        # Recovery of a mismatched captured entry must
+        # not fall back to a plain rename after an
+        # absence check: an entry created at the backup
+        # name in that window would be replaced. The
+        # captured entry is retained under a .bak-
+        # recovery name instead.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        page = out / "eia-audit.md"
+        page.write_text("previous page\n")
+        backup = out / ".bak-testtag1-abcdef012345.tmp"
+        os.link(page, backup)
+        page_id = (page.stat().st_dev, page.stat().st_ino)
+        real_noreplace = module._rename_noreplace
+        real_rename = os.rename
+        calls = []
+        occupant_created = []
+
+        def staged_noreplace(dir_fd_, src, dst):
+            calls.append((src, dst))
+            if len(calls) == 1:
+                os.unlink(backup)
+                backup.write_text("foreign replacement\n")
+                return real_noreplace(dir_fd_, src, dst)
+            if str(src).startswith(".trash-") and \
+                    dst == backup.name:
+                # No-replace recovery unavailable.
+                return False
+            return real_noreplace(dir_fd_, src, dst)
+
+        def occupying_rename(src, dst, **kwargs):
+            if dst == backup.name and \
+                    str(src).startswith(".trash-"):
+                occupant_created.append(True)
+                backup.write_text("occupant\n")
+            return real_rename(src, dst, **kwargs)
+
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            with mock.patch.object(module, "_rename_noreplace",
+                                   staged_noreplace), \
+                    mock.patch.object(os, "rename",
+                                      occupying_rename):
+                self.assertFalse(
+                    module._unlink_backup_if_redundant(
+                        dir_fd, "eia-audit.md", backup.name,
+                        page_id, "testtag1"))
+            self.assertEqual(page.read_text(),
+                             "previous page\n")
+            if occupant_created:
+                self.assertEqual(backup.read_text(),
+                                 "occupant\n")
+            retained = [entry for entry in out.iterdir()
+                        if entry.name.startswith(".bak-")
+                        and entry.name != backup.name]
+            self.assertTrue(
+                any(entry.read_text() == "foreign replacement\n"
+                    for entry in retained),
+                [entry.name for entry in out.iterdir()])
+        finally:
+            os.close(dir_fd)
+
+
 if __name__ == "__main__":
     unittest.main()
