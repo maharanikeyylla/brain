@@ -3405,6 +3405,38 @@ class TickTest(unittest.TestCase):
         self.assertEqual(len(outcomes), 1)
         self.assertNotIn("refused", outcomes[0]["text"])
 
+    def test_a_terminal_save_and_orphan_failure_still_reports_the_outcome(self):
+        # A deferred reply's dispatch consumes its
+        # queue item before sending, so when the
+        # terminal save and the orphan write both
+        # fail no checkpoint stands for a later
+        # beat: the known outcome itself reaches
+        # the mind, and the queue diagnostic says
+        # the record was not retained instead of
+        # claiming a checkpoint stands.
+        item = self.held_with_picture()
+        tick = self.tick_module
+        tick._save_deferred([{**item, "intent": {"do": "reply_x", "to": "111", "text": "gm"},
+                              "media_later": False}])
+        real_save = tick._save_deferred
+
+        def save_failing_on_terminal(items):
+            if any(isinstance(i.get("terminal"), dict) for i in items):
+                raise OSError("disk full")
+            return real_save(items)
+
+        def send_done(do, name, argv, body, deadline, charge=True, env=None, hold_until=None):
+            return 0, {"status": "done", "result": {"sent": True}}, None
+
+        with mock.patch.object(tick, "_send", side_effect=send_done), \
+                mock.patch.object(tick, "_save_deferred", side_effect=save_failing_on_terminal), \
+                mock.patch.object(tick, "_append_orphan", return_value=False):
+            got = tick.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        outcomes = [r for r in stimuli.recent()["stimuli"] if r["kind"] == "outcome"]
+        self.assertTrue(any("not retained" in r["text"] for r in outcomes), outcomes)
+        self.assertFalse(any("its checkpoint stands" in r["text"] for r in outcomes), outcomes)
+
     def test_a_failed_first_queue_write_reports_the_outcome_not_kept(self):
         # A fresh paced reply has no dispatch
         # checkpoint: when its first queue write
@@ -6144,6 +6176,47 @@ class TickAdmissionReleaseTest(unittest.TestCase):
                 hold_until=self.tick.hand.now() - 1)
         self.assertEqual(len(calls), 1)
         self.assertTrue(paced["hold_expired"])
+
+    def test_a_released_proof_charge_stays_released(self):
+        op = "ef" * 16
+        tick_dir = self.state / "tick"
+        tick_dir.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.fromtimestamp(self.tick.hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        (tick_dir / "caps.json").write_text(json.dumps({"day": day, "counts": {"open_issue": 1}}))
+        (tick_dir / "admission-proof.json").write_text(json.dumps({"charged": {op: day}}))
+        self.assertTrue(self.tick._release_admission("open_issue", op))
+        self.assertFalse(self.tick._admission_charged(op))
+        self.assertFalse(self.tick._release_admission("open_issue", op))
+
+    def test_an_unreadable_orphan_file_is_preserved(self):
+        orphan = self.tick._orphan_path()
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        orphan.write_text("not json")
+        item = {"do": "reply_x", "tick": "t9", "n": 0, "intent": {"text": "hi"}}
+        self.assertFalse(self.tick._append_orphan(item, {"status": "refused"}))
+        self.assertEqual(orphan.read_text(), "not json")
+        self.tick._save_deferred([])
+        self.assertTrue(orphan.exists())
+        self.assertEqual(orphan.read_text(), "not json")
+
+    def test_a_terminal_orphan_supersedes_its_undecided_queue_copy(self):
+        item = {"do": "post_x", "tick": "t8", "n": 1, "intent": {"text": "hi"}}
+        self.tick._save_deferred([dict(item)])
+        self.assertTrue(self.tick._append_orphan(item, {"status": "refused"}))
+        loaded = self.tick._load_deferred()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].get("terminal"), {"status": "refused"})
+
+    def test_a_fenced_undecided_x_record_stays_fenced(self):
+        item = {"do": "reply_x", "tick": "t10", "n": 0, "fenced": True,
+                "intent": {"text": "hi"}}
+        self.tick._write_queue(self.tick._fenced_path(), [dict(item)])
+        loaded = self.tick._load_deferred()
+        self.tick._save_deferred(loaded)
+        fenced = self.tick._read_queue(self.tick._fenced_path())
+        shared = self.tick._read_queue(self.tick._deferred_path())
+        self.assertEqual([(i["do"], i["tick"]) for i in fenced], [("reply_x", "t10")])
+        self.assertEqual(shared, [])
 
     def test_an_orphan_terminal_record_is_merged_by_the_next_load(self):
         item = {"do": "reply_x", "tick": "t7", "n": 0, "intent": {"text": "hi"}}
