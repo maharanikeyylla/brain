@@ -925,7 +925,67 @@ def _registry_name(tag: str) -> str:
     return f".own-{tag}.tmp"
 
 
-def _registry_header_entries(data: bytes, tag: str):
+def _registry_record_id(parts):
+    """Entry identity from a registry record's fields, or None.
+
+    Current records bind the full entry identity
+    (dev, ino, size, mtime_ns): (dev, ino) alone
+    names an inode only while it stays alive, so a
+    substitute recreated at the recorded name after
+    the recorded instance was unlinked can carry the
+    same pair. Legacy three-field records still
+    parse, but their two-field identity is ambiguous
+    across an unlink window and never authorizes a
+    sweep deletion on its own.
+    """
+    try:
+        if len(parts) == 3:
+            return (int(parts[1]), int(parts[2]))
+        if len(parts) == 5:
+            return (int(parts[1]), int(parts[2]),
+                    int(parts[3]), int(parts[4]))
+    except ValueError:
+        return None
+    return None
+
+
+def _registry_mac(key: bytes, tag: str, workspace: str,
+                  body: bytes) -> str:
+    return hmac.new(
+        key,
+        b"audit-page registry\n" + tag.encode("utf-8")
+        + b"\n" + workspace.encode("utf-8") + b"\n" + body,
+        hashlib.sha256).hexdigest()
+
+
+def _registry_render(dir_fd, tag, entries) -> bytes:
+    """Registry bytes: header, records, and their MAC.
+
+    The MAC is keyed with the record key held
+    outside the output directory and bound to this
+    workspace, so a registry a workspace participant
+    plants in the output directory cannot grant the
+    sweep deletion authority the participant does
+    not hold. Without a key the records are written
+    unauthenticated and the sweep treats them as
+    workspace content: cleanup degrades, nothing is
+    deleted on unproven authority.
+    """
+    lines = [f"# audit-page registry {tag}"]
+    for name, entry_id in sorted(entries.items()):
+        fields = " ".join(str(part) for part in entry_id)
+        lines.append(f"{name} {fields}")
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    key = _record_key(create=True)
+    if key is None:
+        return body
+    mac = _registry_mac(key, tag,
+                        _record_workspace_id(dir_fd), body)
+    return body + f"# mac {mac}\n".encode("utf-8")
+
+
+def _registry_header_entries(data: bytes, tag: str,
+                             dir_fd=None):
     """Entries of a registry this tool created, or None.
 
     Deletion authority needs provenance stronger than
@@ -935,26 +995,44 @@ def _registry_header_entries(data: bytes, tag: str):
     records are this tool's own. A file that merely
     parses as records — legacy format or otherwise —
     is workspace content, and workspace content never
-    authorizes deleting a different entry.
+    authorizes deleting a different entry. When
+    dir_fd is given (the sweep's deletion authority),
+    the registry must also carry a valid MAC under
+    the key held outside the output directory: the
+    header is forgeable by anyone who can write the
+    output directory, the MAC is not.
     """
     lines = [line for line in
              data.decode("utf-8", "replace").splitlines()
              if line.strip()]
     if not lines or lines[0] != f"# audit-page registry {tag}":
         return None
+    mac = None
+    record_lines = lines[1:]
+    if record_lines and record_lines[-1].startswith("# mac "):
+        mac = record_lines[-1][len("# mac "):].strip()
+        record_lines = record_lines[:-1]
     entries = {}
-    for line in lines[1:]:
+    for line in record_lines:
         parts = line.split()
-        if len(parts) != 3:
-            return None
-        try:
-            entry_id = (int(parts[1]), int(parts[2]))
-        except ValueError:
+        entry_id = _registry_record_id(parts)
+        if entry_id is None:
             return None
         if not any(_is_scratch_name(parts[0], prefix, tag)
                    for prefix in (".tmp-", ".trash-", ".bak-")):
             return None
         entries[parts[0]] = entry_id
+    if dir_fd is not None:
+        if mac is None:
+            return None
+        key = _record_key(create=False)
+        if key is None:
+            return None
+        body = ("\n".join(lines[:-1]) + "\n").encode("utf-8")
+        expected = _registry_mac(
+            key, tag, _record_workspace_id(dir_fd), body)
+        if not hmac.compare_digest(mac, expected):
+            return None
     return entries
 
 
@@ -993,7 +1071,8 @@ def _registry_read_confirmed(dir_fd, tag, sweep=False):
     finally:
         os.close(fd)
     if sweep:
-        proven = _registry_header_entries(data, tag)
+        proven = _registry_header_entries(data, tag,
+                                          dir_fd=dir_fd)
         return (proven, True) if proven is not None \
             else (entries, True)
     if not _registry_owned(data, tag):
@@ -1004,11 +1083,9 @@ def _registry_read_confirmed(dir_fd, tag, sweep=False):
         return entries, True
     for line in data.decode("utf-8", "replace").splitlines():
         parts = line.split()
-        if len(parts) == 3:
-            try:
-                entries[parts[0]] = (int(parts[1]), int(parts[2]))
-            except ValueError:
-                continue
+        entry_id = _registry_record_id(parts)
+        if entry_id is not None:
+            entries[parts[0]] = entry_id
     return entries, True
 
 
@@ -1048,12 +1125,7 @@ def _registry_owned(data: bytes, tag: str) -> bool:
         return True
     for line in lines:
         parts = line.split()
-        if len(parts) != 3:
-            return False
-        try:
-            int(parts[1])
-            int(parts[2])
-        except ValueError:
+        if _registry_record_id(parts) is None:
             return False
         if not any(_is_scratch_name(parts[0], prefix, tag)
                    for prefix in (".tmp-", ".trash-", ".bak-")):
@@ -1156,17 +1228,25 @@ def _registry_add(dir_fd, tag, name, entry_id,
                   input_ids=None) -> None:
     if _registry_is_evidence(dir_fd, tag, input_ids):
         return
-    fd, _registry_id = _registry_open_owned(dir_fd, tag)
-    if fd is None:
-        return
+    # Bind the record to the entry instance now at
+    # the name, not only to its inode number: the
+    # full entry identity (size and mtime included)
+    # is what a later sweep verifies, so a substitute
+    # reusing a freed inode number at this name is
+    # preserved instead of deleted as this run's
+    # scratch. The registry is rewritten whole so
+    # its MAC covers the new record.
     try:
-        os.lseek(fd, 0, os.SEEK_END)
-        os.write(fd, f"{name} {entry_id[0]} {entry_id[1]}\n"
-                 .encode("utf-8"))
+        named = os.stat(name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+        if _stat_id(named) == tuple(entry_id[:2]):
+            entry_id = _entry_id(named)
     except OSError:
         pass
-    finally:
-        os.close(fd)
+    entries, _confirmed = _registry_read_confirmed(
+        dir_fd, tag, sweep=False)
+    entries[name] = tuple(entry_id)
+    _registry_rewrite(dir_fd, tag, entries, input_ids)
 
 
 def _registry_rewrite(dir_fd, tag, entries,
@@ -1201,11 +1281,7 @@ def _registry_rewrite(dir_fd, tag, entries,
         # regular registry file.
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, f"# audit-page registry {tag}\n"
-                 .encode("utf-8"))
-        for name, entry_id in sorted(entries.items()):
-            os.write(fd, f"{name} {entry_id[0]} {entry_id[1]}\n"
-                     .encode("utf-8"))
+        os.write(fd, _registry_render(dir_fd, tag, entries))
     except OSError:
         pass
     finally:
@@ -1243,7 +1319,7 @@ def _registry_entry_live(dir_fd, name, entry_id) -> bool:
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
         return False
-    return _stat_id(st) == entry_id
+    return _entry_matches(st, entry_id)
 
 
 def _registry_drop(dir_fd, tag, name, input_ids=None) -> bool:
@@ -3871,6 +3947,7 @@ def main(argv) -> int:
         page_name = f"{folder}.md"
         page_receipt = str(root / "audit-page" / page_name)
         retained_previous = None
+        committed = False
         try:
             # Anchor the work root itself in a descriptor
             # first, then create and open the page folder
@@ -3957,8 +4034,21 @@ def main(argv) -> int:
                         if not stat.S_ISREG(st.st_mode) or \
                                 _stat_id(st) in input_ids:
                             continue
+                        recorded = own.get(entry)
+                        # Deletion authority binds the
+                        # recorded entry instance: a
+                        # full-identity record the live
+                        # entry still matches. A legacy
+                        # (dev, ino) record cannot tell
+                        # the recorded instance from a
+                        # substitute reusing the inode
+                        # number, so ambiguous entries
+                        # are preserved, never deleted.
+                        authorized = recorded is not None \
+                            and len(recorded) >= 4 \
+                            and _entry_matches(st, recorded)
                         if _is_scratch_name(entry, ".tmp-", tag) \
-                                and own.get(entry) == _stat_id(st):
+                                and authorized:
                             # Only scratch this tool
                             # recorded creating, at the
                             # identity it recorded: a
@@ -3979,7 +4069,7 @@ def main(argv) -> int:
                                 input_ids)
                         elif _is_scratch_name(
                                 entry, ".trash-", tag) \
-                                and own.get(entry) == _stat_id(st) \
+                                and authorized \
                                 and st.st_nlink > 1:
                             # A captured entry whose inode
                             # survives under another name
@@ -4415,7 +4505,8 @@ def main(argv) -> int:
                     tmp_name = candidate
                     break
                 if tmp_name is None:
-                    return fail(4, {"error": "cannot write page: no free temp name"})
+                    return fail(4, {"error": "cannot write page: no free temp name",
+                                    "commit_disposition": "not_installed"})
                 staged_fd = None
                 copy_fd = None
                 tmp_id = None
@@ -7089,32 +7180,58 @@ def main(argv) -> int:
                                             if not copy_current:
                                                 return "restored" if restore_capture(
                                                     capture_name) else "lost"
+                                            # The last name is
+                                            # never dropped
+                                            # while the
+                                            # predecessor can
+                                            # still change: an
+                                            # editor holding it
+                                            # open can correct
+                                            # it after the
+                                            # copy-current check
+                                            # above, and a
+                                            # correction found
+                                            # only after the
+                                            # last name is gone
+                                            # survives only if a
+                                            # later copy write
+                                            # succeeds. Link a
+                                            # spare guard before
+                                            # unlinking the
+                                            # capture, so this
+                                            # unlink never
+                                            # removes the
+                                            # inode's last name,
+                                            # and keep the spare
+                                            # bound: the caller
+                                            # rewrites the
+                                            # verified copy
+                                            # while the
+                                            # predecessor stays
+                                            # named, or retains
+                                            # the spare guard as
+                                            # the predecessor
+                                            # backup when the
+                                            # rewrite fails.
+                                            spare = (
+                                                f".bak-{tag}-"
+                                                f"{os.urandom(6).hex()}.tmp")
+                                            if not _link_fd_into(
+                                                    backup_fd,
+                                                    spare,
+                                                    dir_fd,
+                                                    backup_id):
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
                                             try:
                                                 os.unlink(
                                                     capture_name,
                                                     dir_fd=dir_fd)
                                             except OSError:
-                                                return "restored" if restore_capture(
-                                                    capture_name) else "lost"
-                                            if predecessor_changed():
-                                                # A correction
-                                                # landed at the
-                                                # spare-drop
-                                                # unlink: the
-                                                # verified copy
-                                                # is still named,
-                                                # so rewrite it
-                                                # from the
-                                                # descriptor now;
-                                                # only a rewrite
-                                                # that also fails
-                                                # leaves the
-                                                # removal lost.
-                                                try:
-                                                    rewrite_copy()
-                                                except OSError:
-                                                    return "lost"
-                                            return "dropped"
+                                                guard_name = spare
+                                                return "restored"
+                                            guard_name = spare
+                                            return "restored"
 
                                         settled = False
                                         for _guard_round in range(4):
@@ -7805,13 +7922,28 @@ def main(argv) -> int:
                                                 copy_spare,
                                                 dir_fd,
                                                 copy_id))
-                                        try:
-                                            os.unlink(
-                                                copy_capture,
-                                                dir_fd=dir_fd)
-                                        except OSError:
-                                            capture_holds = \
-                                                False
+                                        if spare_linked:
+                                            try:
+                                                os.unlink(
+                                                    copy_capture,
+                                                    dir_fd=dir_fd)
+                                            except OSError:
+                                                capture_holds = \
+                                                    False
+                                        else:
+                                            # No spare name:
+                                            # the capture is
+                                            # the copy's last
+                                            # verified name,
+                                            # so it stays
+                                            # named as the
+                                            # retained
+                                            # predecessor
+                                            # instead of
+                                            # being unlinked
+                                            # into a receipt
+                                            # with no backup.
+                                            capture_holds = False
                                         if capture_holds \
                                                 and spare_linked:
                                             retained_name = \
@@ -7898,96 +8030,59 @@ def main(argv) -> int:
                                 "retained under a verified "
                                 f"name{verified_kept()}")
                         if copy_spare_name is not None:
-                            # Every refusal-capable
-                            # check above passed
-                            # with the spare copy
-                            # name bound: drop the
-                            # spare now, through
-                            # a capture recheck,
-                            # while the recovery
-                            # descriptor can
-                            # still rewrite the
-                            # copy if a
-                            # correction lands
-                            # during the drop.
-                            spare_status, spare_capture = \
-                                _capture_owned(
-                                    dir_fd,
-                                    copy_spare_name,
-                                    copy_id, tag,
-                                    input_ids)
-                            if spare_status == "captured" \
-                                    and spare_capture \
-                                    is not None:
-                                retained_name = \
-                                    spare_capture
-                                retained_id = copy_id
-                                if predecessor_changed():
-                                    try:
-                                        rewrite_copy()
-                                    except OSError:
-                                        retained_name, retained_id = \
-                                            _retain_backup_name(
-                                                dir_fd,
-                                                backup_fd,
-                                                backup_id,
-                                                tag)
-                                        if retained_name \
-                                                is None:
-                                            retained_name = \
-                                                spare_capture
-                                            retained_id = \
-                                                copy_id
-                                            raise OSError(
-                                                "page "
-                                                "published "
-                                                "but the "
-                                                "previous "
-                                                "page could "
-                                                "not be "
-                                                "retained "
-                                                "under a "
-                                                "verified "
-                                                "name"
-                                                f"{verified_kept()}")
-                                        _remove_if_id(
+                            # The spare copy name stays
+                            # bound through the post-drop
+                            # checks below and becomes the
+                            # receipt's previous_page_backup:
+                            # unlinking it here would remove
+                            # the verified copy's last name
+                            # before those checks run, and a
+                            # check that then refuses the
+                            # receipt could name the
+                            # predecessor only through a
+                            # recovery copy written after
+                            # the drop. A correction found
+                            # now rewrites the copy while
+                            # the spare names it; a rewrite
+                            # that fails retains a backup
+                            # name or refuses the receipt
+                            # with the spare still named.
+                            retained_name = copy_spare_name
+                            retained_id = copy_id
+                            if predecessor_changed():
+                                try:
+                                    rewrite_copy()
+                                except OSError:
+                                    retained_name, retained_id = \
+                                        _retain_backup_name(
                                             dir_fd,
-                                            spare_capture,
-                                            copy_id, tag,
-                                            input_ids)
-                                else:
-                                    try:
-                                        os.unlink(
-                                            spare_capture,
-                                            dir_fd=dir_fd)
-                                    except OSError:
-                                        pass
-                                    else:
-                                        retained_name = None
-                                        retained_id = None
-                                        if copy_fd is not None:
-                                            os.close(copy_fd)
-                                            copy_fd = None
-                                        if predecessor_changed():
-                                            retained_name, retained_id = \
-                                                _retain_backup_name(
-                                                    dir_fd,
-                                                    backup_fd,
-                                                    backup_id,
-                                                    tag)
-                                            if retained_name \
-                                                    is None:
-                                                raise OSError(
-                                                    "page "
-                                                    "published "
-                                                    "but the "
-                                                    "previous "
-                                                    "page could "
-                                                    "not be "
-                                                    "retained "
-                                                    "under a "
-                                                    "verified "
-                                                    "name")
+                                            backup_fd,
+                                            backup_id,
+                                            tag)
+                                    if retained_name \
+                                            is None:
+                                        retained_name = \
+                                            copy_spare_name
+                                        retained_id = \
+                                            copy_id
+                                        raise OSError(
+                                            "page "
+                                            "published "
+                                            "but the "
+                                            "previous "
+                                            "page could "
+                                            "not be "
+                                            "retained "
+                                            "under a "
+                                            "verified "
+                                            "name"
+                                            f"{verified_kept()}")
+                                    _remove_if_id(
+                                        dir_fd,
+                                        copy_spare_name,
+                                        copy_id, tag,
+                                        input_ids)
+                            copy_spare_name = None
                         # The spare block's rename and
                         # final unlink run after the
                         # sync and checks above: land
@@ -8029,6 +8124,39 @@ def main(argv) -> int:
                                 "previous page could not be "
                                 "retained under a verified "
                                 f"name{verified_kept()}")
+                        if copy_fd is not None \
+                                and predecessor_changed():
+                            # A correction landed during
+                            # the post-drop checks: the
+                            # retained name is still
+                            # bound, so rewrite the copy
+                            # it names from the recovery
+                            # descriptor; a rewrite that
+                            # fails retains a backup name
+                            # or refuses the receipt with
+                            # the predecessor still named.
+                            try:
+                                rewrite_copy()
+                            except OSError:
+                                retained_name, retained_id = \
+                                    _retain_backup_name(
+                                        dir_fd, backup_fd,
+                                        backup_id, tag)
+                                if retained_name is None:
+                                    raise OSError(
+                                        "page published but "
+                                        "the previous page "
+                                        "could not be "
+                                        "retained under a "
+                                        "verified name"
+                                        f"{verified_kept()}")
+                            if not retained_holds():
+                                raise OSError(
+                                    "page published but the "
+                                    "previous page could not "
+                                    "be retained under a "
+                                    "verified name"
+                                    f"{verified_kept()}")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(
@@ -8103,7 +8231,24 @@ def main(argv) -> int:
             finally:
                 os.close(dir_fd)
         except OSError as exc:
-            return fail(4, {"error": f"cannot write page: {exc}"})
+            # Exit 4 covers both a refused write and a
+            # draft installed at the canonical path
+            # that failed final verification: the
+            # disposition distinguishes them, and the
+            # staged digest lets the publisher
+            # reconcile the canonical path against the
+            # draft this run installed instead of
+            # treating it as approved. Only a success
+            # receipt vouches for the page.
+            payload = {"error": f"cannot write page: {exc}",
+                       "commit_disposition":
+                           "installed_unverified"
+                           if committed else "not_installed"}
+            if committed:
+                payload["page"] = page_receipt
+                payload["page_sha256"] = hashlib.sha256(
+                    page_bytes).hexdigest()
+            return fail(4, payload)
         share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
         receipt = {"folder": folder, "page": page_receipt,
                    "page_sha256":
