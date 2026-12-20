@@ -3754,7 +3754,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         and isinstance(current.get("state"), str) and current.get("state")
                         else "unknown")
 
-            def _restore_operator_closure(witness_source: Json | None) -> tuple[bool, str]:
+            def _restore_operator_closure(
+                    witness_source: Json | None) -> tuple[bool, str, Json | None]:
                 # The corrective reopen reversed an
                 # operator's newer closure: restore
                 # it, confirmed and attributed, or
@@ -3766,20 +3767,28 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # title at its stamp — and its own
                 # landing is attributed against the
                 # event sequence before any
-                # reclosed claim.
+                # reclosed claim. The third answer
+                # is the repair reopen's usable
+                # witness when a proven-overwrite
+                # repair is the write whose open
+                # state stands, so the caller
+                # persists it over the corrective
+                # witness recovery could no longer
+                # match; None keeps recovery
+                # explicitly unconfirmed.
                 if witness_source is None:
-                    return False, _fresh_state()
+                    return False, _fresh_state(), None
                 try:
                     current = gh.issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
-                    return False, "unknown"
+                    return False, "unknown", None
                 if (current is None or current.get("state") != "open"
                         or current.get("title") != witness_source.get("title")
                         or current.get("updated_at") != witness_source.get("updated_at")):
                     return False, (current.get("state")
                                    if isinstance(current, dict)
                                    and isinstance(current.get("state"), str)
-                                   and current.get("state") else "unknown")
+                                   and current.get("state") else "unknown"), None
                 try:
                     closed_reply = gh.close_issue(owner, name, number)
                 except Exception:  # noqa: BLE001 - reported below; the caller re-lists
@@ -3800,7 +3809,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     confirmed = reply_confirmed
                     observed = "closed" if confirmed else "unknown"
                 if not confirmed:
-                    return False, observed
+                    return False, observed, None
                 if not reply_confirmed:
                     _forget_issues()
                 patch_title = (closed_reply.get("title")
@@ -3825,10 +3834,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     return (parsed.timestamp()
                             if parsed.tzinfo is not None else None)
 
-                stamp_at = _epoch(witness_source.get("updated_at"))
-                sequence: list[tuple[float, str]] = []
-                complete = False
-                if stamp_at is not None:
+                def _scan_sequence() -> tuple[list[tuple[float, str]], bool]:
+                    scanned: list[tuple[float, str]] = []
                     for page in range(1, 101):
                         try:
                             batch = gh.call(
@@ -3837,10 +3844,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 query=(("per_page", "100"),
                                        ("page", str(page))))
                         except Exception:  # noqa: BLE001 - unproven stays an answer
-                            break
+                            return scanned, False
                         if not isinstance(batch, list):
-                            break
-                        bad = False
+                            return scanned, False
                         for event in batch:
                             if not isinstance(event, dict):
                                 continue
@@ -3849,14 +3855,17 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 continue
                             at = _epoch(event.get("created_at"))
                             if at is None:
-                                bad = True
-                                break
-                            sequence.append((at, kind))
-                        if bad:
-                            break
+                                return scanned, False
+                            scanned.append((at, kind))
                         if len(batch) < 100:
-                            complete = True
-                            break
+                            return scanned, True
+                    return scanned, False
+
+                stamp_at = _epoch(witness_source.get("updated_at"))
+                sequence: list[tuple[float, str]] = []
+                complete = False
+                if stamp_at is not None:
+                    sequence, complete = _scan_sequence()
                 candidates = [idx for idx, (at, kind) in enumerate(sequence)
                               if kind == "reopened" and stamp_at is not None
                               and abs(at - stamp_at) <= 1]
@@ -3878,45 +3887,166 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 restore_at = _epoch(
                     (closed_reply or {}).get("closed_at")
                     if isinstance(closed_reply, dict) else None)
+                # The restore's own close event,
+                # identified separately: the one
+                # closed event at the reply's
+                # stamp, standing last. Timestamp
+                # proximity alone does not prove
+                # the last event is this restore's
+                # close — an operator who
+                # reopened and reclosed within
+                # the same second leaves a
+                # successor closure there. A
+                # reopen after the restore's
+                # close, or two closes in its
+                # window, refuses the repair.
+                restore_closes = [idx for idx, (at, kind) in enumerate(sequence)
+                                  if kind == "closed" and restore_at is not None
+                                  and abs(at - restore_at) <= 1]
                 if (complete and len(candidates) == 1
-                        and restore_at is not None and sequence
-                        and sequence[-1][1] == "closed"
-                        and abs(sequence[-1][0] - restore_at) <= 1
+                        and restore_at is not None
+                        and len(restore_closes) == 1
+                        and restore_closes[0] == len(sequence) - 1
                         and any(kind == "reopened"
                                 for _at, kind in
-                                sequence[candidates[0] + 1:-1])):
+                                sequence[candidates[0] + 1:restore_closes[0]])):
                     try:
                         repair_reply = gh.reopen_issue(owner, name, number)
                     except Exception:  # noqa: BLE001 - reported below
                         repair_reply = None
                     repaired = (isinstance(repair_reply, dict)
                                 and repair_reply.get("state") == "open")
-                    if not repaired:
+                    repair_back = None
+                    if not repaired or _corrective_witness(
+                            repair_reply, None) is None:
                         try:
                             repair_back = gh.issue(owner, name, number)
                         except Exception:  # noqa: BLE001 - unconfirmed is an answer
                             repair_back = None
-                        repaired = (isinstance(repair_back, dict)
-                                    and repair_back.get("state") == "open")
-                    if repaired:
-                        _forget_issues()
-                        return False, "open"
-                    return False, _fresh_state()
+                        repaired = repaired or (
+                            isinstance(repair_back, dict)
+                            and repair_back.get("state") == "open")
+                    if not repaired:
+                        return False, _fresh_state(), None
+                    _forget_issues()
+                    # The repair PATCH is itself
+                    # unconditional: a maintainer
+                    # who reopened and closed again
+                    # after the scan and before
+                    # this PATCH had their successor
+                    # closure reversed by it.
+                    # Attribute the final write
+                    # from a fresh scan, dated only
+                    # by the repair reply's own
+                    # stamp, before claiming the
+                    # open state it stands in.
+                    repair_stamp = (repair_reply.get("updated_at")
+                                    if isinstance(repair_reply, dict) else None)
+                    repair_witness: Json | None = None
+                    if isinstance(repair_reply, dict) and _valid_witness(
+                            repair_reply.get("title"),
+                            repair_reply.get("updated_at")):
+                        repair_witness = repair_reply
+                    elif (isinstance(repair_back, dict)
+                            and repair_back.get("state") == "open"
+                            and repair_back.get("updated_at") == repair_stamp
+                            and _valid_witness(repair_back.get("title"),
+                                               repair_back.get("updated_at"))):
+                        repair_witness = repair_back
+                    repair_at = _epoch(repair_stamp)
+                    verdict = "unproven"
+                    if repair_at is not None:
+                        rescanned, rescan_complete = _scan_sequence()
+                        repair_candidates = [
+                            idx for idx, (at, kind) in enumerate(rescanned)
+                            if kind == "reopened" and abs(at - repair_at) <= 1]
+                        if (rescan_complete and len(repair_candidates) == 1
+                                and not any(kind == "closed" for _at, kind in
+                                            rescanned[repair_candidates[0] + 1:])):
+                            preceding = None
+                            for idx in range(repair_candidates[0] - 1, -1, -1):
+                                if rescanned[idx][1] == "closed":
+                                    preceding = rescanned[idx][0]
+                                    break
+                            rescanned_restores = [
+                                idx for idx, (at, kind) in enumerate(rescanned)
+                                if kind == "closed"
+                                and abs(at - restore_at) <= 1]
+                            if preceding is not None:
+                                if (abs(preceding - restore_at) <= 1
+                                        and len(rescanned_restores) == 1):
+                                    verdict = "restore"
+                                elif abs(preceding - restore_at) > 1:
+                                    verdict = "successor"
+                    if verdict == "restore":
+                        return False, "open", repair_witness
+                    if verdict == "successor" and repair_witness is not None:
+                        # Restore the successor
+                        # closure once, bound to
+                        # the repair witness, and
+                        # verify the standing close
+                        # against a final scan; any
+                        # further race answers
+                        # unconfirmed, never another
+                        # PATCH on a guess.
+                        try:
+                            standing = gh.issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - cannot bind the close
+                            standing = None
+                        if (isinstance(standing, dict)
+                                and standing.get("state") == "open"
+                                and standing.get("title") == repair_witness.get("title")
+                                and standing.get("updated_at") == repair_witness.get("updated_at")):
+                            try:
+                                successor_reply = gh.close_issue(owner, name, number)
+                            except Exception:  # noqa: BLE001 - reported below
+                                successor_reply = None
+                            successor_confirmed = (
+                                isinstance(successor_reply, dict)
+                                and successor_reply.get("state") == "closed")
+                            if successor_confirmed:
+                                _forget_issues()
+                            try:
+                                successor_back = gh.issue(owner, name, number)
+                            except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                                successor_back = None
+                            if (isinstance(successor_back, dict)
+                                    and isinstance(successor_back.get("state"), str)
+                                    and successor_back.get("state")):
+                                successor_confirmed = successor_back.get("state") == "closed"
+                            if successor_confirmed:
+                                final, final_complete = _scan_sequence()
+                                final_candidates = [
+                                    idx for idx, (at, kind) in enumerate(final)
+                                    if kind == "reopened"
+                                    and repair_at is not None
+                                    and abs(at - repair_at) <= 1]
+                                closes_after = [
+                                    idx for idx, (at, kind) in enumerate(final)
+                                    if kind == "closed"
+                                    and final_candidates
+                                    and idx > final_candidates[0]]
+                                if (final_complete and len(final_candidates) == 1
+                                        and len(closes_after) == 1
+                                        and closes_after[0] == len(final) - 1):
+                                    return False, "closed", None
+                        return False, _fresh_state(), None
+                    return False, _fresh_state(), None
                 if isinstance(patch_title, str) and patch_title \
                         and patch_title != witness_source.get("title"):
-                    return False, "closed"
+                    return False, "closed", None
                 if not complete or len(candidates) != 1 or any(
                         kind == "reopened"
                         for _at, kind in sequence[candidates[0] + 1:]):
-                    return False, "closed"
+                    return False, "closed", None
                 if not isinstance(patch_title, str) or not patch_title:
                     if not (isinstance(back, dict)
                             and back.get("title") == witness_source.get("title")):
-                        return False, "closed"
+                        return False, "closed", None
                 _record("close-issue", repo, False, number,
                         url=witness_source.get("html_url"))
                 _forget_issues()
-                return True, "closed"
+                return True, "closed", None
 
             def _attribute_corrective(reopened_reply: Any, back: Any,
                                       close_reply: Any) -> str:
@@ -3925,14 +4055,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # event sequence against the
                 # compensating close's own stamp,
                 # as the ordinary undo attributes
-                # its reopen. Only an open-state
-                # read taken after the PATCH may
-                # stand in for the reply's stamp.
+                # its reopen. Only the PATCH
+                # reply's own stamp dates the
+                # reopen: a fallback GET shows
+                # the latest state, so an
+                # operator who closed and
+                # reopened between the reply and
+                # the GET would lend the verdict
+                # their reopen and the restore
+                # would close their open state.
+                # Without the reply's stamp the
+                # verdict is unproven and the
+                # caller hands off with no
+                # restore close sent.
                 stamp = (reopened_reply.get("updated_at")
-                         if isinstance(reopened_reply, dict) else None) or (
-                    back.get("updated_at")
-                    if isinstance(back, dict) and back.get("state") == "open"
-                    else None)
+                         if isinstance(reopened_reply, dict) else None)
                 return _reopen_closure_verdict(
                     gh, owner, name, number,
                     (close_reply or {}).get("closed_at")
@@ -4234,11 +4371,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             return _compensation_owed(
                                 target_state="open", witness_source=corrective)
                         if verdict == "replaced":
-                            reclosed, state = _restore_operator_closure(corrective)
+                            reclosed, state, repair_witness = (
+                                _restore_operator_closure(corrective))
                             return _compensation_owed(
                                 {"reclosed": True} if reclosed
                                 else {"restore_failed": True},
-                                target_state=state, witness_source=corrective)
+                                target_state=state,
+                                witness_source=(repair_witness
+                                                if repair_witness is not None
+                                                else corrective))
                         if verdict == "superseded":
                             return _compensation_owed(
                                 target_state=_fresh_state(),
@@ -4580,8 +4721,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 if verdict == "ours":
                                     return {**out, "target_state": "open"}
                                 if verdict == "replaced":
-                                    reclosed, state = _restore_operator_closure(
-                                        corrective)
+                                    reclosed, state, repair_witness = (
+                                        _restore_operator_closure(corrective))
+                                    if repair_witness is not None:
+                                        _record_reopen_witness(
+                                            repo, number, survivor,
+                                            repair_witness["title"],
+                                            repair_witness["updated_at"])
+                                        out["reopen_witness_title"] = repair_witness["title"]
+                                        out["reopen_witness_updated_at"] = repair_witness["updated_at"]
                                     return {**out,
                                             **({"reclosed": True} if reclosed
                                                else {"restore_failed": True}),
