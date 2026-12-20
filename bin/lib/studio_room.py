@@ -131,11 +131,17 @@ class Room:
     def hand_code(self, argv: list[str], body: Any = None, dry: bool = True, timeout: int = 120) -> tuple[int, Any]:
         """One hand call: (its exit code, its JSON answer or its words). With
         `dry` (the default) it runs with DRY_RUN=1 forced, so even a
-        mislabelled verb cannot write. Exit 2 is a rule's refusal (hand.run);
-        a call that could not run at all is -1."""
+        mislabelled verb cannot write. A live call carries DRY_RUN=0
+        explicitly: the run already decided it may post, and a DRY_RUN=1
+        the surrounding process happens to hold (a rehearsal's env, a
+        read lookup's overlay) must not silently turn its sends into a
+        rehearsal the record then calls picked. DRY_RUN=0 in the env
+        forces nothing off by itself — a hand still reads its
+        secrets/teeny.env switch, which stays the guard. Exit 2 is a
+        rule's refusal (hand.run); a call that could not run at all
+        is -1."""
         env = dict(os.environ)
-        if dry:
-            env["DRY_RUN"] = "1"
+        env["DRY_RUN"] = "1" if dry else "0"
         try:
             done = subprocess.run([str(self.hands / argv[0]), *argv[1:]], cwd=self.root, env=env, timeout=timeout,
                                   input=json.dumps(body) if body is not None else "", capture_output=True, text=True)

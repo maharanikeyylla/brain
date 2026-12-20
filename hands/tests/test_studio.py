@@ -1663,6 +1663,26 @@ class RunTest(unittest.TestCase):
         self.assertIn("held", rec["publish"]["attempts"][0]["result"])
         self.assertFalse([c for c in self.calls() if c["hand"] == "x" and c["dry"]])
 
+    def test_a_live_run_publishes_under_an_ambient_dry_run(self):
+        # The process around the run may hold DRY_RUN=1 (a rehearsal's
+        # env, a read lookup's overlay, another test in the shard): the
+        # run decided it may post, so its sends go out live and a held
+        # post still falls through instead of the run ending picked.
+        self.args.dry_run = False
+        rules = dict(FAKE)
+        rules["x post"] = [{"when": "elon musk", "code": 2, "out": {"ok": False, "refused": "held", "rule": "guard"}},
+                           {"out": {"ok": True, "id": "99"}}]
+        self.fake(rules)
+
+        def rank(said):
+            order = [self.label_of(said, w) for w in ("elon musk", "the moon", "a toaster")]
+            return {"ranking": order, "breaks": []}
+        with mock.patch.dict(os.environ, {"DRY_RUN": "1"}):
+            code, out = self.go(self.ask(rank=rank), STUDIO="1")
+        rec = self.record()
+        self.assertEqual((code, out["outcome"], rec["published"]["post_id"]), (0, "published", "99"))
+        self.assertFalse([c for c in self.calls() if c["hand"] == "x" and c["dry"]])
+
     def test_a_post_the_editor_ranked_last_is_still_tried_when_the_rest_are_held(self):
         # A taste remark is no break: only a marked line keeps a post out.
         self.args.dry_run = False
