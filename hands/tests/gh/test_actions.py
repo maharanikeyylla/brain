@@ -3597,7 +3597,7 @@ class IssueTest(Scratch):
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
                          reply_title=True, reply_empty=False, guard_fails_after_confirm=False,
-                         readback_fails=False):
+                         readback_fails=False, operator_intervenes=False):
         # The retitle lands before the reopen PATCH
         # answers: the PATCH reply itself carries the
         # repurposed title at the reopen's stamp, and
@@ -3624,7 +3624,11 @@ class IssueTest(Scratch):
         def open_lands_retitled(seen):
             if seen.json().get("state") != "open":
                 return False
-            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            # The retitle stands in the issue itself,
+            # so later replies carry its title the
+            # way a real reply would.
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None,
+                       title="repurposed by an operator")
             return True
 
         reply = view("2026-12-16T12:02:00Z")
@@ -3652,6 +3656,43 @@ class IssueTest(Scratch):
 
             self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                           {"message": "Server Error"}, status=500, when=later_reads_fail)
+        # The compensating close lands at its own
+        # stamp under the retitle, and the event
+        # history it leaves is readable: the close
+        # at 12:01, this reopen at 12:02, the
+        # compensation at 12:04. With
+        # OPERATOR_INTERVENES, an operator closed
+        # and reopened the repurposed issue after
+        # the guard read and before the
+        # compensation landed, so their reopen
+        # stands in the history between this
+        # reopen and the compensation.
+        def compensation_lands(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            if not box["updated_at"].endswith("12:02:00Z"):
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:04:00Z",
+                       closed_at="2026-12-16T12:04:00Z")
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed",
+                       "title": "repurposed by an operator",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:04:00Z",
+                       "closed_at": "2026-12-16T12:04:00Z",
+                       "html_url": "u41", "body": "b"},
+                      when=compensation_lands)
+        history = [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                   {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"}]
+        if operator_intervenes:
+            history += [{"event": "closed", "created_at": "2026-12-16T12:02:30Z"},
+                        {"event": "reopened", "created_at": "2026-12-16T12:03:00Z"}]
+        history.append({"event": "closed", "created_at": "2026-12-16T12:04:00Z"})
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", history,
+                      when=lambda seen: box.get("closed_at") == "2026-12-16T12:04:00Z")
         if close_reply is not None:
             self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                           close_reply,
@@ -4098,6 +4139,31 @@ class IssueTest(Scratch):
                                    {"state": "open"},
                                    {"state": "closed", "state_reason": "completed"}])
         self.assertIn("close-issue", [r["verb"] for r in ledger()])
+
+    def test_an_operator_reopen_after_the_guard_read_is_not_closed_over(self):
+        # The guard read matches the witness, but
+        # an operator closes and reopens the
+        # repurposed issue between that read and
+        # the compensating close: the close by
+        # number lands on the operator's open
+        # state. State confirmation alone must not
+        # report it reclosed — the landed close is
+        # attributed against the event history,
+        # the operator's reopen stands in it, and
+        # the compensation is undone instead of
+        # overriding their decision.
+        out = self._retitled_reopen(operator_intervenes=True)
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"],
+                          out["classification_changed"], out["operator_handoff"]),
+                         (True, True, True, True))
+        self.assertNotIn("reclosed", out)
+        self.assertEqual(out["target_state"], "open")
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"},
+                                   {"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+        self.assertNotIn("close-issue", [r["verb"] for r in ledger()])
 
     def test_a_title_restored_before_the_compensation_keeps_the_issue(self):
         # The guard read reports the witness's own

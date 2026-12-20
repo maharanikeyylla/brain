@@ -673,6 +673,28 @@ def _merge_sidecar_progress(primary: Mapping[str, Any], sidecar: Mapping[str, An
                     "already_closed_other_title"):
             if sidecar.get(key):
                 merged[key] = True
+        # Two copies at the undo stage can still
+        # disagree on the undo's own verdicts: the
+        # checkpoint that marked the undo for an
+        # operator (or left its listing invalidation
+        # owed) may have reached only the sidecar.
+        # Between matching undo records those marks
+        # merge monotonically — a verdict either
+        # copy reached stands — while a newer
+        # terminal or cache-only copy keeps its
+        # precedence through the stage order above.
+        primary_undo = merged.get("undo_owed")
+        sidecar_undo = sidecar.get("undo_owed")
+        if (isinstance(primary_undo, Mapping) and isinstance(sidecar_undo, Mapping)
+                and primary_undo.get("repo") == sidecar_undo.get("repo")
+                and primary_undo.get("number") == sidecar_undo.get("number")
+                and primary_undo.get("closed_at") == sidecar_undo.get("closed_at")):
+            carried = dict(primary_undo)
+            if sidecar_undo.get("operator"):
+                carried["operator"] = True
+            if sidecar_undo.get("forget_listing"):
+                carried["forget_listing"] = True
+            merged["undo_owed"] = carried
     if merged.get("recovered_at") is None and _usable_stamp(sidecar.get("recovered_at")):
         merged["recovered_at"] = sidecar["recovered_at"]
         if sidecar.get("recovered_by"):
@@ -3603,6 +3625,28 @@ def _forget_issue_listing(owner: str, name: str) -> bool:
         return False
 
 
+def _forget_listing_or_mark(alarm: Json, owner: str, name: str) -> bool:
+    """Invalidate the listing for a reopen that
+    already stands confirmed, answering whether
+    the invalidation committed. A failed
+    invalidation stays owed beside the undo it
+    belongs to — a `forget_listing` mark inside
+    `undo_owed`, retried by later checks —
+    never as the cache-only debt, which would
+    retire an undo an operator still has to
+    settle."""
+    if _forget_issue_listing(owner, name):
+        owed = alarm.get("undo_owed")
+        if isinstance(owed, Mapping) and owed.get("forget_listing"):
+            alarm["undo_owed"] = {key: value for key, value in owed.items()
+                                  if key != "forget_listing"}
+        return True
+    owed = alarm.get("undo_owed")
+    if isinstance(owed, Mapping):
+        alarm["undo_owed"] = {**owed, "forget_listing": True}
+    return False
+
+
 def _already_closed_settlement(found: Mapping[str, Any], expected: list[str],
                                attempted: bool = False) -> Json:
     """The settlement for an issue a binding read
@@ -4139,7 +4183,18 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
         # in the history: whether it undid the
         # right closure is an operator's call, and
         # no standing read retires the obligation
-        # before they make it.
+        # before they make it. The listing
+        # invalidation that reopen owed is not the
+        # operator's call, though: a marked failure
+        # retries here, and only its success clears
+        # the mark — the operator obligation stands
+        # either way.
+        if owed.get("forget_listing"):
+            owed_repo = owed.get("repo") if isinstance(owed.get("repo"), str) and owed.get("repo") else repo
+            if isinstance(owed_repo, str) and "/" in owed_repo:
+                owed_owner, owed_name = owed_repo.split("/", 1)
+                if _forget_listing_or_mark(alarm, owed_owner, owed_name) and checkpoint is not None:
+                    checkpoint()
         return {"retitled": True, "undo_owed": True,
                 "issue_error": "the alarm issue was retitled for another incident "
                                "as its recovery close landed; it was reopened, "
@@ -4174,7 +4229,43 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                    "verified; the next check tries again"}
         if isinstance(standing, Mapping) and standing.get("state") == "open":
             # The reopen stands confirmed by this
-            # read: listings cached while the issue
+            # read, but open state alone never
+            # retires the obligation: an earlier
+            # settlement whose history read failed
+            # kept this undo precisely because a
+            # replacement closure could stand in
+            # that history unseen, and the reopen
+            # may have undone an operator's closure
+            # instead of the owed one. The history
+            # settles it now, as the settlement that
+            # sent the reopen settles: a replacement
+            # keeps the debt for an operator, an
+            # unreadable history keeps it for the
+            # next check, and only a readable
+            # history with no replacement clears it.
+            owed_at_open = owed.get("closed_at")
+            replacement = (_replacement_closure(api, owner, name, int(owed_number),
+                                                str(owed_at_open))
+                           if isinstance(owed_at_open, str) and owed_at_open else None)
+            if replacement is not False:
+                if replacement:
+                    alarm["undo_owed"] = {**alarm["undo_owed"], "operator": True} \
+                        if isinstance(alarm.get("undo_owed"), Mapping) else alarm.get("undo_owed")
+                _forget_listing_or_mark(alarm, owner, name)
+                alarm["close_superseded_by_retitle"] = True
+                if checkpoint is not None:
+                    checkpoint()
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "the alarm issue was retitled for another incident "
+                                       "as its recovery close landed; it was reopened, "
+                                       "but a later closure stands in its history, so "
+                                       "whether the reopen undid the right closure "
+                                       "stays owed for an operator to settle"
+                                       if replacement else
+                                       "the alarm issue was retitled for another incident "
+                                       "as its recovery close landed, and reopening it "
+                                       "could not be confirmed"}
+            # Listings cached while the issue
             # stood closed are stale from this
             # moment, so they are invalidated before
             # the obligation retires — a later check
@@ -4276,6 +4367,14 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                 if replacement:
                     alarm["undo_owed"] = {**alarm["undo_owed"], "operator": True} \
                         if isinstance(alarm.get("undo_owed"), Mapping) else alarm.get("undo_owed")
+                # The reopen stands confirmed
+                # whatever the history verdict says,
+                # so the stale closed listing is
+                # invalidated now; a failure stays
+                # owed beside the undo, never as
+                # cache-only work that would retire
+                # it.
+                _forget_listing_or_mark(alarm, owner, name)
                 alarm["close_superseded_by_retitle"] = True
                 if checkpoint is not None:
                     checkpoint()
@@ -4710,6 +4809,14 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         if replacement:
                             alarm["undo_owed"] = {**alarm["undo_owed"], "operator": True} \
                                 if isinstance(alarm.get("undo_owed"), Mapping) else alarm.get("undo_owed")
+                        # As the resumed settlement:
+                        # the confirmed reopen
+                        # invalidates the stale
+                        # listing independently of
+                        # the attribution verdict, and
+                        # a failure stays owed beside
+                        # the undo.
+                        _forget_listing_or_mark(alarm, owner, name)
                         alarm["close_superseded_by_retitle"] = True
                         if checkpoint is not None:
                             checkpoint()

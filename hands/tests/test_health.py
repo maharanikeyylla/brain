@@ -4392,6 +4392,121 @@ class HealthTest(unittest.TestCase):
         self.assertIn("undo_owed", alarm)
         self.assertTrue(alarm["undo_owed"].get("operator"))
 
+    def test_an_unreadable_settlement_history_keeps_the_undo_for_the_next_check(self):
+        # Two checks: the retry's reopen lands but
+        # the settlement history cannot be read, so
+        # the undo stays owed without an operator
+        # mark. The next check finds the issue open
+        # and the history readable at last — and it
+        # shows a replacement closure the unreadable
+        # read could not. Open state alone must not
+        # retire the obligation as repaired: the
+        # open-standing settlement reads the history
+        # first, and the replacement keeps the debt
+        # for an operator.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        api.call.side_effect = [
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"}],
+            RuntimeError("history unreadable"),
+        ]
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_called_once()
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+        self.assertFalse(alarm["undo_owed"].get("operator"))
+        api.issue.return_value = {"state": "open", "title": "Another incident entirely"}
+        api.call.side_effect = [
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"},
+             {"event": "closed", "created_at": "2026-11-11T12:25:00Z"}],
+        ]
+        out = health._close_issue(alarm, "Closing.")
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+        self.assertTrue(alarm["undo_owed"].get("operator"))
+
+    def test_an_open_standing_undo_with_unreadable_history_stays_owed(self):
+        # The issue stands open at the retry, but
+        # the event history cannot be read: nothing
+        # proves the reopen undid the owed closure
+        # rather than a replacement, so the undo
+        # stays owed for the next check instead of
+        # retiring on open state alone.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "open", "title": "Another incident entirely"})
+        api.call.side_effect = RuntimeError("history unreadable")
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_not_called()
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+        self.assertFalse(alarm["undo_owed"].get("operator"))
+
+    def test_a_replacement_verdict_still_invalidates_the_listing(self):
+        # The retry's reopen lands and settlement
+        # finds a replacement closure: the undo
+        # stays owed for an operator, but the
+        # reopen already stands confirmed, so the
+        # stale closed listing is invalidated
+        # independently of the attribution verdict.
+        # A failed invalidation stays owed beside
+        # the operator obligation — never as the
+        # cache-only debt that would retire the
+        # undo — and the operator guard retries it
+        # on the next check.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        api.call.side_effect = [
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"}],
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"},
+             {"event": "closed", "created_at": "2026-11-11T12:25:00Z"}],
+        ]
+        with mock.patch.object(health, "_forget_issue_listing", return_value=False) as forget:
+            out = health._close_issue(alarm, "Closing.")
+        forget.assert_called_once_with("tiny-terminal", "brain")
+        self.assertTrue(out.get("undo_owed"))
+        self.assertTrue(alarm["undo_owed"].get("operator"))
+        self.assertTrue(alarm["undo_owed"].get("forget_listing"))
+        self.assertNotIn("cache_forget_owed", alarm)
+        with mock.patch.object(health, "_forget_issue_listing", return_value=True) as forget:
+            out = health._close_issue(alarm, "Closing.")
+        forget.assert_called_once_with("tiny-terminal", "brain")
+        self.assertTrue(out.get("undo_owed"))
+        self.assertTrue(alarm["undo_owed"].get("operator"))
+        self.assertNotIn("forget_listing", alarm["undo_owed"])
+
+    def test_a_sidecar_operator_verdict_survives_an_equal_stage_merge(self):
+        # The checkpoint updated the sidecar but
+        # the primary replacement failed: both
+        # copies stand at the undo stage, and the
+        # sidecar's undo carries the operator
+        # verdict the primary's lacks. The merge
+        # must carry the verdict monotonically
+        # between the matching undo records, or
+        # the restored record bypasses the
+        # operator guard and settles on open state.
+        undo = {"repo": "tiny-terminal/brain", "number": 41,
+                "closed_at": "2026-11-11T12:15:00Z",
+                "title": "Another incident entirely"}
+        primary = {"ref": f"outage:{int(T0)}", "opened_at": T0, "issue": 41,
+                   "close_superseded_by_retitle": True, "undo_owed": dict(undo)}
+        sidecar = {**primary, "undo_owed": {**undo, "operator": True,
+                                            "forget_listing": True}}
+        merged = health._merge_sidecar_progress(primary, sidecar)
+        self.assertTrue(merged["undo_owed"].get("operator"))
+        self.assertTrue(merged["undo_owed"].get("forget_listing"))
+        # A primary copy that already settled its
+        # undo into the cache debt keeps its
+        # precedence: the stale sidecar undo,
+        # operator verdict and all, revives
+        # nothing over the later stage.
+        settled = {**primary, "cache_forget_owed": {"repo": "tiny-terminal/brain"}}
+        settled.pop("undo_owed")
+        merged = health._merge_sidecar_progress(settled, sidecar)
+        self.assertEqual(merged["cache_forget_owed"], {"repo": "tiny-terminal/brain"})
+        self.assertNotIn("undo_owed", merged)
+
     def _closed_alarm(self, **overrides):
         alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
                  "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
