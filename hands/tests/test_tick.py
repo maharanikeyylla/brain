@@ -6137,7 +6137,12 @@ class TickAdmissionReleaseTest(unittest.TestCase):
         (secrets / "teeny.env").write_text("DRY_RUN=0\nMIND_ISSUES_PER_DAY=5\n")
         hand._ENV_CACHE = None
         self.addCleanup(setattr, hand, "_ENV_CACHE", None)
-        self.env = mock.patch.dict(os.environ, {"TEENY_ROOT": self.tmp.name})
+        # DRY_RUN=0 in the env file does not
+        # override an inherited DRY_RUN=1, which
+        # would make _charge_admission refuse
+        # before the release under test; override
+        # it here, in the test's own environment.
+        self.env = mock.patch.dict(os.environ, {"TEENY_ROOT": self.tmp.name, "DRY_RUN": "0"})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.addCleanup(self.tmp.cleanup)

@@ -5245,6 +5245,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     else:
                         out["target_state"] = "open"
                         out["classification_changed"] = True
+                elif confirming_title_changed:
+                    # The confirming reply carried
+                    # another title and this read
+                    # shows the witnessed one again:
+                    # the title flipped away and back
+                    # in between, so the later match
+                    # does not erase the reply's
+                    # contradiction — the restore is
+                    # not confirmed as the same ask.
+                    out["undo_unconfirmed"] = True
+                    out["target_restored"] = False
+                    out["target_state"] = "open"
+                    out["classification_changed"] = True
                 return out
             # The explanation posts by number, so
             # the restored subject is rechecked:
@@ -5304,6 +5317,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 else:
                     out["target_state"] = "open"
                     out["classification_changed"] = True
+                return out
+            if confirming_title_changed:
+                # The confirming reply carried
+                # another title and this read shows
+                # the witnessed one again: the
+                # title flipped away and back in
+                # between, so the later match does
+                # not erase the reply's
+                # contradiction. The undo stays
+                # unconfirmed and no note claims
+                # this issue is the restored ask.
+                out["comment_failed"] = True
+                out["comment_skipped_subject_changed"] = True
+                out["undo_unconfirmed"] = True
+                out["target_restored"] = False
+                out["target_state"] = "open"
+                out["classification_changed"] = True
                 return out
             try:
                 made = gh.comment(owner, name, number, note)

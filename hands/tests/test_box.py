@@ -414,6 +414,27 @@ class BrokerClientInstanceTest(Scratch):
         self.assertEqual(out, {"status": "ok"})
         conn.request.assert_called_once()
 
+    def test_an_unverifiable_broker_without_proc_or_pidfd_is_refused(self):
+        # No /proc state, no pidfd, and the broker
+        # is not this client's child: signal 0
+        # alone cannot tell a zombie from a live
+        # process, so liveness is unproven and the
+        # bound path must fail closed before any
+        # header — a successor on the released
+        # port must never receive the credentials.
+        pid, starttime = self.instance.split(":")
+        self.ready(f"45678 {pid} {starttime}\n")
+        conn = self._bound_connection()
+        with unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
+                unittest.mock.patch.object(self.client, "_proc_state", return_value=None), \
+                unittest.mock.patch.object(self.client.os, "pidfd_open",
+                                           side_effect=OSError("no pidfd"), create=True), \
+                unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
+                unittest.mock.patch.object(self.client, "_peer_is_broker", return_value=None):
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out.get("client_error"), "not_sent", out)
+        conn.request.assert_not_called()
+
     def test_the_verified_instance_still_sends(self):
         pid, starttime = self.instance.split(":")
         self.ready(f"45678 {pid} {starttime}\n")

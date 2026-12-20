@@ -2270,7 +2270,11 @@ class IssueTest(Scratch):
         path = f"/repos/tiny-terminal/brain/issues/{number}"
 
         def view(state, updated_at, closed_at):
-            return {"number": number, "state": state, "title": title,
+            # The view carries the title the issue
+            # stands under now: a retitle a route
+            # landed in the box is what a real
+            # reply would carry too.
+            return {"number": number, "state": state, "title": box.get("title", title),
                     "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
                     "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
                     "closed_at": closed_at, "html_url": f"u{number}", "body": "b"}
@@ -2533,6 +2537,72 @@ class IssueTest(Scratch):
                          (True, True, False))
         self.assertEqual(out["classification_changed"], True)
 
+    def test_a_title_that_flips_back_still_leaves_the_undo_unconfirmed(self):
+        # The reopen reply carries another title,
+        # but the read after it shows the witnessed
+        # title again — the title changed away and
+        # back between the reply and the read. The
+        # confirming response's contradiction is
+        # not erased by the later match: the undo
+        # stays unconfirmed.
+        box = self.tracked(41)
+        self.standing(40)
+
+        def close_lands_retitled(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:01:00Z",
+                       closed_at="2026-12-16T12:01:00Z",
+                       title="repurposed by an operator")
+            return True
+
+        def repurposed(state, updated_at, closed_at, title="repurposed by an operator"):
+            return {"number": 41, "state": state, "title": title,
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["state"] == "closed" and box.get("title") == "repurposed by an operator")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+                        "actor": {"login": "tiny-terminal"}}],
+                      when=lambda seen: box["state"] == "closed")
+
+        def reopen_reply_retitled(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            box["reopened"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None,
+                                 title="retitled in the reply"),
+                      when=reopen_reply_retitled)
+        # The read after the reopen shows the
+        # witnessed title again: flipped back.
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:03:00Z", None),
+                      when=lambda seen: box.get("reopened"))
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=close_lands_retitled)
+        real_guarded = actions.guarded
+
+        def note_refused(fields, kind, context, judge=True):
+            if fields.get("body", "").startswith("Reopening this issue"):
+                raise hand.HandError("note refused")
+            return real_guarded(fields, kind, context, judge)
+
+        with mock.patch.object(actions, "guarded", side_effect=note_refused):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                       "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_restored"]),
+                         (True, True, False))
+        self.assertEqual(out["classification_changed"], True)
+
     def _retitled_reopen(self, guard_updated_at="2026-12-16T12:02:00Z",
                          close_reply=None, guard_title="repurposed by an operator",
                          reply_title=True, reply_empty=False, guard_fails_after_confirm=False,
@@ -2689,6 +2759,20 @@ class IssueTest(Scratch):
                        "closed_at": "2026-12-16T12:01:00Z",
                        "html_url": "u41", "body": "b"},
                       when=close_lands_retitled)
+
+        def reopen_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            return True
+
+        # The reopen reply carries the title the
+        # issue stands under, as a real reply
+        # would — not the tracked default's
+        # pre-retitle title.
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None),
+                      when=reopen_lands)
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["classification_changed"], out["reopened"],
@@ -2849,6 +2933,20 @@ class IssueTest(Scratch):
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       repurposed("closed", "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
                       when=close_lands_retitled)
+
+        def reopen_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            return True
+
+        # The reopen reply carries the title the
+        # issue stands under, as a real reply
+        # would — not the tracked default's
+        # pre-retitle title.
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      repurposed("open", "2026-12-16T12:02:00Z", None),
+                      when=reopen_lands)
         return box
 
     def _restore_close(self):

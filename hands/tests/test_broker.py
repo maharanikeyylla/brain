@@ -2286,6 +2286,10 @@ class NotesAppendTest(BrokerCase):
 
         with mock.patch.dict(os.environ, {"TEENY_BROKER_HOME": str(home)}), \
                 mock.patch.object(module.urllib.request, "build_opener", return_value=Opener()):
+            # An inherited TEENY_BOX would refuse
+            # before the mocked opener is reached;
+            # this test is about the reader.
+            os.environ.pop("TEENY_BOX", None)
             answer = module._call("/do", {"do": "x"})
         self.assertEqual(answer["client_error"], "unanswered")
 

@@ -549,9 +549,11 @@ def _process_gone(pid: int) -> bool | None:
     pidfd turns readable the moment its process
     exits, zombie or not, child or not; a child
     of ours can also be asked through waitpid.
-    Only when none of those answers does the
-    caller fall back to signal 0, which alone
-    cannot tell a zombie from a live process."""
+    Only when none of those answers is the
+    exit unproven — signal 0 alone cannot tell
+    a zombie from a live process, so callers
+    that must not reach a successor treat the
+    unproven case as unverified, never alive."""
     state = _proc_state(pid)
     if state is not None:
         return state in ("Z", "X", "x")
@@ -592,31 +594,6 @@ def _starttime_of(pid: str) -> str | None:
         return fields[19]
     except (OSError, IndexError, ValueError):
         return None
-
-
-def _pid_alive(pid: int) -> bool | None:
-    """Whether a process is still running,
-    without /proc: an exited process (a zombie
-    above all, which signal 0 alone would call
-    alive) is refused first, then signal 0 —
-    which reaches no handler, it only asks the
-    kernel, and a jailed client can ask it where
-    a jail grants no /proc. True when the process
-    stands (or stands beyond this uid's reach),
-    False when it is gone, None when even that
-    cannot be told."""
-    gone = _process_gone(pid)
-    if gone is not None:
-        return not gone
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return None
-    return True
 
 
 def _socket_inode(local_port: int, remote_port: int) -> str | None:
@@ -757,14 +734,17 @@ def _call(path: str, body: dict) -> dict:
             if live is None:
                 # No start time could be read — the
                 # process is gone, or this jail grants
-                # no /proc. Liveness decides without
-                # /proc: a dead broker's stale
-                # readiness must never pass, while a
-                # live broker in a /proc-less jail
-                # still serves. Anything unverifiable
-                # refuses before any header is set.
-                alive = _pid_alive(pid_number)
-                if alive is not True:
+                # no /proc. Only proven running
+                # decides without /proc: a pidfd or a
+                # waitpid answer proves a live broker
+                # in a /proc-less jail still serves,
+                # while signal 0 alone cannot tell a
+                # zombie from a live process, so a
+                # broker whose exit cannot be told
+                # either way refuses before any
+                # header is set — its released port
+                # may already belong to a successor.
+                if _process_gone(pid_number) is not False:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}
@@ -833,7 +813,7 @@ def _call(path: str, body: dict) -> dict:
                 # connection, before any header.
                 ready = _broker_ready()
                 if ready is None or ready[0] != bound_port or ready[1] != bound_instance \
-                        or _pid_alive(bound_pid) is not True:
+                        or _process_gone(bound_pid) is not False:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}
