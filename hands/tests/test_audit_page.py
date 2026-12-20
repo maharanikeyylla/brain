@@ -10425,12 +10425,13 @@ class AuditPageTest(unittest.TestCase):
             os.close(dir_fd)
 
     def test_registry_rewrite_install_failure_restores_prior(self):
-        # Staging succeeds but the first write that
-        # installs the replacement into the registry
-        # descriptor fails after truncation: the
-        # proven prior registry must be restored,
-        # not left empty or partial by a swallowed
-        # OSError.
+        # The replacement is staged and verified, but
+        # installing it fails (no atomic exchange and
+        # the rename onto the registry name raises):
+        # the proven prior registry must survive
+        # byte-for-byte — never truncated in place —
+        # and the failure must reach the caller
+        # instead of being swallowed.
         from unittest import mock
         module = self._load_module()
         out = self.root / "audit-page"
@@ -10452,27 +10453,28 @@ class AuditPageTest(unittest.TestCase):
                                  first_id)
             registry = out / module._registry_name(tag)
             before = registry.read_bytes()
-            replacement = module._registry_render(
-                dir_fd, tag, {second.name: second_id})
-            real_write = os.write
-            state = {"staged": 0, "failed": False}
+            real_replace = os.replace
+            state = {"failed": False}
 
-            def flaky_write(fd, data):
-                if state["staged"] < len(replacement):
-                    n = real_write(fd, data)
-                    state["staged"] += n
-                    return n
-                if not state["failed"]:
+            def failing_replace(src, dst, *args, **kwargs):
+                if dst == registry.name:
                     state["failed"] = True
                     raise OSError(
                         "simulated install failure")
-                return real_write(fd, data)
+                return real_replace(src, dst, *args, **kwargs)
 
-            with mock.patch.object(module.os, "write",
-                                   flaky_write):
-                module._registry_rewrite(
+            with mock.patch.object(
+                    module, "_rename_exchange",
+                    lambda *a, **k: False), \
+                    mock.patch.object(module.os, "replace",
+                                      failing_replace):
+                result = module._registry_rewrite(
                     dir_fd, tag, {second.name: second_id})
+                added = module._registry_add(
+                    dir_fd, tag, second.name, second_id)
             self.assertTrue(state["failed"])
+            self.assertIs(result, False)
+            self.assertIs(added, False)
             self.assertEqual(registry.read_bytes(), before)
             self.assertEqual(
                 module._registry_read(dir_fd, tag,
@@ -10480,6 +10482,169 @@ class AuditPageTest(unittest.TestCase):
                 {first.name: first_id})
         finally:
             os.close(dir_fd)
+
+    def test_registry_add_falls_back_when_tmpfile_rejected(self):
+        # A filesystem that rejects O_TMPFILE must not
+        # silently drop the registry rewrite: the
+        # replacement is staged in a named O_EXCL
+        # temporary instead, and the record lands.
+        import errno
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            real_open = os.open
+
+            def no_tmpfile(path, flags, *args, **kwargs):
+                if flags & getattr(os, "O_TMPFILE", 0):
+                    raise OSError(errno.EINVAL,
+                                  "no O_TMPFILE here")
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(module.os, "open",
+                                   no_tmpfile):
+                added = module._registry_add(
+                    dir_fd, tag, first.name, first_id)
+            self.assertIs(added, True)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {first.name: first_id})
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_retirement_never_unlinks_swapped_occupant(self):
+        # Retiring an owned, empty registry must bind
+        # the removal to the authenticated occupant:
+        # a peer that swaps a foreign file onto the
+        # registry pathname after the tool's check
+        # keeps its file; the tool removes only the
+        # occupant it captured and re-verified.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            real_unlink = os.unlink
+            real_replace = os.replace
+            state = {"swapped": False}
+
+            def plant_foreign():
+                fd = real_open_foreign()
+                os.write(fd, b"foreign occupant\n")
+                os.close(fd)
+
+            def real_open_foreign():
+                return os.open(
+                    registry.name,
+                    os.O_CREAT | os.O_WRONLY | os.O_EXCL,
+                    0o600, dir_fd=dir_fd)
+
+            def swapping_unlink(path, *args, **kwargs):
+                if path == registry.name \
+                        and not state["swapped"]:
+                    state["swapped"] = True
+                    real_unlink(path, *args, **kwargs)
+                    plant_foreign()
+                return real_unlink(path, *args, **kwargs)
+
+            def swapping_replace(src, dst, *args, **kwargs):
+                result = real_replace(src, dst, *args,
+                                      **kwargs)
+                if src == registry.name \
+                        and not state["swapped"]:
+                    state["swapped"] = True
+                    plant_foreign()
+                return result
+
+            with mock.patch.object(module.os, "unlink",
+                                   swapping_unlink), \
+                    mock.patch.object(module.os, "replace",
+                                      swapping_replace):
+                module._registry_rewrite(dir_fd, tag, {})
+            self.assertTrue(state["swapped"])
+            self.assertTrue(registry.is_file())
+            self.assertEqual(registry.read_bytes(),
+                             b"foreign occupant\n")
+        finally:
+            os.close(dir_fd)
+
+    def test_write_failure_names_only_revalidated_unresolved(self):
+        # Publication fails after the vacant-slot
+        # sweep collected an edited capture, and the
+        # capture is removed before the failure is
+        # reported: the error payload must not name
+        # a path that no longer holds the collected
+        # capture.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        out = self.page.parent
+        tag = module._scratch_tag("eia-audit.md")
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        self.plant_registry(out, tag, [capture.name])
+        capture.write_bytes(
+            capture.read_bytes() + b"publisher correction\n")
+        state = {"fired": False}
+        real_link_into = module._link_fd_into
+        real_publish = module._publish_replacement
+
+        def removing_link_into(fd, name, dir_fd,
+                               expected_id):
+            if name == "eia-audit.md" and not state["fired"]:
+                state["fired"] = True
+                os.unlink(capture.name, dir_fd=dir_fd)
+                raise OSError("simulated publish failure")
+            return real_link_into(fd, name, dir_fd,
+                                  expected_id)
+
+        def removing_publish(*args, **kwargs):
+            if not state["fired"]:
+                state["fired"] = True
+                dir_fd = args[0]
+                os.unlink(capture.name, dir_fd=dir_fd)
+                raise OSError("simulated publish failure")
+            return real_publish(*args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT":
+                              str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  removing_link_into), \
+                mock.patch.object(
+                    module, "_publish_replacement",
+                    removing_publish), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["fired"])
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertNotIn(str(capture),
+                         payload.get("unresolved_captures",
+                                     []))
 
     def test_registry_rewrite_short_writes_complete_the_replacement(self):
         # A write that accepts only a few bytes per
@@ -10699,9 +10864,16 @@ class AuditPageTest(unittest.TestCase):
         tag = module._scratch_tag("eia-audit.md")
         capture = out / f".trash-{tag}-abcdef012345.tmp"
         os.rename(self.page, capture)
+        # Register before the correction, as an
+        # interrupted publication would: the registry
+        # records the pre-edit size and mtime, so the
+        # edit makes the capture fail the deletion-
+        # authorization match. The retry must still
+        # name it unresolved without restoring or
+        # deleting it.
+        self.plant_registry(out, tag, [capture.name])
         edited = capture.read_bytes() + b"publisher correction\n"
         capture.write_bytes(edited)
-        self.plant_registry(out, tag, [capture.name])
         second = self.run_tool("eia-audit")
         self.assertEqual(second.returncode, 0,
                          second.stdout + second.stderr)
