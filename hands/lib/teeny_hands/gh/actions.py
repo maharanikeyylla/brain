@@ -3988,50 +3988,192 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # against a final scan; any
                         # further race answers
                         # unconfirmed, never another
-                        # PATCH on a guess.
+                        # PATCH on a guess. The
+                        # close itself is a write
+                        # by number, so a maintainer
+                        # who establishes a newer
+                        # open state after the
+                        # standing read would have
+                        # it closed by this PATCH: a
+                        # fresh scan immediately
+                        # before the PATCH must show
+                        # the repair reopen still
+                        # standing last, with no
+                        # intervening event after
+                        # it, or the close is
+                        # refused and the repair
+                        # witness handed off.
                         try:
                             standing = gh.issue(owner, name, number)
                         except Exception:  # noqa: BLE001 - cannot bind the close
                             standing = None
-                        if (isinstance(standing, dict)
+                        if not (isinstance(standing, dict)
                                 and standing.get("state") == "open"
                                 and standing.get("title") == repair_witness.get("title")
                                 and standing.get("updated_at") == repair_witness.get("updated_at")):
+                            return False, _fresh_state(), repair_witness
+                        prescan, prescan_complete = _scan_sequence()
+                        prescan_candidates = [
+                            idx for idx, (at, kind) in enumerate(prescan)
+                            if kind == "reopened"
+                            and repair_at is not None
+                            and abs(at - repair_at) <= 1]
+                        if not (prescan_complete
+                                and len(prescan_candidates) == 1
+                                and prescan_candidates[0] == len(prescan) - 1):
+                            return False, _fresh_state(), repair_witness
+                        try:
+                            successor_reply = gh.close_issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - reported below
+                            successor_reply = None
+                        successor_reply_confirmed = (
+                            isinstance(successor_reply, dict)
+                            and successor_reply.get("state") == "closed")
+                        if successor_reply_confirmed:
+                            _forget_issues()
+                        try:
+                            successor_back = gh.issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                            successor_back = None
+                        successor_confirmed = successor_reply_confirmed
+                        if (isinstance(successor_back, dict)
+                                and isinstance(successor_back.get("state"), str)
+                                and successor_back.get("state")):
+                            successor_confirmed = successor_back.get("state") == "closed"
+                        if not successor_confirmed:
+                            return False, _fresh_state(), repair_witness
+                        if not successor_reply_confirmed:
+                            _forget_issues()
+                        successor_at = _epoch(
+                            (successor_reply or {}).get("closed_at")
+                            if isinstance(successor_reply, dict) else None)
+                        final, final_complete = _scan_sequence()
+                        final_candidates = [
+                            idx for idx, (at, kind) in enumerate(final)
+                            if kind == "reopened"
+                            and repair_at is not None
+                            and abs(at - repair_at) <= 1]
+                        our_closes = [
+                            idx for idx, (at, kind) in enumerate(final)
+                            if kind == "closed"
+                            and successor_at is not None
+                            and abs(at - successor_at) <= 1]
+                        if not (final_complete and len(final_candidates) == 1
+                                and len(our_closes) == 1
+                                and our_closes[0] == len(final) - 1
+                                and our_closes[0] > final_candidates[0]):
+                            return False, _fresh_state(), None
+                        between = final[final_candidates[0] + 1:our_closes[0]]
+                        if between and not any(
+                                kind == "reopened" for _at, kind in between):
+                            return False, _fresh_state(), None
+                        # This close landed and the
+                        # final scan names it this
+                        # hand's, so the ledger
+                        # records it like every
+                        # confirmed close — which
+                        # also supersedes any stale
+                        # close-comment progress —
+                        # while the restore still
+                        # reports failed.
+                        _record("close-issue", repo, False, number,
+                                url=((successor_reply.get("html_url")
+                                      if isinstance(successor_reply, dict)
+                                      else None)
+                                     or witness_source.get("html_url")))
+                        if not between:
+                            return False, "closed", None
+                        # A maintainer reopened
+                        # after the repair reopen
+                        # and before this close, so
+                        # the close reversed their
+                        # newer open state: reopen
+                        # it once, attributed
+                        # against this close's own
+                        # stamp, and hand off the
+                        # corrective reopen's
+                        # witness. Anything short
+                        # of that attribution
+                        # answers unconfirmed with
+                        # no further PATCH.
+                        try:
+                            reopen_reply = gh.reopen_issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - reported below
+                            reopen_reply = None
+                        reopened = (isinstance(reopen_reply, dict)
+                                    and reopen_reply.get("state") == "open")
+                        reopen_back = None
+                        if not reopened or _corrective_witness(
+                                reopen_reply, None) is None:
                             try:
-                                successor_reply = gh.close_issue(owner, name, number)
-                            except Exception:  # noqa: BLE001 - reported below
-                                successor_reply = None
-                            successor_confirmed = (
-                                isinstance(successor_reply, dict)
-                                and successor_reply.get("state") == "closed")
-                            if successor_confirmed:
-                                _forget_issues()
-                            try:
-                                successor_back = gh.issue(owner, name, number)
+                                reopen_back = gh.issue(owner, name, number)
                             except Exception:  # noqa: BLE001 - unconfirmed is an answer
-                                successor_back = None
-                            if (isinstance(successor_back, dict)
-                                    and isinstance(successor_back.get("state"), str)
-                                    and successor_back.get("state")):
-                                successor_confirmed = successor_back.get("state") == "closed"
-                            if successor_confirmed:
-                                final, final_complete = _scan_sequence()
-                                final_candidates = [
-                                    idx for idx, (at, kind) in enumerate(final)
-                                    if kind == "reopened"
-                                    and repair_at is not None
-                                    and abs(at - repair_at) <= 1]
-                                closes_after = [
-                                    idx for idx, (at, kind) in enumerate(final)
+                                reopen_back = None
+                            reopened = reopened or (
+                                isinstance(reopen_back, dict)
+                                and reopen_back.get("state") == "open")
+                        if not reopened:
+                            return False, _fresh_state(), None
+                        _forget_issues()
+                        reopen_stamp = (reopen_reply.get("updated_at")
+                                        if isinstance(reopen_reply, dict)
+                                        else None)
+                        reopen_witness: Json | None = None
+                        if isinstance(reopen_reply, dict) and _valid_witness(
+                                reopen_reply.get("title"),
+                                reopen_reply.get("updated_at")):
+                            reopen_witness = reopen_reply
+                        elif (isinstance(reopen_back, dict)
+                                and reopen_back.get("state") == "open"
+                                and reopen_back.get("updated_at") == reopen_stamp
+                                and _valid_witness(reopen_back.get("title"),
+                                                   reopen_back.get("updated_at"))):
+                            reopen_witness = reopen_back
+                        reopen_at = _epoch(reopen_stamp)
+                        attributed = False
+                        if reopen_at is not None:
+                            verify, verify_complete = _scan_sequence()
+                            verify_candidates = [
+                                idx for idx, (at, kind) in enumerate(verify)
+                                if kind == "reopened"
+                                and abs(at - reopen_at) <= 1]
+                            if (verify_complete
+                                    and len(verify_candidates) == 1
+                                    and not any(
+                                        kind == "closed" for _at, kind in
+                                        verify[verify_candidates[0] + 1:])):
+                                preceding = None
+                                for idx in range(
+                                        verify_candidates[0] - 1, -1, -1):
+                                    if verify[idx][1] == "closed":
+                                        preceding = verify[idx][0]
+                                        break
+                                verify_closes = [
+                                    idx for idx, (at, kind)
+                                    in enumerate(verify)
                                     if kind == "closed"
-                                    and final_candidates
-                                    and idx > final_candidates[0]]
-                                if (final_complete and len(final_candidates) == 1
-                                        and len(closes_after) == 1
-                                        and closes_after[0] == len(final) - 1):
-                                    return False, "closed", None
-                        return False, _fresh_state(), None
-                    return False, _fresh_state(), None
+                                    and abs(at - successor_at) <= 1]
+                                attributed = (
+                                    preceding is not None
+                                    and abs(preceding - successor_at) <= 1
+                                    and len(verify_closes) == 1)
+                        if attributed:
+                            return False, "open", reopen_witness
+                        return False, _fresh_state(), reopen_witness
+                    # The repair reopen was sent
+                    # but its attribution stayed
+                    # unproven: the open state
+                    # standing is still the
+                    # repair's, so hand off its
+                    # witness when the reply
+                    # yielded a usable one
+                    # instead of letting the
+                    # caller persist the stale
+                    # corrective witness recovery
+                    # could never match. A
+                    # witness supports only a
+                    # handoff, never a PATCH.
+                    return False, _fresh_state(), repair_witness
                 if isinstance(patch_title, str) and patch_title \
                         and patch_title != witness_source.get("title"):
                     return False, "closed", None
