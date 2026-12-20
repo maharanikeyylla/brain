@@ -4457,7 +4457,9 @@ class IssueTest(Scratch):
         self.assertEqual(forget.call_count, 3)
         forget.assert_called_with("issues", "tiny-terminal/brain")
 
-    def _corrective_scaffold(self, corrective_stamp, raced):
+    def _corrective_scaffold(self, corrective_stamp, raced,
+                             corrective_reply_witness=True,
+                             restore_raced=False):
         # The retitle lands before the reopen
         # PATCH answers (12:02), an operator
         # closes and reopens the repurposed
@@ -4531,8 +4533,15 @@ class IssueTest(Scratch):
                        corrective_seen=True)
             return True
 
+        corrective_reply = (view("open", corrective_stamp, None)
+                            if corrective_reply_witness else
+                            {"number": 41, "state": "open",
+                             "user": {"login": "tiny-terminal"}, "labels": [],
+                             "comments": 0,
+                             "created_at": "2026-12-16T11:59:00Z",
+                             "closed_at": None, "html_url": "u41", "body": "b"})
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
-                      view("open", corrective_stamp, None), when=corrective_lands)
+                      corrective_reply, when=corrective_lands)
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       view("open", corrective_stamp, None),
                       when=lambda seen: box.get("corrective_seen") and box["state"] == "open")
@@ -4559,9 +4568,33 @@ class IssueTest(Scratch):
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
                       view("closed", "2026-12-16T12:07:00Z", "2026-12-16T12:07:00Z"),
                       when=lambda seen: box.get("restore_seen"))
+        restore_events = after + [{"event": "closed",
+                                   "created_at": "2026-12-16T12:07:00Z"}]
+        if restore_raced:
+            restore_events = after + [
+                {"event": "closed", "created_at": "2026-12-16T12:06:30Z"},
+                {"event": "reopened", "created_at": "2026-12-16T12:06:45Z"},
+                {"event": "closed", "created_at": "2026-12-16T12:07:00Z"}]
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
-                      after + [{"event": "closed", "created_at": "2026-12-16T12:07:00Z"}],
-                      when=lambda seen: box.get("restore_seen"))
+                      restore_events,
+                      when=lambda seen: box.get("restore_seen")
+                      and not box.get("repair_seen"))
+
+        def repair_lands(seen):
+            if seen.json().get("state") != "open" or not box.get("restore_seen"):
+                return False
+            if box.get("repair_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:08:00Z",
+                       closed_at=None, repair_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", "2026-12-16T12:08:00Z", None),
+                      when=repair_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", "2026-12-16T12:08:00Z", None),
+                      when=lambda seen: box.get("repair_seen"))
         return box
 
     def _corrective_close(self):
@@ -4608,6 +4641,50 @@ class IssueTest(Scratch):
                                    {"state": "open"},
                                    {"state": "closed", "state_reason": "completed"}])
         self.assertEqual(box["state"], "closed")
+
+    def test_a_corrective_reply_without_a_witness_reads_back_open(self):
+        # The corrective PATCH confirms open
+        # but carries no title or stamp: the
+        # witness must come from an open-state
+        # read taken after that PATCH (12:05),
+        # never from the preceding
+        # compensating-close readback (12:04).
+        box = self._corrective_scaffold(
+            "2026-12-16T12:05:00Z", raced=False,
+            corrective_reply_witness=False)
+        out = self._corrective_close()
+        self.assertEqual((out["operator_handoff"], out["target_state"]),
+                         (True, "open"))
+        self.assertEqual(
+            (out["reopen_witness_title"], out["reopen_witness_updated_at"]),
+            ("repurposed by an operator", "2026-12-16T12:05:00Z"))
+        self.assertEqual(box["state"], "open")
+
+    def test_a_restore_that_closed_an_operator_open_state_reopens_it(self):
+        # The operator closed and reopened
+        # (12:06:30, 12:06:45) between the
+        # restore's witness check and its
+        # close, so the restore at 12:07
+        # closed their open state: the event
+        # sequence proves the overwrite (our
+        # close is the last event, after their
+        # reopen), and the hand reopens what
+        # it closed instead of reporting
+        # failure over a closed issue.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True, restore_raced=True)
+        out = self._corrective_close()
+        self.assertEqual(
+            (out["operator_handoff"], out.get("restore_failed"),
+             out["target_state"]),
+            (True, True, "open"))
+        patches = [r.json() for r in
+                   self.gh.requests("PATCH",
+                                    "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches[-2:],
+                         [{"state": "closed", "state_reason": "completed"},
+                          {"state": "open"}])
+        self.assertEqual(box["state"], "open")
 
     def test_a_close_reply_that_never_said_closed_emits_no_witness(self):
         # The close PATCH reply carries a title

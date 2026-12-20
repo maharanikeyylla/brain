@@ -3727,13 +3727,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # The corrective reopen's usable
                 # witness: its own PATCH reply when
                 # that carries a valid title and
-                # stamp, else the readback that
-                # confirmed it. The witness stays
+                # stamp, else an open-state read
+                # taken after that PATCH. A
+                # readback from before the PATCH
+                # (the compensating close's own)
+                # witnesses a closed state, never
+                # this reopen. The witness stays
                 # limited to handoff decisions.
-                for src in (reopened_reply, back):
-                    if isinstance(src, dict) and _valid_witness(
-                            src.get("title"), src.get("updated_at")):
-                        return src
+                if isinstance(reopened_reply, dict) and _valid_witness(
+                        reopened_reply.get("title"),
+                        reopened_reply.get("updated_at")):
+                    return reopened_reply
+                if isinstance(back, dict) and back.get("state") == "open" \
+                        and _valid_witness(back.get("title"),
+                                           back.get("updated_at")):
+                    return back
                 return None
 
             def _fresh_state() -> str:
@@ -3797,9 +3805,6 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     _forget_issues()
                 patch_title = (closed_reply.get("title")
                                if isinstance(closed_reply, dict) else None)
-                if isinstance(patch_title, str) and patch_title \
-                        and patch_title != witness_source.get("title"):
-                    return False, "closed"
                 # The event sequence must show no
                 # reopened event after the
                 # corrective reopen: an operator
@@ -3855,6 +3860,51 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 candidates = [idx for idx, (at, kind) in enumerate(sequence)
                               if kind == "reopened" and stamp_at is not None
                               and abs(at - stamp_at) <= 1]
+                # A proven overwrite is repaired,
+                # not merely reported: an operator
+                # reopened after the corrective
+                # reopen and this restore's own
+                # close (named by its reply's
+                # closed_at) is the sequence's
+                # last event, so the closed state
+                # standing is this hand's doing
+                # over the operator's open state.
+                # Reopen it once, confirmed, and
+                # still answer the restore failed.
+                # Anything short of that proof
+                # sends no reopen: it could
+                # reverse a closure the operator
+                # made after this restore.
+                restore_at = _epoch(
+                    (closed_reply or {}).get("closed_at")
+                    if isinstance(closed_reply, dict) else None)
+                if (complete and len(candidates) == 1
+                        and restore_at is not None and sequence
+                        and sequence[-1][1] == "closed"
+                        and abs(sequence[-1][0] - restore_at) <= 1
+                        and any(kind == "reopened"
+                                for _at, kind in
+                                sequence[candidates[0] + 1:-1])):
+                    try:
+                        repair_reply = gh.reopen_issue(owner, name, number)
+                    except Exception:  # noqa: BLE001 - reported below
+                        repair_reply = None
+                    repaired = (isinstance(repair_reply, dict)
+                                and repair_reply.get("state") == "open")
+                    if not repaired:
+                        try:
+                            repair_back = gh.issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                            repair_back = None
+                        repaired = (isinstance(repair_back, dict)
+                                    and repair_back.get("state") == "open")
+                    if repaired:
+                        _forget_issues()
+                        return False, "open"
+                    return False, _fresh_state()
+                if isinstance(patch_title, str) and patch_title \
+                        and patch_title != witness_source.get("title"):
+                    return False, "closed"
                 if not complete or len(candidates) != 1 or any(
                         kind == "reopened"
                         for _at, kind in sequence[candidates[0] + 1:]):
@@ -3875,10 +3925,14 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 # event sequence against the
                 # compensating close's own stamp,
                 # as the ordinary undo attributes
-                # its reopen.
+                # its reopen. Only an open-state
+                # read taken after the PATCH may
+                # stand in for the reply's stamp.
                 stamp = (reopened_reply.get("updated_at")
                          if isinstance(reopened_reply, dict) else None) or (
-                    back.get("updated_at") if isinstance(back, dict) else None)
+                    back.get("updated_at")
+                    if isinstance(back, dict) and back.get("state") == "open"
+                    else None)
                 return _reopen_closure_verdict(
                     gh, owner, name, number,
                     (close_reply or {}).get("closed_at")
@@ -4138,18 +4192,27 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     else "unknown")
                         return _compensation_owed({"restore_failed": True},
                                                   target_state=observed)
+                    # The readback that confirmed
+                    # the compensating close must
+                    # not survive into the
+                    # corrective witness: it
+                    # witnesses a closed state
+                    # from before this PATCH.
+                    back = None
                     try:
                         reopened_reply = gh.reopen_issue(owner, name, number)
                     except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                         reopened_reply = None
                     reopened = (isinstance(reopened_reply, dict)
                                 and reopened_reply.get("state") == "open")
-                    if not reopened:
+                    if not reopened or _corrective_witness(
+                            reopened_reply, None) is None:
                         try:
                             back = gh.issue(owner, name, number)
                         except Exception:  # noqa: BLE001 - unconfirmed is an answer
                             back = None
-                        reopened = back is not None and back.get("state") == "open"
+                        reopened = reopened or (
+                            back is not None and back.get("state") == "open")
                     if reopened:
                         _forget_issues()
                         # Landing is not attribution:
@@ -4466,18 +4529,25 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                             else "unknown")
                                 return {**handoff, "restore_failed": True,
                                         "target_state": observed}
+                            # As above: no pre-PATCH
+                            # readback may witness
+                            # this reopen.
+                            back = None
                             try:
                                 reopened_reply = gh.reopen_issue(owner, name, number)
                             except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                                 reopened_reply = None
                             reopened = (isinstance(reopened_reply, dict)
                                         and reopened_reply.get("state") == "open")
-                            if not reopened:
+                            if not reopened or _corrective_witness(
+                                    reopened_reply, None) is None:
                                 try:
                                     back = gh.issue(owner, name, number)
                                 except Exception:  # noqa: BLE001 - unconfirmed is an answer
                                     back = None
-                                reopened = back is not None and back.get("state") == "open"
+                                reopened = reopened or (
+                                    back is not None
+                                    and back.get("state") == "open")
                             if reopened:
                                 _forget_issues()
                                 # Attribute the
