@@ -2364,7 +2364,14 @@ def gh(body: Json, entry: Json) -> Json:
         # caller reconciles its own create by
         # naming that create's exact title, which
         # scopes the answer to the create it can
-        # already name.
+        # already name. The grant itself is
+        # scoped below, once the hand answers: a
+        # title-less lookup answers only a create
+        # whose admitted title stands in one of
+        # the ask families the grant names, so
+        # the reconciliation job cannot read
+        # another workflow's create off the own
+        # repository's ledger by nonce alone.
         own_repo = mindclone.selfclone.repo().lower()
         granted = SURVIVOR_CLOSE_GRANTS.get(entry.get("principal") or "")
         repo_arg = args.get("repo")
@@ -2440,7 +2447,22 @@ def gh(body: Json, entry: Json) -> Json:
                 answer["omitted"] = omitted
         return _gh_next(answer, verb, args)
     if verb != "push":
-        return _gh_next(_hand_answer(*tick._run_hand("gh", [verb], args), entry), verb, args)
+        answer = _hand_answer(*tick._run_hand("gh", [verb], args), entry)
+        if verb == "create-outcome" and granted_lookup \
+                and not (isinstance(title_arg, str) and title_arg) \
+                and answer["status"] == "ok":
+            hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+            outcome = hand_out.get("result") if isinstance(hand_out.get("result"), dict) else hand_out
+            if outcome.get("outcome") not in (None, "no_record"):
+                create_title = outcome.get("title")
+                if not (isinstance(create_title, str)
+                        and any(create_title.startswith(family) for family in granted)):
+                    raise Refused("a title-less create-outcome lookup answers only the ask "
+                                  "families this job's grant names: the ledger is granted to "
+                                  "the reconciliation it serves, not to every create on my "
+                                  "own repository — name the create's exact title, or run "
+                                  "the job whose create it is")
+        return _gh_next(answer, verb, args)
     rel = _home_rel(args["workdir"])
     copy = _Copy(rel)
     try:

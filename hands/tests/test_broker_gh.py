@@ -229,6 +229,33 @@ class GhVerbsTest(GhCase):
                              "title": "crash on empty input"})
         self.assertEqual((code, out["status"]), (200, "ok"), out)
 
+    def test_a_title_less_lookup_answers_only_its_granted_ask_families(self):
+        # The title-less grant serves the outage
+        # asks' own reconciliation: a nonce naming
+        # another workflow's create on my own
+        # repository is not answered title-less,
+        # however well-formed the selector. The
+        # granted families answer; no_record names
+        # nothing and still answers.
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "crash on empty input"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef"}
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+
+    def test_a_title_less_lookup_answers_a_granted_family_create(self):
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "Needs a person: top up the X API credits [oa:0123456789abcdef]"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef"}
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+
     def test_a_recovery_binds_to_the_authenticated_tool_not_the_asserted_owner(self):
         # The shared bearer alone does not entitle a
         # recovery: a caller that read a checkpoint

@@ -2753,21 +2753,42 @@ def create_outcome(body: Any) -> Json:
     # issue. Without a title the identity answers as
     # it always did.
     wanted_title = body.get("title") if isinstance(body.get("title"), str) else None
-    matched: list[Json] = []
+    hits: list[Json] = []
     for rowid, at, verb, ref, detail in rows:
         try:
             named = json.loads(detail or "{}")
         except ValueError:
-            continue
-        if wanted_title is not None and named.get("title") != wanted_title:
             continue
         if named.get("op") is not None:
             hit = named.get("op") == nonce
         else:
             hit = mark in (named.get("title") or "")
         if hit:
-            matched.append({"rowid": int(rowid), "at": float(at), "verb": verb,
-                            "ref": ref, "detail": named})
+            hits.append({"rowid": int(rowid), "at": float(at), "verb": verb,
+                         "ref": ref, "detail": named})
+    if wanted_title is None:
+        matched = hits
+    else:
+        # The title a caller names is the words it
+        # sent: the raw draft. The intent rows bind
+        # that draft to the admitted title the hand
+        # published, so resolve the binding before
+        # filtering — filtering by the draft alone
+        # would answer no_record for a landed
+        # create. The binding answers only when it
+        # identifies exactly one admitted create
+        # among this identity's rows; an ambiguous
+        # binding stays unresolved and the exact
+        # title filter stands.
+        admitted_titles = {
+            row["detail"]["title"] for row in hits
+            if row["verb"] == "open-issue-intent"
+            and isinstance(row["detail"].get("title"), str)
+            and (row["detail"]["draft_title"]
+                 if isinstance(row["detail"].get("draft_title"), str)
+                 else row["detail"]["title"]) == wanted_title}
+        effective_title = admitted_titles.pop() if len(admitted_titles) == 1 else wanted_title
+        matched = [row for row in hits if row["detail"].get("title") == effective_title]
     state, info = _create_state(matched)
     if state == "opened":
         # The landed create's own title rides along, so
@@ -2789,7 +2810,20 @@ def create_outcome(body: Any) -> Json:
         # for the next send) from a newer one (the
         # send that charge paid for was itself
         # rejected, so another fresh charge is owed).
+        # The create's admitted title rides these
+        # answers too: a broker scoping a
+        # title-less lookup to the ask families
+        # its grant names judges the create by
+        # the title its intents recorded, whatever
+        # state it settled in.
+        create_title = next(
+            (row["detail"]["title"] for row in matched
+             if row["verb"] == "open-issue-intent"
+             and isinstance(row["detail"].get("title"), str)),
+            next((row["detail"]["title"] for row in matched
+                  if isinstance(row["detail"].get("title"), str)), None))
         return {"repo": repo, "outcome": state,
+                **({"title": create_title} if create_title else {}),
                 "rejections": sum(1 for row in matched if row["verb"] == "open-issue-failed")}
     return {"repo": repo, "outcome": "no_record"}
 
@@ -3968,11 +4002,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 standing = None
                             if isinstance(standing, dict) and standing.get("state") == "open":
                                 return {**handoff, "target_state": "open"}
+                            # The closure is identified by
+                            # its own stamp: the closed
+                            # event stands at the reply's
+                            # closed_at, while updated_at
+                            # can drift past it (a touch
+                            # after the close landed) and
+                            # would match no event. The
+                            # readback fallback likewise
+                            # reads closed_at, never its
+                            # update stamp.
                             close_stamp = _epoch(
-                                (closed_reply or {}).get("updated_at")
+                                (closed_reply or {}).get("closed_at")
                                 if isinstance(closed_reply, dict) else None)
                             if close_stamp is None and isinstance(back, dict):
-                                close_stamp = _epoch(back.get("updated_at"))
+                                close_stamp = _epoch(back.get("closed_at"))
                             standing_is_ours = False
                             if (isinstance(standing, dict)
                                     and standing.get("state") == "closed"
