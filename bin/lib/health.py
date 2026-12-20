@@ -4255,6 +4255,40 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         "issue_error": "the alarm issue was retitled for another incident "
                                        "as its recovery close landed, and reopening it "
                                        "could not be confirmed"}
+            # Settlement, as the immediate path
+            # settles: the history is read once more
+            # before the saved undo retires. The
+            # closure can change after this retry's
+            # last preflight read — an operator's
+            # reclose inside that window stands in
+            # the history now, and this reopen by
+            # number may have undone their closure
+            # instead of the owed one. Open state
+            # alone never clears the debt or
+            # converts it to cache-only work: a
+            # replacement closure (or an unreadable
+            # history) keeps the obligation, marked
+            # for an operator when a replacement
+            # stands.
+            replacement = _replacement_closure(api, owner, name, int(owed_number),
+                                               str(owed_at))
+            if replacement is not False:
+                if replacement:
+                    alarm["undo_owed"] = {**alarm["undo_owed"], "operator": True} \
+                        if isinstance(alarm.get("undo_owed"), Mapping) else alarm.get("undo_owed")
+                alarm["close_superseded_by_retitle"] = True
+                if checkpoint is not None:
+                    checkpoint()
+                return {"retitled": True, "undo_owed": True,
+                        "issue_error": "the alarm issue was retitled for another incident "
+                                       "as its recovery close landed; it was reopened, "
+                                       "but a later closure stands in its history, so "
+                                       "whether the reopen undid the right closure "
+                                       "stays owed for an operator to settle"
+                                       if replacement else
+                                       "the alarm issue was retitled for another incident "
+                                       "as its recovery close landed, and reopening it "
+                                       "could not be confirmed"}
             if not _forget_issue_listing(owner, name):
                 alarm["cache_forget_owed"] = {"repo": f"{owner}/{name}"}
                 alarm.pop("undo_owed", None)

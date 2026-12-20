@@ -4366,6 +4366,32 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(out.get("retitled"))
         self.assertNotIn("undo_owed", out)
 
+    def test_a_saved_undo_reopen_settles_against_a_replacement_closure(self):
+        # The retry's preflight reads pass — the
+        # standing closure is still the owed one —
+        # but the closure changes after the last
+        # read: an operator recloses inside the
+        # window and the retry's reopen by number
+        # undoes their closure instead. Open state
+        # alone must not retire the obligation as
+        # repaired: like the immediate path, the
+        # resumed reopen settles against the event
+        # history first, and a replacement closure
+        # keeps the debt for an operator.
+        alarm = self._undo_alarm()
+        api = self._fake_api({"state": "closed", "title": "Another incident entirely",
+                              "closed_at": "2026-11-11T12:15:00Z"})
+        api.call.side_effect = [
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"}],
+            [{"event": "closed", "created_at": "2026-11-11T12:15:00Z"},
+             {"event": "closed", "created_at": "2026-11-11T12:25:00Z"}],
+        ]
+        out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_called_once()
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+        self.assertTrue(alarm["undo_owed"].get("operator"))
+
     def _closed_alarm(self, **overrides):
         alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
                  "close_attempted_at": T0 + QUARTER, "recovery_commented": True,
@@ -5344,12 +5370,14 @@ class HealthTest(unittest.TestCase):
         # saved repository, never the setting's.
         self.assertEqual([c.args for c in api.issue.call_args_list],
                          [("tiny-terminal", "brain", 41)] * 2)
-        # The event-history read that proves no
-        # reopen stands after the owed closure
-        # targets the saved issue too:
+        # The event-history reads — the one that
+        # proves no reopen stands after the owed
+        # closure, and the post-reopen settlement
+        # read that proves no replacement closure
+        # stands — target the saved issue too:
         # brain#41's events, never #99's.
         self.assertEqual([c.args for c in api._path.call_args_list],
-                         [("repos", "tiny-terminal", "brain", "issues", "41", "events")])
+                         [("repos", "tiny-terminal", "brain", "issues", "41", "events")] * 2)
         self.assertEqual(api.call.call_args.args[0], "GET")
         self.assertEqual(api.reopen_issue.call_args.args, ("tiny-terminal", "brain", 41))
 

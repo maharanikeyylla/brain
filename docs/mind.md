@@ -661,7 +661,15 @@ that puts back the tree the box ran before. That pull request touches the
 held paths, so it waits for the operator like any other change to them.
 
 A rollback that puts an older tick back in charge repairs the deferred
-queue before that tick's first beat: the current reader's load runs once
+queue before that tick's first beat. The repair — automatic or by
+hand — runs under the tick lock a beat holds for its whole run
+(`STATE/locks/tick.lock`), taken before the queue is read and held
+until the handoff completes: no current beat may start while the
+lock is held, so a detached beat still inside its run cannot restore
+a plain-queued item for the older dispatcher or overwrite the
+repair from an earlier snapshot, and while the lock is busy the
+repair does not run at all and the older dispatcher stays stopped.
+Under that lock, the current reader's load runs once
 over `deferred.json` and `deferred-fenced.json` (the fenced terminal
 records merge their plain twins away by admission identity, and the
 merged queue is saved), or, where that reader cannot run, every held
@@ -682,9 +690,17 @@ runs: it is neither a held item with a terminal twin nor a create,
 but its hold can expire before its first beat under the older tick,
 which dispatches before it ever checks the hold's age, so the
 pre-send expiry refusal the current tick enforces would be lost in
-the handoff. Where the manual fence cannot prove every plain create
-and every plain undecided held publication already fenced, the older
-dispatcher stays stopped until the automatic repair can run. A refused plain twin still
+the handoff. The current reader's load and save alone do not fence
+these items: a plain undecided held publication rides the load back
+into `deferred.json` still dispatchable, because only a record
+already fenced stays fenced through that save. The last-good
+fallback's repair is the automatic step that fences every plain
+undecided held publication out of the shared file. Where the manual
+fence cannot prove every plain create and every plain undecided
+held publication already fenced, the older dispatcher stays stopped
+until that fallback repair has run under the tick lock, or every
+such publication has been fenced or refused by hand under the same
+lock — the reader's load/save is never that proof. A refused plain twin still
 inside its hold is already decided, and refusing only items older than
 their hold would leave it dispatchable. If the fenced file cannot be
 read, every held item is refused, or the older dispatcher stays stopped
