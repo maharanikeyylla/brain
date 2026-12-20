@@ -832,6 +832,95 @@ def _stat_id(st) -> tuple:
     return (st.st_dev, st.st_ino)
 
 
+def _entry_id(st) -> tuple:
+    """Identity of a directory entry across an unlink window.
+
+    (st_dev, st_ino) alone names an inode only while
+    that inode stays alive: once the last name is
+    unlinked, the filesystem may hand the same inode
+    number to the next file created, so a substitute
+    recreated under a captured name can carry the
+    captured entry's (dev, ino) exactly. Size and
+    mtime survive the operations this tool performs
+    on an entry it keeps (rename, link, unlink of
+    another name) but a recreated substitute does
+    not reproduce them, so entry identity binds all
+    four. Comparisons between a name and a descriptor
+    bound moments later use this identity; plain
+    _stat_id remains the identity of a live inode
+    whose descriptor or name this call still holds.
+    """
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _entry_matches(st, expected) -> bool:
+    """Whether st is the entry expected names.
+
+    expected is an _entry_id, or a legacy
+    (st_dev, st_ino) recorded before entry identity
+    existed (registry records store only those two):
+    a legacy identity can still be checked as far as
+    it goes, and callers that observed the entry
+    pass the full entry identity.
+    """
+    if _stat_id(st) != tuple(expected[:2]):
+        return False
+    if len(expected) > 2:
+        return _entry_id(st) == tuple(expected)
+    return True
+
+
+def _hash_fd_from_start(fd) -> str:
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = _hash_fd(fd)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return digest
+
+
+def _name_holds_verified(dir_fd, name, expected_id,
+                         expected_hash=None) -> bool:
+    """Whether name currently holds the expected entry.
+
+    The name is bound by descriptor and the bound
+    entry must match the named entry's full entry
+    identity, so a substitute recreated under the
+    name — even one reusing the freed inode number —
+    is not the expected entry. When the caller holds
+    the expected bytes' hash (from a recovery
+    descriptor), the bound entry's content must
+    match it too: content is the one property a
+    substitute cannot reproduce by recreating the
+    name.
+    """
+    try:
+        named = os.stat(name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+    except OSError:
+        return False
+    if not stat.S_ISREG(named.st_mode):
+        return False
+    if not _entry_matches(named, expected_id):
+        return False
+    try:
+        fd = os.open(name,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        bound = os.fstat(fd)
+        if _entry_id(bound) != _entry_id(named):
+            return False
+        if expected_hash is not None and \
+                _hash_fd_from_start(fd) != expected_hash:
+            return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _registry_name(tag: str) -> str:
     return f".own-{tag}.tmp"
 
@@ -1568,11 +1657,14 @@ def _restore_captured(dir_fd, trash_name, page_name,
     the caller keeps its verified backup instead.
     """
     try:
-        captured_id = _stat_id(os.stat(
-            trash_name, dir_fd=dir_fd, follow_symlinks=False))
+        captured_st = os.stat(
+            trash_name, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
         return False
-    if expected_id is not None and captured_id != expected_id:
+    captured_id = _stat_id(captured_st)
+    captured_entry = _entry_id(captured_st)
+    if expected_id is not None and \
+            not _entry_matches(captured_st, expected_id):
         return False
     # Bind the captured entry by descriptor and
     # publish that descriptor: linking the pathname
@@ -1590,15 +1682,21 @@ def _restore_captured(dir_fd, trash_name, page_name,
     if captured_fd is not None:
         try:
             bound = os.fstat(captured_fd)
-            if _stat_id(bound) != captured_id:
+            # Full entry identity, not (dev, ino)
+            # alone: a substitute recreated under the
+            # capture name between the stat above and
+            # this open may reuse the freed inode
+            # number, but it does not reproduce the
+            # captured entry's size and mtime.
+            if _entry_id(bound) != captured_entry:
                 return False
             if stat.S_ISREG(bound.st_mode):
                 if _link_fd_into(captured_fd, page_name,
-                                 dir_fd, captured_id):
+                                 dir_fd, captured_entry):
                     try:
                         named = os.stat(trash_name, dir_fd=dir_fd,
                                         follow_symlinks=False)
-                        if _stat_id(named) == captured_id:
+                        if _entry_id(named) == captured_entry:
                             os.unlink(trash_name, dir_fd=dir_fd)
                     except OSError:
                         pass
@@ -1629,7 +1727,7 @@ def _restore_captured(dir_fd, trash_name, page_name,
                 try:
                     named = os.stat(trash_name, dir_fd=dir_fd,
                                     follow_symlinks=False)
-                    if _stat_id(named) != captured_id:
+                    if _entry_id(named) != captured_entry:
                         return False
                 except OSError:
                     return False
@@ -1642,10 +1740,10 @@ def _restore_captured(dir_fd, trash_name, page_name,
                 except OSError:
                     named = None
                 if named is not None and \
-                        _stat_id(named) == captured_id:
+                        _entry_id(named) == captured_entry:
                     return True
                 _link_fd_into(captured_fd, trash_name, dir_fd,
-                              captured_id)
+                              captured_entry)
                 return False
         finally:
             os.close(captured_fd)
@@ -1678,7 +1776,7 @@ def _restore_captured(dir_fd, trash_name, page_name,
             try:
                 named = os.stat(trash_name, dir_fd=dir_fd,
                                 follow_symlinks=False)
-                if _stat_id(named) != captured_id:
+                if _entry_id(named) != captured_entry:
                     return False
             except OSError:
                 return False
@@ -1690,7 +1788,7 @@ def _restore_captured(dir_fd, trash_name, page_name,
                                 follow_symlinks=False)
             except OSError:
                 return False
-            return _stat_id(named) == captured_id
+            return _entry_id(named) == captured_entry
         except OSError:
             return False
     # The capture cannot be opened without following
@@ -1702,7 +1800,7 @@ def _restore_captured(dir_fd, trash_name, page_name,
     try:
         named = os.stat(trash_name, dir_fd=dir_fd,
                         follow_symlinks=False)
-        if _stat_id(named) != captured_id:
+        if _entry_id(named) != captured_entry:
             return False
         os.link(trash_name, page_name,
                 src_dir_fd=dir_fd, dst_dir_fd=dir_fd,
@@ -1712,11 +1810,11 @@ def _restore_captured(dir_fd, trash_name, page_name,
     try:
         installed = os.stat(page_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-        if _stat_id(installed) != captured_id:
+        if _entry_id(installed) != captured_entry:
             return False
         named = os.stat(trash_name, dir_fd=dir_fd,
                         follow_symlinks=False)
-        if _stat_id(named) == captured_id:
+        if _entry_id(named) == captured_entry:
             os.unlink(trash_name, dir_fd=dir_fd)
     except OSError:
         return False
@@ -1762,11 +1860,14 @@ def _retain_captured(dir_fd, captured_name, tag,
     path that is not there.
     """
     try:
-        captured_id = _stat_id(os.stat(
-            captured_name, dir_fd=dir_fd, follow_symlinks=False))
+        captured_st = os.stat(
+            captured_name, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
         return None
-    if expected_id is not None and captured_id != expected_id:
+    captured_id = _stat_id(captured_st)
+    captured_entry = _entry_id(captured_st)
+    if expected_id is not None and \
+            not _entry_matches(captured_st, expected_id):
         # The capture name no longer holds the entry
         # the caller displaced: that entry is not
         # under a name this call can verify, and the
@@ -1781,14 +1882,14 @@ def _retain_captured(dir_fd, captured_name, tag,
                 follow_symlinks=False)
         named = os.stat(retained, dir_fd=dir_fd,
                         follow_symlinks=False)
-        linked = _stat_id(named) == captured_id
+        linked = _entry_id(named) == captured_entry
     except OSError:
         linked = False
     if linked:
         try:
             named = os.stat(captured_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _stat_id(named) == captured_id:
+            if _entry_id(named) == captured_entry:
                 os.unlink(captured_name, dir_fd=dir_fd)
         except OSError:
             pass
@@ -1819,12 +1920,12 @@ def _retain_captured(dir_fd, captured_name, tag,
                             follow_symlinks=False)
         except OSError:
             return None
-        return captured_name if _stat_id(named) == captured_id \
+        return captured_name if _entry_id(named) == captured_entry \
             else None
     try:
         named = os.stat(moved, dir_fd=dir_fd,
                         follow_symlinks=False)
-        if _stat_id(named) == captured_id:
+        if _entry_id(named) == captured_entry:
             return moved
     except OSError:
         # The moved name cannot be verified: reporting
@@ -1866,7 +1967,7 @@ def _remove_if_id(dir_fd, name, expected_id, tag,
         return False
     _registry_add(dir_fd, tag, capture_name,
                   _stat_id(captured), input_ids)
-    if _stat_id(captured) == expected_id:
+    if _entry_matches(captured, expected_id):
         try:
             os.unlink(capture_name, dir_fd=dir_fd)
             return True
@@ -1886,9 +1987,9 @@ def _remove_if_id(dir_fd, name, expected_id, tag,
                              expected_id=expected_id)
         return False
     if not _restore_captured(dir_fd, capture_name, name,
-                             _stat_id(captured)):
+                             _entry_id(captured)):
         _retain_captured(dir_fd, capture_name, tag, input_ids,
-                         expected_id=_stat_id(captured))
+                         expected_id=_entry_id(captured))
     return False
 
 
@@ -1921,8 +2022,9 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         return "unreadable", None
     try:
         bound = os.fstat(page_fd)
-        if _stat_id(bound) != expected_id:
+        if not _entry_matches(bound, expected_id):
             return "foreign", None
+        bound_entry = _entry_id(bound)
         trash_name = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
         try:
             os.link(f"/proc/self/fd/{page_fd}", trash_name,
@@ -1934,15 +2036,15 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
                         follow_symlinks=False)
                 named = os.stat(trash_name, dir_fd=dir_fd,
                                 follow_symlinks=False)
-                if _stat_id(named) != expected_id:
+                if _entry_id(named) != bound_entry:
                     # The destination was swapped before
                     # the name link: the link moved
                     # nothing, so drop only the extra
                     # name just created, verified.
-                    seen = _stat_id(named)
+                    seen = _entry_id(named)
                     named = os.stat(trash_name, dir_fd=dir_fd,
                                     follow_symlinks=False)
-                    if _stat_id(named) == seen:
+                    if _entry_id(named) == seen:
                         os.unlink(trash_name, dir_fd=dir_fd)
                     return "foreign", None
             except OSError:
@@ -1972,7 +2074,7 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _stat_id(named) == expected_id:
+            if _entry_id(named) == bound_entry:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
@@ -1981,7 +2083,7 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _stat_id(named) == expected_id:
+            if _entry_id(named) == bound_entry:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
@@ -1991,25 +2093,25 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
                            follow_symlinks=False)
     except OSError:
         return "captured", trash_name
-    if _stat_id(captured) == expected_id:
+    if _entry_id(captured) == bound_entry:
         try:
             os.unlink(capture_name, dir_fd=dir_fd)
         except OSError:
             pass
         return "captured", trash_name
     if _restore_captured(dir_fd, capture_name, page_name,
-                         _stat_id(captured)):
+                         _entry_id(captured)):
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _stat_id(named) == expected_id:
+            if _entry_id(named) == bound_entry:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
         return "foreign", None
     return "foreign_moved", _retain_captured(
         dir_fd, capture_name, tag, input_ids,
-        expected_id=_stat_id(captured))
+        expected_id=_entry_id(captured))
 
 
 def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
@@ -2023,6 +2125,10 @@ def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
     swapped after the link.
     """
     try:
+        bound_entry = _entry_id(os.fstat(fd))
+    except OSError:
+        return False
+    try:
         os.link(f"/proc/self/fd/{fd}", page_name, dst_dir_fd=dir_fd)
     except OSError:
         return False
@@ -2031,7 +2137,16 @@ def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
                         follow_symlinks=False)
     except OSError:
         return False
-    return _stat_id(named) == expected_id
+    # The installed entry must be the descriptor's
+    # own entry, full identity: a substitute swapped
+    # onto the name after the link could reuse the
+    # bound inode's number only if that inode had
+    # died, which the held descriptor prevents — but
+    # the name could have been replaced by an entry
+    # reusing a different freed number, and size and
+    # mtime are what tell the bound entry apart.
+    return _entry_id(named) == bound_entry and \
+        _entry_matches(named, expected_id)
 
 
 def _retain_backup_name(dir_fd, backup_fd, backup_id,
@@ -3070,16 +3185,28 @@ def _previous_page_recovery(dir_fd, backup_name,
     verified name, and callers must say so
     instead of naming a file that is not there.
     """
+    backup_hash = None
+    if backup_fd is not None and backup_id is not None:
+        try:
+            bound = os.fstat(backup_fd)
+            if stat.S_ISREG(bound.st_mode) and \
+                    _stat_id(bound) == backup_id:
+                backup_hash = _hash_fd_from_start(backup_fd)
+        except OSError:
+            backup_hash = None
     if backup_id is not None:
         for candidate in (backup_name, captured_name):
             if candidate is None:
                 continue
-            try:
-                named = os.stat(candidate, dir_fd=dir_fd,
-                                follow_symlinks=False)
-            except OSError:
-                continue
-            if _stat_id(named) == backup_id:
+            # Verified by content when the recovery
+            # descriptor's hash is known: a substitute
+            # recreated under the candidate name can
+            # reuse the backup inode's number once
+            # that inode's last name is gone, but it
+            # cannot reproduce the previous page's
+            # bytes.
+            if _name_holds_verified(dir_fd, candidate,
+                                    backup_id, backup_hash):
                 if _is_scratch_name(candidate, ".trash-", tag):
                     # A registered capture name is retry
                     # scratch: reporting it while its
@@ -3093,26 +3220,18 @@ def _previous_page_recovery(dir_fd, backup_name,
                     if not _registry_drop(
                             dir_fd, tag, candidate, input_ids):
                         continue
-                    try:
-                        named = os.stat(
-                            candidate, dir_fd=dir_fd,
-                            follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if _stat_id(named) != backup_id:
+                    if not _name_holds_verified(
+                            dir_fd, candidate, backup_id,
+                            backup_hash):
                         continue
                 return candidate, backup_id
     if backup_fd is not None and backup_id is not None:
         retained, retained_id = _retain_backup_name(
             dir_fd, backup_fd, backup_id, tag)
-        if retained is not None:
-            try:
-                named = os.stat(retained, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                if _stat_id(named) == retained_id:
-                    return retained, retained_id
-            except OSError:
-                pass
+        if retained is not None and \
+                _name_holds_verified(dir_fd, retained,
+                                     retained_id, backup_hash):
+            return retained, retained_id
     return None, None
 
 
@@ -3191,6 +3310,19 @@ def _rollback_publication(dir_fd, page_name, owned_id,
             backup_fd = None
 
     retained_id = None
+    # The previous page's content hash, taken from
+    # the recovery descriptor while it is held: a
+    # name counts as keeping the previous page only
+    # while its bound content matches, so a
+    # substitute recreated under the name — even one
+    # reusing the backup inode's freed number — is
+    # never reported as the kept page.
+    backup_hash = None
+    if backup_fd is not None and backup_id is not None:
+        try:
+            backup_hash = _hash_fd_from_start(backup_fd)
+        except OSError:
+            backup_hash = None
 
     def protected_holds(candidate) -> bool:
         # A candidate name counts as keeping the
@@ -3204,23 +3336,15 @@ def _rollback_publication(dir_fd, page_name, owned_id,
         # Mirrors _previous_page_recovery_name.
         if candidate is None or backup_id is None:
             return False
-        try:
-            named = os.stat(candidate, dir_fd=dir_fd,
-                            follow_symlinks=False)
-        except OSError:
-            return False
-        if _stat_id(named) != backup_id:
+        if not _name_holds_verified(dir_fd, candidate,
+                                    backup_id, backup_hash):
             return False
         if _is_scratch_name(candidate, ".trash-", tag):
             if not _registry_drop(dir_fd, tag, candidate,
                                   input_ids):
                 return False
-            try:
-                named = os.stat(candidate, dir_fd=dir_fd,
-                                follow_symlinks=False)
-            except OSError:
-                return False
-            if _stat_id(named) != backup_id:
+            if not _name_holds_verified(dir_fd, candidate,
+                                        backup_id, backup_hash):
                 return False
         return True
 
@@ -3275,16 +3399,11 @@ def _rollback_publication(dir_fd, page_name, owned_id,
             return (f"the previous page is kept as "
                     f"{recovery_name}")
         if retained_id is not None and \
-                backup_name is not None:
-            try:
-                named = os.stat(backup_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                if stat.S_ISREG(named.st_mode) and \
-                        _stat_id(named) == retained_id:
-                    return ("the previous page is kept as "
-                            f"{backup_name}")
-            except OSError:
-                pass
+                backup_name is not None and \
+                _name_holds_verified(dir_fd, backup_name,
+                                     retained_id, backup_hash):
+            return ("the previous page is kept as "
+                    f"{backup_name}")
         if backup_name is not None or backup_id is not None:
             return ("the previous page could not be kept "
                     "under a verified name")

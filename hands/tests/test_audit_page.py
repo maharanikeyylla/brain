@@ -2825,7 +2825,10 @@ class AuditPageTest(unittest.TestCase):
         captured = out / ".trash-x.tmp"
         captured.write_text("previous page\n")
         st = captured.stat()
-        expected = (st.st_dev, st.st_ino)
+        # Entry identity, not (dev, ino) alone: the
+        # substitute may reuse the freed inode number
+        # on filesystems that recycle it immediately.
+        expected = module._entry_id(st)
         captured.unlink()
         captured.write_text("substitute\n")
         dir_fd = os.open(out, os.O_RDONLY)
@@ -2847,8 +2850,7 @@ class AuditPageTest(unittest.TestCase):
         (out / "target.txt").write_text("target\n")
         captured = out / ".trash-x.tmp"
         os.symlink("target.txt", captured)
-        link_id = (captured.lstat().st_dev,
-                   captured.lstat().st_ino)
+        link_id = module._entry_id(captured.lstat())
         dir_fd = os.open(out, os.O_RDONLY)
         try:
             restored = module._restore_captured(
