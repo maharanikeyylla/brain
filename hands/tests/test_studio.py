@@ -1689,6 +1689,25 @@ class RunTest(unittest.TestCase):
         self.assertTrue([c for c in self.calls() if c["hand"] == "x"])
         self.assertTrue(all(c["dry"] for c in self.calls() if c["hand"] == "x"))
 
+    def test_a_supplied_dry_run_forces_a_live_hand_call_to_rehearse(self):
+        # The run's supplied environment is a rehearsal switch too: a
+        # caller that hands run() environ={'DRY_RUN': '1'} while the
+        # process env holds none records a rehearsal, so a live hand
+        # call (dry=False) must still reach the hand rehearsing — the
+        # hand reads its own env, not the run's record. Force-on only:
+        # a supplied DRY_RUN=0 never clears a process DRY_RUN=1.
+        room = studio.Room(studio.Config(editor_model="", feed_model="", budget_secs=1800), self.root,
+                           self.root / "hands", self.root / "state", REPO / "brain", "run-1")
+        room.environ = {"DRY_RUN": "1"}
+        code, _ = room.hand_code(["x", "post"], {"text": "hi"}, dry=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(self.calls()[-1]["dry"])
+        room.environ = {"DRY_RUN": "0"}
+        with mock.patch.dict(os.environ, {"DRY_RUN": "1"}):
+            code, _ = room.hand_code(["x", "post"], {"text": "hi"}, dry=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(self.calls()[-1]["dry"])
+
     def test_a_post_the_editor_ranked_last_is_still_tried_when_the_rest_are_held(self):
         # A taste remark is no break: only a marked line keeps a post out.
         self.args.dry_run = False

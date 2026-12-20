@@ -1044,12 +1044,11 @@ def run(args: argparse.Namespace, environ: dict[str, str], ask: Callable[..., tu
     # rehearses, whatever its own switches say, and says so.
     env_dry = env_forces_dry(environ) or env_forces_dry(os.environ)
     dry = bool(args.dry_run) or cfg.dry or env_dry
-    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=dry)
+    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=dry, environ=environ)
     if env_dry and not (args.dry_run or cfg.dry):
         room.warnings.append("DRY_RUN=1 in the environment forced this run to a rehearsal: "
                              "the environment can force a rehearsal on, never off")
     room.preview = bool(dry and getattr(args, "pictures", False))
-    room.environ = environ
     room.skit_slot = bool(args.slot) and args.slot in cfg.skit_slots and any(f in cfg.formats for f in video_formats())
     if room.skit_slot and any(f in cfg.formats for f in ("remake", "film")):
         cfg.budget_secs = cfg.video_budget_secs
@@ -1376,7 +1375,7 @@ def veto(body: Any, environ: dict[str, str], ask: Callable[..., tuple[int, str, 
         candidate["picture"] = _str(body.get("picture"), 600)
     stamp = datetime.now(timezone.utc)
     run_id = environ.get("STUDIO_RUN_ID") or f"{stamp:%Y%m%dT%H%M%SZ}-veto-{kind}-{_secrets.token_hex(3)}"
-    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=cfg.dry)
+    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=cfg.dry, environ=environ)
     record: Json = {"id": run_id, "kind": "veto", "at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "at_unix": stamp.timestamp(), "slot": kind, "preview": False, "dry": cfg.dry,
                     "models": {"writer": cfg.writer_model or "core default", "editor": cfg.editor_model or "core default",
@@ -1445,7 +1444,7 @@ def quote_meme(body: Any, environ: dict[str, str], ask: Callable[..., tuple[int,
     meme, bad = meme_of({**body, "teeny": teeny})
     if bad:
         return {"media_ids": [], "note": {"failed": bad}}
-    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=dry)
+    room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=dry, environ=environ)
     post: Json = {"format": "meme", "meme": meme}
     if _str(body.get("meaning"), 400):
         post["meaning"] = _str(body.get("meaning"), 400)

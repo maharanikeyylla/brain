@@ -105,6 +105,10 @@ class Room:
     skipped: list[str] = field(default_factory=list)
     ask: Callable[..., tuple[int, str, str]] | None = None
     dry: bool = True
+    #: The environment the run was launched with (`run`'s supplied
+    #: environ): its DRY_RUN is a rehearsal switch `hand_code` forces
+    #: on, force-on only, beside the process env's.
+    environ: dict[str, str] = field(default_factory=dict)
     #: The model each agent's turns ask for now: the configured one, or ""
     #: (the core's default) once it failed a turn (`turn`).
     models: dict[str, str] = field(default_factory=dict)
@@ -144,13 +148,20 @@ class Room:
         switch, and a hand reads it as force-on only (`hand.dry_run`) —
         never something a caller may clear on the hand's behalf. The
         run honours that switch at its launch instead (`run` folds it
-        into the room's `dry`, with a warning), so a run under it
+        into the room's `dry`, with a warning), and the supplied
+        environment's switch (`self.environ`) forces on here the
+        same way, so a run under it
         rehearses openly and its record says so, rather than sending
         live past a deliberate rehearsal or rehearsing under a record
         that calls the pick live. Exit 2 is a rule's refusal
         (hand.run); a call that could not run at all is -1."""
         env = dict(os.environ)
-        if dry:
+        if dry or env_forces_dry(self.environ):
+            # The supplied environment's switch forces on the same
+            # way (`run` folds it into the room's `dry`, but a live
+            # call is made with dry=False, and the hand reads only
+            # this env): force-on only, so a supplied DRY_RUN=0
+            # never clears the process env's DRY_RUN=1 above.
             env["DRY_RUN"] = "1"
         try:
             done = subprocess.run([str(self.hands / argv[0]), *argv[1:]], cwd=self.root, env=env, timeout=timeout,
