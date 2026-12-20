@@ -84,6 +84,14 @@ class TurnFailed(Stop):
         return self.detail.get("provider") in provider_error.LASTING
 
 
+def env_forces_dry(environ: Any) -> bool:
+    """Whether an environment forces a rehearsal: DRY_RUN set to a true
+    word, the same force-on-only reading a hand gives it
+    (`hand.dry_run`). The environment can force a rehearsal on, never
+    off."""
+    return str(environ.get("DRY_RUN", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class Room:
     cfg: Config
@@ -131,17 +139,19 @@ class Room:
     def hand_code(self, argv: list[str], body: Any = None, dry: bool = True, timeout: int = 120) -> tuple[int, Any]:
         """One hand call: (its exit code, its JSON answer or its words). With
         `dry` (the default) it runs with DRY_RUN=1 forced, so even a
-        mislabelled verb cannot write. A live call carries DRY_RUN=0
-        explicitly: the run already decided it may post, and a DRY_RUN=1
-        the surrounding process happens to hold (a rehearsal's env, a
-        read lookup's overlay) must not silently turn its sends into a
-        rehearsal the record then calls picked. DRY_RUN=0 in the env
-        forces nothing off by itself — a hand still reads its
-        secrets/teeny.env switch, which stays the guard. Exit 2 is a
-        rule's refusal (hand.run); a call that could not run at all
-        is -1."""
+        mislabelled verb cannot write. A live call leaves the env's
+        DRY_RUN untouched: DRY_RUN=1 there is the operator's rehearsal
+        switch, and a hand reads it as force-on only (`hand.dry_run`) —
+        never something a caller may clear on the hand's behalf. The
+        run honours that switch at its launch instead (`run` folds it
+        into the room's `dry`, with a warning), so a run under it
+        rehearses openly and its record says so, rather than sending
+        live past a deliberate rehearsal or rehearsing under a record
+        that calls the pick live. Exit 2 is a rule's refusal
+        (hand.run); a call that could not run at all is -1."""
         env = dict(os.environ)
-        env["DRY_RUN"] = "1" if dry else "0"
+        if dry:
+            env["DRY_RUN"] = "1"
         try:
             done = subprocess.run([str(self.hands / argv[0]), *argv[1:]], cwd=self.root, env=env, timeout=timeout,
                                   input=json.dumps(body) if body is not None else "", capture_output=True, text=True)

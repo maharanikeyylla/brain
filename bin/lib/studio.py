@@ -85,8 +85,8 @@ import formats  # noqa: E402
 # The room and the helpers the formats share, kept answering here
 # (`studio.Room`, ...) for the callers and tests that know them by this module.
 from studio_room import (  # noqa: E402,F401
-    CALL_MIN_SECS, DATA_LINE, UNJUDGED, Json, Room, Stop, TurnFailed, _brief, _judge, _str, _words, ask_core, first_json,
-    texts_of)
+    CALL_MIN_SECS, DATA_LINE, UNJUDGED, Json, Room, Stop, TurnFailed, _brief, _judge, _str, _words, ask_core,
+    env_forces_dry, first_json, texts_of)
 from formats.skit import (  # noqa: E402,F401
     SKIT_ASK, SKIT_CUT_SECS, SKIT_PREMISE_MAX, SKIT_RESERVE_SECS, SKIT_RULES, SKIT_SCRIPT_LIMIT, SKIT_SHAPE,
     SKIT_SHOT_MAX_SECS, _make_skit, _skit_rules, skit_budget, skit_of, skit_outcome, skit_over, skit_script_length,
@@ -1039,8 +1039,15 @@ def run(args: argparse.Namespace, environ: dict[str, str], ask: Callable[..., tu
     stamp = datetime.now(timezone.utc)
     run_id = environ.get("STUDIO_RUN_ID") or f"{stamp:%Y%m%dT%H%M%SZ}-{args.slot or 'adhoc'}-{_secrets.token_hex(3)}"
     seed = seed_of(run_id)
-    dry = bool(args.dry_run) or cfg.dry
+    # DRY_RUN=1 in the environment is the operator's rehearsal switch
+    # (force-on only, as a hand reads it): a run launched under it
+    # rehearses, whatever its own switches say, and says so.
+    env_dry = env_forces_dry(environ) or env_forces_dry(os.environ)
+    dry = bool(args.dry_run) or cfg.dry or env_dry
     room = Room(cfg, root, hands, state, brain, run_id, ask=ask, dry=dry)
+    if env_dry and not (args.dry_run or cfg.dry):
+        room.warnings.append("DRY_RUN=1 in the environment forced this run to a rehearsal: "
+                             "the environment can force a rehearsal on, never off")
     room.preview = bool(dry and getattr(args, "pictures", False))
     room.environ = environ
     room.skit_slot = bool(args.slot) and args.slot in cfg.skit_slots and any(f in cfg.formats for f in video_formats())

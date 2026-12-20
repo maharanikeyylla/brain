@@ -1473,6 +1473,14 @@ class RunTest(unittest.TestCase):
         plain = mock.patch.object(studio, "QUOTE_SLOTS", False)
         plain.start()
         self.addCleanup(plain.stop)
+        # The shard around the test may hold DRY_RUN=1 (another suite's
+        # overlay): a run under it rehearses by design, so the live
+        # tests below start from an env without it and set it only
+        # where the rehearsal itself is the subject.
+        scrub = mock.patch.dict(os.environ)
+        scrub.start()
+        self.addCleanup(scrub.stop)
+        os.environ.pop("DRY_RUN", None)
         self.args = argparse.Namespace(dry_run=True, slot=None, desk=str(root / "desk.json"), force_slot=False,
                                        no_outside=False, no_slot=True, legacy=None, print=False)
         self.steps: list[tuple[str, str]] = []
@@ -1663,25 +1671,23 @@ class RunTest(unittest.TestCase):
         self.assertIn("held", rec["publish"]["attempts"][0]["result"])
         self.assertFalse([c for c in self.calls() if c["hand"] == "x" and c["dry"]])
 
-    def test_a_live_run_publishes_under_an_ambient_dry_run(self):
-        # The process around the run may hold DRY_RUN=1 (a rehearsal's
-        # env, a read lookup's overlay, another test in the shard): the
-        # run decided it may post, so its sends go out live and a held
-        # post still falls through instead of the run ending picked.
+    def test_an_ambient_dry_run_forces_the_run_to_a_rehearsal(self):
+        # DRY_RUN=1 in the environment is the operator's rehearsal
+        # switch: a hand reads it as force-on only (hand.dry_run), so a
+        # run launched under it rehearses — visibly, from the launch:
+        # the record says dry, a warning names the switch, and no send
+        # goes out live. The run's own live decision never silently
+        # overrides it, and the rehearsal is never recorded as picked.
         self.args.dry_run = False
-        rules = dict(FAKE)
-        rules["x post"] = [{"when": "elon musk", "code": 2, "out": {"ok": False, "refused": "held", "rule": "guard"}},
-                           {"out": {"ok": True, "id": "99"}}]
-        self.fake(rules)
-
-        def rank(said):
-            order = [self.label_of(said, w) for w in ("elon musk", "the moon", "a toaster")]
-            return {"ranking": order, "breaks": []}
         with mock.patch.dict(os.environ, {"DRY_RUN": "1"}):
-            code, out = self.go(self.ask(rank=rank), STUDIO="1")
+            code, out = self.go(self.ask(), STUDIO="1")
         rec = self.record()
-        self.assertEqual((code, out["outcome"], rec["published"]["post_id"]), (0, "published", "99"))
-        self.assertFalse([c for c in self.calls() if c["hand"] == "x" and c["dry"]])
+        self.assertEqual(code, 0)
+        self.assertTrue(rec["dry"])
+        self.assertNotEqual(out["outcome"], "published")
+        self.assertTrue(any("DRY_RUN=1" in w and "rehearsal" in w for w in rec["warnings"]))
+        self.assertTrue([c for c in self.calls() if c["hand"] == "x"])
+        self.assertTrue(all(c["dry"] for c in self.calls() if c["hand"] == "x"))
 
     def test_a_post_the_editor_ranked_last_is_still_tried_when_the_rest_are_held(self):
         # A taste remark is no break: only a marked line keeps a post out.
