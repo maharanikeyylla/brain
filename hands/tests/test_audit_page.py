@@ -10376,6 +10376,368 @@ class AuditPageTest(unittest.TestCase):
         self.assertEqual(code, 4, buf.getvalue())
 
 
+    def test_registry_rewrite_write_failure_keeps_prior_registry(self):
+        # A rewrite whose replacement write fails
+        # must leave the proven registry byte-for-byte
+        # intact: truncating first and swallowing the
+        # OSError leaves an incomplete registry the
+        # next run refuses, stranding the scratch it
+        # recorded.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {first.name: first_id})
+
+            def failing_write(fd, data):
+                raise OSError("simulated write failure")
+
+            with mock.patch.object(module.os, "write",
+                                   failing_write):
+                module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertEqual(registry.read_bytes(), before)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {first.name: first_id})
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_rewrite_short_writes_complete_the_replacement(self):
+        # A write that accepts only a few bytes per
+        # call must still produce the complete
+        # replacement registry: the write count is
+        # looped over and the installed bytes are
+        # verified, never a single unchecked write
+        # after truncation.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            real_write = os.write
+
+            def short_write(fd, data):
+                return real_write(fd, bytes(data[:3]))
+
+            with mock.patch.object(module.os, "write",
+                                   short_write):
+                module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {second.name: second_id})
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_append_separates_unterminated_record(self):
+        # A headered registry whose last record has
+        # no trailing newline still parses; appending
+        # an authenticated segment must separate it
+        # with a newline instead of joining it to
+        # that record, which would make the whole
+        # file unparseable and strand this run's
+        # records. The occupant's bytes are preserved
+        # exactly, only the separator is added.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            planted = (
+                f"# audit-page registry {tag}\n"
+                f"{first.name} "
+                + " ".join(str(part) for part in first_id)
+            ).encode("utf-8")
+            registry = out / module._registry_name(tag)
+            registry.write_bytes(planted)
+            module._registry_add(dir_fd, tag, second.name,
+                                 second_id)
+            data = registry.read_bytes()
+            self.assertTrue(
+                data.startswith(planted + b"\n"), data)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {second.name: second_id})
+        finally:
+            os.close(dir_fd)
+
+    def test_stat_failure_then_peer_removal_reports_not_installed(self):
+        # The verification stat after the descriptor
+        # link fails (EIO), so the disposition is
+        # conservatively installed_unverified; the
+        # handler's immediate recheck then proves
+        # the canonical entry is gone (a peer
+        # removed it), so the payload must clear the
+        # flag and report not_installed instead of
+        # carrying pickup metadata for a page that
+        # is not there.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_link = os.link
+        real_stat = os.stat
+        real_unlink = os.unlink
+        state = {"linked": False, "page_stats": 0}
+
+        def tracking_link(src, dst, *args, **kwargs):
+            result = real_link(src, dst, *args, **kwargs)
+            if dst == "eia-audit.md":
+                state["linked"] = True
+            return result
+
+        def failing_stat(path, *args, **kwargs):
+            if state["linked"] and path == "eia-audit.md" \
+                    and kwargs.get("dir_fd") is not None:
+                state["page_stats"] += 1
+                if state["page_stats"] in (1, 3):
+                    raise OSError(errno.EIO,
+                                  "simulated stat failure")
+                if state["page_stats"] == 4:
+                    real_unlink(path,
+                                dir_fd=kwargs["dir_fd"])
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "link",
+                                  tracking_link), \
+                mock.patch.object(module.os, "stat",
+                                  failing_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["linked"], state)
+        self.assertGreaterEqual(state["page_stats"], 4, state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "not_installed")
+        self.assertNotIn("page_sha256", payload)
+        self.assertFalse(self.page.exists())
+
+    def test_stat_failure_then_foreign_entry_reports_not_installed(self):
+        # Same conservative flag after an EIO
+        # verification stat, but the handler's
+        # recheck finds a foreign inode at the
+        # canonical name: the staged page is not
+        # installed there, so the disposition must
+        # clear to not_installed.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_link = os.link
+        real_stat = os.stat
+        state = {"linked": False, "page_stats": 0}
+
+        def tracking_link(src, dst, *args, **kwargs):
+            result = real_link(src, dst, *args, **kwargs)
+            if dst == "eia-audit.md":
+                state["linked"] = True
+            return result
+
+        def failing_stat(path, *args, **kwargs):
+            if state["linked"] and path == "eia-audit.md" \
+                    and kwargs.get("dir_fd") is not None:
+                state["page_stats"] += 1
+                if state["page_stats"] in (1, 3):
+                    raise OSError(errno.EIO,
+                                  "simulated stat failure")
+                if state["page_stats"] == 4:
+                    dir_fd = kwargs["dir_fd"]
+                    os.unlink(path, dir_fd=dir_fd)
+                    fd = os.open(
+                        path,
+                        os.O_CREAT | os.O_WRONLY | os.O_EXCL,
+                        0o600, dir_fd=dir_fd)
+                    os.write(fd, b"foreign page\n")
+                    os.close(fd)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "link",
+                                  tracking_link), \
+                mock.patch.object(module.os, "stat",
+                                  failing_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["linked"], state)
+        self.assertGreaterEqual(state["page_stats"], 4, state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "not_installed")
+        self.assertNotIn("page_sha256", payload)
+
+    def test_retry_reports_unresolved_edited_capture_without_restoring_it(self):
+        # A run interrupted inside capture-and-link
+        # leaves the canonical slot empty with the
+        # predecessor captured under a sole .trash-
+        # name; a publisher correction then edits
+        # that capture, so it no longer verifies as
+        # the previous page. The retry must not
+        # restore the possibly withdrawn page to
+        # the canonical slot, but its receipt must
+        # name the unresolved capture so the
+        # preserved recovery work can be reconciled
+        # manually instead of being stranded
+        # silently.
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        out = self.page.parent
+        tag = module._scratch_tag("eia-audit.md")
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        edited = capture.read_bytes() + b"publisher correction\n"
+        capture.write_bytes(edited)
+        self.plant_registry(out, tag, [capture.name])
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        receipt = json.loads(second.stdout)
+        self.assertIn("unresolved_captures", receipt)
+        self.assertEqual(receipt["unresolved_captures"],
+                         [str(capture)])
+        # The capture is reported, not restored: the
+        # canonical slot holds the new draft and the
+        # edited capture keeps its bytes under its
+        # own name.
+        self.assertTrue(capture.is_file())
+        self.assertEqual(capture.read_bytes(), edited)
+        self.assertNotEqual(self.page.read_bytes(), edited)
+        self.assertEqual(
+            receipt["page_sha256"],
+            hashlib.sha256(self.page.read_bytes()).hexdigest())
+
+    def test_retained_copy_hash_open_is_nonblocking(self):
+        # The copied retention's baseline hash opens
+        # the retained copy by name after
+        # publication: a writerless FIFO substituted
+        # at that name must fail the identity check,
+        # not block the open waiting for a writer.
+        # The first read open of the retained copy
+        # after its retention must carry O_NONBLOCK.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        (correction, editor, pred_id, state,
+         tracking_unlink, correcting_fsync,
+         tracking_open) = self._final_loop_setup(module)
+        real_link_into = module._link_fd_into
+        real_retain = module._retain_backup_name
+        real_open = os.open
+        seen = {"armed_name": None, "flags": None}
+
+        def failing_bak_link(fd, name, dir_fd,
+                             expected_id):
+            if state["corrected"] \
+                    and name.startswith(".bak-"):
+                return False
+            return real_link_into(fd, name, dir_fd,
+                                  expected_id)
+
+        def arming_retain(*args, **kwargs):
+            result = real_retain(*args, **kwargs)
+            if state["corrected"] \
+                    and seen["armed_name"] is None \
+                    and result[0] is not None \
+                    and result[1] is not None \
+                    and result[1] != pred_id:
+                seen["armed_name"] = result[0]
+            return result
+
+        def recording_open(path, flags, mode=0o777, *,
+                           dir_fd=None):
+            if seen["armed_name"] is not None \
+                    and seen["flags"] is None \
+                    and path == seen["armed_name"] \
+                    and flags & os.O_ACCMODE == os.O_RDONLY \
+                    and not flags & os.O_EXCL:
+                seen["flags"] = flags
+                if not flags & os.O_NONBLOCK:
+                    raise AssertionError(
+                        "retained-copy hash open lost "
+                        "O_NONBLOCK")
+            return tracking_open(path, flags, mode,
+                                 dir_fd=dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                mock.patch.object(module.os, "open",
+                                  recording_open), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_bak_link), \
+                mock.patch.object(module,
+                                  "_retain_backup_name",
+                                  arming_retain), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertIsNotNone(seen["armed_name"], seen)
+        self.assertIsNotNone(seen["flags"], seen)
+        self.assertTrue(seen["flags"] & os.O_NONBLOCK)
+        self.assertEqual(code, 0, buf.getvalue())
+
+
 
 if __name__ == "__main__":
     unittest.main()

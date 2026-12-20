@@ -1391,13 +1391,59 @@ def _registry_rewrite(dir_fd, tag, entries,
                 pass
             return
         try:
+            # The replacement is written to a
+            # separate descriptor and verified
+            # whole before it is installed: a
+            # short or failed write after an
+            # in-place truncation would leave an
+            # incomplete registry the next run
+            # refuses, stranding the scratch it
+            # recorded. The proven registry's
+            # bytes stay untouched until the
+            # replacement checks out, and are
+            # restored if installing it cannot
+            # be verified.
+            replacement = _registry_render(
+                dir_fd, tag, entries)
+            os.lseek(fd, 0, os.SEEK_SET)
+            prior = _read_fd_limited(fd)
+            if prior is None:
+                return
+            tmp_fd = None
+            try:
+                tmp_fd = os.open(
+                    ".", os.O_TMPFILE | os.O_RDWR
+                    | os.O_NOFOLLOW, 0o600,
+                    dir_fd=dir_fd)
+                view = memoryview(replacement)
+                while view:
+                    view = view[os.write(tmp_fd, view):]
+                if os.fstat(tmp_fd).st_size != \
+                        len(replacement):
+                    return
+                os.lseek(tmp_fd, 0, os.SEEK_SET)
+                if _read_fd_limited(tmp_fd) != replacement:
+                    return
+            finally:
+                if tmp_fd is not None:
+                    os.close(tmp_fd)
             # Truncation happens only now, after
             # the descriptor was validated as this
-            # tool's proven registry file.
+            # tool's proven registry file and the
+            # replacement verified on its own
+            # descriptor.
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, _registry_render(
-                dir_fd, tag, entries))
+            view = memoryview(replacement)
+            while view:
+                view = view[os.write(fd, view):]
+            os.lseek(fd, 0, os.SEEK_SET)
+            if _read_fd_limited(fd) != replacement:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                view = memoryview(prior)
+                while view:
+                    view = view[os.write(fd, view):]
         except OSError:
             pass
         finally:
@@ -1446,6 +1492,16 @@ def _registry_rewrite(dir_fd, tag, entries,
             dir_fd, tag, delta)
         if segment is None:
             return
+        # A registry whose last record has no
+        # trailing newline still parses; the
+        # appended segment must be separated
+        # from that record or the joined line
+        # makes the whole file unparseable and
+        # strands this run's records. The
+        # occupant's bytes are preserved
+        # exactly; only the separator is added.
+        if data and not data.endswith(b"\n"):
+            segment = b"\n" + segment
         os.lseek(fd, 0, os.SEEK_END)
         view = memoryview(segment)
         while view:
@@ -4133,6 +4189,8 @@ def main(argv) -> int:
         page_path_named = True
         resolved_dir_path = None
         retained_previous = None
+        unresolved_captures = None
+        unresolved_capture_ids = {}
         committed = False
         installed_unverified = False
         try:
@@ -4310,6 +4368,26 @@ def main(argv) -> int:
                                 except OSError:
                                     entry_fd = None
                                     keep = True
+                                    if st.st_nlink <= 1:
+                                        # The canonical
+                                        # slot is vacant
+                                        # and this sole-
+                                        # name capture
+                                        # could not even
+                                        # be read: it is
+                                        # not carried as
+                                        # the previous
+                                        # page, so the
+                                        # receipt names
+                                        # it below for
+                                        # manual
+                                        # reconciliation
+                                        # instead of
+                                        # stranding it
+                                        # silently.
+                                        unresolved_capture_ids[
+                                            entry] = \
+                                            _stat_id(st)
                                 if entry_fd is not None:
                                     try:
                                         verdict = \
@@ -4344,9 +4422,35 @@ def main(argv) -> int:
                                             if recovered_capture is None:
                                                 recovered_capture = entry
                                                 recovered_id = _stat_id(st)
+                                            elif st.st_nlink <= 1:
+                                                # A second
+                                                # verified
+                                                # capture is
+                                                # not carried
+                                                # (only the
+                                                # first is):
+                                                # named for
+                                                # manual
+                                                # reconciliation
+                                                # below.
+                                                unresolved_capture_ids[
+                                                    entry] = \
+                                                    _stat_id(st)
                                             keep = True
                                         elif verdict is None:
                                             keep = True
+                                            if st.st_nlink <= 1:
+                                                # Unproven
+                                                # either way
+                                                # and not
+                                                # carried:
+                                                # named for
+                                                # manual
+                                                # reconciliation
+                                                # below.
+                                                unresolved_capture_ids[
+                                                    entry] = \
+                                                    _stat_id(st)
                                         elif st.st_nlink <= 1:
                                             # Not the
                                             # previous page,
@@ -4360,7 +4464,31 @@ def main(argv) -> int:
                                             # instead of
                                             # being dropped
                                             # as redundant.
+                                            # An edited
+                                            # predecessor
+                                            # lands here too
+                                            # (its correction
+                                            # invalidates the
+                                            # recorded
+                                            # digest): it is
+                                            # not restored to
+                                            # the vacant
+                                            # canonical slot —
+                                            # a withdrawal
+                                            # must stay
+                                            # withdrawn — but
+                                            # the receipt
+                                            # names it below
+                                            # so the preserved
+                                            # recovery work is
+                                            # reconciled
+                                            # manually instead
+                                            # of stranded
+                                            # silently.
                                             keep = True
+                                            unresolved_capture_ids[
+                                                entry] = \
+                                                _stat_id(st)
                                     finally:
                                         os.close(entry_fd)
                             except OSError:
@@ -5391,12 +5519,29 @@ def main(argv) -> int:
                                     page_name,
                                     dir_fd=dir_fd,
                                     follow_symlinks=False)
-                                if _stat_id(named) == \
-                                        staged_id:
-                                    installed_unverified = \
-                                        True
+                                # This recheck is the
+                                # later successful
+                                # identity check: its
+                                # result replaces the
+                                # conservative flag the
+                                # failed stat set, so a
+                                # foreign inode here
+                                # clears it instead of
+                                # reporting a staged
+                                # page that is not at
+                                # the canonical name.
+                                installed_unverified = \
+                                    _stat_id(named) == \
+                                    staged_id
                             except FileNotFoundError:
-                                pass
+                                # Absence is proven:
+                                # nothing is installed
+                                # at the canonical
+                                # name, whatever the
+                                # earlier failed stat
+                                # could not rule out.
+                                installed_unverified = \
+                                    False
                             except OSError:
                                 # The stat itself
                                 # failed, so the
@@ -8608,16 +8753,30 @@ def main(argv) -> int:
                                                 _hash_fd(
                                                     backup_fd)
                                         else:
+                                            # O_NONBLOCK: a
+                                            # writerless FIFO
+                                            # substituted at
+                                            # the retained
+                                            # copy's name must
+                                            # fail the checks
+                                            # below, not block
+                                            # this open waiting
+                                            # for a writer
+                                            # after publication.
                                             retained_fd = \
                                                 os.open(
                                                     retained_name,
                                                     os.O_RDONLY
-                                                    | os.O_NOFOLLOW,
+                                                    | os.O_NOFOLLOW
+                                                    | os.O_NONBLOCK,
                                                     dir_fd=dir_fd)
                                             try:
-                                                if _stat_id(
-                                                        os.fstat(
-                                                            retained_fd)) \
+                                                bound = os.fstat(
+                                                    retained_fd)
+                                                if stat.S_ISREG(
+                                                        bound.st_mode) \
+                                                        and _stat_id(
+                                                            bound) \
                                                         == retained_id:
                                                     final_digest = \
                                                         _hash_fd(
@@ -8721,6 +8880,32 @@ def main(argv) -> int:
                     if retained_name is not None:
                         retained_previous = str(
                             dir_path / retained_name)
+                    # Name the sole-name captures the
+                    # vacant-slot sweep could not
+                    # carry as the previous page,
+                    # re-verified at their recorded
+                    # identity: the receipt is the
+                    # publisher's handoff, and a
+                    # capture this run neither
+                    # restored nor retired must reach
+                    # it instead of being stranded
+                    # unnamed in the output folder.
+                    named_unresolved = []
+                    for capture_entry, capture_id in \
+                            unresolved_capture_ids.items():
+                        try:
+                            named = os.stat(
+                                capture_entry,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if _stat_id(named) == capture_id:
+                            named_unresolved.append(str(
+                                dir_path / capture_entry))
+                    if named_unresolved:
+                        unresolved_captures = \
+                            sorted(named_unresolved)
                 except OSError:
                     # Name the pickup path from the
                     # bound directory while its
@@ -8852,6 +9037,20 @@ def main(argv) -> int:
                     payload["page_path_unavailable"] = True
                 payload["page_sha256"] = hashlib.sha256(
                     page_bytes).hexdigest()
+            if unresolved_captures is not None:
+                payload["unresolved_captures"] = \
+                    unresolved_captures
+            elif unresolved_capture_ids and page_path_named:
+                # The failure landed before the
+                # success-path naming above: the
+                # captures the vacant-slot sweep
+                # could not carry are still named
+                # from the bound page path, so a
+                # failed retry does not strand
+                # them unnamed either.
+                payload["unresolved_captures"] = sorted(
+                    str(Path(page_receipt).parent / name)
+                    for name in unresolved_capture_ids)
             return fail(4, payload)
         share = summary["withdrawn_or_vanished"] / summary["planned_total"] * 100
         receipt = {"folder": folder, "page": page_receipt,
@@ -8861,6 +9060,9 @@ def main(argv) -> int:
                    "share_pct": f"{share:.2f}"}
         if retained_previous is not None:
             receipt["previous_page_backup"] = retained_previous
+        if unresolved_captures is not None:
+            receipt["unresolved_captures"] = \
+                unresolved_captures
         print(json.dumps(receipt))
         return 0
     finally:
