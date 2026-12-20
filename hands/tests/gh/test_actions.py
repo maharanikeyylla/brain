@@ -2849,6 +2849,41 @@ class IssueTest(Scratch):
                        {"event": "reopened", "created_at": "2026-12-16T12:02:10Z"},
                        {"event": "closed", "created_at": "2026-12-16T12:02:15Z"}],
                       when=lambda seen: box.get("operator_reopened_after"))
+        # The corrective reopen lands at its
+        # own stamp and leaves its own event.
+        def corrective_lands(seen):
+            if seen.json().get("state") != "open" or not box.get("restore_close_seen"):
+                return False
+            if box.get("corrective_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:03:00Z", closed_at=None,
+                       corrective_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=corrective_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=lambda seen: box.get("corrective_seen"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:01:20Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:01:30Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:02:05Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:10Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:02:15Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:03:00Z"}],
+                      when=lambda seen: box.get("corrective_seen"))
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["undo_unconfirmed"],
@@ -2934,6 +2969,39 @@ class IssueTest(Scratch):
                        {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
                        {"event": "closed", "created_at": "2026-12-16T12:02:15Z"}],
                       when=lambda seen: box.get("retitled_after"))
+        # The corrective reopen lands at its
+        # own stamp and leaves its own event.
+        def corrective_lands(seen):
+            if seen.json().get("state") != "open" or not box.get("restore_close_seen"):
+                return False
+            if box.get("corrective_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:03:00Z", closed_at=None,
+                       corrective_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the retitled duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=corrective_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the retitled duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=lambda seen: box.get("corrective_seen"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:01:20Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:01:30Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:02:15Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:03:00Z"}],
+                      when=lambda seen: box.get("corrective_seen"))
         out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
         self.assertEqual((out["survivor_closed"], out["reopened"], out["undo_unconfirmed"],
@@ -2989,6 +3057,39 @@ class IssueTest(Scratch):
                        {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
                        {"event": "closed", "created_at": "2026-12-16T12:02:15Z"}],
                       when=lambda seen: box.get("retitled_after"))
+        # The corrective reopen lands at its
+        # own stamp and leaves its own event.
+        def corrective_lands(seen):
+            if seen.json().get("state") != "open" or not box.get("restore_close_seen"):
+                return False
+            if box.get("corrective_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:03:00Z", closed_at=None,
+                       corrective_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the retitled duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=corrective_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the retitled duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=lambda seen: box.get("corrective_seen"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:01:20Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:01:30Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:02:15Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:03:00Z"}],
+                      when=lambda seen: box.get("corrective_seen"))
         out = self._replaced_close()
         self.assertEqual(out.get("target_state"), "open")
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
@@ -3693,6 +3794,29 @@ class IssueTest(Scratch):
         history.append({"event": "closed", "created_at": "2026-12-16T12:04:00Z"})
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", history,
                       when=lambda seen: box.get("closed_at") == "2026-12-16T12:04:00Z")
+        # The corrective reopen, when the
+        # compensation is undone, lands at its
+        # own stamp and leaves its own reopened
+        # event: the attribution after it reads
+        # that event, as GitHub would record it.
+        def corrective_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            if box.get("closed_at") != "2026-12-16T12:04:00Z" or box.get("corrective_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:05:00Z", closed_at=None,
+                       corrective_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("2026-12-16T12:05:00Z"), when=corrective_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("2026-12-16T12:05:00Z"),
+                      when=lambda seen: box.get("corrective_seen"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      history + [{"event": "reopened",
+                                  "created_at": "2026-12-16T12:05:00Z"}],
+                      when=lambda seen: box.get("corrective_seen"))
         if close_reply is not None:
             self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                           close_reply,
@@ -4306,6 +4430,228 @@ class IssueTest(Scratch):
         self.assertEqual((out["restore_failed"], out["target_state"]), (True, "unknown"))
         self.assertNotIn("reclosed", out)
         self.assertNotIn("close-issue", [r["verb"] for r in ledger()])
+
+    def test_a_confirmed_compensating_close_invalidates_before_its_readback_decides(self):
+        # The compensating PATCH reply itself
+        # confirms closed, but the readback then
+        # reads open, so the answer is the
+        # unconfirmed restore. A listing read in
+        # the gap between the PATCH and the
+        # readback can cache closed: the reply's
+        # own confirmation invalidates the
+        # listing before the readback decides.
+        with mock.patch.object(actions.cache, "forget",
+                               wraps=actions.cache.forget) as forget:
+            out = self._retitled_reopen(
+                close_reply={"number": 41, "state": "closed",
+                             "title": "repurposed by an operator",
+                             "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                             "created_at": "2026-12-16T11:59:00Z",
+                             "updated_at": "2026-12-16T12:04:00Z",
+                             "closed_at": "2026-12-16T12:04:00Z",
+                             "html_url": "u41", "body": "b"})
+        self.assertEqual((out["restore_failed"], out["target_state"]), (True, "open"))
+        # Three invalidations: the close, the
+        # reopen, and the compensating PATCH
+        # whose own reply confirmed closed.
+        self.assertEqual(forget.call_count, 3)
+        forget.assert_called_with("issues", "tiny-terminal/brain")
+
+    def _corrective_scaffold(self, corrective_stamp, raced):
+        # The retitle lands before the reopen
+        # PATCH answers (12:02), an operator
+        # closes and reopens the repurposed
+        # issue after the guard read (12:02:30,
+        # 12:03), and the compensating close
+        # lands at 12:04 on their open state:
+        # attribution intervenes, so a
+        # corrective reopen is owed. The
+        # corrective PATCH answers at
+        # CORRECTIVE_STAMP. With RACED, the
+        # operator reopened and reclosed again
+        # (12:04:30, 12:05) after the standing
+        # check, so the corrective reopen
+        # reversed their closure, not this
+        # close's.
+        survivor = {"number": 40, "state": "open", "title": "the standing ask",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
+        box = self.tracked(41)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      dict(survivor, state="closed"),
+                      when=lambda seen: box["state"] == "closed")
+
+        def view(state, updated_at, closed_at):
+            return {"number": 41, "state": state, "title": "repurposed by an operator",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        def reopen_lands_retitled(seen):
+            if seen.json().get("state") != "open" or box.get("reopen_seen"):
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None,
+                       title="repurposed by an operator", reopen_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", "2026-12-16T12:02:00Z", None), when=reopen_lands_retitled)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", "2026-12-16T12:02:00Z", None),
+                      when=lambda seen: box["state"] == "open"
+                      and box["updated_at"].endswith("12:02:00Z"))
+
+        def compensation_lands(seen):
+            if seen.json().get("state") != "closed" or box.get("comp_seen"):
+                return False
+            if not box["updated_at"].endswith("12:02:00Z"):
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:04:00Z",
+                       closed_at="2026-12-16T12:04:00Z", comp_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("closed", "2026-12-16T12:04:00Z", "2026-12-16T12:04:00Z"),
+                      when=compensation_lands)
+        history = [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                   {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                   {"event": "closed", "created_at": "2026-12-16T12:02:30Z"},
+                   {"event": "reopened", "created_at": "2026-12-16T12:03:00Z"},
+                   {"event": "closed", "created_at": "2026-12-16T12:04:00Z"}]
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", history,
+                      when=lambda seen: box.get("comp_seen") and not box.get("corrective_seen"))
+
+        def corrective_lands(seen):
+            if seen.json().get("state") != "open" or not box.get("comp_seen"):
+                return False
+            if box.get("corrective_seen"):
+                return False
+            box.update(state="open", updated_at=corrective_stamp, closed_at=None,
+                       corrective_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", corrective_stamp, None), when=corrective_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("open", corrective_stamp, None),
+                      when=lambda seen: box.get("corrective_seen") and box["state"] == "open")
+        after = list(history)
+        if raced:
+            after += [{"event": "reopened", "created_at": "2026-12-16T12:04:30Z"},
+                      {"event": "closed", "created_at": "2026-12-16T12:05:00Z"}]
+        after.append({"event": "reopened", "created_at": corrective_stamp})
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events", after,
+                      when=lambda seen: box.get("corrective_seen") and not box.get("restore_seen"))
+
+        def restore_lands(seen):
+            if seen.json().get("state") != "closed" or not box.get("corrective_seen"):
+                return False
+            if box.get("restore_seen"):
+                return False
+            box.update(state="closed", updated_at="2026-12-16T12:07:00Z",
+                       closed_at="2026-12-16T12:07:00Z", restore_seen=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      view("closed", "2026-12-16T12:07:00Z", "2026-12-16T12:07:00Z"),
+                      when=restore_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      view("closed", "2026-12-16T12:07:00Z", "2026-12-16T12:07:00Z"),
+                      when=lambda seen: box.get("restore_seen"))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      after + [{"event": "closed", "created_at": "2026-12-16T12:07:00Z"}],
+                      when=lambda seen: box.get("restore_seen"))
+        return box
+
+    def _corrective_close(self):
+        return actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                    "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+
+    def test_the_corrective_reopens_witness_is_the_corrective_patchs(self):
+        # The corrective reopen produces the
+        # repurposed title at its own stamp
+        # (12:05), not the original reopen's
+        # (12:02): the handoff persists and
+        # returns the corrective PATCH's
+        # witness, or recovery cannot match
+        # the standing open state to it.
+        box = self._corrective_scaffold("2026-12-16T12:05:00Z", raced=False)
+        out = self._corrective_close()
+        self.assertEqual((out["operator_handoff"], out["target_state"]), (True, "open"))
+        self.assertEqual((out["reopen_witness_title"], out["reopen_witness_updated_at"]),
+                         ("repurposed by an operator", "2026-12-16T12:05:00Z"))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"},
+                                   {"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+        self.assertEqual(box["state"], "open")
+
+    def test_a_corrective_reopen_that_reversed_an_operator_closure_restores_it(self):
+        # The operator reopened and reclosed
+        # after the standing check (12:04:30,
+        # 12:05), so the corrective reopen at
+        # 12:06 reversed their closure, not
+        # the compensating close's: the
+        # landed reopen is attributed, and
+        # the operator's closure is restored
+        # instead of left open.
+        box = self._corrective_scaffold("2026-12-16T12:06:00Z", raced=True)
+        out = self._corrective_close()
+        self.assertEqual((out["operator_handoff"], out.get("reclosed"), out["target_state"]),
+                         (True, True, "closed"))
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"},
+                                   {"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"},
+                                   {"state": "closed", "state_reason": "completed"}])
+        self.assertEqual(box["state"], "closed")
+
+    def test_a_close_reply_that_never_said_closed_emits_no_witness(self):
+        # The close PATCH reply carries a title
+        # and a closure stamp but never said
+        # closed; a read-back confirms the
+        # closure under a repurposed title.
+        # The unconfirmed close answers with
+        # no witness pair: witness_* is a
+        # witness from a confirmed PATCH, and
+        # this reply confirmed nothing.
+        box = {"closed": False}
+        path = "/repos/tiny-terminal/brain/issues/41"
+
+        def view(state, title, updated_at, closed_at):
+            return {"number": 41, "state": state, "title": title,
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "updated_at": updated_at,
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        self.standing(40)
+        self.gh.route("GET", path, view("open", "the duplicate", "2026-12-16T12:00:00Z", None))
+        self.gh.route("GET", path, view("closed", "repurposed by an operator",
+                                        "2026-12-16T12:01:00Z", "2026-12-16T12:01:00Z"),
+                      when=lambda seen: box["closed"])
+
+        def close_lands(seen):
+            if seen.json().get("state") != "closed":
+                return False
+            box["closed"] = True
+            return True
+
+        self.gh.route("PATCH", path, {"number": 41, "title": "the duplicate",
+                                      "user": {"login": "tiny-terminal"}, "labels": [],
+                                      "comments": 0, "created_at": "2026-12-16T11:59:00Z",
+                                      "updated_at": "2026-12-16T12:01:00Z",
+                                      "closed_at": "2026-12-16T12:01:00Z",
+                                      "html_url": "u41", "body": "b"},
+                      when=close_lands)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["close_unconfirmed"], out["classification_changed"]),
+                         (True, True))
+        self.assertNotIn("witness_title", out)
+        self.assertNotIn("witness_closed_at", out)
 
     def test_a_reclose_between_the_authorizing_read_and_the_reopen_stops_the_undo(self):
         # The authorizing read still names this verb's
