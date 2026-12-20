@@ -4814,8 +4814,18 @@ def main(argv) -> int:
                                 scratch_name, dir_fd=dir_fd,
                                 follow_symlinks=False)
                             if _stat_id(entry) in scratch_ids:
-                                os.unlink(scratch_name,
-                                          dir_fd=dir_fd)
+                                # Remove through the
+                                # verified helper, never
+                                # by name after the
+                                # check: a peer
+                                # replacement swapped
+                                # in between is restored
+                                # or retained by the
+                                # helper, not deleted.
+                                _remove_if_id(
+                                    dir_fd, scratch_name,
+                                    _stat_id(entry), tag,
+                                    input_ids)
                         except OSError:
                             pass
                     extra_capture = None
@@ -5860,9 +5870,23 @@ def main(argv) -> int:
                                                 follow_symlinks=False)
                                             if _stat_id(
                                                     named) == seen:
-                                                os.unlink(
+                                                # Remove
+                                                # through the
+                                                # verified
+                                                # helper: an
+                                                # entry swapped
+                                                # in after
+                                                # this check is
+                                                # restored or
+                                                # retained by
+                                                # the helper,
+                                                # never deleted
+                                                # by name.
+                                                _remove_if_id(
+                                                    dir_fd,
                                                     guard_name,
-                                                    dir_fd=dir_fd)
+                                                    seen, tag,
+                                                    input_ids)
                                     except OSError:
                                         linked = False
                                 if linked:
@@ -5954,126 +5978,166 @@ def main(argv) -> int:
                                             os.close(copy_fd)
                                             copy_fd = None
                                         if copy_id is not None:
-                                            try:
-                                                named = os.stat(
-                                                    copy_name,
-                                                    dir_fd=dir_fd,
-                                                    follow_symlinks=False)
-                                                if _stat_id(
-                                                        named) == copy_id:
-                                                    os.unlink(
-                                                        copy_name,
-                                                        dir_fd=dir_fd)
-                                            except OSError:
-                                                pass
+                                            _remove_if_id(
+                                                dir_fd,
+                                                copy_name,
+                                                copy_id, tag,
+                                                input_ids)
                                         retained_name = guard_name
                                         retained_id = backup_id
                                     if copy_fd is not None:
-                                        guard_removed = \
-                                            _remove_if_id(
+                                        # Keep a verified
+                                        # name on the
+                                        # predecessor inode
+                                        # until a copy of
+                                        # its current bytes
+                                        # is verified: each
+                                        # round links a
+                                        # fresh guard name
+                                        # before removing
+                                        # the older one, so
+                                        # a correction
+                                        # landing during a
+                                        # guard removal
+                                        # stays named by
+                                        # the fresh guard
+                                        # while the copy is
+                                        # rewritten and
+                                        # verified. Only a
+                                        # final removal
+                                        # after which the
+                                        # bytes are still
+                                        # the verified ones
+                                        # completes the
+                                        # retirement.
+                                        def rewrite_copy():
+                                            os.lseek(
+                                                backup_fd, 0,
+                                                os.SEEK_SET)
+                                            data = _read_fd(
+                                                backup_fd)
+                                            os.lseek(
+                                                copy_fd, 0,
+                                                os.SEEK_SET)
+                                            os.ftruncate(
+                                                copy_fd, 0)
+                                            view = memoryview(
+                                                data)
+                                            while view:
+                                                view = view[
+                                                    os.write(
+                                                        copy_fd,
+                                                        view):]
+                                            os.fsync(copy_fd)
+                                            os.lseek(
+                                                copy_fd, 0,
+                                                os.SEEK_SET)
+                                            if _hash_fd(
+                                                    copy_fd) != hashlib.sha256(
+                                                    data).hexdigest():
+                                                raise OSError(
+                                                    "backup copy "
+                                                    "differs")
+
+                                        def drop_copy():
+                                            if copy_id is not None:
+                                                _remove_if_id(
+                                                    dir_fd,
+                                                    copy_name,
+                                                    copy_id, tag,
+                                                    input_ids)
+
+                                        def retain_guard():
+                                            # The guard
+                                            # name still
+                                            # holds the
+                                            # predecessor
+                                            # inode: keep
+                                            # it as the
+                                            # retained
+                                            # predecessor
+                                            # instead of
+                                            # dropping the
+                                            # edited
+                                            # inode's last
+                                            # name.
+                                            nonlocal copy_fd
+                                            os.close(copy_fd)
+                                            copy_fd = None
+                                            drop_copy()
+                                            return guard_name, backup_id
+
+                                        settled = False
+                                        for _guard_round in range(4):
+                                            if predecessor_changed():
+                                                try:
+                                                    rewrite_copy()
+                                                except OSError:
+                                                    retained_name, retained_id = retain_guard()
+                                                    settled = True
+                                                    break
+                                            next_guard = (
+                                                f".bak-{tag}-"
+                                                f"{os.urandom(6).hex()}.tmp")
+                                            linked_next = _link_fd_into(
+                                                backup_fd,
+                                                next_guard,
+                                                dir_fd,
+                                                backup_id)
+                                            if not linked_next:
+                                                try:
+                                                    os.link(
+                                                        guard_name,
+                                                        next_guard,
+                                                        src_dir_fd=dir_fd,
+                                                        dst_dir_fd=dir_fd,
+                                                        follow_symlinks=False)
+                                                    named = os.stat(
+                                                        next_guard,
+                                                        dir_fd=dir_fd,
+                                                        follow_symlinks=False)
+                                                    linked_next = _stat_id(
+                                                        named) == backup_id
+                                                    if not linked_next:
+                                                        _remove_if_id(
+                                                            dir_fd,
+                                                            next_guard,
+                                                            _stat_id(named),
+                                                            tag,
+                                                            input_ids)
+                                                except OSError:
+                                                    linked_next = False
+                                            if not linked_next:
+                                                retained_name, retained_id = retain_guard()
+                                                settled = True
+                                                break
+                                            guard_removed = _remove_if_id(
                                                 dir_fd,
                                                 guard_name,
                                                 backup_id, tag,
                                                 input_ids)
-                                        if not guard_removed:
-                                            # The guard
-                                            # entry was
-                                            # restored or
-                                            # retained by
-                                            # the removal
-                                            # helper; the
-                                            # copy is
-                                            # redundant.
-                                            os.close(copy_fd)
-                                            copy_fd = None
-                                            try:
-                                                named = os.stat(
-                                                    copy_name,
-                                                    dir_fd=dir_fd,
-                                                    follow_symlinks=False)
-                                                if _stat_id(
-                                                        named) == copy_id:
-                                                    os.unlink(
-                                                        copy_name,
-                                                        dir_fd=dir_fd)
-                                            except OSError:
-                                                pass
-                                            try:
-                                                named = os.stat(
-                                                    guard_name,
-                                                    dir_fd=dir_fd,
-                                                    follow_symlinks=False)
-                                                if _stat_id(
-                                                        named) == backup_id:
-                                                    retained_name = guard_name
-                                                    retained_id = backup_id
-                                            except OSError:
-                                                pass
-                                            if retained_name is None:
-                                                retained_name, retained_id = \
-                                                    _retain_backup_name(
-                                                        dir_fd,
-                                                        backup_fd,
-                                                        backup_id,
-                                                        tag)
-                                            if retained_name is None:
-                                                raise OSError(
-                                                    "page published "
-                                                    "but the previous "
-                                                    "page could not be "
-                                                    "retained under a "
-                                                    "verified name")
-                                        elif predecessor_changed():
-                                            # The
-                                            # correction
-                                            # landed
-                                            # during the
-                                            # guard
-                                            # removal:
-                                            # rewrite the
-                                            # pre-made copy
-                                            # in place with
-                                            # the edited
-                                            # bytes and
-                                            # name it.
-                                            try:
-                                                os.lseek(
-                                                    backup_fd, 0,
-                                                    os.SEEK_SET)
-                                                data = _read_fd(
-                                                    backup_fd)
-                                                os.lseek(
-                                                    copy_fd, 0,
-                                                    os.SEEK_SET)
-                                                view = memoryview(
-                                                    data)
-                                                while view:
-                                                    view = view[
-                                                        os.write(
-                                                            copy_fd,
-                                                            view):]
-                                                os.ftruncate(
-                                                    copy_fd,
-                                                    len(data))
-                                                os.fsync(copy_fd)
-                                                os.lseek(
-                                                    copy_fd, 0,
-                                                    os.SEEK_SET)
-                                                if _hash_fd(
-                                                        copy_fd) != hashlib.sha256(
-                                                        data).hexdigest():
-                                                    raise OSError(
-                                                        "backup copy "
-                                                        "differs")
-                                            except OSError:
+                                            guard_name = next_guard
+                                            if not guard_removed:
+                                                try:
+                                                    named = os.stat(
+                                                        guard_name,
+                                                        dir_fd=dir_fd,
+                                                        follow_symlinks=False)
+                                                    if _stat_id(
+                                                            named) == backup_id:
+                                                        retained_name, retained_id = retain_guard()
+                                                        settled = True
+                                                        break
+                                                except OSError:
+                                                    pass
                                                 os.close(copy_fd)
                                                 copy_fd = None
-                                                retained_name, retained_id = \
-                                                    _retain_backup_name(
-                                                        dir_fd,
-                                                        backup_fd,
-                                                        backup_id,
-                                                        tag)
+                                                drop_copy()
+                                                retained_name, retained_id = _retain_backup_name(
+                                                    dir_fd,
+                                                    backup_fd,
+                                                    backup_id,
+                                                    tag)
                                                 if retained_name is None:
                                                     raise OSError(
                                                         "page published "
@@ -6081,31 +6145,148 @@ def main(argv) -> int:
                                                         "page could not be "
                                                         "retained under a "
                                                         "verified name")
-                                            if copy_fd is not None:
+                                                settled = True
+                                                break
+                                            if predecessor_changed():
+                                                continue
+                                            final_removed = _remove_if_id(
+                                                dir_fd,
+                                                guard_name,
+                                                backup_id, tag,
+                                                input_ids)
+                                            if not final_removed:
+                                                try:
+                                                    named = os.stat(
+                                                        guard_name,
+                                                        dir_fd=dir_fd,
+                                                        follow_symlinks=False)
+                                                    if _stat_id(
+                                                            named) == backup_id:
+                                                        retained_name, retained_id = retain_guard()
+                                                        settled = True
+                                                        break
+                                                except OSError:
+                                                    pass
+                                                os.close(copy_fd)
+                                                copy_fd = None
+                                                drop_copy()
+                                                retained_name, retained_id = _retain_backup_name(
+                                                    dir_fd,
+                                                    backup_fd,
+                                                    backup_id,
+                                                    tag)
+                                                if retained_name is None:
+                                                    raise OSError(
+                                                        "page published "
+                                                        "but the previous "
+                                                        "page could not be "
+                                                        "retained under a "
+                                                        "verified name")
+                                                settled = True
+                                                break
+                                            if predecessor_changed():
+                                                # The
+                                                # correction
+                                                # landed
+                                                # during the
+                                                # final guard
+                                                # removal:
+                                                # rewrite the
+                                                # copy from
+                                                # the
+                                                # descriptor
+                                                # (truncating
+                                                # first reuses
+                                                # the copy's
+                                                # own blocks)
+                                                # and name it
+                                                # once
+                                                # verified.
+                                                try:
+                                                    rewrite_copy()
+                                                except OSError:
+                                                    os.close(copy_fd)
+                                                    copy_fd = None
+                                                    retained_name, retained_id = _retain_backup_name(
+                                                        dir_fd,
+                                                        backup_fd,
+                                                        backup_id,
+                                                        tag)
+                                                    if retained_name is None:
+                                                        raise OSError(
+                                                            "page published "
+                                                            "but the previous "
+                                                            "page could not be "
+                                                            "retained under a "
+                                                            "verified name")
+                                                    settled = True
+                                                    break
                                                 os.close(copy_fd)
                                                 copy_fd = None
                                                 retained_name = copy_name
                                                 retained_id = copy_id
-                                        else:
+                                                settled = True
+                                                break
                                             # Retirement
-                                            # completed:
-                                            # the verified
-                                            # copy is
-                                            # redundant.
+                                            # completed: the
+                                            # verified copy
+                                            # is redundant.
+                                            # Remove it
+                                            # through the
+                                            # verified
+                                            # helper; when
+                                            # removal fails,
+                                            # keep and
+                                            # verify the
+                                            # copy and
+                                            # report it as
+                                            # the backup
+                                            # instead of
+                                            # succeeding
+                                            # without one.
+                                            copy_removed = _remove_if_id(
+                                                dir_fd,
+                                                copy_name,
+                                                copy_id, tag,
+                                                input_ids)
                                             os.close(copy_fd)
                                             copy_fd = None
-                                            try:
-                                                named = os.stat(
-                                                    copy_name,
-                                                    dir_fd=dir_fd,
-                                                    follow_symlinks=False)
-                                                if _stat_id(
-                                                        named) == copy_id:
-                                                    os.unlink(
+                                            if not copy_removed:
+                                                try:
+                                                    named = os.stat(
                                                         copy_name,
-                                                        dir_fd=dir_fd)
-                                            except OSError:
-                                                pass
+                                                        dir_fd=dir_fd,
+                                                        follow_symlinks=False)
+                                                    if _stat_id(
+                                                            named) == copy_id:
+                                                        retained_name = copy_name
+                                                        retained_id = copy_id
+                                                except OSError:
+                                                    pass
+                                                if retained_name is None:
+                                                    retained_name, retained_id = _retain_backup_name(
+                                                        dir_fd,
+                                                        backup_fd,
+                                                        backup_id,
+                                                        tag)
+                                                    if retained_name is None:
+                                                        raise OSError(
+                                                            "page published "
+                                                            "but the previous "
+                                                            "page could not be "
+                                                            "retained under a "
+                                                            "verified name")
+                                            settled = True
+                                            break
+                                        if not settled:
+                                            # Corrections
+                                            # kept landing
+                                            # through every
+                                            # round: keep
+                                            # the guard name
+                                            # on the edited
+                                            # inode.
+                                            retained_name, retained_id = retain_guard()
                             else:
                                 # Retirement did not
                                 # complete: the
@@ -6323,19 +6504,30 @@ def main(argv) -> int:
                                 scratch_name, dir_fd=dir_fd,
                                 follow_symlinks=False)
                             if _stat_id(entry) in scratch_ids:
-                                os.unlink(scratch_name,
-                                          dir_fd=dir_fd)
+                                # Failure cleanup gets
+                                # the same namespace
+                                # isolation as retry
+                                # cleanup: the verified
+                                # helper captures the
+                                # entry under a scratch
+                                # name and re-verifies
+                                # it, so a peer
+                                # replacement swapped
+                                # in after the check
+                                # above is restored or
+                                # retained, never
+                                # deleted by name.
+                                _remove_if_id(
+                                    dir_fd, scratch_name,
+                                    _stat_id(entry), tag,
+                                    input_ids)
                         except OSError:
                             pass
-                    try:
-                        entry = os.stat(
-                            tmp_name, dir_fd=dir_fd,
-                            follow_symlinks=False)
-                        if tmp_id is not None and \
-                                _stat_id(entry) == tmp_id:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
+                    if tmp_name is not None \
+                            and tmp_id is not None:
+                        _remove_if_id(dir_fd, tmp_name,
+                                      tmp_id, tag,
+                                      input_ids)
                     if not committed and backup_name is not None:
                         # The backup link is redundant
                         # only while the previous page

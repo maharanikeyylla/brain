@@ -7251,6 +7251,304 @@ class AuditPageTest(unittest.TestCase):
         kept = Path(receipt["previous_page_backup"])
         self.assertEqual(kept.read_bytes(), correction)
 
+    def test_failed_render_cleanup_never_deletes_peer_replacement(self):
+        # A failed render cleans up its staging
+        # name by identity check then unlink: a
+        # peer replacement swapped in between
+        # must survive the cleanup, never be
+        # deleted as if it were this run's
+        # scratch.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        peer_bytes = b"peer replacement\n"
+        real_fsync = os.fsync
+        real_stat = os.stat
+        state = {"armed": False, "swapped": False}
+
+        def failing_fsync(fd):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                target = ""
+            if ".tmp-" in target and not state["armed"]:
+                state["armed"] = True
+                raise OSError("simulated staging sync failure")
+            return real_fsync(fd)
+
+        def swap_in(path):
+            state["swapped"] = True
+            peer = self.page.parent / "peer-replacement.md"
+            peer.write_bytes(peer_bytes)
+            os.rename(peer, self.page.parent / path)
+
+        def swapping_stat(path, *, dir_fd=None,
+                          follow_symlinks=True):
+            result = real_stat(path, dir_fd=dir_fd,
+                               follow_symlinks=follow_symlinks)
+            if state["armed"] and not state["swapped"] \
+                    and isinstance(path, str) \
+                    and path.startswith(".tmp-"):
+                swap_in(path)
+            return result
+
+        real_replace = os.replace
+
+        def swapping_replace(src, dst, *, src_dir_fd=None,
+                             dst_dir_fd=None):
+            # The verified removal helper captures
+            # the staging entry with a rename
+            # instead of statting it first: swap
+            # the peer in just before that capture
+            # so the helper must restore it.
+            if state["armed"] and not state["swapped"] \
+                    and isinstance(src, str) \
+                    and src.startswith(".tmp-"):
+                swap_in(src)
+            return real_replace(src, dst,
+                                src_dir_fd=src_dir_fd,
+                                dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "fsync",
+                                  failing_fsync), \
+                mock.patch.object(module.os, "stat",
+                                  swapping_stat), \
+                mock.patch.object(module.os, "replace",
+                                  swapping_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["swapped"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+        survivors = [p for p in self.page.parent.iterdir()
+                     if p.is_file()
+                     and p.read_bytes() == peer_bytes]
+        self.assertTrue(survivors,
+                        "peer replacement was deleted")
+
+    def test_guard_fallback_removal_never_deletes_swapped_entry(self):
+        # The guard-link fallback removes the
+        # wrong-inode guard entry by name after
+        # an identity check: an entry swapped
+        # in between must be restored, never
+        # deleted.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        peer1 = b"first peer\n"
+        peer2 = b"second peer\n"
+        real_link_fd = module._link_fd_into
+        real_link = os.link
+        real_stat = os.stat
+        state = {"guard": None, "linked": False,
+                 "guard_stats": 0, "swapped": False,
+                 "bak_links": 0}
+
+        def failing_link_fd(fd, page_name, dir_fd, expected_id):
+            # The guard link is the second backup
+            # link main makes (the first retains
+            # the predecessor during the commit):
+            # fail only that one so the name-link
+            # fallback runs.
+            caller = sys._getframe(1).f_code.co_name
+            if page_name.startswith(".bak-") \
+                    and caller == "main":
+                state["bak_links"] += 1
+                if state["bak_links"] == 2:
+                    state["guard"] = page_name
+                    return False
+            return real_link_fd(fd, page_name, dir_fd,
+                                expected_id)
+
+        def swapping_link(src, dst, *, src_dir_fd=None,
+                          dst_dir_fd=None,
+                          follow_symlinks=True):
+            if dst == state["guard"] \
+                    and isinstance(src, str) \
+                    and src.startswith(".bak-") \
+                    and not state["linked"]:
+                state["linked"] = True
+                peer = self.page.parent / "peer1.md"
+                peer.write_bytes(peer1)
+                os.rename(peer, self.page.parent / src)
+            return real_link(src, dst, src_dir_fd=src_dir_fd,
+                             dst_dir_fd=dst_dir_fd,
+                             follow_symlinks=follow_symlinks)
+
+        def swapping_stat(path, *, dir_fd=None,
+                          follow_symlinks=True):
+            result = real_stat(path, dir_fd=dir_fd,
+                               follow_symlinks=follow_symlinks)
+            if path == state["guard"]:
+                state["guard_stats"] += 1
+                if state["guard_stats"] == 2 \
+                        and not state["swapped"]:
+                    state["swapped"] = True
+                    peer = self.page.parent / "peer2.md"
+                    peer.write_bytes(peer2)
+                    os.rename(peer, self.page.parent / path)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_link_fd), \
+                mock.patch.object(module.os, "link",
+                                  swapping_link), \
+                mock.patch.object(module.os, "stat",
+                                  swapping_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["swapped"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        survivors = [p for p in self.page.parent.iterdir()
+                     if p.is_file()
+                     and p.read_bytes() == peer2]
+        self.assertTrue(survivors,
+                        "swapped guard entry was deleted")
+
+    def test_correction_during_guard_removal_survives_rewrite_failure(self):
+        # A correction landing during the guard
+        # removal must stay named until the
+        # corrected copy is verified: when the
+        # copy rewrite and the fallback retention
+        # both fail (ENOSPC), the edited bytes
+        # must still be reachable under a name.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        real_remove = module._remove_if_id
+        real_open = os.open
+        real_write = os.write
+        state = {"removals": 0, "corrected": False}
+        copy_fds = set()
+
+        def correcting_remove(dir_fd, name, expected_id, tag,
+                              input_ids=None):
+            result = real_remove(dir_fd, name, expected_id,
+                                 tag, input_ids)
+            if name.startswith(".bak-") and result:
+                state["removals"] += 1
+                if state["removals"] == 2 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return result
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                copy_fds.add(fd)
+            return fd
+
+        def failing_write(fd, data):
+            if state["corrected"] and fd in copy_fds:
+                raise OSError(errno.ENOSPC,
+                              "simulated rewrite failure")
+            return real_write(fd, data)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_remove_if_id",
+                                  correcting_remove), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), correction)
+
+    def test_copy_removal_failure_reports_backup(self):
+        # When removing the redundant verified
+        # copy fails, the copy stays as the
+        # previous page's backup and the receipt
+        # must name it: success without
+        # previous_page_backup would hide the
+        # retained predecessor.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        predecessor = self.page.read_bytes()
+        real_open = os.open
+        real_replace = os.replace
+        real_stat = os.stat
+        copy_ids = set()
+        state = {"blocked": False}
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                copy_ids.add((bound.st_dev, bound.st_ino))
+            return fd
+
+        def failing_replace(src, dst, *, src_dir_fd=None,
+                            dst_dir_fd=None):
+            if isinstance(src, str) \
+                    and src.startswith(".bak-") \
+                    and src_dir_fd is not None:
+                try:
+                    entry = real_stat(src, dir_fd=src_dir_fd,
+                                      follow_symlinks=False)
+                except OSError:
+                    entry = None
+                if entry is not None and (
+                        entry.st_dev, entry.st_ino) in copy_ids:
+                    state["blocked"] = True
+                    raise OSError(
+                        "simulated copy removal failure")
+            return real_replace(src, dst,
+                                src_dir_fd=src_dir_fd,
+                                dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "replace",
+                                  failing_replace), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        self.assertIn("previous_page_backup", receipt)
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), predecessor)
+
     def test_pairing_exhaustion_move_during_fallback_lookup_withholds(self):
         # The retained backup is swapped on every
         # pairing resolution, so pairing exhausts
