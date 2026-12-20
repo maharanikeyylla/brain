@@ -794,6 +794,34 @@ def do(body: Json, entry: Json) -> Json:
         if create_op is not None:
             answer["op"] = create_op
         return _say_filed(answer, entry, name, hand_body)
+    if verb == "open_issue" and create_op is not None and rejected_retry and counted_retry:
+        # The counted verdict above rests on the
+        # landed read taken before the route ran:
+        # a tick beat can record a newer rejection
+        # in between, spending the standing fresh
+        # charge on its own send. Re-read the
+        # count at the charge step, so the send
+        # below rides the standing charge only
+        # while the same rejection still stands;
+        # an advanced or unprovable count falls
+        # into the fresh charge below, bound to
+        # the count this read proved.
+        fresh = tick._reconciled_create(create_op, hand_body.get("repo"), hand_body.get("title"))
+        if fresh is not None and fresh.get("status") == "ok":
+            answer = _hand_answer(0, fresh.get("result") or fresh, entry)
+            answer["op"] = create_op
+            return _say_filed(answer, entry, "gh", {"repo": hand_body.get("repo"), "op": create_op})
+        if fresh is not None and fresh.get("mismatch"):
+            raise Refused("that op already opened an issue with a different title; "
+                          "a revised create needs a new op")
+        fresh_rejections = fresh.get("rejections") if isinstance(fresh, dict) \
+            and isinstance(fresh.get("rejections"), int) else None
+        if not (fresh is not None and fresh.get("unsent") and fresh.get("failed")
+                and fresh_rejections is not None
+                and tick._fresh_charge_standing(create_op, fresh_rejections)):
+            counted_retry = False
+            if isinstance(landed, dict):
+                landed = {**landed, "rejections": fresh_rejections}
     spent_cap: str | None = None
     if verb == "open_issue" and create_op is not None and not counted_retry:
         # The admission and its cap charge commit

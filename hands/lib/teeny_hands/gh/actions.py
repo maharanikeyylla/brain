@@ -1935,6 +1935,27 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
     if draft_title is not None and intent_titles and draft_title not in distinct_titles:
         at = min((row["at"] for row in matched), default=0.0)
         return "uncertain", {"at": at, "sending": True}, None
+    # One raw draft can publish under two
+    # admitted titles while its draft key
+    # stays a single distinct title: that
+    # draft names two creates, and combining
+    # their rows would answer with the first
+    # create's issue beside the second's
+    # title. A draft whose intents record
+    # more than one admitted title identifies
+    # no single create, whichever branch
+    # below would otherwise answer it.
+    admitted_by_draft: dict[str, set[str]] = {}
+    for row in matched:
+        if row["verb"] == "open-issue-intent" and isinstance(row["detail"].get("title"), str):
+            key = row["detail"]["draft_title"] \
+                if isinstance(row["detail"].get("draft_title"), str) else row["detail"]["title"]
+            admitted_by_draft.setdefault(key, set()).add(row["detail"]["title"])
+    ambiguous = (len(admitted_by_draft.get(draft_title, ())) > 1 if draft_title is not None
+                 else any(len(titles) > 1 for titles in admitted_by_draft.values()))
+    if ambiguous:
+        at = min((row["at"] for row in matched), default=0.0)
+        return "uncertain", {"at": at, "sending": True}, None
     if len(distinct_titles) > 1:
         if draft_title in distinct_titles:
             # Resolve the draft to the admitted
@@ -1971,7 +1992,10 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
             create_title = admitted_titles.pop()
             intent_ids = {row["rowid"] for row in matched
                           if row["verb"] == "open-issue-intent"
-                          and row["detail"].get("title") == create_title}
+                          and row["detail"].get("title") == create_title
+                          and (row["detail"]["draft_title"]
+                               if isinstance(row["detail"].get("draft_title"), str)
+                               else row["detail"]["title"]) == draft_title}
             create_rows = [row for row in matched
                            if row["rowid"] in intent_ids
                            or row["detail"].get("intent_rowid") in intent_ids
@@ -3139,16 +3163,16 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 note = None
 
             def finish(out: Json) -> Json:
-                if note is None:
-                    out["comment_failed"] = True
-                    return out
-                # The explanation is a separate
-                # comment posted by number: the
-                # restored subject is rechecked
-                # first, so an operator's
+                # The restored subject is rechecked
+                # first, whether or not a note can
+                # be posted: an operator's
                 # repurposing after the restoration
                 # never receives an account of a
-                # reopen that was not its own.
+                # reopen that was not its own, and
+                # a note that screening refused
+                # must not skip the verification
+                # that decides whether the target
+                # still stands open as selected.
                 read_failed = False
                 try:
                     restored = gh.issue(owner, name, number)
@@ -3190,6 +3214,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     else:
                         out["target_state"] = "open"
                         out["classification_changed"] = True
+                    return out
+                if note is None:
+                    out["comment_failed"] = True
                     return out
                 try:
                     made = gh.comment(owner, name, number, note)

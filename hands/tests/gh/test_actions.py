@@ -201,6 +201,32 @@ class RecordedCreateByOpTest(Scratch):
         state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title B")
         self.assertEqual((state, info["number"], admitted), ("opened", 42, "Title B"))
 
+    def test_one_draft_under_two_admitted_titles_answers_uncertain(self):
+        # One raw draft published under two
+        # admitted titles: the draft key is a
+        # single distinct title, yet it names
+        # two creates. Combining their rows
+        # would answer with the first create's
+        # issue beside the second's title, so
+        # the draft answers uncertain.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A", "draft_title": "the draft"}),
+            ("open-issue", "41", {"op": "op1", "title": "Title A", "url": "https://x/41"}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title B", "draft_title": "the draft"}),
+            ("open-issue", "42", {"op": "op1", "title": "Title B", "url": "https://x/42"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        state, _info, _admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "the draft")
+        self.assertEqual(state, "uncertain")
+
 
 class CreateRepoTest(Scratch):
     def test_creates_under_teenys_account_and_records_it(self):
@@ -3573,6 +3599,69 @@ class IssueTest(Scratch):
         self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_state"]),
                          (True, True, "closed"))
         self.assertEqual(out["comment_skipped_subject_changed"], True)
+        self.assertNotIn("target_open", out)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
+
+    def test_a_note_less_reopen_still_verifies_the_restored_target(self):
+        # The reopening note cannot be screened, and
+        # an operator closes the target again after
+        # the reopen: with no note to post, the
+        # target is still verified, so the answer
+        # carries undo_unconfirmed and the observed
+        # closed state beside reopened instead of
+        # reporting a restoration that no longer
+        # stands.
+        box = self.tracked(41)
+        self.standing(40)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      {"number": 40, "state": "closed", "title": "the standing ask",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"},
+                      when=lambda seen: box["state"] == "closed")
+
+        def reopen_then_operator_closes(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            box["operator_closed"] = True
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:02:00Z", "closed_at": None,
+                       "html_url": "u41", "body": "b"},
+                      when=reopen_then_operator_closes)
+        post_reopen_reads = {"n": 0}
+
+        def operator_close_seen_late(seen):
+            if not box.get("operator_closed"):
+                return False
+            post_reopen_reads["n"] += 1
+            return post_reopen_reads["n"] > 1
+
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "closed", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:03:00Z",
+                       "closed_at": "2026-12-16T12:03:00Z",
+                       "html_url": "u41", "body": "b"},
+                      when=operator_close_seen_late)
+        real_guarded = actions.guarded
+
+        def note_refused(fields, kind, context, judge=True):
+            if fields.get("body", "").startswith("Reopening this ask"):
+                raise hand.HandError("note refused")
+            return real_guarded(fields, kind, context, judge)
+
+        with mock.patch.object(actions, "guarded", side_effect=note_refused):
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                       "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"], out["target_state"]),
+                         (True, True, "closed"))
+        self.assertEqual(out["comment_failed"], True)
         self.assertNotIn("target_open", out)
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
 

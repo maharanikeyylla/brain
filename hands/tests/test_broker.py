@@ -929,9 +929,12 @@ else:
         interrupted = threading.Thread(target=interrupted_post, daemon=True)
         interrupted.start()
         deadline = time.monotonic() + 15
-        while self.caps() != {"open_issue": 2}:
+        while True:
+            sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+            if self.caps() == {"open_issue": 2} and len(sends) >= 2:
+                break
             if time.monotonic() > deadline:
-                self.fail(f"the fresh charge never landed: {self.caps()}")
+                self.fail(f"the second invocation never started: caps={self.caps()} sends={len(sends)}")
             time.sleep(0.05)
         self.proc.kill()
         self.proc.wait(timeout=10)
@@ -942,6 +945,59 @@ else:
         self.assertEqual(code, 200, out)
         self.assertEqual(self.caps(), {"open_issue": 2},
                          "the standing fresh charge is reused, never debited again")
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 3, self.hand_calls())
+
+    def test_a_rejection_recorded_after_the_landed_read_is_charged(self):
+        # A tick beat records a newer rejection
+        # between the broker's landed read and its
+        # send: the standing fresh charge bound to
+        # the stale count must not carry the send
+        # unpaid. The broker re-reads the count
+        # before charging, so the advanced
+        # rejection spends its own fresh charge.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = sys.stdin.read()
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:],
+                         "body": json.loads(body) if body.strip() else None}) + "\n")
+sends = 0
+outcomes = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        argv = json.loads(line)["argv"]
+        if argv[:1] == ["open-issue"]:
+            sends += 1
+        if argv[:1] == ["create-outcome"]:
+            outcomes += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    if sends == 0:
+        print(json.dumps({"outcome": "not_sent"}))
+    else:
+        print(json.dumps({"outcome": "failed", "rejections": 2 if outcomes >= 4 else 1}))
+elif sends == 1:
+    print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
+    sys.exit(2)
+elif sends == 2:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "ledger_unavailable": True}}))
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="3")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        code, out = self.post("/do", issue)
+        self.assertEqual((code, out["status"]), (403, "refused"), out)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        self.post("/do", issue)
+        self.assertEqual(self.caps(), {"open_issue": 2},
+                         "the retry spends the fresh charge bound to rejection one")
+        code, out = self.post("/do", issue)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.caps(), {"open_issue": 3},
+                         "the rejection recorded after the landed read spends its own charge")
         sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
         self.assertEqual(len(sends), 3, self.hand_calls())
 

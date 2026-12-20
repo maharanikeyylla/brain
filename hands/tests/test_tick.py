@@ -3104,6 +3104,34 @@ class TickTest(unittest.TestCase):
                          "the retry that sent nothing reuses the fresh charge")
         self.assertEqual(len(sends), 2)
 
+    def test_a_wildcard_fresh_charge_never_authorizes_a_later_rejection(self):
+        # A fresh charge taken while the rejection
+        # count could not be read pays for the send
+        # dispatched with it, but its wildcard
+        # binding proves nothing about a later
+        # rejection: once a count is read, only a
+        # binding naming that same count stands,
+        # and an unread count stands for nothing.
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=5\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.at(0)
+        op = "a" * 32
+        self.assertTrue(self.tick_module._charge_fresh_admission("open_issue", op, None))
+        self.assertFalse(self.tick_module._fresh_charge_standing(op, 2),
+                         "a wildcard binding must not authorize a later rejected attempt")
+        self.assertFalse(self.tick_module._fresh_charge_standing(op, None),
+                         "an unread count proves no reuse")
+        self.assertTrue(self.tick_module._charge_fresh_admission("open_issue", op, 2),
+                        "the later rejection earns its own fresh charge")
+        self.assertTrue(self.tick_module._fresh_charge_standing(op, 2))
+        self.assertFalse(self.tick_module._fresh_charge_standing(op, 3))
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 2})
+
     def test_a_same_day_rejection_meets_the_spent_cap(self):
         # Today's charge paid for the rejected POST
         # and the day's only slot is spent: the

@@ -818,21 +818,21 @@ def _fresh_charge_standing(op: str, rejections: int | None = None) -> bool:
     it replaced, so while that same rejection stands
     the charge still pays for the next send — a retry
     that sent nothing (its claim rolled back) never
-    debits the day twice for one send. A newer
-    rejection (the charged send was itself rejected)
-    outruns the binding and owes a fresh charge. A
-    binding taken while the rejection count could not
-    be read ("<day>:") stands for the day: the
-    interruption it guards against cannot re-prove
-    the count either. With REJECTIONS unread (None),
-    any binding dated today stands."""
+    debits the day twice for one send. Only a binding
+    naming that same count stands: a newer rejection
+    (the charged send was itself rejected) outruns
+    the binding and owes a fresh charge, a binding
+    taken while the count could not be read
+    ("<day>:") proves nothing about any later
+    rejection, and an unread count (None) proves no
+    reuse at all. A charge taken while the count was
+    unread still pays for the send dispatched with
+    it; the next send needs its own proven binding
+    or its own debit."""
     day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
-    binding = _fresh_bindings(day).get(op)
-    if binding is None or not binding.startswith(f"{day}:"):
-        return False
     if rejections is None:
-        return True
-    return binding in (f"{day}:{rejections}", f"{day}:")
+        return False
+    return _fresh_bindings(day).get(op) == f"{day}:{rejections}"
 
 
 def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
