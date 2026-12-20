@@ -9127,7 +9127,7 @@ class AuditPageTest(unittest.TestCase):
         real_unlink = os.unlink
         real_fsync = os.fsync
         state = {"guard_unlinks": 0, "last_unlink_at": None,
-                 "synced_after": False, "events": 0}
+                 "last_sync_at": None, "events": 0}
 
         def tracking_unlink(path, *, dir_fd=None):
             state["events"] += 1
@@ -9141,10 +9141,9 @@ class AuditPageTest(unittest.TestCase):
 
         def tracking_fsync(fd):
             state["events"] += 1
-            if state["last_unlink_at"] is not None:
-                bound = os.fstat(fd)
-                if (bound.st_dev, bound.st_ino) == out_id:
-                    state["synced_after"] = True
+            bound = os.fstat(fd)
+            if (bound.st_dev, bound.st_ino) == out_id:
+                state["last_sync_at"] = state["events"]
             return real_fsync(fd)
 
         with mock.patch.dict(os.environ,
@@ -9160,7 +9159,12 @@ class AuditPageTest(unittest.TestCase):
         receipt = json.loads(buf.getvalue())
         kept = Path(receipt["previous_page_backup"])
         self.assertTrue(kept.is_file(), receipt)
-        self.assertTrue(state["synced_after"], state)
+        # The directory sync must follow the LAST
+        # guard unlink: a sync recorded before a
+        # later unlink does not land that unlink.
+        self.assertIsNotNone(state["last_sync_at"], state)
+        self.assertGreater(state["last_sync_at"],
+                           state["last_unlink_at"], state)
 
     def test_page_edited_at_final_spare_unlink_withholds_receipt(self):
         # A peer edit of the canonical page landing
@@ -9569,6 +9573,477 @@ class AuditPageTest(unittest.TestCase):
             payload["page_sha256"],
             hashlib.sha256(
                 self.page.read_bytes()).hexdigest())
+
+    def test_malformed_registry_mac_never_crashes(self):
+        # A registry whose MAC trailer is not 64
+        # lowercase hex (here non-ASCII) must be
+        # rejected before compare_digest, which
+        # raises TypeError on non-ASCII str: the
+        # sweep treats the registry as unproven and
+        # publication returns a structured result.
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        module = self._load_module()
+        out = self.root / "audit-page"
+        tag = module._scratch_tag("eia-audit.md")
+        victim = out / f".tmp-{tag}-0123456789ab.tmp"
+        victim.write_bytes(b"participant file\n")
+        st = victim.stat()
+        data = (f"# audit-page registry {tag}\n"
+                f"{victim.name} {st.st_dev} {st.st_ino} "
+                f"{st.st_size} {st.st_mtime_ns}\n").encode() \
+            + "# mac ".encode() + "é".encode() * 64 + b"\n"
+        (out / f".own-{tag}.tmp").write_bytes(data)
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            self.assertIsNone(
+                module._registry_header_entries(
+                    data, tag, dir_fd=dir_fd))
+        finally:
+            os.close(dir_fd)
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertTrue(victim.is_file())
+
+    def test_planted_registry_record_is_never_signed(self):
+        # A headered but unsigned registry a
+        # workspace writer plants must not gain
+        # sweep authority from a normal staging
+        # registration: only authenticated records
+        # carry forward into the signed rewrite,
+        # so the planted record stays unproven and
+        # its file survives the next sweep too.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        victim = out / f".tmp-{tag}-0123456789ab.tmp"
+        victim.write_bytes(b"participant file\n")
+        st = victim.stat()
+        (out / f".own-{tag}.tmp").write_text(
+            f"# audit-page registry {tag}\n"
+            f"{victim.name} {st.st_dev} {st.st_ino} "
+            f"{st.st_size} {st.st_mtime_ns}\n")
+        # A normal staging registration while the
+        # planted registry sits in place (the
+        # writer planted it after the sweep):
+        # registering this call's own scratch must
+        # not authenticate the planted record.
+        own_scratch = out / f".tmp-{tag}-abcdef012345.tmp"
+        own_scratch.write_bytes(b"staged page\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._registry_add(
+                dir_fd, tag, own_scratch.name,
+                module._entry_id(own_scratch.stat()))
+            entries = module._registry_read(
+                dir_fd, tag, sweep=True)
+        finally:
+            os.close(dir_fd)
+        self.assertIn(own_scratch.name, entries)
+        self.assertNotIn(victim.name, entries)
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        self.assertTrue(victim.is_file())
+        self.assertEqual(victim.read_bytes(),
+                         b"participant file\n")
+
+    def test_interrupted_fallback_sole_name_capture_is_carried(self):
+        # An interrupted capture-and-link fallback
+        # can leave the previous page under a
+        # registered .trash- name as its only name,
+        # canonical slot absent. The next run
+        # carries that record-verified capture as
+        # the previous page (publishing into the
+        # slot and retaining the predecessor)
+        # instead of treating the slot as a first
+        # publication and stranding the capture.
+        import contextlib
+        import io
+        from unittest import mock
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        module = self._load_module()
+        out = self.root / "audit-page"
+        tag = module._scratch_tag("eia-audit.md")
+        published = self.page.read_bytes()
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        self.assertEqual(capture.stat().st_nlink, 1)
+        self.plant_registry(out, tag, [capture.name])
+        with mock.patch.dict(
+                os.environ,
+                {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(
+                    module, "_link_fd_into",
+                    return_value=False), \
+                contextlib.redirect_stdout(
+                    io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 4, buf.getvalue())
+        self.assertFalse(self.page.exists())
+        self.assertEqual(capture.read_bytes(), published)
+        second = self.run_tool("eia-audit")
+        self.assertEqual(second.returncode, 0,
+                         second.stdout + second.stderr)
+        receipt = json.loads(second.stdout)
+        self.assertIn("previous_page_backup", receipt)
+        self.assertEqual(
+            Path(receipt["previous_page_backup"]).read_bytes(),
+            published)
+        self.assertEqual(self.page.read_bytes(), published)
+        self.assertFalse(capture.exists())
+
+    def test_final_recovery_revalidates_page_after_rewrite(self):
+        # A predecessor correction landing during
+        # the post-drop checks triggers the final
+        # copy rewrite; a peer edit of the
+        # canonical page during that rewrite must
+        # withhold the success receipt: the page,
+        # folder, and retained backup are
+        # revalidated after the recovery.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        out_id = (self.page.parent.stat().st_dev,
+                  self.page.parent.stat().st_ino)
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        real_fsync = os.fsync
+        state = {"unlinks": 0, "syncs": 0,
+                 "corrected": False,
+                 "copy_id": None, "copy_writes": 0,
+                 "edited": False}
+
+        def tracking_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["unlinks"] += 1
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def correcting_fsync(fd):
+            bound = os.fstat(fd)
+            if (bound.st_dev, bound.st_ino) == out_id \
+                    and state["unlinks"] >= 10:
+                state["syncs"] += 1
+                if state["syncs"] == 3 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return real_fsync(fd)
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if state["copy_id"] is None \
+                    and isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                state["copy_id"] = (bound.st_dev,
+                                    bound.st_ino)
+            return fd
+
+        def editing_write(fd, data):
+            if state["corrected"] \
+                    and state["copy_id"] is not None:
+                bound = os.fstat(fd)
+                if (bound.st_dev, bound.st_ino) \
+                        == state["copy_id"]:
+                    state["copy_writes"] += 1
+                    if state["copy_writes"] == 1 \
+                            and not state["edited"]:
+                        state["edited"] = True
+                        peer_fd = real_open(
+                            self.page, os.O_RDWR)
+                        try:
+                            os.lseek(peer_fd, 0, os.SEEK_SET)
+                            real_write(peer_fd,
+                                       b"peer edit\n")
+                            os.ftruncate(peer_fd, 10)
+                        finally:
+                            os.close(peer_fd)
+            return real_write(fd, data)
+
+        real_retain = module._retain_backup_name
+
+        def editing_retain(*args, **kwargs):
+            # The final recovery retains the
+            # corrected predecessor: a peer edit of
+            # the canonical page landing during
+            # that retention must be caught by the
+            # revalidation that follows it.
+            if state["corrected"] \
+                    and not state["edited"]:
+                state["edited"] = True
+                peer_fd = real_open(
+                    self.page, os.O_RDWR)
+                try:
+                    os.lseek(peer_fd, 0, os.SEEK_SET)
+                    real_write(peer_fd, b"peer edit\n")
+                    os.ftruncate(peer_fd, 10)
+                finally:
+                    os.close(peer_fd)
+            return real_retain(*args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  editing_write), \
+                mock.patch.object(module,
+                                  "_retain_backup_name",
+                                  editing_retain), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertTrue(state["edited"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "installed_unverified")
+        kept = [n for n in os.listdir(self.page.parent)
+                if (self.page.parent / n).is_file()
+                and (self.page.parent / n).read_bytes()
+                == correction]
+        self.assertTrue(kept,
+                        "correction retained nowhere")
+
+    def test_late_retention_syncs_directory_before_receipt(self):
+        # When the final recovery retains the
+        # predecessor under a fresh .bak- name
+        # (the copy rewrite failed), the output
+        # directory is synced after that creation
+        # so the receipt never names a recovery
+        # entry whose creation is not durable.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        out_id = (self.page.parent.stat().st_dev,
+                  self.page.parent.stat().st_ino)
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        real_link = os.link
+        real_fsync = os.fsync
+        state = {"unlinks": 0, "syncs": 0,
+                 "corrected": False,
+                 "copy_id": None, "copy_writes": 0,
+                 "events": 0, "late_link_at": None,
+                 "last_sync_at": None}
+
+        def tracking_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["unlinks"] += 1
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def correcting_fsync(fd):
+            state["events"] += 1
+            bound = os.fstat(fd)
+            if (bound.st_dev, bound.st_ino) == out_id:
+                state["last_sync_at"] = state["events"]
+                if state["unlinks"] >= 10:
+                    state["syncs"] += 1
+                    if state["syncs"] == 3 \
+                            and not state["corrected"]:
+                        state["corrected"] = True
+                        os.lseek(editor, 0, os.SEEK_SET)
+                        real_write(editor, correction)
+                        os.ftruncate(editor,
+                                     len(correction))
+            return real_fsync(fd)
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if state["copy_id"] is None \
+                    and isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                state["copy_id"] = (bound.st_dev,
+                                    bound.st_ino)
+            return fd
+
+        def failing_write(fd, data):
+            if state["corrected"] \
+                    and state["copy_id"] is not None:
+                bound = os.fstat(fd)
+                if (bound.st_dev, bound.st_ino) \
+                        == state["copy_id"]:
+                    state["copy_writes"] += 1
+                    raise OSError(
+                        errno.ENOSPC,
+                        "simulated final rewrite failure")
+            return real_write(fd, data)
+
+        def tracking_link(src, dst, **kwargs):
+            state["events"] += 1
+            if state["corrected"] \
+                    and isinstance(dst, str) \
+                    and dst.startswith(".bak-"):
+                state["late_link_at"] = state["events"]
+            return real_link(src, dst, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                mock.patch.object(module.os, "link",
+                                  tracking_link), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertIsNotNone(state["late_link_at"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), correction)
+        self.assertIsNotNone(state["last_sync_at"], state)
+        self.assertGreater(state["last_sync_at"],
+                           state["late_link_at"], state)
+
+    def test_link_landed_but_unverified_reports_installed(self):
+        # The first-publication link lands but its
+        # post-link stat fails, so the install
+        # reports failure with the draft already
+        # at the canonical path: the exit-4
+        # payload reports installed-but-unverified
+        # with the pickup digest, not not_installed.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_link = os.link
+        real_stat = os.stat
+        state = {"linked": False, "failed": False}
+
+        def tracking_link(src, dst, **kwargs):
+            result = real_link(src, dst, **kwargs)
+            if str(dst) == "eia-audit.md":
+                state["linked"] = True
+            return result
+
+        def failing_stat(path, **kwargs):
+            if state["linked"] and not state["failed"] \
+                    and path == "eia-audit.md" \
+                    and kwargs.get("dir_fd") is not None:
+                state["failed"] = True
+                raise OSError(errno.EIO,
+                              "simulated post-link stat failure")
+            return real_stat(path, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "link",
+                                  tracking_link), \
+                mock.patch.object(module.os, "stat",
+                                  failing_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["failed"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "installed_unverified")
+        self.assertTrue(self.page.is_file())
+        self.assertEqual(
+            payload["page_sha256"],
+            hashlib.sha256(
+                self.page.read_bytes()).hexdigest())
+        self.assertEqual(payload["page"], str(self.page))
+
+    def test_error_pickup_path_follows_moved_folder(self):
+        # The output folder moves during the final
+        # checks and a later check fails: the
+        # exit-4 payload's pickup path names the
+        # page in the moved folder, resolved from
+        # the bound directory, not the stale
+        # initial pathname.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        moved = self.root / "audit-page-moved"
+        real_unlink = os.unlink
+        real_open = os.open
+        state = {"guard_unlinks": 0, "moved": False}
+
+        def moving_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["guard_unlinks"] += 1
+                if state["guard_unlinks"] == 5 \
+                        and not state["moved"]:
+                    state["moved"] = True
+                    os.rename(self.page.parent, moved)
+                    peer_fd = real_open(
+                        moved / "eia-audit.md", os.O_RDWR)
+                    try:
+                        os.lseek(peer_fd, 0, os.SEEK_SET)
+                        os.write(peer_fd, b"peer edit\n")
+                        os.ftruncate(peer_fd, 10)
+                    finally:
+                        os.close(peer_fd)
+            return real_unlink(path, dir_fd=dir_fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  moving_unlink), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["moved"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "installed_unverified")
+        self.assertEqual(payload["page"],
+                         str(moved / "eia-audit.md"))
 
 
 if __name__ == "__main__":
