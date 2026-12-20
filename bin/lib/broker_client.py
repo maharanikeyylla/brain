@@ -602,10 +602,35 @@ def _instance_gone(pid: int) -> bool | None:
         return _process_gone(pid)
     try:
         fd = int(raw)
+    except ValueError:
+        return None
+    # A handle number is not a handle: a tool
+    # that started this client without passing
+    # the launch fd leaves the number free for
+    # this process's own sockets and files, and
+    # polling one of those would judge exit by
+    # an unrelated descriptor. Where /proc
+    # answers, the descriptor must prove itself
+    # the pidfd for PID (its fdinfo names the
+    # pid it was opened for); a descriptor that
+    # proves otherwise is no handle at all, and
+    # the by-pid checks decide instead. Where
+    # /proc cannot answer, the poll stands: the
+    # handle is the only witness a /proc-less
+    # jail holds.
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text()
+    except OSError:
+        info = None
+    if info is not None:
+        named = re.search(r"^Pid:\s*(\d+)", info, re.M)
+        if named is None or int(named.group(1)) != pid:
+            return _process_gone(pid)
+    try:
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         return bool(poller.poll(0))
-    except (ValueError, OSError):
+    except OSError:
         return None
 
 
@@ -715,6 +740,18 @@ def _call(path: str, body: dict) -> dict:
                     "error": "the broker url beside this client is not the protected "
                              "broker destination; the tool token was not sent"}
         instance = os.environ.get("TEENY_BROKER_INSTANCE")
+        if not instance:
+            # The box hands a boxed run its
+            # destination only with the verified
+            # instance behind it; a boxed call
+            # holding a bare port holds no proof
+            # of who listens there, so it refuses
+            # before any header is set — whatever
+            # bound the port after the broker
+            # stopped receives nothing.
+            return {"status": "error", "client_error": "not_sent",
+                    "error": "the broker instance behind the protected destination "
+                             "could not be verified; the tool token was not sent"}
         if instance:
             # The destination was derived from an
             # ephemeral port record at launch; the
@@ -833,6 +870,27 @@ def _call(path: str, body: dict) -> dict:
                 return {"status": "error", "client_error": "not_sent",
                         "error": "the process answering at the protected destination is not "
                                  "the verified broker instance; the tool token was not sent"}
+            if peer is True:
+                # The peer proof names a pid, and
+                # a pid can be reused: the broker
+                # may have exited after the checks
+                # above and a successor bound the
+                # port under the same number, so
+                # the peer answering True is not
+                # yet the verified instance. The
+                # launch handle (and the recorded
+                # start time, where /proc answers)
+                # is re-read on the open
+                # connection, and only an instance
+                # still proven running receives a
+                # header.
+                live = _starttime_of(str(bound_pid))
+                if _instance_gone(bound_pid) is True or (
+                        bound_instance is not None
+                        and live != bound_instance.partition(":")[2]):
+                    return {"status": "error", "client_error": "not_sent",
+                            "error": "the broker instance behind the protected destination "
+                                     "is gone; the tool token was not sent"}
             if peer is None:
                 # /proc cannot prove the peer (a
                 # /proc-less jail): the readiness

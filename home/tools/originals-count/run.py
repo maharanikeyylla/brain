@@ -170,11 +170,32 @@ def read_local(base: str, rel: str) -> str | None:
         raise SourceError(f"{rel}: {exc}") from None
 
 
+def broker_pass_fds() -> tuple[int, ...]:
+    """The launch handle the box passed this run,
+    as pass_fds for the client it starts: the
+    pidfd bound to the verified broker instance
+    must reach the client as a handle, not only
+    as the number in TEENY_BROKER_PIDFD —
+    subprocess.run closes inherited descriptors
+    by default, so without pass_fds the client
+    holds the number with nothing behind it and
+    refuses a live broker. A named handle this
+    process does not actually hold passes
+    nothing."""
+    raw = os.environ.get("TEENY_BROKER_PIDFD")
+    try:
+        fd = int(raw)
+        os.fstat(fd)
+    except (TypeError, ValueError, OSError):
+        return ()
+    return (fd,)
+
+
 def read_cli(cli: str, rel: str) -> str | None:
     try:
         p = subprocess.run([cli, "fetch", json.dumps({"url": RAW + rel})],
                            capture_output=True, text=True, encoding="utf-8",
-                           timeout=TIMEOUT)
+                           timeout=TIMEOUT, pass_fds=broker_pass_fds())
     except subprocess.TimeoutExpired:
         raise SourceError(f"{rel}: timed out after {TIMEOUT} s") from None
     except UnicodeDecodeError:

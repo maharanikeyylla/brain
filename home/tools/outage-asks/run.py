@@ -451,6 +451,28 @@ def cli_path():
     return os.environ.get("TEENY_CLI", "bin/teeny")
 
 
+def broker_pass_fds():
+    """The launch handle the box passed this run,
+    as pass_fds for the client it starts: the
+    pidfd bound to the verified broker instance
+    must reach the client as a handle, not only
+    as the number in TEENY_BROKER_PIDFD —
+    subprocess.run closes inherited descriptors
+    by default, so without pass_fds the client
+    holds the number with nothing behind it and
+    refuses a live broker. A named handle this
+    process does not actually hold passes
+    nothing; the client then judges liveness
+    without it, as before."""
+    raw = os.environ.get("TEENY_BROKER_PIDFD")
+    try:
+        fd = int(raw)
+        os.fstat(fd)
+    except (TypeError, ValueError, OSError):
+        return ()
+    return (fd,)
+
+
 def own_dir():
     configured = os.environ.get("OUTAGE_ASKS_DIR")
     return Path(configured) if configured else Path.cwd()
@@ -485,7 +507,7 @@ def read_pulse():
     try:
         proc = subprocess.run([cli_path(), "pulse", json.dumps({"days": PULSE_DAYS})],
                               capture_output=True, text=True, encoding="utf-8",
-                              timeout=budget)
+                              timeout=budget, pass_fds=broker_pass_fds())
     except subprocess.TimeoutExpired:
         raise PulseUnreadable(f"pulse timed out after {pulse_timeout():g}s") from None
     except (OSError, UnicodeDecodeError) as exc:
@@ -533,7 +555,8 @@ def gh_call(verb, body, timeout=None):
         # process of the same user for the call's
         # whole life.
         proc = subprocess.run([cli_path(), "gh", verb, "-"], input=json.dumps(body),
-                              capture_output=True, text=True, encoding="utf-8", timeout=budget)
+                              capture_output=True, text=True, encoding="utf-8", timeout=budget,
+                              pass_fds=broker_pass_fds())
         answer = json.loads(proc.stdout)
     except (OSError, ValueError, RecursionError, UnicodeDecodeError, subprocess.TimeoutExpired):
         return None, 0, False, True, False

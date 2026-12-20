@@ -2612,6 +2612,33 @@ def serve() -> int:
         # cannot take a handler; it keeps the
         # default action.
 
+        # shutdown() must not run on the
+        # serve_forever thread, and the handler
+        # must not create the thread that runs
+        # it: Thread.start() can raise
+        # RuntimeError when the process cannot
+        # create a thread, and a raise in the
+        # handler would escape the cleanup it
+        # was meant to protect. The shutdown
+        # worker therefore stands started here,
+        # before any SIGTERM can arrive; the
+        # handler only asks it to stop the
+        # server. A worker that could not start
+        # even now leaves the handler a flag
+        # serve_forever polls itself, so the
+        # stop never needs a new thread.
+        stop_requested = threading.Event()
+
+        def _shutdown_when_asked():
+            stop_requested.wait()
+            server.shutdown()
+
+        try:
+            shutdown_worker = threading.Thread(target=_shutdown_when_asked, daemon=True)
+            shutdown_worker.start()
+        except RuntimeError:
+            shutdown_worker = None
+
         def _stop_on_term(_signum, _frame):
             # The handler never raises: a raise
             # landing between serve_forever's
@@ -2621,18 +2648,23 @@ def serve() -> int:
             # itself, where the sibling except
             # cannot catch it, and skip the
             # readiness clear. It marks cleanup,
-            # ignores repeats, and stops the
-            # server from a side thread —
-            # shutdown() must not run on the
-            # serve_forever thread — so the
-            # finally below always runs to its
-            # end whatever moment the signal
-            # chose.
+            # ignores repeats, and asks the
+            # pre-started worker to stop the
+            # server, so the finally below always
+            # runs to its end whatever moment the
+            # signal chose.
             if cleaning[0]:
                 return
             cleaning[0] = True
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            stop_requested.set()
+            if shutdown_worker is None or not shutdown_worker.is_alive():
+                # No worker stands to call
+                # shutdown(): set the flag
+                # serve_forever itself polls, so
+                # it returns on its own thread
+                # and the cleanup still runs.
+                server._BaseServer__shutdown_request = True
 
         try:
             previous_term = signal.signal(signal.SIGTERM, _stop_on_term)
@@ -2648,6 +2680,12 @@ def serve() -> int:
         cleaning[0] = True
     finally:
         cleaning[0] = True
+        # Release the shutdown worker whatever
+        # brought serve_forever back: shutdown()
+        # on a server whose loop already exited
+        # returns at once, and no daemon stands
+        # waiting on a stop that already came.
+        stop_requested.set()
         if previous_term is not None:
             # Cleanup runs to its end whatever
             # repeats arrive: further SIGTERMs are

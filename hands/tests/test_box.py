@@ -186,7 +186,42 @@ class BrokerPortTest(Scratch):
             self.assertEqual(box.broker_destination(), (None, None))
         self.settings(BOX="1", BROKER_PORT="7790")
         box.hand._ENV_CACHE = None
-        self.assertEqual(box.broker_destination(), (7790, None))
+        # A fixed port is no proof by itself: the
+        # record here names another port and no
+        # live broker holds its lock, so the
+        # fixed path names no destination either.
+        self.assertEqual(box.broker_destination(), (None, None))
+
+    def test_a_fixed_port_with_a_verified_record_binds_the_instance(self):
+        # The broker publishes the same verified
+        # record on the fixed path as on the
+        # ephemeral one: a record naming the
+        # configured port, held by the live
+        # broker it names, binds that instance
+        # as the destination, so the client can
+        # prove the peer before any header.
+        import fcntl
+        instance = f"{os.getpid()}:{box._starttime(os.getpid())}"
+        self.record(7790)
+        self.settings(BOX="1", BROKER_PORT="7790")
+        box.hand._ENV_CACHE = None
+        with open(self.root / "state" / "broker-port.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(box.broker_destination(), (7790, instance))
+            self.assertEqual(box.broker_instance(), instance)
+
+    def test_a_fixed_port_record_naming_another_port_authorizes_nothing(self):
+        # A verified record for some other port
+        # never vouches for the configured one:
+        # whatever listens on the fixed port is
+        # not the broker the record names.
+        import fcntl
+        self.settings(BOX="1", BROKER_PORT="7790")
+        box.hand._ENV_CACHE = None
+        with open(self.root / "state" / "broker-port.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(box.broker_destination(), (None, None))
+            self.assertIsNone(box.broker_instance())
 
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "needs pidfd for the launch handle")
@@ -479,10 +514,14 @@ class BrokerClientInstanceTest(Scratch):
         self.addCleanup(broker.kill)
         handle = os.pidfd_open(broker.pid, 0)
         self.addCleanup(os.close, handle)
-        pid, starttime = self.instance.split(":")
-        self.ready(f"45678 {pid} {starttime}\n")
+        # The launch handle names the instance
+        # the box verified: this broker, by the
+        # pid and start time it recorded.
+        instance = f"{broker.pid}:{box._starttime(broker.pid)}"
+        self.ready(f"45678 {broker.pid} {instance.split(':')[1]}\n")
         conn = self._bound_connection()
-        with unittest.mock.patch.dict(os.environ, {"TEENY_BROKER_PIDFD": str(handle)}), \
+        with unittest.mock.patch.dict(os.environ, {"TEENY_BROKER_PIDFD": str(handle),
+                                                    "TEENY_BROKER_INSTANCE": instance}), \
                 unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
                 unittest.mock.patch.object(self.client, "_proc_state", return_value=None), \
                 unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
@@ -518,6 +557,64 @@ class BrokerClientInstanceTest(Scratch):
             env.pop("TEENY_BOX", None)
             out = self.client._call("/gh", {"verb": "whoami"})
         self.assertEqual(out.get("client_error"), "unanswered", out)
+
+    def test_a_boxed_call_without_a_captured_instance_sends_nothing(self):
+        # A boxed run whose launch captured no
+        # verified instance (the fixed-port path
+        # once handed over a bare port) holds no
+        # proof of who listens: the call refuses
+        # before any header, so a successor on
+        # the released port receives no bearer
+        # token, no tool token, and no nonce.
+        reply = unittest.mock.Mock()
+        reply.read.return_value = b'{"status": "ok"}'
+        reply.__enter__ = unittest.mock.Mock(return_value=reply)
+        reply.__exit__ = unittest.mock.Mock(return_value=False)
+        opener = unittest.mock.Mock()
+        opener.open.return_value = reply
+        with unittest.mock.patch.dict(os.environ) as env, \
+                unittest.mock.patch.object(self.client.urllib.request, "build_opener",
+                                           return_value=opener) as build_opener:
+            env.pop("TEENY_BROKER_INSTANCE", None)
+            out = self.client._call("/gh", {"verb": "whoami", "args": {"recovery_nonce": "n"}})
+        self.assertEqual(out.get("client_error"), "not_sent", out)
+        build_opener.assert_not_called()
+
+    def test_a_reused_descriptor_number_is_not_the_launch_handle(self):
+        # A tool that started the client without
+        # passing the launch fd leaves its number
+        # free for this process's own descriptors:
+        # polling one of those (a pipe with data
+        # waiting reads POLLIN) must never judge
+        # the broker gone. The named descriptor
+        # proves itself the pidfd for the
+        # instance, or the by-pid checks decide.
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        os.write(write_end, b"x")
+        with unittest.mock.patch.dict(os.environ, {"TEENY_BROKER_PIDFD": str(read_end)}):
+            self.assertIs(self.client._instance_gone(os.getpid()), False)
+
+    def test_the_launch_handle_is_rechecked_after_the_peer_answers(self):
+        # The broker exits between the launch
+        # checks and the connection, and its pid
+        # is reused by the successor that bound
+        # the port: the peer check alone answers
+        # True for the successor, so the launch
+        # handle must be re-read after peer
+        # verification and refuse before any
+        # header is sent.
+        pid, starttime = self.instance.split(":")
+        self.ready(f"45678 {pid} {starttime}\n")
+        conn = self._bound_connection()
+        with unittest.mock.patch.object(self.client, "_instance_gone",
+                                        side_effect=[False, True]), \
+                unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
+                unittest.mock.patch.object(self.client, "_peer_is_broker", return_value=True):
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out.get("client_error"), "not_sent", out)
+        conn.request.assert_not_called()
 
     def test_the_verified_instance_still_sends(self):
         pid, starttime = self.instance.split(":")
@@ -635,6 +732,49 @@ class BrokerServeTest(Scratch):
         self.assertEqual(fired, [True], "the SIGTERM must land at cleanup entry")
         self.assertEqual(order, ["ready", "close"])
 
+    def test_sigterm_needs_no_new_thread_in_the_handler(self):
+        # Thread.start() can raise RuntimeError
+        # when the process cannot create a
+        # thread: a SIGTERM landing then must
+        # still stop the broker the orderly way
+        # (readiness cleared before the socket
+        # closes), never escape the handler and
+        # skip the cleanup. The shutdown worker
+        # therefore stands started before the
+        # signal can arrive; the handler only
+        # asks it to stop the server.
+        import signal
+        import threading
+        import time
+        import unittest.mock
+        import broker
+        order = []
+        server = unittest.mock.Mock()
+        server.server_address = ("127.0.0.1", 45678)
+        server.serve_forever.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        server.server_close.side_effect = lambda: order.append("close")
+        real_start = threading.Thread.start
+
+        def no_shutdown_thread(thread):
+            if getattr(thread, "_target", None) is server.shutdown:
+                raise RuntimeError("can't start new thread")
+            return real_start(thread)
+
+        with unittest.mock.patch.object(broker, "mind_on", return_value=True), \
+                unittest.mock.patch.object(broker, "bind", return_value=server), \
+                unittest.mock.patch.object(broker, "_hold_port_lock", return_value=None), \
+                unittest.mock.patch.object(broker, "install"), \
+                unittest.mock.patch.object(broker.mind_home, "write",
+                                           side_effect=lambda *a: order.append("ready")), \
+                unittest.mock.patch.object(threading.Thread, "start", no_shutdown_thread):
+            self.assertEqual(broker.serve(), 0)
+        self.assertEqual(order, ["ready", "close"])
+        deadline = time.monotonic() + 5
+        while not server.shutdown.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(server.shutdown.called,
+                        "the pre-started worker must ask the server to stop")
+
     def test_a_failed_readiness_write_falls_back_to_unlink(self):
         import unittest.mock
         import broker
@@ -692,6 +832,25 @@ class BrokerServeTest(Scratch):
 
 @unittest.skipUnless(jail.available(), "this kernel has no Landlock (ABI 3) to jail with")
 class JailTest(Scratch):
+    def setUp(self):
+        super().setUp()
+        # A broker stands behind the default
+        # fixed port, publishing what the real
+        # one publishes: the verified record
+        # naming this process on 7790, its lock
+        # held, and the readiness — so the box
+        # binds the destination to that instance
+        # exactly as it does for a live broker.
+        import fcntl
+        starttime = box._starttime(os.getpid())
+        (self.root / "state" / "broker-port").write_text(
+            f"7790 {os.getpid()} {starttime}\n")
+        self._port_lock = open(self.root / "state" / "broker-port.lock", "a+")
+        fcntl.flock(self._port_lock, fcntl.LOCK_EX)
+        self.addCleanup(self._port_lock.close)
+        (self.root / "state" / "home" / ".broker-ready").write_text(
+            f"7790 {os.getpid()} {starttime}\n")
+
     def run_probe(self) -> dict:
         self.tool("probe", PROBE.replace("ROOT", repr(str(self.root)), 1))
         code, out = self.box("run", "probe", "one", "two=2", env={"SECRET_IN_ENV": "leak"})
@@ -825,7 +984,8 @@ class JailTest(Scratch):
         self.assertEqual(got["args"], ["one", "two=2"])
         self.assertEqual(got["env"], ["BOX_DEADLINE_MONOTONIC", "BOX_TIMEOUT_SECS", "HOME", "LANG",
                                       "PATH", "TEENY_BOX", "TEENY_BOX_TOKEN",
-                                      "TEENY_BROKER_HOME", "TEENY_BROKER_URL", "TEENY_CLI",
+                                      "TEENY_BROKER_HOME", "TEENY_BROKER_INSTANCE",
+                                      "TEENY_BROKER_PIDFD", "TEENY_BROKER_URL", "TEENY_CLI",
                                       "TEENY_TOOL_DIR", "TEENY_WORK", "TMPDIR"])
 
     @unittest.skipUnless(jail.abi() >= 6, "signal scoping needs Landlock ABI 6")
@@ -1075,6 +1235,26 @@ class NetworkTest(Scratch):
         self.addCleanup(self.other.close)
         self.port = self.broker.server_address[1]
         self.settings(BOX="1", BOX_NETWORK="0", BROKER_PORT=str(self.port))
+        # This fake broker stands where the real
+        # one stands, so it publishes what the
+        # real one publishes: the verified record
+        # in state/ naming this process on this
+        # port, the port lock held for the whole
+        # serve, and the readiness in the home.
+        # The box binds the destination to that
+        # instance, fixed port or not, and the
+        # boxed client proves the peer before
+        # any header — the accepted socket is
+        # this process's own, so the proof holds.
+        import fcntl
+        starttime = box._starttime(os.getpid())
+        (self.root / "state" / "broker-port").write_text(
+            f"{self.port} {os.getpid()} {starttime}\n")
+        self._port_lock = open(self.root / "state" / "broker-port.lock", "a+")
+        fcntl.flock(self._port_lock, fcntl.LOCK_EX)
+        self.addCleanup(self._port_lock.close)
+        (self.root / "state" / "home" / ".broker-ready").write_text(
+            f"{self.port} {os.getpid()} {starttime}\n")
         # A unix socket outside the jail, like the docker daemon's or the
         # system resolver's: Landlock never asks about connecting to one.
         self.unix_path = str(self.root / "outside.sock")
@@ -1167,7 +1347,8 @@ class NetworkTest(Scratch):
         (home / ".broker-url").write_text(f"http://127.0.0.1:{self.port}\n")
         (home / ".broker-token").write_text("tok\n")
         self.tool("client", 'import os, subprocess, sys\n'
-                            'sys.exit(subprocess.run([sys.executable, os.environ["TEENY_CLI"], "goals"]).returncode)\n')
+                            'fd = int(os.environ["TEENY_BROKER_PIDFD"])\n'
+                            'sys.exit(subprocess.run([sys.executable, os.environ["TEENY_CLI"], "goals"], pass_fds=(fd,)).returncode)\n')
         code, out = self.box("run", "client")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out["output"])["seen"], "Bearer tok")
@@ -1177,8 +1358,9 @@ class NetworkTest(Scratch):
         # outage-asks does: a gh verb whose JSON
         # rides stdin, never argv.
         self.tool("asks", "import json, os, subprocess, sys\n"
+                          "fd = int(os.environ['TEENY_BROKER_PIDFD'])\n"
                           f"proc = subprocess.run([sys.executable, os.environ['TEENY_CLI'], 'gh', {verb!r}, '-'],\n"
-                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True)\n"
+                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True, pass_fds=(fd,))\n"
                           "print(json.dumps({'cli': os.environ['TEENY_CLI'], 'code': proc.returncode,\n"
                           "                  'answer': json.loads(proc.stdout)}))\n")
         code, out = self.box("run", "asks")
@@ -1380,8 +1562,9 @@ class RealBrokerTest(Scratch):
         body = {"repo": "tiny-terminal/brain", "number": 3,
                 "recovery_owner": "asks", "recovery_nonce": "0123456789abcdef"}
         self.tool("asks", "import json, os, subprocess, sys\n"
+                          "fd = int(os.environ['TEENY_BROKER_PIDFD'])\n"
                           "proc = subprocess.run([sys.executable, os.environ['TEENY_CLI'], 'gh', 'close-issue', '-'],\n"
-                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True)\n"
+                          f"                      input={json.dumps(body)!r}, capture_output=True, text=True, pass_fds=(fd,))\n"
                           "print(json.dumps({'code': proc.returncode, 'answer': json.loads(proc.stdout)}))\n")
         code, out = self.box("run", "asks")
         self.assertEqual(code, 0, out)

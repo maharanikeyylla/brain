@@ -35,6 +35,12 @@ if sys.argv[1] == "gh":
     # credential rode in the process list.
     body = json.loads(sys.stdin.read() if sys.argv[3] == "-" else sys.argv[3])
     entry = {"verb": verb, "body": body, "argv": sys.argv[1:]}
+    raw_fd = os.environ.get("TEENY_BROKER_PIDFD")
+    try:
+        os.fstat(int(raw_fd))
+        entry["pidfd_open"] = True
+    except Exception:
+        entry["pidfd_open"] = False
     if verb in ("open-issue", "close-issue"):
         # What the state file held at the moment GitHub was asked:
         # the write-ahead checkpoint must already be durable here.
@@ -366,6 +372,32 @@ class OutageAsksTest(unittest.TestCase):
         for banned in BANNED_IN_BODY:
             self.assertNotIn(banned, body)
         self.assertNotIn("secrets/", body)
+
+    def test_the_broker_launch_handle_reaches_the_client(self):
+        # The box passes the verified broker
+        # instance's pidfd to this tool; the
+        # client the tool starts must inherit
+        # that handle, or it holds the handle's
+        # number without the handle and refuses
+        # a live broker. subprocess.run closes
+        # inherited descriptors unless pass_fds
+        # names the handle, so every broker
+        # call here must arrive with it open.
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        self.pulse_file.write_text(json.dumps(x_down_pulse()))
+        proc = subprocess.run([sys.executable, "-I", str(TOOL)],
+                              capture_output=True, text=True, timeout=60,
+                              pass_fds=(read_end,),
+                              env={**self.env, "TEENY_BROKER_PIDFD": str(read_end)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # The fake CLI's own entries carry argv;
+        # the tool's checkpoint-probe marker in
+        # the same log is not a client call.
+        calls = [c for c in self.gh_calls() if "argv" in c]
+        self.assertTrue(calls)
+        self.assertTrue(all(c.get("pidfd_open") for c in calls), calls)
 
     def test_x_down_opens_exactly_one_ask_with_the_fixed_title(self):
         code, out, _ = self.run_tool(x_down_pulse())

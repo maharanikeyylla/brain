@@ -275,33 +275,37 @@ def _broker_record() -> tuple[int, str] | None:
 
 def broker_destination() -> tuple[int | None, str | None]:
     """The (port, instance) a boxed run may reach,
-    captured from one verified record: on the
-    ephemeral path the port and the instance are
-    the same _broker_record() result, so a broker
-    that stops between two reads can never leave
-    its port behind without the instance the
-    client re-verifies — an unverifiable record
-    names no destination at all, and boxed calls
-    are refused before anything is sent. The
-    fixed-port path needs no record: its instance
-    is None by design."""
+    captured from one verified record: the port
+    and the instance are the same
+    _broker_record() result, so a broker that
+    stops between two reads can never leave its
+    port behind without the instance the client
+    re-verifies — an unverifiable record names
+    no destination at all, and boxed calls are
+    refused before anything is sent. The broker
+    publishes that record on the fixed-port path
+    too, and a bare configured port proves
+    nothing about who listens on it, so the
+    fixed path binds the same way: only a
+    verified record naming the configured port
+    authorizes the destination, with its
+    instance; anything else refuses."""
     configured = hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535)
-    if configured:
-        return configured, None
     record = _broker_record()
-    return record if record is not None else (None, None)
+    if record is None:
+        return None, None
+    if configured and record[0] != configured:
+        return None, None
+    return record
 
 
 def broker_instance() -> str | None:
     """The verified broker instance ("pid:starttime")
-    behind broker_port()'s ephemeral record, for
+    behind broker_destination()'s record, for
     the tool's client to re-verify at send time;
-    None on the fixed-port path, which needs no
-    record."""
-    if hand.number("BROKER_PORT", DEFAULT_BROKER_PORT, 0, 65535):
-        return None
-    record = _broker_record()
-    return record[1] if record else None
+    None when no verified record names the
+    destination."""
+    return broker_destination()[1]
 
 
 def _broker_pidfd(instance: str | None) -> int | None:
