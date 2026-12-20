@@ -2777,9 +2777,11 @@ def create_outcome(body: Any) -> Json:
         # would answer no_record for a landed
         # create. The binding answers only when it
         # identifies exactly one admitted create
-        # among this identity's rows; an ambiguous
-        # binding stays unresolved and the exact
-        # title filter stands.
+        # among this identity's rows; a draft bound
+        # to two admitted titles identifies no
+        # single create, and with intent rows on
+        # the ledger the answer is uncertain,
+        # never no_record.
         admitted_titles = {
             row["detail"]["title"] for row in hits
             if row["verb"] == "open-issue-intent"
@@ -2787,6 +2789,10 @@ def create_outcome(body: Any) -> Json:
             and (row["detail"]["draft_title"]
                  if isinstance(row["detail"].get("draft_title"), str)
                  else row["detail"]["title"]) == wanted_title}
+        if len(admitted_titles) > 1:
+            return {"repo": repo, "outcome": "uncertain",
+                    "rejections": sum(1 for row in hits
+                                      if row["verb"] == "open-issue-failed")}
         effective_title = admitted_titles.pop() if len(admitted_titles) == 1 else wanted_title
         matched = [row for row in hits if row["detail"].get("title") == effective_title]
     state, info = _create_state(matched)
@@ -4008,15 +4014,19 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             # closed_at, while updated_at
                             # can drift past it (a touch
                             # after the close landed) and
-                            # would match no event. The
-                            # readback fallback likewise
-                            # reads closed_at, never its
-                            # update stamp.
+                            # would match no event. Only
+                            # the PATCH reply's own stamp
+                            # witnesses this close: the
+                            # readback's closed_at can name
+                            # an operator's later reclose,
+                            # so without a usable reply
+                            # stamp the standing closure
+                            # stays unproven and the
+                            # handoff is retained with no
+                            # reopen sent.
                             close_stamp = _epoch(
                                 (closed_reply or {}).get("closed_at")
                                 if isinstance(closed_reply, dict) else None)
-                            if close_stamp is None and isinstance(back, dict):
-                                close_stamp = _epoch(back.get("closed_at"))
                             standing_is_ours = False
                             if (isinstance(standing, dict)
                                     and standing.get("state") == "closed"
