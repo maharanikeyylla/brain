@@ -7997,6 +7997,261 @@ class AuditPageTest(unittest.TestCase):
         self.assertTrue(reachable,
                         "error names no reachable predecessor")
 
+    def test_correction_during_third_terminal_unlink_survives(self):
+        # The third terminal unlink must stay named
+        # too: a correction landing there, with both
+        # the copy rewrite and the descriptor
+        # retention copy failing, must remain
+        # reachable under the spare guard name.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        state = {"unlinks": 0, "corrected": False}
+        copy_fds = set()
+
+        def correcting_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["unlinks"] += 1
+                if state["unlinks"] == 3 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                copy_fds.add(fd)
+            return fd
+
+        def failing_write(fd, data):
+            if state["corrected"] and fd in copy_fds:
+                raise OSError(errno.ENOSPC,
+                              "simulated recovery failure")
+            return real_write(fd, data)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  correcting_unlink), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), correction)
+
+    def test_correction_during_final_terminal_unlink_names_predecessor(self):
+        # A correction landing at the final terminal
+        # unlink, after the copy-current check, must
+        # stay reachable: when the copy rewrite
+        # fails, a verified predecessor name must
+        # still hold the corrected bytes.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        state = {"unlinks": 0, "corrected": False,
+                 "copy_id": None}
+
+        def correcting_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["unlinks"] += 1
+                if state["unlinks"] == 4 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if state["copy_id"] is None \
+                    and isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                state["copy_id"] = (bound.st_dev,
+                                    bound.st_ino)
+            return fd
+
+        def failing_write(fd, data):
+            if state["corrected"] \
+                    and state["copy_id"] is not None:
+                bound = os.fstat(fd)
+                if (bound.st_dev, bound.st_ino) \
+                        == state["copy_id"]:
+                    raise OSError(errno.ENOSPC,
+                                  "simulated rewrite failure")
+            return real_write(fd, data)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  correcting_unlink), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), correction)
+
+    def test_page_displaced_at_copy_unlink_names_predecessor(self):
+        # The verified copy stays named through the
+        # checks after its capture unlink: a page
+        # displaced at that unlink must refuse the
+        # receipt with the predecessor still
+        # reachable under the name the error
+        # reports, even when copying from the
+        # descriptor fails (ENOSPC).
+        import contextlib
+        import errno
+        import io
+        import re
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        predecessor = self.page.read_bytes()
+        bound = os.stat(self.page)
+        predecessor_id = (bound.st_dev, bound.st_ino)
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        real_stat = os.stat
+        state = {"displaced": False, "copy_id": None}
+        copy_fds = set()
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                if state["copy_id"] is None:
+                    state["copy_id"] = (bound.st_dev,
+                                        bound.st_ino)
+                copy_fds.add(fd)
+            return fd
+
+        def displacing_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if not state["displaced"] \
+                    and caller == "main" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-") \
+                    and dir_fd is not None \
+                    and state["copy_id"] is not None:
+                try:
+                    entry = real_stat(path, dir_fd=dir_fd,
+                                      follow_symlinks=False)
+                except OSError:
+                    entry = None
+                if entry is not None and (
+                        entry.st_dev, entry.st_ino) \
+                        == state["copy_id"]:
+                    state["displaced"] = True
+                    peer = self.page.parent / "peer.md"
+                    peer.write_bytes(b"peer page\n")
+                    os.rename(peer, self.page)
+                    # No backup-inode name may rescue
+                    # the old code through recovery:
+                    # withdraw every remaining name
+                    # holding the predecessor inode,
+                    # as the completed retirement
+                    # already dropped them.
+                    for name in os.listdir(
+                            self.page.parent):
+                        try:
+                            held = real_stat(
+                                name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if (held.st_dev, held.st_ino) \
+                                == predecessor_id:
+                            real_unlink(name,
+                                        dir_fd=dir_fd)
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def failing_write(fd, data):
+            # Every recovery write fails after the
+            # displacement: the copy rewrite, the
+            # descriptor retention copy, and the
+            # registry rewrite that would un-scratch
+            # a capture name.
+            if state["displaced"]:
+                raise OSError(errno.ENOSPC,
+                              "simulated copy failure")
+            return real_write(fd, data)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  displacing_unlink), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["displaced"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+        error = json.loads(buf.getvalue())["error"]
+        named = re.findall(r"kept as (\S+)", error)
+        reachable = [n for n in named
+                     if (self.page.parent / n).is_file()
+                     and (self.page.parent / n).read_bytes()
+                     == predecessor]
+        self.assertTrue(reachable,
+                        "error names no reachable predecessor")
+
     def test_receipt_failure_releases_copy_descriptor(self):
         # main() releases every descriptor it owns
         # before returning: a receipt check that

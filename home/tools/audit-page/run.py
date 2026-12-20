@@ -6537,6 +6537,98 @@ def main(argv) -> int:
                                             if not copy_current:
                                                 return "restored" if restore_capture(
                                                     capture_name) else "lost"
+                                            # The third unlink
+                                            # gets the same spare
+                                            # protection as the
+                                            # first two: link a
+                                            # fresh guard name
+                                            # before unlinking
+                                            # the capture, so a
+                                            # correction landing
+                                            # during this unlink
+                                            # stays named by the
+                                            # fresh guard while
+                                            # the copy is
+                                            # rewritten, and a
+                                            # rewrite that fails
+                                            # keeps that guard
+                                            # instead of losing
+                                            # the corrected
+                                            # bytes with the
+                                            # last name. Only
+                                            # after unchanged
+                                            # and copy-current
+                                            # rechecks with the
+                                            # spare in place is
+                                            # the spare itself
+                                            # dropped, through
+                                            # the same capture
+                                            # recheck, while
+                                            # the verified copy
+                                            # still exists.
+                                            spare = (
+                                                f".bak-{tag}-"
+                                                f"{os.urandom(6).hex()}.tmp")
+                                            if not _link_fd_into(
+                                                    backup_fd,
+                                                    spare,
+                                                    dir_fd,
+                                                    backup_id):
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            try:
+                                                os.unlink(
+                                                    capture_name,
+                                                    dir_fd=dir_fd)
+                                            except OSError:
+                                                guard_name = spare
+                                                return "restored"
+                                            guard_name = spare
+                                            if predecessor_changed():
+                                                return "restored"
+                                            try:
+                                                os.lseek(
+                                                    backup_fd, 0,
+                                                    os.SEEK_SET)
+                                                current_digest = \
+                                                    _hash_fd(
+                                                        backup_fd)
+                                                os.lseek(
+                                                    copy_fd, 0,
+                                                    os.SEEK_SET)
+                                                copy_current = \
+                                                    _hash_fd(
+                                                        copy_fd) == \
+                                                    current_digest
+                                            except OSError:
+                                                copy_current = False
+                                            if not copy_current:
+                                                return "restored"
+                                            capture_name, outcome = capture_guard()
+                                            if capture_name is None:
+                                                return outcome
+                                            if predecessor_changed():
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            try:
+                                                os.lseek(
+                                                    backup_fd, 0,
+                                                    os.SEEK_SET)
+                                                current_digest = \
+                                                    _hash_fd(
+                                                        backup_fd)
+                                                os.lseek(
+                                                    copy_fd, 0,
+                                                    os.SEEK_SET)
+                                                copy_current = \
+                                                    _hash_fd(
+                                                        copy_fd) == \
+                                                    current_digest
+                                            except OSError:
+                                                copy_current = False
+                                            if not copy_current:
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
                                             try:
                                                 os.unlink(
                                                     capture_name,
@@ -7013,6 +7105,7 @@ def main(argv) -> int:
                          retain_guard, drop_copy,
                          retain_unverified_capture) = \
                             terminal_helpers
+                        copy_spare_name = None
                         dropped = drop_last_guard()
                         if dropped == "restored":
                             # A correction landed during
@@ -7041,7 +7134,7 @@ def main(argv) -> int:
                                                 "unverified":
                                             retained_name, retained_id = \
                                                 retain_unverified_capture()
-                                        if retained_name is None:
+                                        if retained_name is None or not retained_holds():
                                             retained_name, retained_id = \
                                                 _retain_backup_name(
                                                     dir_fd,
@@ -7082,7 +7175,7 @@ def main(argv) -> int:
                                     if dropped == "unverified":
                                         retained_name, retained_id = \
                                             retain_unverified_capture()
-                                    if retained_name is None:
+                                    if retained_name is None or not retained_holds():
                                         retained_name, retained_id = \
                                             _retain_backup_name(
                                                 dir_fd, backup_fd,
@@ -7192,6 +7285,50 @@ def main(argv) -> int:
                                     except OSError:
                                         capture_holds = False
                                     if capture_holds:
+                                        # Link a spare
+                                        # copy name
+                                        # before
+                                        # unlinking
+                                        # the capture:
+                                        # the spare
+                                        # stays bound
+                                        # through the
+                                        # sync, page,
+                                        # pairing, and
+                                        # retention
+                                        # checks after
+                                        # this block,
+                                        # so a check
+                                        # that refuses
+                                        # the receipt
+                                        # names the
+                                        # spare, which
+                                        # still holds
+                                        # the
+                                        # predecessor,
+                                        # instead of
+                                        # copying from
+                                        # the recovery
+                                        # descriptor
+                                        # after the
+                                        # last copy
+                                        # name was
+                                        # dropped. The
+                                        # spare itself
+                                        # is dropped
+                                        # only after
+                                        # those checks
+                                        # pass.
+                                        copy_spare = (
+                                            f".bak-{tag}-"
+                                            f"{os.urandom(6).hex()}.tmp")
+                                        spare_linked = (
+                                            copy_fd is not None
+                                            and _link_fd_into(
+                                                copy_fd,
+                                                copy_spare,
+                                                dir_fd,
+                                                copy_id))
                                         try:
                                             os.unlink(
                                                 copy_capture,
@@ -7199,7 +7336,157 @@ def main(argv) -> int:
                                         except OSError:
                                             capture_holds = \
                                                 False
-                                    if capture_holds:
+                                        if capture_holds \
+                                                and spare_linked:
+                                            retained_name = \
+                                                copy_spare
+                                            retained_id = \
+                                                copy_id
+                                            copy_spare_name = \
+                                                copy_spare
+                                            if predecessor_changed():
+                                                try:
+                                                    rewrite_copy()
+                                                except OSError:
+                                                    retained_name, retained_id = \
+                                                        _retain_backup_name(
+                                                            dir_fd,
+                                                            backup_fd,
+                                                            backup_id,
+                                                            tag)
+                                                    if retained_name \
+                                                            is None:
+                                                        retained_name = \
+                                                            copy_spare
+                                                        retained_id = \
+                                                            copy_id
+                                                        raise OSError(
+                                                            "page "
+                                                            "published "
+                                                            "but the "
+                                                            "previous "
+                                                            "page could "
+                                                            "not be "
+                                                            "retained "
+                                                            "under a "
+                                                            "verified "
+                                                            "name"
+                                                            f"{verified_kept()}")
+                                                    _remove_if_id(
+                                                        dir_fd,
+                                                        copy_spare,
+                                                        copy_id, tag,
+                                                        input_ids)
+                                                    copy_spare_name = \
+                                                        None
+                                                else:
+                                                    copy_spare_name = \
+                                                        None
+                                        elif capture_holds:
+                                            retained_name = None
+                                            retained_id = None
+                                            if copy_fd is not None:
+                                                os.close(copy_fd)
+                                                copy_fd = None
+                                            if predecessor_changed():
+                                                retained_name, retained_id = \
+                                                    _retain_backup_name(
+                                                        dir_fd,
+                                                        backup_fd,
+                                                        backup_id,
+                                                        tag)
+                                                if retained_name \
+                                                        is None:
+                                                    raise OSError(
+                                                        "page "
+                                                        "published "
+                                                        "but the "
+                                                        "previous "
+                                                        "page could "
+                                                        "not be "
+                                                        "retained "
+                                                        "under a "
+                                                        "verified "
+                                                        "name")
+                        sync_output_dir()
+                        check_final_page()
+                        if resolve_folder() != dir_path:
+                            raise OSError(
+                                "output folder moved during "
+                                "the final checks; the page "
+                                f"was published{verified_kept()}")
+                        if not retained_holds():
+                            raise OSError(
+                                "page published but the "
+                                "previous page could not be "
+                                "retained under a verified "
+                                f"name{verified_kept()}")
+                        if copy_spare_name is not None:
+                            # Every refusal-capable
+                            # check above passed
+                            # with the spare copy
+                            # name bound: drop the
+                            # spare now, through
+                            # a capture recheck,
+                            # while the recovery
+                            # descriptor can
+                            # still rewrite the
+                            # copy if a
+                            # correction lands
+                            # during the drop.
+                            spare_status, spare_capture = \
+                                _capture_owned(
+                                    dir_fd,
+                                    copy_spare_name,
+                                    copy_id, tag,
+                                    input_ids)
+                            if spare_status == "captured" \
+                                    and spare_capture \
+                                    is not None:
+                                retained_name = \
+                                    spare_capture
+                                retained_id = copy_id
+                                if predecessor_changed():
+                                    try:
+                                        rewrite_copy()
+                                    except OSError:
+                                        retained_name, retained_id = \
+                                            _retain_backup_name(
+                                                dir_fd,
+                                                backup_fd,
+                                                backup_id,
+                                                tag)
+                                        if retained_name \
+                                                is None:
+                                            retained_name = \
+                                                spare_capture
+                                            retained_id = \
+                                                copy_id
+                                            raise OSError(
+                                                "page "
+                                                "published "
+                                                "but the "
+                                                "previous "
+                                                "page could "
+                                                "not be "
+                                                "retained "
+                                                "under a "
+                                                "verified "
+                                                "name"
+                                                f"{verified_kept()}")
+                                        _remove_if_id(
+                                            dir_fd,
+                                            spare_capture,
+                                            copy_id, tag,
+                                            input_ids)
+                                else:
+                                    try:
+                                        os.unlink(
+                                            spare_capture,
+                                            dir_fd=dir_fd)
+                                    except OSError:
+                                        pass
+                                    else:
                                         retained_name = None
                                         retained_id = None
                                         if copy_fd is not None:
@@ -7225,19 +7512,6 @@ def main(argv) -> int:
                                                     "under a "
                                                     "verified "
                                                     "name")
-                        sync_output_dir()
-                        check_final_page()
-                        if resolve_folder() != dir_path:
-                            raise OSError(
-                                "output folder moved during "
-                                "the final checks; the page "
-                                f"was published{verified_kept()}")
-                        if not retained_holds():
-                            raise OSError(
-                                "page published but the "
-                                "previous page could not be "
-                                "retained under a verified "
-                                f"name{verified_kept()}")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(
