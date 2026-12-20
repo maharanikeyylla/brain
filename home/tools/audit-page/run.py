@@ -1640,8 +1640,51 @@ def _publish_replacement(dir_fd, staged_fd, staged_id,
     return "foreign_moved", publish_name
 
 
+def _bind_captured(dir_fd, name, captured_st=None):
+    """Bind the entry at name by descriptor, verified against the name.
+
+    The descriptor is opened and the name is then
+    re-stated until both report the same full entry
+    identity: at that instant the name holds the
+    descriptor's inode, and the held descriptor
+    keeps that inode alive, so a later in-place
+    edit (same inode, new size and mtime) is still
+    the same entry while a substitute swapped
+    under the name afterwards is a different inode.
+    When captured_st is the caller's capture
+    observation, the bound inode must be that
+    observation's inode. Returns the descriptor,
+    or None when no verified binding can be
+    established (a symlink cannot be bound without
+    following it).
+    """
+    for _attempt in range(5):
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            bound = os.fstat(fd)
+            named = os.stat(name, dir_fd=dir_fd,
+                            follow_symlinks=False)
+        except OSError:
+            os.close(fd)
+            return None
+        if _entry_id(named) == _entry_id(bound):
+            if captured_st is not None and \
+                    _stat_id(bound) != _stat_id(captured_st):
+                os.close(fd)
+                return None
+            return fd
+        os.close(fd)
+    return None
+
+
 def _restore_captured(dir_fd, trash_name, page_name,
-                      expected_id=None) -> bool:
+                      expected_id=None, bound_fd=None) -> bool:
     """Put a captured entry back at page_name, if the name is free.
 
     A hard link restores regular files without
@@ -1655,48 +1698,87 @@ def _restore_captured(dir_fd, trash_name, page_name,
     a capture name a peer swapped before this call
     is never installed as the captured page, and
     the caller keeps its verified backup instead.
+    A caller that bound the captured entry by
+    descriptor at capture time passes bound_fd
+    (ownership transfers to this call): the held
+    descriptor keeps the captured inode alive, so
+    an in-place edit after the capture is restored
+    with its edited bytes instead of being rejected
+    as a replacement, while a substitute swapped
+    under the capture name afterwards is a
+    different inode the descriptor never names.
+    Without a bound descriptor, the capture name is
+    bound here and the bound entry must still match
+    the full captured identity at the binding
+    instant, so a substitute that reused a freed
+    inode number before the binding is rejected;
+    once bound, identity is the live inode.
     """
-    try:
-        captured_st = os.stat(
-            trash_name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
-        return False
-    captured_id = _stat_id(captured_st)
-    captured_entry = _entry_id(captured_st)
-    if expected_id is not None and \
-            not _entry_matches(captured_st, expected_id):
-        return False
-    # Bind the captured entry by descriptor and
-    # publish that descriptor: linking the pathname
-    # after recording its identity would install
-    # whatever a peer swapped under the capture name
-    # in between, and a post-link check cannot undo
-    # that installation.
-    try:
-        captured_fd = os.open(
-            trash_name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=dir_fd)
-    except OSError:
-        captured_fd = None
+    if bound_fd is not None:
+        captured_fd = bound_fd
+        try:
+            bound = os.fstat(captured_fd)
+        except OSError:
+            os.close(captured_fd)
+            return False
+        captured_id = _stat_id(bound)
+        captured_entry = _entry_id(bound)
+        if expected_id is not None and \
+                captured_id != tuple(expected_id[:2]):
+            os.close(captured_fd)
+            return False
+    else:
+        try:
+            captured_st = os.stat(
+                trash_name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            return False
+        captured_id = _stat_id(captured_st)
+        captured_entry = _entry_id(captured_st)
+        if expected_id is not None and \
+                not _entry_matches(captured_st, expected_id):
+            return False
+        # Bind the captured entry by descriptor and
+        # publish that descriptor: linking the pathname
+        # after recording its identity would install
+        # whatever a peer swapped under the capture name
+        # in between, and a post-link check cannot undo
+        # that installation. The bound entry must match
+        # the full captured identity at this binding
+        # instant: a substitute recreated under the
+        # capture name between the stat above and this
+        # open may reuse the freed inode number, but it
+        # does not reproduce the captured entry's size
+        # and mtime. Once bound, the held descriptor
+        # excludes inode reuse, so later checks use the
+        # live inode and an in-place edit during the
+        # restore is restored, not rejected.
+        try:
+            captured_fd = os.open(
+                trash_name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd)
+        except OSError:
+            captured_fd = None
+        if captured_fd is not None:
+            try:
+                bound = os.fstat(captured_fd)
+            except OSError:
+                os.close(captured_fd)
+                return False
+            if _entry_id(bound) != captured_entry:
+                os.close(captured_fd)
+                return False
     if captured_fd is not None:
         try:
             bound = os.fstat(captured_fd)
-            # Full entry identity, not (dev, ino)
-            # alone: a substitute recreated under the
-            # capture name between the stat above and
-            # this open may reuse the freed inode
-            # number, but it does not reproduce the
-            # captured entry's size and mtime.
-            if _entry_id(bound) != captured_entry:
-                return False
             if stat.S_ISREG(bound.st_mode):
                 if _link_fd_into(captured_fd, page_name,
-                                 dir_fd, captured_entry):
+                                 dir_fd, captured_id):
                     try:
                         named = os.stat(trash_name, dir_fd=dir_fd,
                                         follow_symlinks=False)
-                        if _entry_id(named) == captured_entry:
+                        if _stat_id(named) == captured_id:
                             os.unlink(trash_name, dir_fd=dir_fd)
                     except OSError:
                         pass
@@ -1727,7 +1809,7 @@ def _restore_captured(dir_fd, trash_name, page_name,
                 try:
                     named = os.stat(trash_name, dir_fd=dir_fd,
                                     follow_symlinks=False)
-                    if _entry_id(named) != captured_entry:
+                    if _stat_id(named) != captured_id:
                         return False
                 except OSError:
                     return False
@@ -1740,63 +1822,64 @@ def _restore_captured(dir_fd, trash_name, page_name,
                 except OSError:
                     named = None
                 if named is not None and \
-                        _entry_id(named) == captured_entry:
+                        _stat_id(named) == captured_id:
                     return True
                 _link_fd_into(captured_fd, trash_name, dir_fd,
-                              captured_entry)
+                              captured_id)
+                return False
+            # A directory cannot be hard-linked back, and
+            # a plain rename would replace an empty
+            # directory a competing writer created after
+            # the absence check. Rename without replacing:
+            # an occupied destination keeps the captured
+            # entry under its captured name. The rename
+            # acts on the capture name, so the name is
+            # re-verified against the bound inode as
+            # the last step before it: a substitute swapped
+            # under the capture name is never installed.
+            # A verification mismatch after the rename
+            # does not prove the rename installed the
+            # wrong entry — a peer may have replaced the
+            # destination with its own newer entry in
+            # between — so the destination is never moved
+            # back on that evidence alone: whatever now
+            # holds the canonical name stays there, and
+            # the restore reports incomplete instead of
+            # displacing a newer entry to the capture
+            # name and freeing the canonical path for
+            # the caller's staged page.
+            try:
+                os.stat(page_name, dir_fd=dir_fd,
+                        follow_symlinks=False)
+                return False
+            except FileNotFoundError:
+                try:
+                    named = os.stat(trash_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                    if _stat_id(named) != captured_id:
+                        return False
+                except OSError:
+                    return False
+                if not _rename_noreplace(dir_fd, trash_name,
+                                         page_name):
+                    return False
+                try:
+                    named = os.stat(page_name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                except OSError:
+                    return False
+                return _stat_id(named) == captured_id
+            except OSError:
                 return False
         finally:
             os.close(captured_fd)
-        # A directory cannot be hard-linked back, and
-        # a plain rename would replace an empty
-        # directory a competing writer created after
-        # the absence check. Rename without replacing:
-        # an occupied destination keeps the captured
-        # entry under its captured name. The rename
-        # acts on the capture name, so the name is
-        # re-verified against the bound identity as
-        # the last step before it: a substitute swapped
-        # under the capture name is never installed.
-        # A verification mismatch after the rename
-        # does not prove the rename installed the
-        # wrong entry — a peer may have replaced the
-        # destination with its own newer entry in
-        # between — so the destination is never moved
-        # back on that evidence alone: whatever now
-        # holds the canonical name stays there, and
-        # the restore reports incomplete instead of
-        # displacing a newer entry to the capture
-        # name and freeing the canonical path for
-        # the caller's staged page.
-        try:
-            os.stat(page_name, dir_fd=dir_fd,
-                    follow_symlinks=False)
-            return False
-        except FileNotFoundError:
-            try:
-                named = os.stat(trash_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-                if _entry_id(named) != captured_entry:
-                    return False
-            except OSError:
-                return False
-            if not _rename_noreplace(dir_fd, trash_name,
-                                     page_name):
-                return False
-            try:
-                named = os.stat(page_name, dir_fd=dir_fd,
-                                follow_symlinks=False)
-            except OSError:
-                return False
-            return _entry_id(named) == captured_entry
-        except OSError:
-            return False
     # The capture cannot be opened without following
     # it (a symlink): link the captured directory
     # entry itself, never its target, and verify the
     # installed entry against the captured symlink's
     # own identity before dropping the capture name
-    # or reporting success.
+    # or reporting success. A symlink has no in-place
+    # edit, so full entry identity stays the check.
     try:
         named = os.stat(trash_name, dir_fd=dir_fd,
                         follow_symlinks=False)
@@ -1822,7 +1905,8 @@ def _restore_captured(dir_fd, trash_name, page_name,
 
 
 def _retain_captured(dir_fd, captured_name, tag,
-                     input_ids=None, expected_id=None):
+                     input_ids=None, expected_id=None,
+                     bound_fd=None):
     """Keep a captured entry under a .bak- name, verified.
 
     The retained name is a hard link to the captured
@@ -1835,17 +1919,30 @@ def _retain_captured(dir_fd, captured_name, tag,
     alone, and a substitute another writer installed
     under the capture name afterwards is preserved
     where it sits but never reported as the displaced
-    entry's recovery path. When no retained link can
-    be made the captured entry itself is moved to a
-    .bak- name instead: a .trash- capture name is
-    registered scratch, and the retry sweep drops a
-    registered .trash- entry whose inode has another
-    link, so reporting the capture name would name a
-    recovery path the next run deletes. A .bak- name
-    is never swept. The move is a no-replace rename
-    verified against the captured identity; an entry
-    swapped in during the move is put back when its
-    name is free, or kept under the .bak- name it now
+    entry's recovery path. A caller that bound the
+    captured entry by descriptor at capture time
+    passes bound_fd (ownership transfers to this
+    call): the held descriptor keeps the captured
+    inode alive, so an in-place edit after the
+    capture is retained with its edited bytes
+    instead of being rejected as a replacement.
+    Without a bound descriptor, the capture name is
+    bound here and the bound entry must still match
+    the full expected identity at the binding
+    instant, so a substitute that reused a freed
+    inode number before the binding is rejected;
+    once bound, identity is the live inode. When no
+    retained link can be made the captured entry
+    itself is moved to a .bak- name instead: a
+    .trash- capture name is registered scratch, and
+    the retry sweep drops a registered .trash- entry
+    whose inode has another link, so reporting the
+    capture name would name a recovery path the next
+    run deletes. A .bak- name is never swept. The
+    move is a no-replace rename verified against
+    the captured identity; an entry swapped in
+    during the move is put back when its name is
+    free, or kept under the .bak- name it now
     holds — preserved either way, never deleted, and
     never reported as the captured entry. When
     neither retention operation works, the entry
@@ -1859,6 +1956,120 @@ def _retain_captured(dir_fd, captured_name, tag,
     call can verify: callers must not name a recovery
     path that is not there.
     """
+    captured_fd = bound_fd
+    if captured_fd is not None:
+        try:
+            bound = os.fstat(captured_fd)
+        except OSError:
+            os.close(captured_fd)
+            return None
+        captured_id = _stat_id(bound)
+        if expected_id is not None and \
+                captured_id != tuple(expected_id[:2]):
+            os.close(captured_fd)
+            return None
+    else:
+        captured_fd = _bind_captured(dir_fd, captured_name)
+        if captured_fd is not None:
+            try:
+                bound = os.fstat(captured_fd)
+            except OSError:
+                os.close(captured_fd)
+                return None
+            if expected_id is not None and \
+                    not _entry_matches(bound, expected_id):
+                # The capture name no longer holds the
+                # entry the caller displaced: that entry
+                # is not under a name this call can
+                # verify, and the substitute now at the
+                # capture name is not the caller's to
+                # rename or report.
+                os.close(captured_fd)
+                return None
+            captured_id = _stat_id(bound)
+    if captured_fd is not None:
+        try:
+            retained = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
+            if _link_fd_into(captured_fd, retained, dir_fd,
+                             captured_id):
+                try:
+                    named = os.stat(captured_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                    if _stat_id(named) == captured_id:
+                        os.unlink(captured_name,
+                                  dir_fd=dir_fd)
+                except OSError:
+                    pass
+                return retained
+            # No retained link from the descriptor:
+            # move the captured entry itself under a
+            # .bak- name, verified by inode before
+            # and after the move, so the reported
+            # recovery path survives the retry sweep
+            # even when the inode has another hard
+            # link.
+            try:
+                named = os.stat(captured_name, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) != captured_id:
+                    return None
+            except OSError:
+                return None
+            moved = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
+            if not _rename_noreplace(dir_fd, captured_name,
+                                     moved):
+                # Neither retention operation worked:
+                # the entry stays under its capture
+                # name, and dropping its registry
+                # record keeps the retry sweep — which
+                # deletes registered .trash- entries
+                # whose inode has another link — from
+                # deleting the reported path. The name
+                # is reported only while it still holds
+                # the captured inode and the record is
+                # verified gone.
+                if not _registry_drop(dir_fd, tag,
+                                      captured_name,
+                                      input_ids):
+                    return None
+                try:
+                    named = os.stat(captured_name,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                except OSError:
+                    return None
+                return captured_name if _stat_id(named) == \
+                    captured_id else None
+            try:
+                named = os.stat(moved, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) == captured_id:
+                    return moved
+            except OSError:
+                # The moved name cannot be verified:
+                # reporting it would name a recovery
+                # path this call cannot prove holds the
+                # captured entry.
+                return None
+            # The entry moved was swapped in after the
+            # identity check: put it back without
+            # replacing anything, or keep it under
+            # the .bak- name it now holds. Either way
+            # the substitute is preserved, never
+            # deleted — and never reported as the
+            # captured entry, whose verified name
+            # this call no longer has.
+            if _rename_noreplace(dir_fd, moved, captured_name):
+                _registry_drop(dir_fd, tag, captured_name,
+                               input_ids)
+            return None
+        finally:
+            os.close(captured_fd)
+    # The capture cannot be bound by descriptor (a
+    # symlink): retain it by name against its full
+    # entry identity, which a symlink replacement
+    # cannot reproduce.
     try:
         captured_st = os.stat(
             captured_name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1868,11 +2079,6 @@ def _retain_captured(dir_fd, captured_name, tag,
     captured_entry = _entry_id(captured_st)
     if expected_id is not None and \
             not _entry_matches(captured_st, expected_id):
-        # The capture name no longer holds the entry
-        # the caller displaced: that entry is not
-        # under a name this call can verify, and the
-        # substitute now at the capture name is not
-        # the caller's to rename or report.
         return None
     retained = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
     linked = False
@@ -1894,24 +2100,8 @@ def _retain_captured(dir_fd, captured_name, tag,
         except OSError:
             pass
         return retained
-    # No retained link: move the captured entry itself
-    # under a .bak- name so the reported recovery path
-    # survives the retry sweep even when the inode has
-    # another hard link.
     moved = f".bak-{tag}-{os.urandom(6).hex()}.tmp"
     if not _rename_noreplace(dir_fd, captured_name, moved):
-        # Neither retention operation worked: the entry
-        # stays under its capture name, and dropping
-        # its registry record keeps the retry sweep —
-        # which deletes registered .trash- entries
-        # whose inode has another link — from deleting
-        # the reported path. The name is reported only
-        # while it still holds the captured identity
-        # and the record is verified gone: a capture
-        # name that vanished or changed hands after
-        # the first stat, or a registry that could not
-        # be rewritten, leaves no verified recovery
-        # path to name.
         if not _registry_drop(dir_fd, tag, captured_name,
                               input_ids):
             return None
@@ -1928,16 +2118,7 @@ def _retain_captured(dir_fd, captured_name, tag,
         if _entry_id(named) == captured_entry:
             return moved
     except OSError:
-        # The moved name cannot be verified: reporting
-        # it would name a recovery path this call
-        # cannot prove holds the captured entry.
         return None
-    # The entry moved was swapped in after the identity
-    # check: put it back without replacing anything, or
-    # keep it under the .bak- name it now holds. Either
-    # way the substitute is preserved, never deleted —
-    # and never reported as the captured entry, whose
-    # verified name this call no longer has.
     if _rename_noreplace(dir_fd, moved, captured_name):
         _registry_drop(dir_fd, tag, captured_name, input_ids)
     return None
@@ -1980,16 +2161,52 @@ def _remove_if_id(dir_fd, name, expected_id, tag,
         # .bak- name) and report False, so a caller
         # never clears its recovery path over an
         # entry that is still there.
-        if not _restore_captured(dir_fd, capture_name,
-                                 name, expected_id):
-            _retain_captured(dir_fd, capture_name, tag,
-                             input_ids,
-                             expected_id=expected_id)
+        # Bind the captured entry by descriptor so
+        # an in-place edit after the capture is
+        # restored or retained with its edited
+        # bytes, not rejected as a replacement.
+        bound_fd = _bind_captured(dir_fd, capture_name,
+                                  captured)
+        if bound_fd is not None:
+            restored = _restore_captured(
+                dir_fd, capture_name, name,
+                _stat_id(captured), bound_fd=bound_fd)
+        else:
+            restored = _restore_captured(
+                dir_fd, capture_name, name, expected_id)
+        if not restored:
+            bound_fd = _bind_captured(dir_fd, capture_name,
+                                      captured)
+            if bound_fd is not None:
+                _retain_captured(
+                    dir_fd, capture_name, tag, input_ids,
+                    expected_id=_stat_id(captured),
+                    bound_fd=bound_fd)
+            else:
+                _retain_captured(
+                    dir_fd, capture_name, tag, input_ids,
+                    expected_id=expected_id)
         return False
-    if not _restore_captured(dir_fd, capture_name, name,
-                             _entry_id(captured)):
-        _retain_captured(dir_fd, capture_name, tag, input_ids,
-                         expected_id=_entry_id(captured))
+    bound_fd = _bind_captured(dir_fd, capture_name, captured)
+    if bound_fd is not None:
+        restored = _restore_captured(
+            dir_fd, capture_name, name, _stat_id(captured),
+            bound_fd=bound_fd)
+    else:
+        restored = _restore_captured(
+            dir_fd, capture_name, name, _entry_id(captured))
+    if not restored:
+        bound_fd = _bind_captured(dir_fd, capture_name,
+                                  captured)
+        if bound_fd is not None:
+            _retain_captured(
+                dir_fd, capture_name, tag, input_ids,
+                expected_id=_stat_id(captured),
+                bound_fd=bound_fd)
+        else:
+            _retain_captured(
+                dir_fd, capture_name, tag, input_ids,
+                expected_id=_entry_id(captured))
     return False
 
 
@@ -2025,6 +2242,7 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         if not _entry_matches(bound, expected_id):
             return "foreign", None
         bound_entry = _entry_id(bound)
+        bound_id = _stat_id(bound)
         trash_name = f".trash-{tag}-{os.urandom(6).hex()}.tmp"
         try:
             os.link(f"/proc/self/fd/{page_fd}", trash_name,
@@ -2036,15 +2254,20 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
                         follow_symlinks=False)
                 named = os.stat(trash_name, dir_fd=dir_fd,
                                 follow_symlinks=False)
-                if _entry_id(named) != bound_entry:
+                if _stat_id(named) != bound_id:
                     # The destination was swapped before
                     # the name link: the link moved
                     # nothing, so drop only the extra
-                    # name just created, verified.
-                    seen = _entry_id(named)
+                    # name just created, verified. The
+                    # destination descriptor is still
+                    # held, so the bound inode cannot
+                    # be reused and (dev, ino) is the
+                    # identity: an in-place edit of
+                    # the owned entry is still owned.
+                    seen = _stat_id(named)
                     named = os.stat(trash_name, dir_fd=dir_fd,
                                     follow_symlinks=False)
-                    if _entry_id(named) == seen:
+                    if _stat_id(named) == seen:
                         os.unlink(trash_name, dir_fd=dir_fd)
                     return "foreign", None
             except OSError:
@@ -2074,7 +2297,7 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _entry_id(named) == bound_entry:
+            if _stat_id(named) == bound_id:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
@@ -2083,7 +2306,7 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _entry_id(named) == bound_entry:
+            if _stat_id(named) == bound_id:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
@@ -2093,22 +2316,45 @@ def _capture_owned(dir_fd, page_name, expected_id, tag,
                            follow_symlinks=False)
     except OSError:
         return "captured", trash_name
-    if _entry_id(captured) == bound_entry:
+    # The trash link keeps the bound inode alive, so
+    # (dev, ino) continuity proves the captured entry
+    # is the bound one even when its writer edited it
+    # in place after the binding.
+    if _stat_id(captured) == bound_id:
         try:
             os.unlink(capture_name, dir_fd=dir_fd)
         except OSError:
             pass
         return "captured", trash_name
-    if _restore_captured(dir_fd, capture_name, page_name,
-                         _entry_id(captured)):
+    # Bind the foreign capture by descriptor so an
+    # in-place edit by its writer after the capture
+    # is restored or retained with its edited bytes,
+    # not rejected as a replacement that strands the
+    # canonical path absent.
+    bound_fd = _bind_captured(dir_fd, capture_name, captured)
+    if bound_fd is not None:
+        restored = _restore_captured(
+            dir_fd, capture_name, page_name,
+            _stat_id(captured), bound_fd=bound_fd)
+    else:
+        restored = _restore_captured(
+            dir_fd, capture_name, page_name,
+            _entry_id(captured))
+    if restored:
         try:
             named = os.stat(trash_name, dir_fd=dir_fd,
                             follow_symlinks=False)
-            if _entry_id(named) == bound_entry:
+            if _stat_id(named) == bound_id:
                 os.unlink(trash_name, dir_fd=dir_fd)
         except OSError:
             pass
         return "foreign", None
+    bound_fd = _bind_captured(dir_fd, capture_name, captured)
+    if bound_fd is not None:
+        return "foreign_moved", _retain_captured(
+            dir_fd, capture_name, tag, input_ids,
+            expected_id=_stat_id(captured),
+            bound_fd=bound_fd)
     return "foreign_moved", _retain_captured(
         dir_fd, capture_name, tag, input_ids,
         expected_id=_entry_id(captured))
@@ -2125,7 +2371,7 @@ def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
     swapped after the link.
     """
     try:
-        bound_entry = _entry_id(os.fstat(fd))
+        bound_id = _stat_id(os.fstat(fd))
     except OSError:
         return False
     try:
@@ -2138,14 +2384,14 @@ def _link_fd_into(fd, page_name, dir_fd, expected_id) -> bool:
     except OSError:
         return False
     # The installed entry must be the descriptor's
-    # own entry, full identity: a substitute swapped
-    # onto the name after the link could reuse the
-    # bound inode's number only if that inode had
-    # died, which the held descriptor prevents — but
-    # the name could have been replaced by an entry
-    # reusing a different freed number, and size and
-    # mtime are what tell the bound entry apart.
-    return _entry_id(named) == bound_entry and \
+    # own inode: the descriptor is held throughout,
+    # so that inode cannot die and its number cannot
+    # be reused by a substitute swapped onto the
+    # name after the link. Size and mtime are not
+    # part of the check: an in-place edit through
+    # another descriptor moves them without changing
+    # the inode the link installed.
+    return _stat_id(named) == bound_id and \
         _entry_matches(named, expected_id)
 
 
@@ -6748,6 +6994,101 @@ def main(argv) -> int:
                                             if not copy_current:
                                                 return "restored" if restore_capture(
                                                     capture_name) else "lost"
+                                            # The final unlink gets
+                                            # the same spare
+                                            # protection as the
+                                            # earlier rounds: link
+                                            # a fresh guard name
+                                            # before unlinking the
+                                            # capture, so a
+                                            # correction landing
+                                            # between the
+                                            # copy-current check
+                                            # and this unlink stays
+                                            # named by the spare
+                                            # guard. The caller
+                                            # then rewrites the
+                                            # verified copy while
+                                            # the edited inode is
+                                            # named, or keeps the
+                                            # spare guard when the
+                                            # rewrite fails,
+                                            # instead of depending
+                                            # on a copy made after
+                                            # the last name was
+                                            # dropped. Only after
+                                            # unchanged and
+                                            # copy-current
+                                            # rechecks with the
+                                            # spare bound is the
+                                            # spare itself dropped,
+                                            # through the same
+                                            # capture recheck,
+                                            # while the verified
+                                            # copy still exists.
+                                            spare = (
+                                                f".bak-{tag}-"
+                                                f"{os.urandom(6).hex()}.tmp")
+                                            if not _link_fd_into(
+                                                    backup_fd,
+                                                    spare,
+                                                    dir_fd,
+                                                    backup_id):
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            try:
+                                                os.unlink(
+                                                    capture_name,
+                                                    dir_fd=dir_fd)
+                                            except OSError:
+                                                guard_name = spare
+                                                return "restored"
+                                            guard_name = spare
+                                            if predecessor_changed():
+                                                return "restored"
+                                            try:
+                                                os.lseek(
+                                                    backup_fd, 0,
+                                                    os.SEEK_SET)
+                                                current_digest = \
+                                                    _hash_fd(
+                                                        backup_fd)
+                                                os.lseek(
+                                                    copy_fd, 0,
+                                                    os.SEEK_SET)
+                                                copy_current = \
+                                                    _hash_fd(
+                                                        copy_fd) == \
+                                                    current_digest
+                                            except OSError:
+                                                copy_current = False
+                                            if not copy_current:
+                                                return "restored"
+                                            capture_name, outcome = capture_guard()
+                                            if capture_name is None:
+                                                return outcome
+                                            if predecessor_changed():
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            try:
+                                                os.lseek(
+                                                    backup_fd, 0,
+                                                    os.SEEK_SET)
+                                                current_digest = \
+                                                    _hash_fd(
+                                                        backup_fd)
+                                                os.lseek(
+                                                    copy_fd, 0,
+                                                    os.SEEK_SET)
+                                                copy_current = \
+                                                    _hash_fd(
+                                                        copy_fd) == \
+                                                    current_digest
+                                            except OSError:
+                                                copy_current = False
+                                            if not copy_current:
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
                                             try:
                                                 os.unlink(
                                                     capture_name,
@@ -6756,7 +7097,23 @@ def main(argv) -> int:
                                                 return "restored" if restore_capture(
                                                     capture_name) else "lost"
                                             if predecessor_changed():
-                                                return "lost"
+                                                # A correction
+                                                # landed at the
+                                                # spare-drop
+                                                # unlink: the
+                                                # verified copy
+                                                # is still named,
+                                                # so rewrite it
+                                                # from the
+                                                # descriptor now;
+                                                # only a rewrite
+                                                # that also fails
+                                                # leaves the
+                                                # removal lost.
+                                                try:
+                                                    rewrite_copy()
+                                                except OSError:
+                                                    return "lost"
                                             return "dropped"
 
                                         settled = False
@@ -7631,6 +7988,47 @@ def main(argv) -> int:
                                                     "under a "
                                                     "verified "
                                                     "name")
+                        # The spare block's rename and
+                        # final unlink run after the
+                        # sync and checks above: land
+                        # the namespace again before
+                        # the receipt names any path
+                        # the block created or moved,
+                        # so the named previous page
+                        # backup survives a crash, and
+                        # revalidate the page, the
+                        # folder pairing, and the
+                        # retained backup after the
+                        # final cleanup, so a peer
+                        # edit landing during that
+                        # unlink cannot ride a success
+                        # receipt. A check that now
+                        # refuses the receipt names
+                        # the predecessor through the
+                        # retained name or the
+                        # recovery descriptor, which
+                        # stays open until the receipt
+                        # is built.
+                        if retained_name is not None:
+                            sync_output_dir()
+                        check_final_page()
+                        if resolve_folder() != dir_path:
+                            raise OSError(
+                                "output folder moved during "
+                                "the final checks; the page "
+                                f"was published{verified_kept()}")
+                        check_final_page()
+                        if resolve_folder() != dir_path:
+                            raise OSError(
+                                "output folder moved during "
+                                "the final checks; the page "
+                                f"was published{verified_kept()}")
+                        if not retained_holds():
+                            raise OSError(
+                                "page published but the "
+                                "previous page could not be "
+                                "retained under a verified "
+                                f"name{verified_kept()}")
                     page_receipt = str(dir_path / page_name)
                     if retained_name is not None:
                         retained_previous = str(
