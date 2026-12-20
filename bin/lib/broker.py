@@ -631,6 +631,7 @@ def do(body: Json, entry: Json) -> Json:
     create_op = None
     counted_retry = False
     rejected_retry = False
+    admission_debited = False
     landed = None
     reconcile_only = False
     if verb == "open_issue":
@@ -892,7 +893,7 @@ def do(body: Json, entry: Json) -> Json:
                         # this charge twice over.
                         hand_body = {**hand_body, "fresh_rejections": bound_rejections}
                 else:
-                    tick._charge_admission(verb, create_op, today_only=True)
+                    admission_debited = tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
                 if not rejected_retry:
@@ -914,6 +915,29 @@ def do(body: Json, entry: Json) -> Json:
             hand_body = {**hand_body, "reconcile_only": True}
             hand_body.pop("fresh_rejections", None)
         counted_retry = True
+    if verb == "open_issue" and create_op is not None and not hand.dry_run() \
+            and "fresh_rejections" not in hand_body and not hand_body.get("reconcile_only"):
+        # Every dispatch that can POST binds its
+        # send to the rejection count its lookup
+        # proved — an uncertain or unsent retry
+        # reusing today's admission no less than a
+        # rejected one — so a rejection the earlier
+        # sender settles before the claim refuses
+        # it unsent and the stale-charge loop below
+        # charges afresh. Where no count stands
+        # behind a reused admission (the lookup
+        # could not be read and this request
+        # debited nothing), the dispatch reconciles
+        # read-only instead of sending unchecked;
+        # a debit this request just made pays for
+        # its own send and needs no binding.
+        proven_rejections = landed.get("rejections") if isinstance(landed, dict) \
+            and type(landed.get("rejections")) is int else None
+        if proven_rejections is not None:
+            hand_body = {**hand_body, "fresh_rejections": proven_rejections}
+        elif not admission_debited and not rejected_retry and isinstance(landed, dict) \
+                and (landed.get("uncertain") or landed.get("unreadable")):
+            hand_body = {**hand_body, "reconcile_only": True}
     code, out, held = 0, {}, None
     for _stale_round in range(3):
         try:
@@ -1737,7 +1761,8 @@ GH_EXAMPLES = {
     "issues": ('teeny gh issues \'{"repo": "owner/name"}\' (optional "label", "max" 1-100, "creator", '
                '"compact" and "all" true/false: "max" caps the count; "all" pages through every open '
                'issue only together with "creator", "compact": true and a "title_prefix" naming the '
-               'ask family the absence proof is for, and "compact" keeps only '
+               'ask family the absence proof is for, and only for the job granted that family on '
+               'my own repository, and "compact" keeps only '
                'number/title/user/created_at so a whole listing fits the answer budget; '
                '"title_prefix" with that exhaustive shape returns only the titles starting with it, '
                'whole, instead of the budget clipping rows the search would discard)'),
@@ -2328,7 +2353,35 @@ def gh(body: Json, entry: Json) -> Json:
         raise Refused(f"{args['repo']} is your own repository: change it with teeny repo, edits in repo/, then "
                       "teeny pr (the frozen paths and the size rules hold there), never a push")
     if verb in GH_READS:
-        code, out = tick._run_hand("gh", _gh_argv(verb, args), None)
+        argv = _gh_argv(verb, args)
+        if verb == "issues" and args.get("all") is True:
+            # The exhaustive listing pages a whole
+            # repository under the shared request
+            # lock, and its title prefix only bounds
+            # the answer, never the upstream work:
+            # authentication alone would let any
+            # caller choose the repository, creator
+            # and family whose pages unrelated jobs
+            # wait behind. Like the survivor close,
+            # the read is granted to the one job
+            # whose absence proof needs it — its
+            # repository, its ask family, asks its
+            # own login created.
+            own_repo = mindclone.selfclone.repo().lower()
+            granted = SURVIVOR_CLOSE_GRANTS.get(entry.get("principal") or "")
+            repo_arg = args.get("repo")
+            creator_arg = args.get("creator")
+            if (granted is None
+                    or not isinstance(repo_arg, str) or repo_arg.lower() != own_repo
+                    or args.get("title_prefix") not in granted
+                    or not isinstance(creator_arg, str)
+                    or creator_arg.lower() != own_repo.split("/", 1)[0]):
+                raise Refused("an exhaustive listing needs a grant for this job, "
+                              "repository and ask family: paging a whole repository "
+                              "is granted to the job whose absence proof it serves, "
+                              "not to every authenticated caller — read a bounded "
+                              'listing without "all", or run the granted job')
+        code, out = tick._run_hand("gh", argv, None)
         answer = _hand_answer(code, out, entry)
         if answer["status"] == "ok":
             if verb == "issues" and isinstance(args.get("title_prefix"), str) \

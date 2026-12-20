@@ -807,6 +807,27 @@ def _fresh_bindings(day: str) -> dict[str, str]:
     fresh = saved.get("fresh") if isinstance(saved, dict) else None
     fresh = {str(k): str(v) for k, v in fresh.items() if isinstance(v, str)} \
         if isinstance(fresh, dict) else {}
+    # The proof sidecar's bindings rejoin like its
+    # charges: an older writer's caps rewrite drops
+    # the binding a rollback preserved there, and
+    # the charge date alone would leave the retry
+    # debiting twice or denied at the cap. The
+    # caps file's own binding wins where it stands,
+    # and a release tombstone outranks the proof —
+    # the released slot took its binding with it.
+    try:
+        proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
+    except (OSError, ValueError):
+        proof = {}
+    released = saved.get("released") if isinstance(saved, dict) else None
+    released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
+        if isinstance(released, dict) else {}
+    proof_fresh = proof.get("fresh") if isinstance(proof, dict) else None
+    if isinstance(proof_fresh, dict):
+        for op, binding in proof_fresh.items():
+            if isinstance(binding, str) and str(op) not in fresh \
+                    and released.get(str(op)) != binding.split(":", 1)[0]:
+                fresh[str(op)] = binding
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     return {op: b for op, b in fresh.items() if b.split(":", 1)[0] >= keep_from}
 
@@ -3072,7 +3093,20 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         return {"unreadable": True}
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if code == 0 and result.get("outcome") == "uncertain":
-        return {"uncertain": True}
+        # The rejection count rides along: a retry
+        # reusing today's admission binds its send
+        # to the count this read proved, so a
+        # rejection the earlier sender settles
+        # before the claim stops the send instead
+        # of riding the spent admission.
+        rejections = result.get("rejections")
+        return {"uncertain": True,
+                **({"rejections": rejections} if type(rejections) is int else {})}
+    if code == 0 and result.get("outcome") == "no_record":
+        # A readable ledger with no row for this
+        # identity proves zero rejections stand:
+        # the count is established, not unread.
+        return {"no_record": True, "rejections": 0}
     if code == 0 and result.get("outcome") in ("not_sent", "failed"):
         # The ledger proves this attempt published
         # nothing (refused unsent, or GitHub rejected
@@ -3235,6 +3269,7 @@ def resume(deadline: float) -> list[Json]:
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         create_rejected = False
         create_rejections = None
+        uncertain_unbound = False
         settled_unsent = False
         try:
             terminal = item.get("terminal")
@@ -3332,7 +3367,19 @@ def resume(deadline: float) -> list[Json]:
                     # but if the hold below refuses it, the
                     # refusal must keep the uncertainty
                     # visible instead of calling it unsent.
+                    # The rejection count this read proved
+                    # rides along: the dispatch binds its
+                    # admission reuse to it at the claim.
                     create_uncertain = True
+                    create_rejections = landed.get("rejections") \
+                        if type(landed.get("rejections")) is int else None
+                    landed = None
+                if landed is not None and landed.get("no_record"):
+                    # A readable ledger with no row for
+                    # this identity: zero rejections
+                    # stand, so a reuse binds to zero
+                    # instead of sending unchecked.
+                    create_rejections = 0
                     landed = None
                 if landed is not None and landed.get("mismatch"):
                     raise ValueError("the issue this create's identity already opened carries a "
@@ -3349,7 +3396,7 @@ def resume(deadline: float) -> list[Json]:
                     settled_unsent = True
                     create_rejected = bool(landed.get("failed"))
                     create_rejections = landed.get("rejections") \
-                        if isinstance(landed.get("rejections"), int) else None
+                        if type(landed.get("rejections")) is int else None
                     landed = None
                 if landed is not None:
                     entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
@@ -3505,7 +3552,7 @@ def resume(deadline: float) -> list[Json]:
                 body = {**body, "op": op, "not_after": dt.datetime.fromtimestamp(
                     deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).isoformat(
                     timespec="microseconds").replace("+00:00", "Z")}
-                if charge_required and isinstance(create_rejections, int):
+                if type(create_rejections) is int:
                     # The send's charge is bound to this
                     # rejection count (standing, or
                     # charged below): the hand's claim
@@ -3515,7 +3562,25 @@ def resume(deadline: float) -> list[Json]:
                     # unsent and the next beat charges
                     # afresh instead of this send riding
                     # a charge the newer rejection spent.
+                    # An uncertain retry reusing today's
+                    # admission binds the same way: its
+                    # earlier sender may settle rejected
+                    # between this beat's lookup and the
+                    # claim, and only the count stops
+                    # that send riding the spent charge.
                     body = {**body, "fresh_rejections": create_rejections}
+                elif create_uncertain and counted:
+                    # No count stands behind the
+                    # admission this retry would reuse
+                    # (the lookup could not be read):
+                    # the dispatch reconciles read-only
+                    # — a confirmed opening still
+                    # answers — but no POST rides an
+                    # unbound reuse. A retry charged
+                    # afresh below needs no binding:
+                    # its own debit pays for its send.
+                    uncertain_unbound = True
+                    body = {**body, "reconcile_only": True}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
             held_now = None
@@ -3615,6 +3680,17 @@ def resume(deadline: float) -> list[Json]:
                         # ledger missed) but may not POST.
                         body = {**body, "reconcile_only": True}
                     counted = True
+                    if create_uncertain and create_rejections is None \
+                            and not charged_this_attempt and not charge_required:
+                        # The charge step found today's
+                        # admission already standing (a
+                        # concurrent sender charged it
+                        # after this beat's counted read)
+                        # and no count binds the reuse:
+                        # reconcile read-only, exactly as
+                        # an unbound counted reuse does.
+                        uncertain_unbound = True
+                        body = {**body, "reconcile_only": True}
                 # A rehearsal preview must not create a
                 # durable charge (above) nor claim one:
                 # the checkpoint keeps `counted` only
@@ -3755,6 +3831,19 @@ def resume(deadline: float) -> list[Json]:
                              # the ledger proves an outcome.
                              **({"may_have_published": True}
                                 if create_uncertain or paced["rule"] == "open_uncertain" else {})}
+                stale_result = out.get("result") if isinstance(out.get("result"), dict) else out
+                if do == "open_issue" and isinstance(stale_result, dict) \
+                        and stale_result.get("stale_charge"):
+                    # The claim proved a newer rejection
+                    # than the charge this dispatch rode
+                    # and sent nothing: the kept item
+                    # owes a fresh charge bound to the
+                    # proven count, and the rejection
+                    # settles the publication uncertainty
+                    # the retry carried.
+                    kept_item["rule"] = "open_not_sent"
+                    kept_item["charge_required"] = True
+                    kept_item.pop("may_have_published", None)
                 if paced.get("deadline_skip"):
                     # Dispatch never started, so the
                     # kept item carries the publication
@@ -3809,7 +3898,39 @@ def resume(deadline: float) -> list[Json]:
                 final = out.get("result") if isinstance(out.get("result"), dict) else out
                 preview = code == 0 and (bool(final.get("dry_run"))
                                          or any(str(k).startswith("would_") for k in final))
-                if do == "open_issue" and preview:
+                if do == "open_issue" and code == 0 and final.get("stale_charge"):
+                    # The claim proved a newer rejection
+                    # than the charge this dispatch rode
+                    # and sent nothing: the create stays
+                    # queued owing a fresh charge bound
+                    # to the proven count, which the
+                    # next beat's lookup reads and pays
+                    # — never a terminal error for a
+                    # send that simply needs its own
+                    # slot.
+                    entry.update(status="deferred",
+                                 result={"open_not_sent": True, "stale_charge": True,
+                                         "rejections": final.get("rejections"),
+                                         "kept": "the charge was bound to an older rejection; "
+                                                 "the next beat charges afresh"})
+                    kept_item = {**item, "op": op, "rule": "open_not_sent",
+                                 "charge_required": True, "counted": True}
+                    kept_item.pop("may_have_published", None)
+                    kept.append(kept_item)
+                elif do == "open_issue" and code == 0 and uncertain_unbound \
+                        and final.get("open_not_sent") and final.get("reconcile_only"):
+                    # The read-only reconciliation
+                    # confirmed nothing and sent
+                    # nothing: the uncertainty stands
+                    # for a beat whose lookup can be
+                    # read and bind the reuse.
+                    entry.update(status="deferred",
+                                 result={"open_uncertain": True, "reconcile_only": True,
+                                         "kept": "the rejection count could not be read; "
+                                                 "the retry reconciled read-only"})
+                    kept.append({**item, "op": op, "rule": "open_uncertain",
+                                 "may_have_published": True, "counted": True})
+                elif do == "open_issue" and preview:
                     # A rehearsal previewed this retry and
                     # sent nothing live: it settles no
                     # queued live create — not an uncertain

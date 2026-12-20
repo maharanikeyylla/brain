@@ -1047,6 +1047,49 @@ else:
         self.assertEqual(len(sends), 4, self.hand_calls())
         self.assertEqual(sends[-1]["body"].get("fresh_rejections"), 2)
 
+    def test_an_uncertain_retry_binds_its_reuse_to_the_rejection_count(self):
+        # The retry's lookup reads uncertain with
+        # one rejection standing and today's
+        # admission counted: the dispatch must
+        # carry that count, so when the earlier
+        # sender settles rejected before the claim
+        # the stale charge is refused and the newer
+        # rejection spends its own fresh charge
+        # instead of the send riding the spent one.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = json.loads(sys.stdin.read() or "{}")
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:], "body": body}) + "\n")
+sends = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        if json.loads(line)["argv"][:1] == ["open-issue"]:
+            sends += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    print(json.dumps({"outcome": "not_sent"} if sends == 0
+                     else {"outcome": "uncertain", "rejections": 1}))
+elif sends == 1:
+    print(json.dumps({"ok": True, "result": {"open_uncertain": True}}))
+elif body.get("fresh_rejections") == 1:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "stale_charge": True,
+                                             "rejections": 2}}))
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="2")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        self.post("/do", issue)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        code, out = self.post("/do", issue)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.caps(), {"open_issue": 2},
+                         "the rejection settled after the uncertain lookup spends its own charge")
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual([s["body"].get("fresh_rejections") for s in sends[1:]], [1, 2])
+
     def test_a_refreshed_unreadable_outcome_still_reconciles_at_a_spent_cap(self):
         # The first lookup proves a rejection, but
         # the broker's recheck cannot be read: the

@@ -2403,6 +2403,28 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(self.gh_calls("open-issue"), [])
         self.assertTrue(list(self.state_dir.glob("state.json.bad-*")))
 
+    def test_an_unreadable_state_stops_the_run_and_keeps_its_credential(self):
+        # A state file that cannot be read (an I/O
+        # error, not corrupt bytes) is not an empty
+        # state: rebuilding empty would let the
+        # next save prune the recovery credential
+        # of a pair still owed its undo. The run
+        # stops, writes no state, and the
+        # credential and the unreadable file stand
+        # for a later run or an operator reset.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").mkdir()
+        nonce = "0123456789abcdef" * 2
+        (self.state_dir / "recovery.json").write_text(json.dumps({"x|4243|4242": nonce}))
+        code, out, _ = self.run_tool(x_down_pulse())
+        self.assertEqual(code, 1)
+        self.assertTrue(any("state" in e for e in out["errors"]))
+        self.assertTrue((self.state_dir / "state.json").is_dir())
+        self.assertEqual(list(self.state_dir.glob("state.json.bad-*")), [])
+        self.assertEqual(json.loads((self.state_dir / "recovery.json").read_text()),
+                         {"x|4243|4242": nonce})
+        self.assertEqual(self.gh_calls("open-issue"), [])
+
     def test_failed_search_opens_nothing(self):
         code, out, _ = self.run_tool(x_down_pulse(), FAKE_SEARCH="fail")
         self.assertEqual(code, 0)

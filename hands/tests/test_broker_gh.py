@@ -127,9 +127,9 @@ class GhVerbsTest(GhCase):
         ("issues", {"repo": "a/b"}, ["issues", "a/b"]),
         ("issues", {"repo": "a/b", "label": "good first issue", "max": 5},
          ["issues", "a/b", "--label=good first issue", "--max=5"]),
-        ("issues", {"repo": "a/b", "creator": "tiny-terminal", "compact": True, "all": True, "max": 100,
-                    "title_prefix": "Needs a person:"},
-         ["issues", "a/b", "--creator=tiny-terminal", "--compact", "--all", "--max=100"]),
+        ("issues", {"repo": "tiny-terminal/brain", "creator": "tiny-terminal", "compact": True, "all": True, "max": 100,
+                    "title_prefix": "Needs a person: top up the X API credits"},
+         ["issues", "tiny-terminal/brain", "--creator=tiny-terminal", "--compact", "--all", "--max=100"]),
         ("issues", {"repo": "a/b", "compact": False, "all": False},
          ["issues", "a/b"]),
         ("pr", {"repo": "a/b", "number": 12}, ["pr", "a/b", "12"]),
@@ -175,7 +175,10 @@ class GhVerbsTest(GhCase):
         self.start()
         for verb, args, argv in self.READS:
             with self.subTest(verb=verb, args=args):
-                code, out = self.gh(verb, args)
+                # The exhaustive listing speaks as
+                # the job granted its absence proof.
+                tool = self.as_tool("outage-asks") if args.get("all") else None
+                code, out = self.gh(verb, args, tool=tool)
                 self.assertEqual((code, out["status"]), (200, "ok"), out)
                 call = self.hand_calls()[-1]
                 self.assertEqual((call["argv"], call["body"]), (argv, None))
@@ -501,21 +504,52 @@ class GhAnswersTest(GhCase):
         rows = [{"number": n, "title": f"some other issue number {n} with a longish title",
                  "user": "tiny-terminal", "created_at": "2026-12-16T00:00:00Z"}
                 for n in range(1, 201)]
-        rows += [{"number": 900 + n, "title": f"Needs a person: ask {n}",
+        rows += [{"number": 900 + n, "title": f"Needs a person: top up the X API credits ({n})",
                   "user": "tiny-terminal", "created_at": "2026-12-16T00:00:00Z"}
                  for n in range(3)]
         self.start(env={"FAKE_GH_OUT_ISSUES": json.dumps({"ok": True, "issues": rows})})
-        args = {"repo": "a/b", "creator": "tiny-terminal", "compact": True, "all": True,
-                "max": 100, "title_prefix": "Needs a person:"}
-        code, out = self.gh("issues", args)
+        args = {"repo": "tiny-terminal/brain", "creator": "tiny-terminal", "compact": True, "all": True,
+                "max": 100, "title_prefix": "Needs a person: top up the X API credits"}
+        code, out = self.gh("issues", args, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
         self.assertNotIn("omitted", out)
         self.assertEqual([i["number"] for i in out["result"]["issues"]], [900, 901, 902])
         # The prefix is the broker's bound, never the hand's:
         # the hand still reads the whole listing.
         call = self.hand_calls()[-1]
-        self.assertEqual(call["argv"], ["issues", "a/b", "--creator=tiny-terminal",
+        self.assertEqual(call["argv"], ["issues", "tiny-terminal/brain", "--creator=tiny-terminal",
                                         "--compact", "--all", "--max=100"])
+
+    def test_an_exhaustive_listing_needs_its_jobs_grant(self):
+        # The exhaustive read pages a whole
+        # repository under the shared request lock:
+        # only the job granted an absence proof —
+        # its repository, its ask family, its own
+        # login as creator — may spend that, so an
+        # ordinary caller choosing another
+        # repository or family is refused before
+        # the hand pages anything.
+        self.start()
+        granted = {"repo": "tiny-terminal/brain", "creator": "tiny-terminal", "compact": True,
+                   "all": True, "max": 100,
+                   "title_prefix": "Needs a person: top up the X API credits"}
+        code, out = self.gh("issues", granted)
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        code, out = self.gh("issues", {**granted, "repo": "a/b"}, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        code, out = self.gh("issues", {**granted, "title_prefix": "Needs a person:"},
+                            tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        code, out = self.gh("issues", {**granted, "creator": "someone-else"},
+                            tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("grant", out["reason"])
+        self.assertEqual(self.hand_calls(), [])
+        code, out = self.gh("issues", granted, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
 
     def test_a_title_prefix_without_the_exhaustive_shape_is_refused(self):
         self.start()

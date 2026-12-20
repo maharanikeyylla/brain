@@ -3104,6 +3104,92 @@ class TickTest(unittest.TestCase):
                          "the retry that sent nothing reuses the fresh charge")
         self.assertEqual(len(sends), 2)
 
+    def test_an_uncertain_retry_binds_its_reuse_to_the_rejection_count(self):
+        # The lookup reads uncertain with one
+        # rejection standing, and today's admission
+        # is reused for the retry: the dispatch
+        # must carry that count so the hand's claim
+        # refuses unsent when the earlier sender
+        # settles rejected in between, and the item
+        # then stays queued owing a fresh charge
+        # instead of ending on the stale one.
+        item = self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=2\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.at(0)
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+        bodies = []
+        outcomes = iter(({"outcome": "uncertain", "rejections": 1},
+                         {"outcome": "failed", "rejections": 2}))
+
+        def run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, next(outcomes)
+            bodies.append(body)
+            if len(bodies) == 1:
+                return 0, {"status": "ok", "result": {"open_not_sent": True,
+                                                      "stale_charge": True, "rejections": 2}}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual(bodies[0].get("fresh_rejections"), 1,
+                         "the uncertain reuse rides the rejection count it was read with")
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("charge_required"))
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1},
+                         "the stale claim sent nothing and spent nothing")
+        self.at(900)
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(bodies[-1].get("fresh_rejections"), 2)
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 2},
+                         "the rejection the claim proved spends its own fresh charge")
+
+    def test_an_uncertain_retry_without_a_count_reconciles_read_only(self):
+        # The lookup cannot be read, so no
+        # rejection count stands behind today's
+        # reused admission: the retry may confirm
+        # an opening read-only but may not POST
+        # unchecked, and it stays queued for a
+        # beat whose lookup can be read.
+        item = self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=2\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.at(0)
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+        bodies = []
+
+        def run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                raise subprocess.TimeoutExpired(cmd="gh", timeout=300)
+            bodies.append(body)
+            return 0, {"status": "ok", "result": {"open_not_sent": True,
+                                                  "reconcile_only": True, "op": op}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual(bodies[0].get("reconcile_only"), True)
+        self.assertNotIn("fresh_rejections", bodies[0])
+        self.assertEqual([r["status"] for r in got], ["deferred"])
+        kept = self.tick_module._load_deferred()
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].get("may_have_published"))
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
     def test_a_wildcard_fresh_charge_never_authorizes_a_later_rejection(self):
         # A fresh charge taken while the rejection
         # count could not be read pays for the send
@@ -6258,6 +6344,29 @@ class LastGoodTickLockTest(unittest.TestCase):
         proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
         self.assertEqual(proof["charged"], {op: "2026-09-14"})
 
+    def test_the_repair_preserves_the_fresh_charge_binding(self):
+        # A fenced create that already paid for its
+        # next send after a rejection carries the
+        # binding beside its charge: the older caps
+        # writer rewrites caps.json without either,
+        # and a charge date alone would leave the
+        # forward tick debiting the retry twice or
+        # denying it at the cap.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        op = "0123456789abcdef" * 2
+        (self.queue_dir / "deferred-fenced.json").write_text(json.dumps([
+            {"do": "open_issue_fenced", "tick": "t9", "n": 0, "op": op,
+             "intent": {"repo": "o/r", "title": "t", "text": "x"}}]))
+        (self.queue_dir / "deferred.json").write_text("[]")
+        (self.queue_dir / "caps.json").write_text(json.dumps(
+            {"day": "2026-09-14", "counts": {"open_issue": 2}, "charged": {op: "2026-09-14"},
+             "fresh": {op: "2026-09-14:1"}}))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
+        self.assertEqual(proof["charged"], {op: "2026-09-14"})
+        self.assertEqual(proof["fresh"], {op: "2026-09-14:1"})
+
 
 class TickAdmissionReleaseTest(unittest.TestCase):
     """The charge a terminal pre-dispatch refusal
@@ -6303,6 +6412,26 @@ class TickAdmissionReleaseTest(unittest.TestCase):
         (tick_dir / "admission-proof.json").write_text(json.dumps({"charged": {op: day}}))
         self.assertTrue(self.tick._admission_charged(op))
         self.assertFalse(self.tick._charge_admission("open_issue", op))
+
+    def test_the_proof_sidecar_rejoins_the_fresh_binding(self):
+        # The older writer rewrote caps.json
+        # without the fresh binding; the proof
+        # sidecar's copy rejoins it, revalidated
+        # against the rejection count it names,
+        # and a released charge's tombstone still
+        # outranks the proof.
+        op = "cd" * 16
+        tick_dir = self.state / "tick"
+        tick_dir.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.fromtimestamp(self.tick.hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        (tick_dir / "caps.json").write_text(json.dumps({"day": day, "counts": {"open_issue": 2}}))
+        (tick_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {op: day}, "fresh": {op: f"{day}:1"}}))
+        self.assertTrue(self.tick._fresh_charge_standing(op, 1))
+        self.assertFalse(self.tick._fresh_charge_standing(op, 2))
+        self.assertTrue(self.tick._release_admission("open_issue", op))
+        self.assertFalse(self.tick._fresh_charge_standing(op, 1),
+                         "the released slot takes its binding with it")
 
     def test_the_second_paced_dispatch_rechecks_the_hold(self):
         calls = []

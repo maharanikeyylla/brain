@@ -889,8 +889,14 @@ def _load_recovery_nonces(path):
     unproven at the hand instead of guessing."""
     try:
         value = json.loads(recovery_path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+    except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return {}
+    # Any other I/O error propagates: an unreadable
+    # credential file is not an empty one, and
+    # answering no nonces would let the next save
+    # prune a credential it never read.
     if not isinstance(value, dict):
         return {}
     return {lane: nonce for lane, nonce in value.items()
@@ -924,8 +930,13 @@ def _committed_nonces(path):
     the replacement checkpoint commits."""
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+    except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return {}
+    # Any other I/O error propagates: answering no
+    # committed credentials would let the save
+    # prune one it never read.
     if not isinstance(value, dict) or not isinstance(value.get("lanes"), dict):
         return {}
     stored = _load_recovery_nonces(path)
@@ -974,30 +985,27 @@ def load_state(path, at, dry_run=False):
     """(state, rebuilt): a corrupt state.json is renamed aside and the
     tool starts empty, but then no ask opens without a complete
     listing proving absence (see find_ask). A dry run renames
-    nothing: it writes nothing."""
+    nothing: it writes nothing. A state that cannot be read at
+    all (an I/O error, not corrupt bytes) raises instead: an
+    empty rebuild would let the next save commit fresh lanes
+    and prune the recovery credential of a pair still owed
+    its undo, so the run stops with the pair and credential
+    standing until a later run or an operator reset."""
     if not path.exists():
         return {"lanes": {}}, False
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        text = None  # undecodable bytes are corrupt state, rebuilt below
+    try:
+        value = json.loads(text) if text is not None else None
+        if value is None:
+            raise ValueError("state is not decodable")
         if not isinstance(value, dict) or not isinstance(value.get("lanes"), dict):
             raise ValueError("state is not an object with lanes")
         if not all(_valid_lane(record) for record in value["lanes"].values()):
             raise ValueError("state holds an invalid lane record")
-        nonces = _load_recovery_nonces(path)
-        for lane, record in value["lanes"].items():
-            # A checkpointed close pair is cleanup owed even
-            # when an older state saved it without the pending
-            # mark: both pulse paths dispatch on dup_pending.
-            if record.get("dup_undo") is not None:
-                record["dup_pending"] = True
-            # The nonce lives in the private recovery
-            # file; a state an older build saved with
-            # it inline keeps working from that copy
-            # until the next save moves it out.
-            record["dup_nonce"] = nonces.get(_checkpoint_key(lane, record)) \
-                or nonces.get(lane) or record.get("dup_nonce")
-        return value, False
-    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+    except (ValueError, RecursionError, UnicodeDecodeError):
         if not dry_run:
             bad = path.with_name(f"state.json.bad-{at.strftime('%Y%m%dT%H%M%SZ')}")
             try:
@@ -1005,6 +1013,20 @@ def load_state(path, at, dry_run=False):
             except OSError:
                 pass
         return {"lanes": {}}, True
+    nonces = _load_recovery_nonces(path)
+    for lane, record in value["lanes"].items():
+        # A checkpointed close pair is cleanup owed even
+        # when an older state saved it without the pending
+        # mark: both pulse paths dispatch on dup_pending.
+        if record.get("dup_undo") is not None:
+            record["dup_pending"] = True
+        # The nonce lives in the private recovery
+        # file; a state an older build saved with
+        # it inline keeps working from that copy
+        # until the next save moves it out.
+        record["dup_nonce"] = nonces.get(_checkpoint_key(lane, record)) \
+            or nonces.get(lane) or record.get("dup_nonce")
+    return value, False
 
 
 def save_state(path, state):
@@ -2465,7 +2487,26 @@ def run(dry_run=False):
         print(json.dumps(result))
         return 1
     directory = own_dir()
-    state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
+    try:
+        state, rebuilt = load_state(directory / "state.json", at, dry_run=dry_run)
+    except OSError as exc:
+        # The state could not be read: nothing is
+        # judged, saved or pruned this run, so a
+        # checkpointed pair and its credential
+        # stand for a later run. The unknown
+        # report still replaces a stale work copy.
+        lanes_out = {lane: {"status": "unknown", "since": None,
+                            "evidence": f"state could not be read: {exc}",
+                            "issue": None, "attempts": 0} for lane in JUDGES}
+        result = report(at, lanes_out, opened,
+                        [f"state could not be read ({exc}); nothing was saved", *errors])
+        if not dry_run:
+            try:
+                write_work_copy(result)
+            except OSError as write_exc:
+                print(f"outage-asks: work copy could not be written: {write_exc}", file=sys.stderr)
+        print(json.dumps(result))
+        return 1
     lane_order = _lane_order(state)
     # Every lane is classified before the early
     # checkpoint: an unknown lane's streak reset is

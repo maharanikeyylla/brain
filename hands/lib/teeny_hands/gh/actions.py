@@ -2170,7 +2170,16 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     (optional) is the create's execution deadline: a create queued past it
     — behind the broker's lock, say — is refused `open_not_sent` instead of
     publishing on evidence that has gone stale since the caller decided."""
-    body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op", "reconcile_only"))
+    body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op", "reconcile_only",
+                                                  "fresh_rejections"))
+    if "fresh_rejections" in body and (type(body["fresh_rejections"]) is not int
+                                       or body["fresh_rejections"] < 0):
+        # The count a retry's fresh charge was bound
+        # to: a malformed one must never read as no
+        # binding (the claim would send unchecked)
+        # or as a count no ledger can hold.
+        raise hand.HandError('"fresh_rejections" is the nonnegative rejection count '
+                             "the send's charge was bound to")
     if "reconcile_only" in body and not isinstance(body["reconcile_only"], bool):
         # A malformed read-only flag must never read as
         # permission to write: refuse it outright, on
@@ -2342,7 +2351,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                                             intent_rowid=intent_rowid,
                                             draft_title=_string(body, "title"),
                                             expected_rejections=(body.get("fresh_rejections")
-                                                                 if isinstance(body.get("fresh_rejections"), int)
+                                                                 if type(body.get("fresh_rejections")) is int
                                                                  else None))
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
@@ -2593,7 +2602,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                                                 intent_rowid=intent_rowid,
                                                 reserve_allowance=True,
                                                 expected_rejections=(body.get("fresh_rejections")
-                                                                     if isinstance(body.get("fresh_rejections"), int)
+                                                                     if type(body.get("fresh_rejections")) is int
                                                                      else None))
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
@@ -2785,6 +2794,81 @@ def create_outcome(body: Any) -> Json:
     return {"repo": repo, "outcome": "no_record"}
 
 
+def _reopen_closure_verdict(gh: GitHubApi, owner: str, name: str, number: int,
+                            authorizing_closed_at: Any, reopen_stamp: Any) -> str:
+    """Which closure a just-landed reopen PATCH reversed, read
+    from the issue's event sequence: "ours" when the reopen
+    event at REOPEN_STAMP (the PATCH reply's own update stamp)
+    reversed the closure AUTHORIZING_CLOSED_AT names and no
+    later close stands over it; "replaced" when that reopen
+    reversed a different closure — an operator reopened and
+    reclosed between the binding read and the PATCH, so the
+    PATCH opened the operator's closure, not this verb's;
+    "superseded" when the reopen reversed this verb's closure
+    but a later close stands over it, so an operator owns the
+    state now; "unproven" when the sequence cannot be read
+    whole or names no such reopen. GitHub's PATCH is
+    unconditional, so the binding read before it cannot
+    serialize an independent edit; the events after it are
+    the witness that separates the interleavings."""
+    def _epoch(stamp: Any) -> float | None:
+        if not isinstance(stamp, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+
+    authorizing = _epoch(authorizing_closed_at)
+    reopened_at = _epoch(reopen_stamp)
+    if authorizing is None or reopened_at is None:
+        return "unproven"
+    sequence: list[tuple[float, str]] = []
+    complete = False
+    for page in range(1, 101):
+        try:
+            batch = gh.call("GET", f"/repos/{owner}/{name}/issues/{number}/events",
+                            query=(("per_page", "100"), ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unproven stays an answer, never a guess
+            return "unproven"
+        if not isinstance(batch, list):
+            return "unproven"
+        for event in batch:
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("event")
+            if kind not in ("closed", "reopened"):
+                continue
+            at = _epoch(event.get("created_at"))
+            if at is None:
+                return "unproven"
+            sequence.append((at, kind))
+        if len(batch) < 100:
+            complete = True
+            break
+    if not complete or not sequence:
+        return "unproven"
+    ours = None
+    for idx, (at, kind) in enumerate(sequence):
+        if kind == "reopened" and abs(at - reopened_at) <= 1:
+            ours = idx
+    if ours is None:
+        return "unproven"
+    preceding = None
+    for idx in range(ours - 1, -1, -1):
+        if sequence[idx][1] == "closed":
+            preceding = sequence[idx][0]
+            break
+    if preceding is None:
+        return "unproven"
+    if abs(preceding - authorizing) > 1:
+        return "replaced"
+    if any(kind == "closed" for _at, kind in sequence[ours + 1:]):
+        return "superseded"
+    return "ours"
+
+
 def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -> Json:
     """`judge=False` as in `open_issue`. `survivor` (optional)
     names another issue that must still be open for this close
@@ -2821,9 +2905,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
     reopening and its close timestamps must still be the
     ones this close produced, so a newer closure a person
     made in between answers `undo_unconfirmed` instead of
-    being reopened — GitHub's PATCH is unconditional, so one
-    call of race remains and the timestamps catch every
-    slower interleaving. A close whose reply or confirmation
+    being reopened — GitHub's PATCH is unconditional, so
+    the reopen is verified against the issue's event
+    sequence after it lands: a reopen that reversed a
+    closure replaced between the binding read and the
+    PATCH is closed back and handed off, never reported
+    as the repair. A close whose reply or confirmation
     read is lost is reconciled against both issues and
     answered `close_unconfirmed`, never reopened on its
     closed state alone. `expect_title_prefix` and
@@ -3647,6 +3734,77 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                 _forget_issues()
                 return {**base, "reopened": True, "undo_unconfirmed": True,
                         "classification_changed": True, "reclosed": True}
+            if authorizing_closed_at is not None:
+                # The binding read bound the PATCH to
+                # the closure it named, but the PATCH
+                # itself is unconditional: an operator
+                # who reopened and reclosed between
+                # that read and the PATCH, title
+                # unchanged, would have their newer
+                # closure opened by it, and the reply
+                # would look like the expected repair.
+                # The event sequence separates the
+                # interleavings: only a reopen that
+                # reversed the authorizing closure,
+                # with no later close over it, is the
+                # confirmed repair the success below
+                # claims.
+                reopen_stamp = patched.get("updated_at") or (
+                    confirmed_by_read.get("updated_at") if confirmed_by_read else None)
+                verdict = _reopen_closure_verdict(gh, owner, name, number,
+                                                  authorizing_closed_at, reopen_stamp)
+                if verdict != "ours":
+                    seen = patched if _valid_witness(patched.get("title"),
+                                                      patched.get("updated_at")) else confirmed_by_read
+                    handoff: Json = {**base, "reopened": True, "undo_unconfirmed": True,
+                                     "operator_handoff": True}
+                    if seen is not None and _valid_witness(seen.get("title"), seen.get("updated_at")):
+                        _record_reopen_witness(repo, number, survivor,
+                                               seen["title"], seen["updated_at"])
+                        handoff["reopen_witness_title"] = seen["title"]
+                        handoff["reopen_witness_updated_at"] = seen["updated_at"]
+                    if verdict == "replaced":
+                        # The PATCH opened the operator's
+                        # closure: restore it, confirmed,
+                        # before answering — the open state
+                        # this reopen made is this hand's
+                        # to answer for, and leaving it
+                        # would override the operator's
+                        # decision.
+                        try:
+                            closed_reply = gh.close_issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - reported below; the caller re-lists
+                            closed_reply = None
+                        confirmed = (isinstance(closed_reply, dict)
+                                     and closed_reply.get("state") == "closed")
+                        back = None
+                        if not confirmed:
+                            try:
+                                back = gh.issue(owner, name, number)
+                            except Exception:  # noqa: BLE001 - unconfirmed is an answer the caller acts on
+                                back = None
+                            confirmed = back is not None and back.get("state") == "closed"
+                        if confirmed:
+                            _record("close-issue", repo, False, number,
+                                    url=(seen or {}).get("html_url"))
+                            _forget_issues()
+                            return {**handoff, "reclosed": True, "target_state": "closed"}
+                        observed = (back.get("state")
+                                    if isinstance(back, dict)
+                                    and isinstance(back.get("state"), str) and back.get("state")
+                                    else "unknown")
+                        return {**handoff, "restore_failed": True, "target_state": observed}
+                    if verdict == "superseded":
+                        try:
+                            current = gh.issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - the handoff stands either way
+                            current = None
+                        state = (current.get("state")
+                                 if isinstance(current, dict)
+                                 and isinstance(current.get("state"), str) and current.get("state")
+                                 else "unknown")
+                        return {**handoff, "target_state": state}
+                    return {**handoff, "target_state": "open"}
             _forget_issues()
             return finish({**base, "reopened": True})
 

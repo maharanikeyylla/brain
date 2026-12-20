@@ -293,18 +293,29 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     proof_path = state / "tick" / "admission-proof.json"
     caps = _read(state / "tick" / "caps.json") or {}
     charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
+    # The fresh-charge binding rides beside the
+    # charge: a create that already paid for its
+    # next send after a rejection is bound to that
+    # rejection count, and the charge date alone
+    # would leave the forward tick debiting the
+    # retry twice or denying it at the cap.
+    caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
     proof = _read(proof_path) or {}
     proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
     proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
+    proof_fresh = proof.get("fresh") if isinstance(proof.get("fresh"), dict) else {}
+    proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
     for item in [*fenced_raw, *moved]:
         if item.get("do") not in ("open_issue", "open_issue_fenced"):
             continue
         op = _op_key(item) or _issue_op(item.get("tick"), item.get("n", 0), item.get("intent") or {})
         if isinstance(charged.get(op), str):
             proof_charged[op] = charged[op]
+        if isinstance(caps_fresh.get(op), str):
+            proof_fresh[op] = caps_fresh[op]
     try:
-        if proof_charged:
-            _write(proof_path, {"charged": proof_charged})
+        if proof_charged or proof_fresh:
+            _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh})
         # The fenced file lands first: a stop between the
         # writes leaves the shared copies beside the fenced
         # records that merge them away, never a record in
