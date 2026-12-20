@@ -189,13 +189,45 @@ class GhVerbsTest(GhCase):
             with self.subTest(verb=verb):
                 # A recovery-bearing close speaks as
                 # the job that checkpointed it, proved
-                # by that tool's registered token.
+                # by that tool's registered token. A
+                # title-less create-outcome speaks as
+                # the granted reconciliation job.
                 tool = (self.as_tool(args["recovery_owner"])
-                        if "recovery_nonce" in args else None)
+                        if "recovery_nonce" in args
+                        else self.as_tool("outage-asks")
+                        if verb == "create-outcome" else None)
                 code, out = self.gh(verb, args, tool=tool)
                 self.assertEqual((code, out["status"]), (200, "ok"), out)
                 call = self.hand_calls()[-1]
                 self.assertEqual((call["argv"], call["body"]), ([verb], args))
+
+    def test_a_create_outcome_needs_its_grant_or_the_creates_title(self):
+        # The ledger answer names a create's title,
+        # URL and number, and its nonce selector
+        # rides in the landed issue's public title
+        # mark: authentication plus a known nonce
+        # is not ownership. A title-less lookup
+        # needs the reconciliation job's grant on
+        # my own repository; any other caller
+        # names the exact title of the create it
+        # sent.
+        self.start()
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef"}
+        code, out = self.gh("create-outcome", lookup)
+        self.assertEqual(out["status"], "refused", out)
+        self.assertIn("title", out["reason"])
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+        code, out = self.gh("create-outcome", {"repo": "a/b", "nonce": "0123456789abcdef"},
+                            tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+        self.assertEqual(self.hand_calls(), [])
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        code, out = self.gh("create-outcome",
+                            {"repo": "a/b", "nonce": "0123456789abcdef",
+                             "title": "crash on empty input"})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
 
     def test_a_recovery_binds_to_the_authenticated_tool_not_the_asserted_owner(self):
         # The shared bearer alone does not entitle a

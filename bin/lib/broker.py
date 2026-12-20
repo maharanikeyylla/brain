@@ -1786,7 +1786,9 @@ GH_EXAMPLES = {
                    'for a create that carried no identity proves nothing about whether it opened)'),
     "create-outcome": ('teeny gh create-outcome \'{"repo": "owner/name", "nonce": "0123456789abcdef"}\' '
                        '(what the hand\'s ledger proves about an earlier open-issue whose answer was lost: '
-                       'opened, failed, not_sent, uncertain or no_record)'),
+                       'opened, failed, not_sent, uncertain or no_record; a title-less lookup needs the '
+                       'reconciliation job\'s grant on my own repository — name the create\'s exact '
+                       '"title" to reconcile a create of your own)'),
     "comment": 'teeny gh comment \'{"repo": "owner/name", "number": 12, "body": "..."}\'',
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
@@ -2348,6 +2350,35 @@ def gh(body: Json, entry: Json) -> Json:
             # re-checks the deadline before its PATCH.
             raise Refused('"close_not_after" has passed: this close was not sent; '
                           "checkpoint a fresh window and close again")
+    if verb == "create-outcome":
+        # The ledger answer names a create's title,
+        # URL and number, or the send and rejection
+        # status of work that never reached GitHub,
+        # and the nonce that selects it rides in
+        # the landed issue's public title mark:
+        # authentication plus a known selector is
+        # not ownership. A title-less lookup is
+        # granted to the job whose reconciliation
+        # workflow it serves, on my own repository,
+        # like the exhaustive listing; any other
+        # caller reconciles its own create by
+        # naming that create's exact title, which
+        # scopes the answer to the create it can
+        # already name.
+        own_repo = mindclone.selfclone.repo().lower()
+        granted = SURVIVOR_CLOSE_GRANTS.get(entry.get("principal") or "")
+        repo_arg = args.get("repo")
+        title_arg = args.get("title")
+        granted_lookup = (granted is not None
+                          and isinstance(repo_arg, str)
+                          and repo_arg.lower() == own_repo)
+        if not granted_lookup and not (isinstance(title_arg, str) and title_arg):
+            raise Refused("a create-outcome lookup needs a grant for this job "
+                          "and repository, or the create's exact \"title\": "
+                          "the ledger answer is granted to the job whose "
+                          "reconciliation it serves, not to every authenticated "
+                          "caller who knows a nonce — name the title of the "
+                          "create you sent, or run the granted job")
     own = mindclone.selfclone.repo().lower()
     if verb in ("push", "open-pr") and isinstance(args.get("repo"), str) and args["repo"].lower() == own:
         raise Refused(f"{args['repo']} is your own repository: change it with teeny repo, edits in repo/, then "

@@ -3829,6 +3829,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         if not confirmed:
                             return {**handoff, "restore_failed": True,
                                     "target_state": observed}
+                        # The close is confirmed landed, so
+                        # the cached listing is stale from
+                        # here on whatever attribution
+                        # decides: invalidate it now, before
+                        # any attribution read can return
+                        # early. Invalidation claims
+                        # nothing about whose state the
+                        # close closed.
+                        _forget_issues()
                         # The close landed, but landing is
                         # not attribution: the matching
                         # read above cannot serialize an
@@ -3837,67 +3846,79 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # the PATCH closes by number
                         # whatever open state stands then.
                         # Attribute the landed close
-                        # before claiming the restore:
-                        # the post-close read must still
-                        # carry the witness's title (a
-                        # retitle leaves no close/reopen
-                        # event), and the event sequence
-                        # must show no reopened event
-                        # after this reopen (an operator
-                        # who closed and reopened after
-                        # the read owns the open state
-                        # this close just closed). An
+                        # before claiming the restore.
+                        # A retitle leaves no close/reopen
+                        # event, so the title witness is
+                        # the close PATCH's own reply: it
+                        # carries the title the issue
+                        # stood under when the close
+                        # landed. A title changed only in
+                        # the later readback cannot be
+                        # dated to before the close — a
+                        # retitle of the closed issue
+                        # after the PATCH leaves the same
+                        # readback — so without the
+                        # reply's witness a differing
+                        # readback title is unproven,
+                        # never an intervention to undo.
+                        # The event sequence must also
+                        # show no reopened event after
+                        # this reopen (an operator who
+                        # closed and reopened after the
+                        # read owns the open state this
+                        # close just closed). An
                         # intervening edit is restored
                         # by reopening; an unreadable
                         # witness is unproven, never a
                         # claimed restore.
+                        def _epoch(stamp: Any) -> float | None:
+                            if not isinstance(stamp, str):
+                                return None
+                            try:
+                                parsed = datetime.fromisoformat(
+                                    stamp.replace("Z", "+00:00"))
+                            except ValueError:
+                                return None
+                            return (parsed.timestamp()
+                                    if parsed.tzinfo is not None else None)
+
+                        def _events() -> tuple[list[tuple[float, str]], bool]:
+                            sequence: list[tuple[float, str]] = []
+                            for page in range(1, 101):
+                                try:
+                                    batch = gh.call(
+                                        "GET",
+                                        f"/repos/{owner}/{name}/issues/{number}/events",
+                                        query=(("per_page", "100"),
+                                               ("page", str(page))))
+                                except Exception:  # noqa: BLE001 - unproven stays an answer
+                                    return sequence, False
+                                if not isinstance(batch, list):
+                                    return sequence, False
+                                for event in batch:
+                                    if not isinstance(event, dict):
+                                        continue
+                                    kind = event.get("event")
+                                    if kind not in ("closed", "reopened"):
+                                        continue
+                                    at = _epoch(event.get("created_at"))
+                                    if at is None:
+                                        return sequence, False
+                                    sequence.append((at, kind))
+                                if len(batch) < 100:
+                                    return sequence, True
+                            return sequence, False
+
+                        patch_title = (closed_reply.get("title")
+                                       if isinstance(closed_reply, dict) else None)
+                        title_at_close = (patch_title if isinstance(patch_title, str)
+                                          and patch_title else None)
                         intervened: bool | None = None
-                        if isinstance(back, dict) and back.get("title") != seen.get("title"):
+                        if title_at_close is not None and title_at_close != seen.get("title"):
                             intervened = True
                         else:
-                            def _epoch(stamp: Any) -> float | None:
-                                if not isinstance(stamp, str):
-                                    return None
-                                try:
-                                    parsed = datetime.fromisoformat(
-                                        stamp.replace("Z", "+00:00"))
-                                except ValueError:
-                                    return None
-                                return (parsed.timestamp()
-                                        if parsed.tzinfo is not None else None)
-
                             stamp_at = _epoch(seen.get("updated_at"))
-                            sequence: list[tuple[float, str]] = []
-                            complete = False
-                            if stamp_at is not None:
-                                for page in range(1, 101):
-                                    try:
-                                        batch = gh.call(
-                                            "GET",
-                                            f"/repos/{owner}/{name}/issues/{number}/events",
-                                            query=(("per_page", "100"),
-                                                   ("page", str(page))))
-                                    except Exception:  # noqa: BLE001 - unproven stays an answer
-                                        break
-                                    if not isinstance(batch, list):
-                                        break
-                                    bad = False
-                                    for event in batch:
-                                        if not isinstance(event, dict):
-                                            continue
-                                        kind = event.get("event")
-                                        if kind not in ("closed", "reopened"):
-                                            continue
-                                        at = _epoch(event.get("created_at"))
-                                        if at is None:
-                                            bad = True
-                                            break
-                                        sequence.append((at, kind))
-                                    if bad:
-                                        break
-                                    if len(batch) < 100:
-                                        complete = True
-                                        break
+                            sequence, complete = _events()
                             if complete and stamp_at is not None:
                                 candidates = [idx for idx, (at, kind) in enumerate(sequence)
                                               if kind == "reopened"
@@ -3906,7 +3927,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     intervened = any(
                                         kind == "reopened"
                                         for _at, kind in sequence[candidates[0] + 1:])
-                                    if intervened is False and not isinstance(back, dict):
+                                    if intervened is False and title_at_close is None and not (
+                                            isinstance(back, dict)
+                                            and back.get("title") == seen.get("title")):
+                                        # No title witness at
+                                        # the close and none in
+                                        # the readback either:
+                                        # the events alone
+                                        # cannot prove the
+                                        # title never moved.
                                         intervened = None
                         if intervened is False:
                             _record("close-issue", repo, False, number,
@@ -3914,6 +3943,57 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             _forget_issues()
                             return {**handoff, "reclosed": True, "target_state": "closed"}
                         if intervened is True:
+                            # The corrective reopen is its
+                            # own write, bound to the state
+                            # standing when it is sent, not
+                            # to the attribution above: an
+                            # operator who reopened and
+                            # reclosed after the close
+                            # landed owns the closure
+                            # standing now, and reopening
+                            # by number would reverse it.
+                            # Re-read the issue and its
+                            # events: the standing closure
+                            # must still be this close —
+                            # the closed event at the close
+                            # reply's stamp, with no
+                            # reopened event after it —
+                            # before the reopen is sent. An
+                            # issue already open needs no
+                            # reopen; anything unproven
+                            # sends none.
+                            try:
+                                standing = gh.issue(owner, name, number)
+                            except Exception:  # noqa: BLE001 - unproven sends no reopen
+                                standing = None
+                            if isinstance(standing, dict) and standing.get("state") == "open":
+                                return {**handoff, "target_state": "open"}
+                            close_stamp = _epoch(
+                                (closed_reply or {}).get("updated_at")
+                                if isinstance(closed_reply, dict) else None)
+                            if close_stamp is None and isinstance(back, dict):
+                                close_stamp = _epoch(back.get("updated_at"))
+                            standing_is_ours = False
+                            if (isinstance(standing, dict)
+                                    and standing.get("state") == "closed"
+                                    and close_stamp is not None):
+                                sequence, complete = _events()
+                                if complete:
+                                    closes = [idx for idx, (at, kind) in enumerate(sequence)
+                                              if kind == "closed"
+                                              and abs(at - close_stamp) <= 1]
+                                    standing_is_ours = (
+                                        len(closes) == 1 and not any(
+                                            kind == "reopened"
+                                            for _at, kind in sequence[closes[0] + 1:]))
+                            if not standing_is_ours:
+                                observed = (standing.get("state")
+                                            if isinstance(standing, dict)
+                                            and isinstance(standing.get("state"), str)
+                                            and standing.get("state")
+                                            else "unknown")
+                                return {**handoff, "restore_failed": True,
+                                        "target_state": observed}
                             try:
                                 reopened_reply = gh.reopen_issue(owner, name, number)
                             except Exception:  # noqa: BLE001 - reported below; the caller re-lists
