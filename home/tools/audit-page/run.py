@@ -1052,6 +1052,7 @@ def _registry_parse(data: bytes, tag: str, dir_fd=None):
     proven = {}
     all_entries = {}
     unproven_records = False
+    any_valid_segment = False
     for rec_lines, rec_parts, mac, appended in segments:
         entries = {parts[0]: _registry_record_id(parts)
                    for parts in rec_parts}
@@ -1076,13 +1077,23 @@ def _registry_parse(data: bytes, tag: str, dir_fd=None):
                     key, tag, workspace, body)
                 valid = hmac.compare_digest(mac, expected)
         if valid:
+            any_valid_segment = True
             proven.update(entries)
         else:
             unproven_records = True
     return {"proven": proven,
             "all": all_entries,
             "unproven_records": unproven_records,
-            "proven_file": not unproven_records}
+            # A header alone authenticates nothing:
+            # an existing header-only file is an
+            # unsigned occupant until a segment MAC
+            # proves a generation this tool wrote,
+            # so it is never adopted or retired as
+            # owned. The header-only file this tool
+            # creates is returned by the exclusive
+            # create that made it, not by this parse.
+            "proven_file": any_valid_segment
+            and not unproven_records}
 
 
 def _registry_segment_render(dir_fd, tag, entries):
@@ -1344,7 +1355,12 @@ def _registry_add(dir_fd, tag, name, entry_id,
     record never landed.
     """
     if _registry_is_evidence(dir_fd, tag, input_ids):
-        return True
+        # The evidence file at the registry pathname
+        # is left untouched and no record is written:
+        # reporting success would let a caller free
+        # a name over a capture no retry can
+        # discover from the registry.
+        return False
     # Bind the record to the entry instance now at
     # the name, not only to its inode number: the
     # full entry identity (size and mtime included)
@@ -1400,14 +1416,73 @@ def _registry_path_bytes(dir_fd, tag):
 
 def _registry_drop_staging(dir_fd, staging_name,
                            expected_id) -> None:
-    """Unlink a staging name only while it holds ours."""
+    """Remove a staging entry only while it holds ours.
+
+    The entry is captured under a fresh random name
+    with a no-replace rename and verified there: a
+    same-UID writer that swaps the staging name
+    after a pathname check would otherwise have its
+    entry deleted by a check-then-unlink. On a
+    mismatch the captured entry goes back under the
+    staging name (or stays under the fresh name
+    when that name is taken again); it is never
+    deleted. This path makes no registry call: the
+    registry helpers route their own install
+    failures back here, so a registry write from
+    this cleanup could recurse through the failing
+    rewrite it is cleaning up after.
+    """
+    capture_name = None
+    for _ in range(100):
+        candidate = (f".trash-{os.urandom(6).hex()}"
+                     ".tmp")
+        if _rename_noreplace(dir_fd, staging_name,
+                             candidate):
+            capture_name = candidate
+            break
+    if capture_name is None:
+        return
     try:
-        named = os.stat(staging_name, dir_fd=dir_fd,
-                        follow_symlinks=False)
-        if _stat_id(named) == expected_id:
-            os.unlink(staging_name, dir_fd=dir_fd)
+        captured = os.stat(capture_name, dir_fd=dir_fd,
+                           follow_symlinks=False)
     except OSError:
-        pass
+        return
+    if _stat_id(captured) == expected_id:
+        try:
+            os.unlink(capture_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return
+    _rename_noreplace(dir_fd, capture_name,
+                      staging_name)
+
+
+def _registry_exchange(dir_fd, name_a, name_b) -> bool:
+    """renameat2(RENAME_EXCHANGE) for registry installs.
+
+    The registry install exchanges the staging name
+    with the registry pathname so the displaced
+    occupant is preserved for verification instead
+    of destroyed by a replace. This is a distinct
+    operation from the page-publish exchange: it
+    swaps scratch names, never the canonical page,
+    and its failure leaves the prior registry
+    generation installed. False when the exchange
+    is unavailable or either name is absent.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (ImportError, AttributeError, OSError):
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_int, ctypes.c_char_p,
+                          ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(dir_fd, os.fsencode(name_a),
+                       dir_fd, os.fsencode(name_b), 2)
+    return result == 0
 
 
 def _registry_rewrite(dir_fd, tag, entries,
@@ -1499,6 +1574,8 @@ def _registry_rewrite(dir_fd, tag, entries,
             # leaves the proven registry untouched.
             tmp_fd = None
             staging_name = None
+            staging_id = None
+            staging_ready = False
             try:
                 try:
                     tmp_fd = os.open(
@@ -1521,6 +1598,8 @@ def _registry_rewrite(dir_fd, tag, entries,
                                 | os.O_NOFOLLOW,
                                 0o600, dir_fd=dir_fd)
                             staging_name = candidate
+                            staging_id = _stat_id(
+                                os.fstat(tmp_fd))
                             break
                         except FileExistsError:
                             continue
@@ -1529,10 +1608,13 @@ def _registry_rewrite(dir_fd, tag, entries,
                 view = memoryview(replacement)
                 while view:
                     view = view[os.write(tmp_fd, view):]
-                try:
-                    os.fsync(tmp_fd)
-                except OSError:
-                    pass
+                # A failed fsync leaves the staged
+                # bytes unverified for durability:
+                # readback proves cached bytes, not
+                # bytes a crash keeps, so the failure
+                # fails the rewrite and the prior
+                # generation stays installed.
+                os.fsync(tmp_fd)
                 if os.fstat(tmp_fd).st_size != \
                         len(replacement):
                     return False
@@ -1540,6 +1622,7 @@ def _registry_rewrite(dir_fd, tag, entries,
                 if _read_fd_limited(tmp_fd) != replacement:
                     return False
                 tmp_id = _stat_id(os.fstat(tmp_fd))
+                staging_id = tmp_id
                 if staging_name is None:
                     # Give the anonymous staging file a
                     # name from its own descriptor so
@@ -1566,45 +1649,88 @@ def _registry_rewrite(dir_fd, tag, entries,
                         follow_symlinks=False)
                     if _stat_id(named) != tmp_id:
                         return False
+                staging_ready = True
             except OSError:
                 return False
             finally:
                 if tmp_fd is not None:
                     os.close(tmp_fd)
-            # Install by swapping names, never by
-            # truncating the proven file: at every
-            # instant the registry pathname holds a
-            # complete generation. The pathname must
-            # still hold the proven occupant, or a
-            # peer's substitute would be swapped out
-            # and dropped as ours.
+                if staging_name is not None \
+                        and not staging_ready:
+                    # A named staging file left by a
+                    # failed write, readback, or stat
+                    # is neither registered nor swept
+                    # later: remove the entry this
+                    # call created, verified by the
+                    # identity recorded at creation.
+                    _registry_drop_staging(
+                        dir_fd, staging_name, staging_id)
+            # Install by exchanging names, never by
+            # truncating the proven file and never by
+            # a replace that destroys whatever the
+            # registry pathname holds at that
+            # instant: the exchange is atomic, and
+            # the displaced occupant lands under the
+            # staging name where its identity is
+            # verified before anything is retired.
+            # A peer occupant installed after the
+            # identity check, or a staging entry
+            # substituted after readback, is swapped
+            # back intact and the rewrite fails with
+            # the prior generation still in place.
             try:
                 named = os.stat(_registry_name(tag),
                                 dir_fd=dir_fd,
                                 follow_symlinks=False)
+                staged_named = os.stat(
+                    staging_name, dir_fd=dir_fd,
+                    follow_symlinks=False)
             except OSError:
-                return False
-            if _stat_id(named) != registry_id:
                 _registry_drop_staging(
                     dir_fd, staging_name, tmp_id)
                 return False
-            # The rename is atomic: the registry
-            # pathname holds the complete prior
-            # generation until the instant it holds
-            # the complete verified replacement, so
-            # a stop anywhere in the install leaves
-            # one whole generation or the other.
+            if _stat_id(named) != registry_id \
+                    or _stat_id(staged_named) != tmp_id:
+                _registry_drop_staging(
+                    dir_fd, staging_name, tmp_id)
+                return False
+            if not _registry_exchange(
+                    dir_fd, staging_name,
+                    _registry_name(tag)):
+                _registry_drop_staging(
+                    dir_fd, staging_name, tmp_id)
+                return False
             try:
-                os.replace(staging_name,
-                           _registry_name(tag),
-                           src_dir_fd=dir_fd,
-                           dst_dir_fd=dir_fd)
+                displaced = os.stat(
+                    staging_name, dir_fd=dir_fd,
+                    follow_symlinks=False)
             except OSError:
+                displaced = None
+            installed = _registry_path_bytes(dir_fd, tag)
+            if displaced is None \
+                    or _stat_id(displaced) != registry_id \
+                    or installed != replacement:
+                # What the exchange displaced is not
+                # the proven occupant, or what it
+                # installed is not the verified
+                # replacement: swap both names back
+                # so the displaced entry returns to
+                # the registry pathname and the
+                # unverified bytes stay under the
+                # staging name, never installed.
+                _registry_exchange(dir_fd, staging_name,
+                                   _registry_name(tag))
                 _registry_drop_staging(
                     dir_fd, staging_name, tmp_id)
                 return False
-            return (_registry_path_bytes(dir_fd, tag)
-                    == replacement)
+            # The displaced entry is the proven prior
+            # generation and the installed bytes are
+            # the verified replacement: retire the
+            # prior generation under the staging
+            # name, bound to its verified identity.
+            _registry_drop_staging(
+                dir_fd, staging_name, registry_id)
+            return True
         finally:
             os.close(fd)
     if not entries:
@@ -1693,7 +1819,8 @@ def _registry_prune(dir_fd, tag, input_ids=None) -> None:
     _registry_rewrite(dir_fd, tag, {
         name: entry_id
         for name, entry_id in own.items()
-        if _registry_entry_live(dir_fd, name, entry_id)},
+        if _registry_entry_reportable(
+            dir_fd, tag, name, entry_id)},
         input_ids)
 
 
@@ -1703,6 +1830,37 @@ def _registry_entry_live(dir_fd, name, entry_id) -> bool:
     except OSError:
         return False
     return _entry_matches(st, entry_id)
+
+
+def _registry_entry_reportable(dir_fd, tag, name,
+                               entry_id) -> bool:
+    """True while a record must be kept for reporting.
+
+    A capture edited after registration no longer
+    matches its recorded size and mtime, so it is
+    never deleted or auto-restored on that record —
+    but while the recorded (dev, ino) instance
+    still sits at the name as its only link, the
+    record is the reporting state that names the
+    preserved capture for manual reconciliation on
+    every retry. Dropping it strands the capture
+    unnamed; keeping it grants no deletion
+    authority, which still requires the full
+    recorded identity to match.
+    """
+    if _registry_entry_live(dir_fd, name, entry_id):
+        return True
+    if not _is_scratch_name(name, ".trash-", tag):
+        return False
+    try:
+        st = os.stat(name, dir_fd=dir_fd,
+                     follow_symlinks=False)
+    except OSError:
+        return False
+    return (stat.S_ISREG(st.st_mode)
+            and len(entry_id) >= 4
+            and _stat_id(st) == tuple(entry_id[:2])
+            and st.st_nlink <= 1)
 
 
 def _registry_drop(dir_fd, tag, name, input_ids=None) -> bool:
@@ -5035,30 +5193,83 @@ def main(argv) -> int:
                     _registry_rewrite(dir_fd, tag, {
                         name: entry_id
                         for name, entry_id in own.items()
-                        if _registry_entry_live(
-                            dir_fd, name, entry_id)},
+                        if _registry_entry_reportable(
+                            dir_fd, tag, name, entry_id)},
                         input_ids)
                 except OSError:
                     pass
                 tmp_name = None
-                for _ in range(100):
-                    # The temp name carries nothing of
-                    # the folder name: a folder near
-                    # the 255-byte component limit must
-                    # still render, and a temp name
-                    # built from it would not fit.
-                    candidate = f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
-                    try:
-                        fd = os.open(candidate,
-                                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                     0o600, dir_fd=dir_fd)
-                    except FileExistsError:
-                        continue
-                    tmp_name = candidate
-                    break
+                try:
+                    for _ in range(100):
+                        # The temp name carries nothing of
+                        # the folder name: a folder near
+                        # the 255-byte component limit must
+                        # still render, and a temp name
+                        # built from it would not fit.
+                        candidate = f".tmp-{tag}-{os.urandom(6).hex()}.tmp"
+                        try:
+                            fd = os.open(candidate,
+                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                         0o600, dir_fd=dir_fd)
+                        except FileExistsError:
+                            continue
+                        tmp_name = candidate
+                        break
+                except OSError:
+                    # Staging creation failed before
+                    # the publication try block: the
+                    # unresolved captures the sweep
+                    # collected still need their
+                    # revalidated handoff in the error
+                    # payload, collected here while
+                    # dir_fd is open exactly as the
+                    # publication failure handler does.
+                    if page_path_named \
+                            and unresolved_capture_ids:
+                        verified_unresolved = []
+                        for capture_entry, capture_id in \
+                                unresolved_capture_ids.items():
+                            try:
+                                named = os.stat(
+                                    capture_entry,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if _stat_id(named) == capture_id:
+                                verified_unresolved.append(
+                                    str(Path(page_receipt)
+                                        .parent
+                                        / capture_entry))
+                        if verified_unresolved:
+                            unresolved_captures = sorted(
+                                verified_unresolved)
+                    raise
                 if tmp_name is None:
-                    return fail(4, {"error": "cannot write page: no free temp name",
-                                    "commit_disposition": "not_installed"})
+                    payload = {
+                        "error": "cannot write page: no free temp name",
+                        "commit_disposition": "not_installed"}
+                    if page_path_named \
+                            and unresolved_capture_ids:
+                        verified_unresolved = []
+                        for capture_entry, capture_id in \
+                                unresolved_capture_ids.items():
+                            try:
+                                named = os.stat(
+                                    capture_entry,
+                                    dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if _stat_id(named) == capture_id:
+                                verified_unresolved.append(
+                                    str(Path(page_receipt)
+                                        .parent
+                                        / capture_entry))
+                        if verified_unresolved:
+                            payload["unresolved_captures"] = \
+                                sorted(verified_unresolved)
+                    return fail(4, payload)
                 staged_fd = None
                 copy_fd = None
                 tmp_id = None

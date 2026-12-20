@@ -10426,12 +10426,13 @@ class AuditPageTest(unittest.TestCase):
 
     def test_registry_rewrite_install_failure_restores_prior(self):
         # The replacement is staged and verified, but
-        # installing it fails (no atomic exchange and
-        # the rename onto the registry name raises):
-        # the proven prior registry must survive
-        # byte-for-byte — never truncated in place —
-        # and the failure must reach the caller
-        # instead of being swallowed.
+        # installing it fails (the atomic exchange is
+        # unavailable, so no name swap may destroy
+        # the occupant): the proven prior registry
+        # must survive byte-for-byte — never
+        # truncated in place — and the failure must
+        # reach the caller instead of being
+        # swallowed.
         from unittest import mock
         module = self._load_module()
         out = self.root / "audit-page"
@@ -10453,26 +10454,13 @@ class AuditPageTest(unittest.TestCase):
                                  first_id)
             registry = out / module._registry_name(tag)
             before = registry.read_bytes()
-            real_replace = os.replace
-            state = {"failed": False}
-
-            def failing_replace(src, dst, *args, **kwargs):
-                if dst == registry.name:
-                    state["failed"] = True
-                    raise OSError(
-                        "simulated install failure")
-                return real_replace(src, dst, *args, **kwargs)
-
             with mock.patch.object(
-                    module, "_rename_exchange",
-                    lambda *a, **k: False), \
-                    mock.patch.object(module.os, "replace",
-                                      failing_replace):
+                    module, "_registry_exchange",
+                    lambda *a, **k: False):
                 result = module._registry_rewrite(
                     dir_fd, tag, {second.name: second_id})
                 added = module._registry_add(
                     dir_fd, tag, second.name, second_id)
-            self.assertTrue(state["failed"])
             self.assertIs(result, False)
             self.assertIs(added, False)
             self.assertEqual(registry.read_bytes(), before)
@@ -10966,6 +10954,469 @@ class AuditPageTest(unittest.TestCase):
         self.assertTrue(seen["flags"] & os.O_NONBLOCK)
         self.assertEqual(code, 0, buf.getvalue())
 
+    def test_registry_add_evidence_registry_records_nothing(self):
+        # When the registry pathname holds a verified
+        # input, _registry_add writes no record, so it
+        # must not report success: _capture_owned frees
+        # the destination name on a True result, and an
+        # interruption would strand the capture with no
+        # registry record for the retry to discover.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        registry = out / module._registry_name(tag)
+        registry.write_text("verified evidence\n")
+        scratch = out / f".tmp-{tag}-abcdef012345.tmp"
+        scratch.write_text("scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            evidence_id = module._stat_id(os.stat(
+                registry.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            scratch_id = module._entry_id(os.stat(
+                scratch.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            added = module._registry_add(
+                dir_fd, tag, scratch.name, scratch_id,
+                {evidence_id})
+            self.assertIs(added, False)
+            self.assertEqual(registry.read_text(),
+                             "verified evidence\n")
+        finally:
+            os.close(dir_fd)
+
+    def test_drop_staging_never_unlinks_substituted_entry(self):
+        # The staging cleanup must capture the entry
+        # under a fresh name and verify it there: a
+        # same-UID writer that swaps the staging name
+        # after a pathname check must not have its
+        # entry deleted by the cleanup unlink.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        staging = out / f".tmp-{tag}-abcdef012345.tmp"
+        staging.write_text("ours\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            staging_id = module._stat_id(os.stat(
+                staging.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            real_stat = os.stat
+            state = {"swapped": False}
+
+            def swapping_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if path == staging.name \
+                        and not state["swapped"]:
+                    state["swapped"] = True
+                    os.unlink(staging.name, dir_fd=dir_fd)
+                    staging.write_text("foreign\n")
+                return st
+
+            with mock.patch.object(module.os, "stat",
+                                   swapping_stat):
+                module._registry_drop_staging(
+                    dir_fd, staging.name, staging_id)
+            if state["swapped"]:
+                self.assertTrue(staging.is_file())
+                self.assertEqual(staging.read_text(),
+                                 "foreign\n")
+            else:
+                self.assertFalse(staging.exists())
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_rewrite_fsync_failure_keeps_prior(self):
+        # A staging fsync failure means the verified
+        # replacement may not be durable; the rewrite
+        # must fail without installing it, and the
+        # named staging file must not be left behind.
+        import errno
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            real_open = os.open
+
+            def no_tmpfile(path, flags, *args, **kwargs):
+                if flags & getattr(os, "O_TMPFILE", 0):
+                    raise OSError(errno.EINVAL,
+                                  "no O_TMPFILE here")
+                return real_open(path, flags, *args,
+                                 **kwargs)
+
+            def failing_fsync(fd):
+                raise OSError("simulated fsync failure")
+
+            with mock.patch.object(module.os, "open",
+                                   no_tmpfile), \
+                    mock.patch.object(module.os, "fsync",
+                                      failing_fsync):
+                result = module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertIs(result, False)
+            self.assertEqual(registry.read_bytes(), before)
+            leftovers = [p.name for p in out.iterdir()
+                         if p.name.startswith(".tmp-")
+                         and p.name not in (first.name,
+                                            second.name)]
+            self.assertEqual(leftovers, [])
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_rewrite_short_staging_write_cleans_up(self):
+        # A named staging file whose write lands short
+        # must be removed on the failure exit: it is
+        # neither registered nor swept later.
+        import errno
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            real_open = os.open
+            real_write = os.write
+
+            def no_tmpfile(path, flags, *args, **kwargs):
+                if flags & getattr(os, "O_TMPFILE", 0):
+                    raise OSError(errno.EINVAL,
+                                  "no O_TMPFILE here")
+                return real_open(path, flags, *args,
+                                 **kwargs)
+
+            def swallowing_write(fd, data):
+                if len(data) > 64:
+                    return len(data)
+                return real_write(fd, data)
+
+            with mock.patch.object(module.os, "open",
+                                   no_tmpfile), \
+                    mock.patch.object(module.os, "write",
+                                      swallowing_write):
+                result = module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertIs(result, False)
+            self.assertEqual(registry.read_bytes(), before)
+            leftovers = [p.name for p in out.iterdir()
+                         if p.name.startswith(".tmp-")
+                         and p.name not in (first.name,
+                                            second.name)]
+            self.assertEqual(leftovers, [])
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_install_never_displaces_unverified(self):
+        # Installing the verified replacement must
+        # preserve whatever the install displaces: a
+        # peer occupant swapped onto the registry
+        # pathname, or a substituted staging entry,
+        # must leave the prior generation (or the
+        # peer's entry) intact instead of being
+        # overwritten by unchecked bytes.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            real_exchange = module._registry_exchange
+            state = {"swapped": False}
+
+            def swapping_exchange(fd, name_a, name_b):
+                if not state["swapped"]:
+                    state["swapped"] = True
+                    os.unlink(registry.name,
+                              dir_fd=dir_fd)
+                    registry.write_text("peer bytes\n")
+                return real_exchange(fd, name_a, name_b)
+
+            with mock.patch.object(
+                    module, "_registry_exchange",
+                    swapping_exchange):
+                result = module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertTrue(state["swapped"])
+            self.assertIs(result, False)
+            self.assertEqual(registry.read_text(),
+                             "peer bytes\n")
+            self.assertNotEqual(registry.read_bytes(),
+                                before)
+        finally:
+            os.close(dir_fd)
+
+    def test_registry_install_rejects_substituted_staging(self):
+        # A staging entry substituted after readback
+        # must not be installed: the prior registry
+        # generation stays byte-for-byte intact.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            real_exchange = module._registry_exchange
+            state = {"swapped": False}
+
+            def swapping_exchange(fd, name_a, name_b):
+                if not state["swapped"]:
+                    state["swapped"] = True
+                    staging = out / name_a
+                    os.unlink(name_a, dir_fd=dir_fd)
+                    staging.write_text("unchecked\n")
+                return real_exchange(fd, name_a, name_b)
+
+            with mock.patch.object(
+                    module, "_registry_exchange",
+                    swapping_exchange):
+                result = module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertTrue(state["swapped"])
+            self.assertIs(result, False)
+            self.assertEqual(registry.read_bytes(), before)
+        finally:
+            os.close(dir_fd)
+
+    def test_prune_keeps_reporting_record_for_edited_capture(self):
+        # A capture edited after registration no
+        # longer matches its recorded size/mtime, so
+        # it must never be deleted or auto-restored —
+        # but its record is the only reporting state
+        # naming it for manual reconciliation, and
+        # pruning must keep that record across
+        # retries instead of stranding the capture.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        capture.write_text("predecessor\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            capture_id = module._entry_id(os.stat(
+                capture.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag,
+                                 capture.name, capture_id)
+            capture.write_text(
+                "predecessor\npublisher correction\n")
+            module._registry_prune(dir_fd, tag)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {capture.name: capture_id})
+            module._registry_prune(dir_fd, tag)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {capture.name: capture_id})
+            self.assertTrue(capture.is_file())
+        finally:
+            os.close(dir_fd)
+
+    def test_header_only_registry_is_not_adopted_or_retired(self):
+        # An existing header-only file carries no
+        # authenticated segment, so nothing proves
+        # this tool created it: it must not be
+        # retired as an owned empty registry, and
+        # new records register in their own
+        # authenticated segment after its bytes.
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        registry = out / module._registry_name(tag)
+        header = f"# audit-page registry {tag}\n"
+        registry.write_text(header)
+        scratch = out / f".tmp-{tag}-abcdef012345.tmp"
+        scratch.write_text("scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            module._registry_rewrite(dir_fd, tag, {})
+            self.assertTrue(registry.is_file())
+            self.assertEqual(registry.read_text(), header)
+            scratch_id = module._entry_id(os.stat(
+                scratch.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            added = module._registry_add(
+                dir_fd, tag, scratch.name, scratch_id)
+            self.assertIs(added, True)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {scratch.name: scratch_id})
+        finally:
+            os.close(dir_fd)
+
+    def test_two_retries_keep_reporting_unresolved_capture(self):
+        # The unresolved-capture handoff must survive
+        # failed retries: each failed retry's registry
+        # rewrite must not drop the edited capture's
+        # record, or the next retry strands the
+        # preserved correction unnamed while the
+        # canonical slot stays empty.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        out = self.page.parent
+        tag = module._scratch_tag("eia-audit.md")
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        self.plant_registry(out, tag, [capture.name])
+        capture.write_bytes(
+            capture.read_bytes() + b"publisher correction\n")
+
+        def failing_publish(*args, **kwargs):
+            raise OSError("simulated publish failure")
+
+        def failing_link_into(fd, name, dir_fd,
+                               expected_id):
+            raise OSError("simulated publish failure")
+
+        for _ in range(2):
+            with mock.patch.dict(os.environ,
+                                 {"AUDIT_PAGE_WORK_ROOT":
+                                  str(self.root)}), \
+                    mock.patch.object(
+                        module, "_publish_replacement",
+                        failing_publish), \
+                    mock.patch.object(
+                        module, "_link_fd_into",
+                        failing_link_into), \
+                    contextlib.redirect_stdout(
+                        io.StringIO()) as buf:
+                code = module.main(["run.py", "eia-audit"])
+            self.assertEqual(code, 4, buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(
+                payload.get("unresolved_captures"),
+                [str(capture)])
+            self.assertTrue(capture.is_file())
+            self.assertFalse(self.page.exists())
+        result = self.run_tool("eia-audit")
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt.get("unresolved_captures"),
+                         [str(capture)])
+
+    def test_staging_creation_failure_names_unresolved(self):
+        # A page-temp creation failure (ENOSPC)
+        # happens before the publication try block,
+        # but the error payload must still name the
+        # unresolved captures the sweep collected,
+        # revalidated while the directory descriptor
+        # is open.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        out = self.page.parent
+        tag = module._scratch_tag("eia-audit.md")
+        capture = out / f".trash-{tag}-abcdef012345.tmp"
+        os.rename(self.page, capture)
+        self.plant_registry(out, tag, [capture.name])
+        capture.write_bytes(
+            capture.read_bytes() + b"publisher correction\n")
+        real_open = os.open
+        state = {"fired": False}
+
+        def enospc_open(path, flags, *args, **kwargs):
+            if isinstance(path, str) \
+                    and path.startswith(".tmp-") \
+                    and flags & os.O_CREAT \
+                    and flags & os.O_EXCL \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise OSError(errno.ENOSPC,
+                              "simulated ENOSPC")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT":
+                              str(self.root)}), \
+                mock.patch.object(module.os, "open",
+                                  enospc_open), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["fired"])
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload.get("unresolved_captures"),
+                         [str(capture)])
 
 
 if __name__ == "__main__":
