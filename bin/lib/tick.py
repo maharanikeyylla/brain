@@ -3105,6 +3105,19 @@ def resume(deadline: float) -> list[Json]:
     budget (TEENY_TICK_BUDGET_SECS) the rest are kept unsent for the next."""
     items = _load_deferred()
     if not items:
+        if _orphan_unreadable:
+            # No visible work is queued, but the
+            # orphan file cannot be read: terminal
+            # records may stand in it unreplayed,
+            # and that missing outcome is reported
+            # instead of passing as a clean empty
+            # beat. A missing orphan file stays
+            # silent — only an unreadable one
+            # reaches this diagnostic.
+            return [{"do": "deferred_queue", "status": "error", "intent": {},
+                     "result": {"error": "terminal-orphans.json cannot be read; "
+                                          "its terminal records could not be "
+                                          "replayed and were left standing"}}]
         return []
     # An unreadable orphan file may hide a
     # terminal record beside an undecided copy:
@@ -3131,6 +3144,15 @@ def resume(deadline: float) -> list[Json]:
         # below must not re-report it as unsent.
         charged_this_attempt = False
         dispatched = False
+        # A charge an earlier beat spent on a
+        # create whose dispatch never started
+        # (a deadline skip or preview retained
+        # it counted): a terminal pre-dispatch
+        # refusal this beat releases it exactly
+        # as it releases a charge this attempt
+        # made. Captured before the pre-send
+        # checkpoint retires the flag.
+        charge_unused_before = bool(item.get("charge_unused"))
         # Whether the consume write removed this
         # item from the durable queue. A refusal
         # raised before it (expiry, route
@@ -3507,6 +3529,18 @@ def resume(deadline: float) -> list[Json]:
                 # rehearsal could not have posted.
                 item = {**item, "op": op,
                         **({"counted": True} if counted else {})}
+                # Dispatch may start from this
+                # checkpoint: a charge retained
+                # unused by an earlier skip is
+                # spent by the send that follows,
+                # so the flag retires here. A
+                # skip decided after this save
+                # sets it again on the kept item;
+                # a stop after this save leaves
+                # may_have_published standing, so
+                # no later refusal releases a
+                # charge a send may have used.
+                item.pop("charge_unused", None)
                 if settled_unsent:
                     # The ledger settled the earlier
                     # attempt as unsent this beat: that
@@ -3632,6 +3666,18 @@ def resume(deadline: float) -> list[Json]:
                         kept_item["may_have_published"] = True
                     else:
                         kept_item.pop("may_have_published", None)
+                    if do == "open_issue" and counted and not create_uncertain \
+                            and not may_before:
+                        # The counted charge paid for
+                        # no dispatch: it stands
+                        # unused beside the kept
+                        # item, so a later beat's
+                        # terminal pre-dispatch
+                        # refusal releases the slot
+                        # instead of leaving the day
+                        # counting a create the hand
+                        # never saw.
+                        kept_item["charge_unused"] = True
                 kept.append(kept_item)
             else:
                 if paced and paced.get("deadline_skip"):
@@ -3682,6 +3728,14 @@ def resume(deadline: float) -> list[Json]:
                                          "kept": "a rehearsal preview settles no live create"})
                     kept_item = {**item, "op": op,
                                  **({"counted": True} if counted else {})}
+                    if counted and not create_uncertain:
+                        # The preview sent nothing:
+                        # the standing charge paid
+                        # for no dispatch and stands
+                        # unused, releasable by a
+                        # later terminal
+                        # pre-dispatch refusal.
+                        kept_item["charge_unused"] = True
                     if create_uncertain:
                         kept_item["may_have_published"] = True
                     else:
@@ -3754,10 +3808,12 @@ def resume(deadline: float) -> list[Json]:
                                                  "the queue was left unchanged"}})
             break
         except (KeyError, ValueError) as exc:
-            if charged_this_attempt and not dispatched and do == "open_issue" \
-                    and not create_uncertain:
-                # This attempt charged the admission
-                # and the refusal is terminal before
+            if (charged_this_attempt or charge_unused_before) and not dispatched \
+                    and do == "open_issue" and not create_uncertain:
+                # The admission stands charged —
+                # by this attempt, or retained
+                # unused by an earlier skip — and
+                # the refusal is terminal before
                 # dispatch started: the slot returns,
                 # so the day never counts a create
                 # the hand never saw. A dispatched
@@ -4014,7 +4070,7 @@ def resume(deadline: float) -> list[Json]:
         results.append({"do": "deferred_queue", "status": "error", "intent": {},
                         "result": {"error": "terminal-orphans.json cannot be read; "
                                              f"{held_unreadable} undecided deferred item(s) "
-                                             "were held unsent and the queue was left unchanged"}})
+                                             "were held unsent"}})
     return results
 
 
@@ -4959,7 +5015,24 @@ def _beat(deadline: float) -> Json:
         rhythm.spent_once(_sent_keys(resumed) + rhythm.owed_charges(),
                           keep=_terminal_charge_keys() + sorted(_INLINE_CHARGED))
     except OSError:
-        pass  # accounting failure never aborts the beat; the keys charge on a later pass
+        # The charge save failed: the keys are
+        # persisted as owed so a later beat
+        # retries them, instead of dying with
+        # this beat — a replay result whose
+        # terminal writes already failed has no
+        # other checkpoint to charge from. If
+        # the owed write fails too, the
+        # accounting failure is recorded beside
+        # the results; the sends themselves
+        # stand unchanged either way.
+        try:
+            rhythm.owe_charges(_sent_keys(resumed) + rhythm.owed_charges())
+        except OSError:
+            resumed = [*resumed,
+                       {"do": "deferred_queue", "status": "error", "intent": {},
+                        "result": {"error": "the beat's charges could not be "
+                                            "recorded or kept as owed; the "
+                                            "sent results above stand"}}]
     more: Json = {"resumed": resumed} if resumed else {}
     dispatched = dispatch()
     if dispatched:

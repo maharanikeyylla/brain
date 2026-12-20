@@ -5241,6 +5241,38 @@ class HealthTest(unittest.TestCase):
         self.assertTrue(out.get("undo_owed"))
         self.assertIn("undo_owed", alarm)
 
+    def test_the_immediate_repair_re_reads_fresh_before_reopening(self):
+        # The history check passes, but the fresh
+        # re-read after it shows a different
+        # closed_at: a replacement closure landed
+        # between the confirmation read and the
+        # reopen, and reopening by number would
+        # undo it. The immediate repair must meet
+        # the same fresh standing check the saved
+        # undo meets, and keep the obligation.
+        alarm = {"issue": 41, "ref": f"outage:{int(T0)}", "first_failed_at": T0,
+                 "recovery_commented": True}
+        expected = f"Teeny's model is not answering (since {health._when(T0)})"
+        standing = {"state": "open", "title": expected}
+        after = {"state": "closed", "title": "Another incident entirely",
+                 "closed_at": "2026-11-11T12:15:00Z"}
+        fresh = {"state": "closed", "title": "Another incident entirely",
+                 "closed_at": "2026-11-11T12:20:00Z"}
+        api = mock.Mock()
+        api.issue.side_effect = [standing, standing, after, fresh]
+        api.call.return_value = [{"event": "closed",
+                                  "created_at": "2026-11-11T12:15:00Z"}]
+        from teeny_hands.gh.client import GitHubApi
+        with mock.patch.object(GitHubApi, "from_settings", return_value=api), \
+                mock.patch.object(health.gh, "close_issue",
+                                  return_value={"closed_issue": "tiny-terminal/brain",
+                                                "closed_title": "Another incident entirely",
+                                                "closed_at": "2026-11-11T12:15:00Z"}):
+            out = health._close_issue(alarm, "Closing.")
+        api.reopen_issue.assert_not_called()
+        self.assertTrue(out.get("undo_owed"))
+        self.assertIn("undo_owed", alarm)
+
     def test_an_already_reopened_witness_close_ends_superseded(self):
         # The confirmation read shows the repurposed
         # issue open again: nothing is owed a reopen,
@@ -5414,7 +5446,11 @@ class HealthTest(unittest.TestCase):
         after = {"state": "closed", "title": "Another incident entirely",
                  "closed_at": "2026-11-11T12:15:00Z"}
         api = mock.Mock()
-        api.issue.side_effect = [standing, standing, after]
+        # The fourth read is the fresh standing
+        # re-read after the history check: the
+        # same closure still stands, so the
+        # reopen proceeds.
+        api.issue.side_effect = [standing, standing, after, after]
         # The first compensating reopen verifies
         # the standing closure against the event
         # history before dispatch: a readable

@@ -2441,6 +2441,44 @@ class TickTest(unittest.TestCase):
         self.assertEqual(queued[0].get("rule"), "open_not_sent")
         self.assertNotIn("may_have_published", queued[0])
 
+    def test_an_unused_charge_from_a_deadline_skip_is_released_at_expiry(self):
+        # A deadline skip retained a counted create
+        # whose dispatch never started: the kept
+        # item carries charge_unused, and the next
+        # beat's expiry refusal — raised before any
+        # new charge — releases the slot instead of
+        # leaving the day counting a create the
+        # hand never saw.
+        item = self.held_issue(T0)
+        op = self.tick_module._issue_op(item["tick"], item["n"], item["intent"])
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "charge_unused": True}])
+        self.at(3610)
+        with mock.patch.object(self.tick_module, "_send") as send:
+            got = self.tick_module.resume(time.monotonic() + 60)
+        send.assert_not_called()
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertFalse(self.tick_module._admission_charged(op))
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 0})
+
+    def test_an_unreadable_orphan_file_with_an_empty_queue_is_reported(self):
+        # The orphan file cannot be read and no
+        # other work is queued: resume must still
+        # report the unreadable terminal records
+        # instead of returning a clean empty pass.
+        self.tick_module = _tick_module()
+        patcher = mock.patch.object(self.tick_module, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        orphan = self.tick_module._orphan_path()
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        orphan.write_text("not json")
+        got = self.tick_module.resume(time.monotonic() + 60)
+        self.assertEqual([(r["do"], r["status"]) for r in got],
+                         [("deferred_queue", "error")])
+        self.assertIn("terminal-orphans.json cannot be read",
+                      got[0]["result"]["error"])
+
     def test_a_reply_whose_hold_expires_during_the_checkpoint_is_refused(self):
         # The consume write crosses both the beat
         # deadline and the reply's hold expiry:

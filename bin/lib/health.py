@@ -2506,6 +2506,44 @@ def _reopened_after(api: Any, owner: str, name: str, number: int, closed_at: str
     return None
 
 
+def _replacement_closure(api: Any, owner: str, name: str, number: int,
+                         closed_at: str) -> bool | None:
+    """Whether the issue's events carry a closure
+    other than the named one: True when a second
+    closed event stands at or after the named
+    closure's stamp (a reclose inside its own
+    second counts — the named closure is the
+    first closed event at that stamp), False
+    when the whole history reads with only the
+    named closure, None when nothing is proven."""
+    owed_stamp = _iso_stamp(closed_at)
+    if owed_stamp is None:
+        return None
+    same_second = 0
+    for page in range(1, 101):
+        try:
+            got = api.call("GET", api._path("repos", owner, name, "issues", str(number), "events"),
+                           query=(("per_page", "100"), ("page", str(page))))
+        except Exception:  # noqa: BLE001 - unreadable proves nothing
+            return None
+        if not isinstance(got, list):
+            return None
+        for event in got:
+            if isinstance(event, Mapping) and event.get("event") == "closed":
+                stamp = _iso_stamp(event.get("created_at"))
+                if stamp is None:
+                    return None
+                if stamp > owed_stamp:
+                    return True
+                if stamp == owed_stamp:
+                    same_second += 1
+                    if same_second > 1:
+                        return True
+        if len(got) < 100:
+            return False
+    return None
+
+
 def _issue_rename_verdict(repo: str, number: int, raw_name: str, styled_name: str,
                           since_stamp: str, current_title: str) -> str:
     """What the issue's rename history proves:
@@ -4095,6 +4133,19 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                                    " confirm whether the close is still owed"}
                         alarm.pop("close_ambiguity_operator", None)
     owed = alarm.get("undo_owed")
+    if isinstance(owed, Mapping) and owed.get("operator") and not hand.dry_run():
+        # A reopen already landed, but its
+        # settlement found a replacement closure
+        # in the history: whether it undid the
+        # right closure is an operator's call, and
+        # no standing read retires the obligation
+        # before they make it.
+        return {"retitled": True, "undo_owed": True,
+                "issue_error": "the alarm issue was retitled for another incident "
+                               "as its recovery close landed; it was reopened, "
+                               "but a later closure stands in its history, so "
+                               "whether the reopen undid the right closure "
+                               "stays owed for an operator to settle"}
     if isinstance(owed, Mapping) and not hand.dry_run():
         # A compensating reopen owed from an
         # earlier confirmed wrong close: retry it
@@ -4556,6 +4607,32 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                                                else "the alarm issue was retitled for another incident "
                                                "as its recovery close landed, and reopening it "
                                                "could not be confirmed"}
+                    # The history check alone never
+                    # authorizes this reopen: the
+                    # standing closure is re-read
+                    # fresh after it, exactly as the
+                    # saved undo's retry re-reads —
+                    # a replacement closure the
+                    # history read could not see (its
+                    # events lagging, or a reclose
+                    # inside the witness's second)
+                    # shows here as a different
+                    # closed_at or title, and
+                    # reopening by number would undo
+                    # it. Anything unverifiable keeps
+                    # the obligation.
+                    try:
+                        fresh = api.issue(owner, name, int(number))
+                    except Exception:  # noqa: BLE001 - unverifiable: the obligation stands
+                        fresh = None
+                    if not (isinstance(fresh, Mapping) and fresh.get("state") == "closed"
+                            and fresh.get("title") == witness_title
+                            and fresh.get("closed_at") == witness_at):
+                        alarm["close_superseded_by_retitle"] = True
+                        return {"retitled": True, "undo_owed": True,
+                                "issue_error": "the alarm issue was retitled for another incident "
+                                               "as its recovery close landed, and reopening it "
+                                               "could not be confirmed"}
                     try:
                         reply = api.reopen_issue(owner, name, int(number))
                     except Exception:  # noqa: BLE001 - the wrong close is reported either way
@@ -4575,6 +4652,41 @@ def _close_issue(alarm: Json, comment: str, checkpoint: Callable[[], None] | Non
                         alarm["close_superseded_by_retitle"] = True
                         return {"retitled": True, "undo_owed": True,
                                 "issue_error": "the alarm issue was retitled for another incident "
+                                               "as its recovery close landed, and reopening it "
+                                               "could not be confirmed"}
+                    # Settlement: the history is read
+                    # once more before the undo
+                    # retires. A replacement closure
+                    # the pre-reopen reads could not
+                    # see (events lagging behind a
+                    # same-second reclose) stands in
+                    # the history now, and this
+                    # reopen may have undone an
+                    # operator's closure instead of
+                    # the witnessed one: the
+                    # obligation stays, marked for an
+                    # operator, instead of retiring
+                    # as settled. An unreadable
+                    # history keeps the obligation
+                    # for the next check's standing
+                    # read to settle.
+                    replacement = _replacement_closure(api, owner, name, int(number),
+                                                       str(witness_at))
+                    if replacement is not False:
+                        if replacement:
+                            alarm["undo_owed"] = {**alarm["undo_owed"], "operator": True} \
+                                if isinstance(alarm.get("undo_owed"), Mapping) else alarm.get("undo_owed")
+                        alarm["close_superseded_by_retitle"] = True
+                        if checkpoint is not None:
+                            checkpoint()
+                        return {"retitled": True, "undo_owed": True,
+                                "issue_error": "the alarm issue was retitled for another incident "
+                                               "as its recovery close landed; it was reopened, "
+                                               "but a later closure stands in its history, so "
+                                               "whether the reopen undid the right closure "
+                                               "stays owed for an operator to settle"
+                                               if replacement else
+                                               "the alarm issue was retitled for another incident "
                                                "as its recovery close landed, and reopening it "
                                                "could not be confirmed"}
                     # The reopen stands confirmed: the
