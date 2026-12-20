@@ -477,14 +477,15 @@ class DeliverTest(Fixture):
         self.assertEqual(self.gh.writes(), [])
 
     def test_an_issue_the_hand_did_not_send_is_not_delivered(self):
-        # The hand could not record its intent and sent
-        # nothing: the digest is not delivered, so the
+        # The hand could not claim the send (its ledger
+        # write rolled back) and sent nothing: the digest
+        # is not delivered, so the
         # next run files it instead of this one reporting
         # a send that never happened.
         from unittest import mock
 
         self.github()
-        with mock.patch.object(digest.gh_actions, "_record_intent", return_value=False):
+        with mock.patch.object(digest.gh_actions, "_claim_create_send", return_value=("ledger_unavailable", {})):
             code, out = self.run_main()
         got = json.loads(out)
         self.assertEqual((code, got["sent"]), (1, None))

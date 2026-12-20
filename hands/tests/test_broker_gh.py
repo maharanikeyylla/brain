@@ -1168,8 +1168,10 @@ class GhClientTest(GhCase):
         self.start()
         header = self.as_tool("outage-asks")
         name, _, token = header.partition(":")
+        ready = (self.home / ".broker-ready").read_text().split()
         env = {"TEENY_BOX": name, "TEENY_BOX_TOKEN": token,
-               "TEENY_BROKER_URL": (self.home / ".broker-url").read_text().strip()}
+               "TEENY_BROKER_URL": (self.home / ".broker-url").read_text().strip(),
+               "TEENY_BROKER_INSTANCE": f"{ready[1]}:{ready[2]}"}
         proc = self.client("gh", "whoami", env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         # The mind rewrites the url file; the same

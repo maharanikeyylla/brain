@@ -227,6 +227,11 @@ class HealthTest(unittest.TestCase):
             "Teeny's playbook drafts fail on the model provider (since 2026-11-11 12:00 UTC)",
             "Teeny's memory has no embeddings (since 2026-11-11 12:00 UTC)",
         ]
+        for book in ("self-improve", "moltbook-daily", "moltbook-general"):
+            for runs in (2, 3, 4, 5):
+                for off in (-60 - 2 * 86400, -60 - 86400, -60, -2 * 86400, -86400, 0):
+                    candidates.append(
+                        f"Teeny's playbook {book} has failed {runs} runs in a row (since {health._when(T0 + off)})")
         for issues in (ISSUES, "/repos/tiny-terminal/other/issues"):
             for number in (41, 42, 43, 44, 45):
                 path = f"{issues}/{number}"

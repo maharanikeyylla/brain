@@ -3147,11 +3147,17 @@ class LastGoodQueueRepairTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.good)
         shared = json.loads((self.queue_dir / "deferred.json").read_text())
-        self.assertEqual([(item["do"], item["tick"]) for item in shared], [("post_x", "t3")])
+        # The undecided post_x is a held publication:
+        # it fences with the creates, because the
+        # older reader would dispatch it before ever
+        # checking its hold's age.
+        self.assertEqual([(item["do"], item["tick"]) for item in shared], [])
         fenced = json.loads((self.queue_dir / "deferred-fenced.json").read_text())
-        self.assertEqual(sorted(item["tick"] for item in fenced), ["t1", "t2", "t4"])
+        self.assertEqual(sorted(item["tick"] for item in fenced), ["t1", "t2", "t3", "t4"])
         moved = next(item for item in fenced if item["tick"] == "t4")
         self.assertEqual(moved["do"], "open_issue_fenced")
+        held = next(item for item in fenced if item["tick"] == "t3")
+        self.assertEqual(held["do"], "post_x")
 
     def test_an_unreadable_queue_keeps_the_older_tick_stopped(self):
         # The fenced file cannot be read: the merge cannot

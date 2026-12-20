@@ -1,7 +1,7 @@
 {
   "method": "openhuman.inference_update_model_settings",
   "call_sites": [
-    "bin/lib/health.py:1228",
+    "bin/lib/health.py:6710",
     "bin/lib/model_window.py:135",
     "bin/lib/model_windows.sh:108",
     "bin/lib/model_windows.sh:114",

@@ -21,10 +21,10 @@ Run it from the repository root with your shell (exec) tool: `hands/gh <verb> [f
 
 ## Side effects
 
-- Acting (side effects in the world, each goes through the guard and the caps): create-repo; push; open-pr; comment; fork; open-issue; close-issue
+- Acting (side effects in the world, each goes through the guard and the caps): create-repo; push; open-pr; comment; fork; open-issue; create-outcome; close-issue
 - Job (writes state or calls the core): none
 - Operator only (never call): none
-- Read only: whoami; repo OWNER/REPO; issues OWNER/REPO [--label L] [--max N]; pr OWNER/REPO NUMBER; contributing OWNER/REPO; checks OWNER/REPO NUMBER; activity [--days N]; notifications [--max N]
+- Read only: whoami; repo OWNER/REPO; issues OWNER/REPO [--label L] [--max N] [--creator LOGIN] [--compact] [--all]; pr OWNER/REPO NUMBER; contributing OWNER/REPO; checks OWNER/REPO NUMBER; activity [--days N]; notifications [--max N]
 
 ## Verbs
 
@@ -32,7 +32,7 @@ Run it from the repository root with your shell (exec) tool: `hands/gh <verb> [f
 |---|---|---|
 | `whoami` | R | The token's account, and whether it `matches` `GITHUB_USER`. |
 | `repo OWNER/REPO` | R | One repository (cached 10 minutes). |
-| `issues OWNER/REPO [--label L] [--max N]` | R | Open issues, pull requests left out (10 minutes). |
+| `issues OWNER/REPO [--label L] [--max N] [--creator LOGIN] [--compact] [--all]` | R | Open issues, pull requests left out (10 minutes). |
 | `pr OWNER/REPO NUMBER` | R | One pull request (5 minutes). |
 | `contributing OWNER/REPO` | R | Reads `AI_POLICY.md`, `CONTRIBUTING.md` and `CODE_OF_CONDUCT.md` (root, `.github/`, `docs/`) and says whether the project forbids AI-, LLM- or bot-made contributions: `{forbids_ai, verdict: forbids\|allows\|silent, files, evidence}`. |
 | `checks OWNER/REPO NUMBER` | R | A pull request's `state`, `merged`, head ref and sha, and the check runs on its head by name: `red` (failure, timed out, cancelled, action required), `pending` and `green`. |
@@ -42,14 +42,15 @@ Run it from the repository root with your shell (exec) tool: `hands/gh <verb> [f
 | `open-pr` | A | `{repo, head, base, title, body}`. |
 | `comment` | A | `{repo, number, body}`. |
 | `fork` | A | `{repo}`, somebody else's. |
-| `open-issue` | A | `{repo, title, body, labels?}`. |
-| `close-issue` | A | `{repo, number, comment?}`, on an own repo only: the comment first, then the issue closed as completed. |
+| `open-issue` | A | `{repo, title, body, labels?, not_after?, op?}`. |
+| `create-outcome` | A | `{repo, nonce, title?}`. |
+| `close-issue` | A | `{repo, number, comment?, survivor?, expect_title_prefix?, expect_creator?, reopen_owed?, close_not_before?, close_not_after?, recovery_owner?, recovery_nonce?}`, on an own repo only. |
 | `notifications [--max N]` | R | What `ingest` read, newest first, and what became of each (`offered`, `held`, `skipped`, with why). |
 
 Kinds: R = read: no side effect beyond its read cache; A = acting: posts, sends, pays or opens something in the world; O = operator-only: the operator runs it, never you; J = job: writes state or calls the core, says nothing to anyone; scheduled jobs run it, you do not.
 
 Verbs named in the hand's source: `activity`, `checks`, `contributing`, `ingest`, `issues`, `notifications`, `pr`, `repo`, `whoami`.
 
-Flags named in the hand's source: `--days`, `--label`, `--max`.
+Flags named in the hand's source: `--all`, `--compact`, `--creator`, `--days`, `--label`, `--max`.
 
 For one verb's exact flags, run `hands/gh <verb> --help` (never put a VAR= in front of a command: the shell refuses it, and DRY_RUN is not yours to set). The full account is in docs/hands.md.

@@ -130,11 +130,18 @@ class MemoryAlarmTest(unittest.TestCase):
         self.gh.route("PATCH", f"{ISSUES}/41", {"message": "server error"}, status=500)
         out = health.check()
         self.assertEqual(out["memory_alarm"], "closing")
-        self.assertEqual(self.state()["memory_alarm"]["issue"], 41)
+        # The alarm slot freed at the recovery
+        # transition; the retained recovery record
+        # still carries the issue number the retry
+        # needs, so the close is not lost.
+        self.assertIsNone(self.state()["memory_alarm"])
+        (recovery,) = self.state()["memory_recovery"].values()
+        self.assertEqual(recovery["issue"], 41)
         self.at(3 * QUARTER)
         self.gh.route("PATCH", f"{ISSUES}/41", {"number": 41, "state": "closed"})
         self.assertEqual(health.check()["memory_alarm"], "cleared")
         self.assertIsNone(self.state()["memory_alarm"])
+        self.assertIsNone(self.state()["memory_recovery"])
         recovered = [s for s in self.inbox() if s["kind"] == "recovered" and s["ref"].startswith("memory:")]
         self.assertEqual(len(recovered), 1)
 

@@ -170,11 +170,12 @@ class RevertTest(RollbackScratch):
         self.assertEqual(len(self.guard.calls), 1)
 
     def test_an_issue_the_hand_did_not_send_is_tried_again_next_run(self):
-        # The hand could not record its intent and sent
-        # nothing: no revert is recorded, so the next
-        # sweep still owes the issue.
+        # The hand could not claim the send (its ledger
+        # write rolled back) and sent nothing: no revert
+        # is recorded, so the next sweep still owes the
+        # issue.
         self.bad()
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             out = rollback.check()
         self.assertIn("not sent", out["reverts"][0]["error"])
         self.assertEqual(self.rows("deploy_revert"), [])
@@ -189,7 +190,7 @@ class RevertTest(RollbackScratch):
         # unnotified bad deploy stays eligible for the
         # revert sweep past the hold's window.
         self.bad()
-        with mock.patch("teeny_hands.gh.actions._record_intent", return_value=False):
+        with mock.patch("teeny_hands.gh.actions._claim_create_send", return_value=("ledger_unavailable", {})):
             rollback.check()
         self.assertEqual(self.rows("deploy_revert"), [])
         self.at(rollback.ROLLBACK_BLOCK_HOURS * 3600 + 600)
