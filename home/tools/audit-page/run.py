@@ -984,69 +984,159 @@ def _registry_render(dir_fd, tag, entries) -> bytes:
     return body + f"# mac {mac}\n".encode("utf-8")
 
 
-def _registry_header_entries(data: bytes, tag: str,
-                             dir_fd=None):
-    """Entries of a registry this tool created, or None.
+def _registry_parse(data: bytes, tag: str, dir_fd=None):
+    """Segment parse of registry bytes, or None.
 
-    Deletion authority needs provenance stronger than
-    record format: only a registry carrying the header
-    this tool writes at creation, with every following
-    line a well-formed record for this tag, proves the
-    records are this tool's own. A file that merely
-    parses as records — legacy format or otherwise —
-    is workspace content, and workspace content never
-    authorizes deleting a different entry. When
-    dir_fd is given (the sweep's deletion authority),
-    the registry must also carry a valid MAC under
-    the key held outside the output directory: the
-    header is forgeable by anyone who can write the
-    output directory, the MAC is not.
+    A registry is a header segment followed by
+    optional appended segments, each segment a run
+    of records closed by its MAC line. A segment
+    proves its records only when its MAC verifies
+    under the key held outside the output
+    directory; a segment without a valid MAC
+    (planted, legacy, or forged) proves nothing
+    and its bytes are workspace content. None
+    means the bytes are not a well-formed
+    registry at all: no header, a malformed
+    record line, or a malformed MAC trailer
+    (rejected before compare_digest, which raises
+    TypeError on non-ASCII input). The result
+    carries the proven entries (valid segments
+    only, later segments winning), whether any
+    record-bearing segment is unproven, and
+    whether the file is proven whole — every
+    record-bearing segment valid, or header-only
+    empty, which is the state this tool creates
+    before its first render.
     """
     lines = [line for line in
              data.decode("utf-8", "replace").splitlines()
              if line.strip()]
     if not lines or lines[0] != f"# audit-page registry {tag}":
         return None
-    mac = None
-    record_lines = lines[1:]
-    if record_lines and record_lines[-1].startswith("# mac "):
-        mac = record_lines[-1][len("# mac "):].strip()
-        record_lines = record_lines[:-1]
-    entries = {}
-    for line in record_lines:
-        parts = line.split()
-        entry_id = _registry_record_id(parts)
-        if entry_id is None:
-            return None
-        if not any(_is_scratch_name(parts[0], prefix, tag)
-                   for prefix in (".tmp-", ".trash-", ".bak-")):
-            return None
-        entries[parts[0]] = entry_id
+    segments = []
+    record_lines = []
+    segment_lines = []
+    is_segment = False
+
+    def finish(mac):
+        segments.append((list(record_lines),
+                         list(segment_lines), mac,
+                         is_segment))
+
+    for line in lines[1:]:
+        if line == "# segment":
+            finish(None)
+            record_lines = []
+            segment_lines = []
+            is_segment = True
+        elif line.startswith("# mac "):
+            finish(line[len("# mac "):].strip())
+            record_lines = []
+            segment_lines = []
+            is_segment = True
+        else:
+            parts = line.split()
+            if _registry_record_id(parts) is None:
+                return None
+            if not any(_is_scratch_name(parts[0], prefix, tag)
+                       for prefix in (".tmp-", ".trash-",
+                                      ".bak-")):
+                return None
+            record_lines.append(line)
+            segment_lines.append(parts)
+    finish(None)
+    key = _record_key(create=False) \
+        if dir_fd is not None else None
+    workspace = _record_workspace_id(dir_fd) \
+        if dir_fd is not None else None
+    proven = {}
+    all_entries = {}
+    unproven_records = False
+    for rec_lines, rec_parts, mac, appended in segments:
+        entries = {parts[0]: _registry_record_id(parts)
+                   for parts in rec_parts}
+        all_entries.update(entries)
+        if not entries:
+            continue
+        valid = False
+        if mac is not None:
+            if len(mac) != 64 or any(
+                    char not in "0123456789abcdef"
+                    for char in mac):
+                return None
+            if key is not None:
+                if appended:
+                    body = ("segment\n" + "\n".join(
+                        rec_lines) + "\n").encode("utf-8")
+                else:
+                    body = ("\n".join(
+                        [lines[0]] + rec_lines)
+                        + "\n").encode("utf-8")
+                expected = _registry_mac(
+                    key, tag, workspace, body)
+                valid = hmac.compare_digest(mac, expected)
+        if valid:
+            proven.update(entries)
+        else:
+            unproven_records = True
+    return {"proven": proven,
+            "all": all_entries,
+            "unproven_records": unproven_records,
+            "proven_file": not unproven_records}
+
+
+def _registry_segment_render(dir_fd, tag, entries):
+    """One appended segment: records + their MAC.
+
+    New records register in their own segment so
+    an unproven occupant's bytes are never
+    truncated, rewritten, or signed: the segment
+    MAC covers only the records this call proves
+    are its own. Without a key no segment can be
+    authenticated, so nothing is appended and
+    cleanup degrades instead of deleting on
+    unproven authority.
+    """
+    key = _record_key(create=True)
+    if key is None:
+        return None
+    record_lines = [
+        f"{name} " + " ".join(str(part) for part in entry_id)
+        for name, entry_id in sorted(entries.items())]
+    body = ("segment\n" + "\n".join(record_lines)
+            + "\n").encode("utf-8")
+    mac = _registry_mac(key, tag,
+                        _record_workspace_id(dir_fd), body)
+    return ("# segment\n" + "\n".join(record_lines)
+            + f"\n# mac {mac}\n").encode("utf-8")
+
+
+def _registry_header_entries(data: bytes, tag: str,
+                             dir_fd=None):
+    """Entries of a registry this tool created, or None.
+
+    Deletion authority needs provenance stronger
+    than record format: only a registry carrying
+    the header this tool writes at creation, with
+    every following line a well-formed record for
+    this tag, proves the records are this tool's
+    own. A file that merely parses as records —
+    legacy format or otherwise — is workspace
+    content, and workspace content never
+    authorizes deleting a different entry. When
+    dir_fd is given (the sweep's deletion
+    authority), only segments carrying a valid
+    MAC under the key held outside the output
+    directory prove their records: the header is
+    forgeable by anyone who can write the output
+    directory, the MAC is not.
+    """
+    parsed = _registry_parse(data, tag, dir_fd=dir_fd)
+    if parsed is None:
+        return None
     if dir_fd is not None:
-        if mac is None:
-            return None
-        key = _record_key(create=False)
-        if key is None:
-            return None
-        body = ("\n".join(lines[:-1]) + "\n").encode("utf-8")
-        expected = _registry_mac(
-            key, tag, _record_workspace_id(dir_fd), body)
-        # A malformed MAC trailer (non-ASCII,
-        # wrong length) is not a mismatch to
-        # compare: compare_digest raises
-        # TypeError on non-ASCII str input
-        # instead of returning False, and the
-        # callers catch OSError, so reject
-        # anything that is not exactly 64
-        # lowercase hex characters first and
-        # let the registry prove nothing.
-        if len(mac) != 64 or any(
-                char not in "0123456789abcdef"
-                for char in mac):
-            return None
-        if not hmac.compare_digest(mac, expected):
-            return None
-    return entries
+        return parsed["proven"]
+    return parsed["all"]
 
 
 def _registry_read_confirmed(dir_fd, tag, sweep=False):
@@ -1187,16 +1277,22 @@ def _registry_open_owned(dir_fd, tag):
             os.close(fd)
             return None, None
         data = _read_fd_limited(fd)
-        if data is None or \
-                _registry_header_entries(data, tag) is None:
-            # Only a registry carrying the header this
-            # tool writes at creation may be appended
-            # to, rewritten, or pruned. A headerless
-            # file that merely parses as records is
-            # workspace content: writing the header
-            # over its records would promote them to
-            # deletion authority on the next run, so
-            # it is left exactly as it sits.
+        parsed = _registry_parse(data, tag, dir_fd=dir_fd) \
+            if data is not None else None
+        if parsed is None or not parsed["proven_file"]:
+            # Only a registry this tool can prove is
+            # its own may be truncated, rewritten,
+            # or unlinked: the header alone is
+            # forgeable, so an existing registry
+            # must authenticate segment by segment
+            # (or be the header-only file this tool
+            # creates before its first render). An
+            # unproven occupant — planted, legacy,
+            # or headerless — is workspace content:
+            # truncating it would destroy content
+            # this tool cannot prove it wrote, so
+            # it is left exactly as it sits and
+            # new records register separately.
             os.close(fd)
             return None, None
         return fd, _stat_id(bound)
@@ -1262,10 +1358,11 @@ def _registry_add(dir_fd, tag, name, entry_id,
     # signing the rewrite would convert
     # untrusted workspace content (a planted
     # headered registry) into sweep deletion
-    # authority. An unproven occupant's
-    # records are dropped, never signed; this
-    # call's own entry is registered on its
-    # own proven creation.
+    # authority. An unproven occupant is
+    # neither truncated nor signed: its bytes
+    # stay exactly as planted, and this call's
+    # own entry registers separately, in its
+    # own authenticated segment.
     entries = _registry_read(dir_fd, tag, sweep=True)
     entries[name] = tuple(entry_id)
     _registry_rewrite(dir_fd, tag, entries, input_ids)
@@ -1275,35 +1372,84 @@ def _registry_rewrite(dir_fd, tag, entries,
                       input_ids=None) -> None:
     if _registry_is_evidence(dir_fd, tag, input_ids):
         return
-    if not entries:
-        # Only a registry this tool owns may be
-        # removed: regular-file type alone is not
-        # ownership, so an unknown occupant — an
-        # operator file, a FIFO, a symlink — is
-        # left exactly where it sits, while an
-        # owned, empty registry is still cleaned up.
-        fd, registry_id = _registry_open_owned(dir_fd, tag)
-        if fd is None:
+    fd, registry_id = _registry_open_owned(dir_fd, tag)
+    if fd is not None:
+        if not entries:
+            # Only a registry this tool owns may be
+            # removed: an owned, empty registry is
+            # still cleaned up, while an unproven
+            # occupant never reaches this branch.
+            os.close(fd)
+            try:
+                named = os.stat(_registry_name(tag),
+                                dir_fd=dir_fd,
+                                follow_symlinks=False)
+                if _stat_id(named) == registry_id:
+                    os.unlink(_registry_name(tag),
+                              dir_fd=dir_fd)
+            except OSError:
+                pass
             return
-        os.close(fd)
         try:
-            named = os.stat(_registry_name(tag), dir_fd=dir_fd,
-                            follow_symlinks=False)
-            if _stat_id(named) == registry_id:
-                os.unlink(_registry_name(tag), dir_fd=dir_fd)
+            # Truncation happens only now, after
+            # the descriptor was validated as this
+            # tool's proven registry file.
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, _registry_render(
+                dir_fd, tag, entries))
         except OSError:
             pass
+        finally:
+            os.close(fd)
         return
-    fd, _registry_id = _registry_open_owned(dir_fd, tag)
-    if fd is None:
+    if not entries:
+        # An unproven occupant is never unlinked
+        # for holding no proven records: its
+        # bytes are workspace content this tool
+        # cannot prove it wrote.
+        return
+    # Register only the records the proven
+    # segments do not already carry, in a new
+    # authenticated segment appended after the
+    # occupant's untouched bytes: the occupant's
+    # records stay unproven and unsigned, and
+    # this call's own records gain sweep
+    # authority on their own MAC. A prune or
+    # drop against a mixed registry appends
+    # nothing (its entries are a subset of the
+    # proven ones) and the caller verifies the
+    # record's absence by re-reading.
+    try:
+        fd = os.open(_registry_name(tag),
+                     os.O_RDWR | os.O_NOFOLLOW
+                     | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+    except OSError:
         return
     try:
-        # Truncation happens only now, after the
-        # descriptor was validated as this tool's
-        # regular registry file.
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, _registry_render(dir_fd, tag, entries))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        data = _read_fd_limited(fd)
+        if data is None:
+            return
+        parsed = _registry_parse(data, tag, dir_fd=dir_fd)
+        if parsed is None:
+            return
+        delta = {
+            name: entry_id
+            for name, entry_id in entries.items()
+            if parsed["proven"].get(name) != entry_id}
+        if not delta:
+            return
+        segment = _registry_segment_render(
+            dir_fd, tag, delta)
+        if segment is None:
+            return
+        os.lseek(fd, 0, os.SEEK_END)
+        view = memoryview(segment)
+        while view:
+            view = view[os.write(fd, view):]
     except OSError:
         pass
     finally:
@@ -4837,8 +4983,23 @@ def main(argv) -> int:
                     try:
                         staged_name = tmp_name
                         linked = False
+                        link_attempted = False
                         for _attempt in range(3):
                             if existing is None:
+                                # From here the
+                                # descriptor link may
+                                # land even when its
+                                # verification fails:
+                                # a later stat failure
+                                # then leaves the
+                                # namespace state
+                                # unknown, and the
+                                # error payload treats
+                                # the page as possibly
+                                # installed instead of
+                                # claiming nothing was
+                                # installed.
+                                link_attempted = True
                                 if _link_fd_into(
                                         staged_fd, page_name,
                                         dir_fd, staged_id):
@@ -5189,8 +5350,37 @@ def main(argv) -> int:
                                         staged_id:
                                     installed_unverified = \
                                         True
-                            except OSError:
+                            except FileNotFoundError:
                                 pass
+                            except OSError:
+                                # The stat itself
+                                # failed, so the
+                                # namespace state is
+                                # unknown: the
+                                # descriptor link may
+                                # have landed before
+                                # its verification
+                                # stat failed, leaving
+                                # the staged page at
+                                # the canonical name,
+                                # and the payload must
+                                # say installed-but-
+                                # unverified (with the
+                                # staged digest for
+                                # reconciliation)
+                                # rather than claim
+                                # nothing was
+                                # installed. A missing
+                                # entry
+                                # (FileNotFoundError,
+                                # above) is a peer
+                                # removal and keeps
+                                # not_installed, as
+                                # does a readable
+                                # foreign entry.
+                                if link_attempted:
+                                    installed_unverified = \
+                                        True
                             raise OSError(
                                 "published page is not "
                                 "the staged page")
@@ -5205,8 +5395,37 @@ def main(argv) -> int:
                                         staged_id:
                                     installed_unverified = \
                                         True
-                            except OSError:
+                            except FileNotFoundError:
                                 pass
+                            except OSError:
+                                # The stat itself
+                                # failed, so the
+                                # namespace state is
+                                # unknown: the
+                                # descriptor link may
+                                # have landed before
+                                # its verification
+                                # stat failed, leaving
+                                # the staged page at
+                                # the canonical name,
+                                # and the payload must
+                                # say installed-but-
+                                # unverified (with the
+                                # staged digest for
+                                # reconciliation)
+                                # rather than claim
+                                # nothing was
+                                # installed. A missing
+                                # entry
+                                # (FileNotFoundError,
+                                # above) is a peer
+                                # removal and keeps
+                                # not_installed, as
+                                # does a readable
+                                # foreign entry.
+                                if link_attempted:
+                                    installed_unverified = \
+                                        True
                         if captured_name is not None:
                             if _restore_captured(
                                     dir_fd, captured_name,
@@ -6683,12 +6902,28 @@ def main(argv) -> int:
                                             os.lseek(
                                                 copy_fd, 0,
                                                 os.SEEK_SET)
+                                            digest = hashlib.sha256(
+                                                data).hexdigest()
                                             if _hash_fd(
-                                                    copy_fd) != hashlib.sha256(
-                                                    data).hexdigest():
+                                                    copy_fd) != digest:
                                                 raise OSError(
                                                     "backup copy "
                                                     "differs")
+                                            # The digest of
+                                            # the bytes the
+                                            # snapshot holds:
+                                            # callers use it
+                                            # as the change
+                                            # baseline, so an
+                                            # edit landing
+                                            # after this
+                                            # copy read is
+                                            # detected
+                                            # against the
+                                            # snapshot, not
+                                            # absorbed into
+                                            # the baseline.
+                                            return digest
 
                                         def drop_copy():
                                             if copy_id is not None:
@@ -8279,9 +8514,11 @@ def main(argv) -> int:
                                 old_name = retained_name
                                 old_id = retained_id
                                 recovered = False
+                                snapshot_digest = None
                                 if copy_fd is not None:
                                     try:
-                                        rewrite_copy()
+                                        snapshot_digest = \
+                                            rewrite_copy()
                                         recovered = True
                                     except OSError:
                                         recovered = False
@@ -8336,30 +8573,142 @@ def main(argv) -> int:
                                             dir_fd, old_name,
                                             old_id, tag,
                                             input_ids)
-                                try:
-                                    os.lseek(backup_fd, 0,
-                                             os.SEEK_SET)
-                                    final_digest = _hash_fd(
-                                        backup_fd)
-                                except OSError:
-                                    final_digest = None
+                                # The baseline describes
+                                # the snapshot the
+                                # receipt names, never a
+                                # fresh read of the
+                                # predecessor: an edit
+                                # landing between the
+                                # copy read and a
+                                # re-hash would become
+                                # the baseline while
+                                # the copy keeps the
+                                # older bytes, and the
+                                # next check would pass
+                                # over a stale backup.
+                                # A linked retention
+                                # names the predecessor
+                                # inode itself, so its
+                                # snapshot is the
+                                # inode's current hash;
+                                # a copied retention is
+                                # hashed through its
+                                # own verified entry.
+                                if recovered:
+                                    final_digest = \
+                                        snapshot_digest
+                                else:
+                                    try:
+                                        if retained_id == \
+                                                backup_id:
+                                            os.lseek(
+                                                backup_fd, 0,
+                                                os.SEEK_SET)
+                                            final_digest = \
+                                                _hash_fd(
+                                                    backup_fd)
+                                        else:
+                                            retained_fd = \
+                                                os.open(
+                                                    retained_name,
+                                                    os.O_RDONLY
+                                                    | os.O_NOFOLLOW,
+                                                    dir_fd=dir_fd)
+                                            try:
+                                                if _stat_id(
+                                                        os.fstat(
+                                                            retained_fd)) \
+                                                        == retained_id:
+                                                    final_digest = \
+                                                        _hash_fd(
+                                                            retained_fd)
+                                                else:
+                                                    final_digest = \
+                                                        None
+                                            finally:
+                                                os.close(
+                                                    retained_fd)
+                                    except OSError:
+                                        final_digest = None
                             if retained_name is not None:
                                 sync_output_dir()
-                            check_final_page()
-                            if resolve_folder() != dir_path:
-                                raise OSError(
-                                    "output folder moved "
-                                    "during the final "
-                                    "checks; the page was "
-                                    f"published{verified_kept()}")
-                            if not retained_holds():
-                                raise OSError(
-                                    "page published but "
-                                    "the previous page "
-                                    "could not be retained "
-                                    "under a verified name"
-                                    f"{verified_kept()}")
+                            # Acceptance revalidates
+                            # the predecessor, the
+                            # page, the folder, and
+                            # the retained backup
+                            # after the recovery, in
+                            # paired passes: a page
+                            # edit landing during
+                            # the folder resolution,
+                            # or a folder move
+                            # landing during the
+                            # predecessor hash, is
+                            # caught by the next
+                            # check of its kind
+                            # instead of riding the
+                            # success receipt. A
+                            # predecessor that moved
+                            # during acceptance
+                            # returns to the
+                            # recovery above; a page
+                            # or folder that moved
+                            # withholds the receipt
+                            # with the predecessor
+                            # still named.
+                            accepted = False
                             if not final_changed():
+                                check_final_page()
+                                if resolve_folder() != dir_path:
+                                    raise OSError(
+                                        "output folder moved "
+                                        "during the final "
+                                        "checks; the page was "
+                                        f"published{verified_kept()}")
+                                if not retained_holds():
+                                    raise OSError(
+                                        "page published but "
+                                        "the previous page "
+                                        "could not be retained "
+                                        "under a verified name"
+                                        f"{verified_kept()}")
+                                check_final_page()
+                                if resolve_folder() != dir_path:
+                                    raise OSError(
+                                        "output folder moved "
+                                        "during the final "
+                                        "checks; the page was "
+                                        f"published{verified_kept()}")
+                                if not final_changed():
+                                    if resolve_folder() != dir_path:
+                                        raise OSError(
+                                            "output folder moved "
+                                            "during the final "
+                                            "checks; the page was "
+                                            f"published{verified_kept()}")
+                                    check_final_page()
+                                    if resolve_folder() != dir_path:
+                                        raise OSError(
+                                            "output folder moved "
+                                            "during the final "
+                                            "checks; the page was "
+                                            f"published{verified_kept()}")
+                                    if not retained_holds():
+                                        raise OSError(
+                                            "page published but "
+                                            "the previous page "
+                                            "could not be retained "
+                                            "under a verified name"
+                                            f"{verified_kept()}")
+                                    if not final_changed():
+                                        check_final_page()
+                                        if resolve_folder() != dir_path:
+                                            raise OSError(
+                                                "output folder moved "
+                                                "during the final "
+                                                "checks; the page was "
+                                                f"published{verified_kept()}")
+                                        accepted = True
+                            if accepted:
                                 break
                         else:
                             raise OSError(

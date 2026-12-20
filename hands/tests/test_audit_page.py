@@ -9644,6 +9644,17 @@ class AuditPageTest(unittest.TestCase):
             os.close(dir_fd)
         self.assertIn(own_scratch.name, entries)
         self.assertNotIn(victim.name, entries)
+        # The unproven occupant's bytes are
+        # preserved verbatim: registering this
+        # call's own scratch must not truncate
+        # or rewrite the planted registry, and
+        # the planted record line stays exactly
+        # as planted (unproven, never signed).
+        registry_bytes = (out / f".own-{tag}.tmp").read_bytes()
+        self.assertTrue(registry_bytes.startswith(
+            (f"# audit-page registry {tag}\n"
+             f"{victim.name} {st.st_dev} {st.st_ino} "
+             f"{st.st_size} {st.st_mtime_ns}\n").encode()))
         second = self.run_tool("eia-audit")
         self.assertEqual(second.returncode, 0,
                          second.stdout + second.stderr)
@@ -10044,6 +10055,326 @@ class AuditPageTest(unittest.TestCase):
                          "installed_unverified")
         self.assertEqual(payload["page"],
                          str(moved / "eia-audit.md"))
+
+    def test_stat_failure_after_link_reports_installed_unverified(self):
+        # The descriptor link installs the staged
+        # page, then the verification stats fail
+        # (EIO): the page sits at the canonical
+        # name, so the error payload must report
+        # installed_unverified with the staged
+        # digest, not not_installed. A peer
+        # removal (FileNotFoundError) or a foreign
+        # entry still reports not_installed.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_link = os.link
+        real_stat = os.stat
+        state = {"linked": False, "page_stats": 0}
+
+        def tracking_link(src, dst, *args, **kwargs):
+            result = real_link(src, dst, *args, **kwargs)
+            if dst == "eia-audit.md":
+                state["linked"] = True
+            return result
+
+        def failing_stat(path, *args, **kwargs):
+            if state["linked"] and path == "eia-audit.md" \
+                    and kwargs.get("dir_fd") is not None:
+                state["page_stats"] += 1
+                if state["page_stats"] != 2:
+                    raise OSError(errno.EIO,
+                                  "simulated stat failure")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "link",
+                                  tracking_link), \
+                mock.patch.object(module.os, "stat",
+                                  failing_stat), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["linked"], state)
+        self.assertGreaterEqual(state["page_stats"], 3, state)
+        self.assertEqual(code, 4, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["commit_disposition"],
+                         "installed_unverified")
+        self.assertTrue(self.page.is_file())
+        self.assertEqual(
+            payload["page_sha256"],
+            hashlib.sha256(self.page.read_bytes()).hexdigest())
+
+    def _final_loop_setup(self, module):
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        out_id = (self.page.parent.stat().st_dev,
+                  self.page.parent.stat().st_ino)
+        pred_st = os.fstat(editor)
+        state = {"unlinks": 0, "syncs": 0,
+                 "corrected": False, "copy_id": None,
+                 "armed": False, "resolves": 0,
+                 "acted": False}
+        real_unlink = os.unlink
+        real_open = os.open
+        real_write = os.write
+        real_fsync = os.fsync
+
+        def tracking_unlink(path, *, dir_fd=None):
+            caller = sys._getframe(1).f_code.co_name
+            if caller == "drop_last_guard" \
+                    and isinstance(path, str) \
+                    and path.startswith(".trash-"):
+                state["unlinks"] += 1
+            return real_unlink(path, dir_fd=dir_fd)
+
+        def correcting_fsync(fd):
+            bound = os.fstat(fd)
+            if (bound.st_dev, bound.st_ino) == out_id \
+                    and state["unlinks"] >= 10:
+                state["syncs"] += 1
+                if state["syncs"] == 3 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return real_fsync(fd)
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if state["copy_id"] is None \
+                    and isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                bound = os.fstat(fd)
+                state["copy_id"] = (bound.st_dev,
+                                    bound.st_ino)
+            return fd
+
+        return (correction, editor,
+                (pred_st.st_dev, pred_st.st_ino), state,
+                tracking_unlink, correcting_fsync,
+                tracking_open)
+
+    def test_final_baseline_comes_from_snapshot_bytes(self):
+        # A predecessor edit landing after the
+        # final copy rewrite verified its snapshot
+        # must not become the baseline: the loop
+        # rewrites again, and the receipt's backup
+        # holds the predecessor's current bytes.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        (correction, editor, pred_id, state,
+         tracking_unlink, correcting_fsync,
+         tracking_open) = self._final_loop_setup(module)
+        second = b"second correction\n"
+        real_link_into = module._link_fd_into
+        real_retain = module._retain_backup_name
+        real_write = os.write
+
+        def failing_bak_link(fd, name, dir_fd,
+                             expected_id):
+            # Force the retained snapshot to be a
+            # copy: the descriptor link for the
+            # backup name fails, so retention
+            # copies the predecessor bytes.
+            if state["corrected"] \
+                    and name.startswith(".bak-"):
+                return False
+            return real_link_into(fd, name, dir_fd,
+                                  expected_id)
+
+        def editing_retain(*args, **kwargs):
+            result = real_retain(*args, **kwargs)
+            if state["corrected"] and not state["acted"] \
+                    and result[1] is not None \
+                    and result[1] != pred_id:
+                # The copy snapshot holds the first
+                # correction; the predecessor moves
+                # again before the baseline is set.
+                state["acted"] = True
+                os.lseek(editor, 0, os.SEEK_SET)
+                real_write(editor, second)
+                os.ftruncate(editor, len(second))
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_bak_link), \
+                mock.patch.object(module,
+                                  "_retain_backup_name",
+                                  editing_retain), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertTrue(state["acted"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        self.assertEqual(
+            Path(receipt["previous_page_backup"]).read_bytes(),
+            second)
+
+    def test_page_edit_during_final_resolution_withholds_receipt(self):
+        # A peer edit of the canonical page
+        # landing during the final folder
+        # resolution must withhold the success
+        # receipt: the page is revalidated after
+        # the resolution before the pass accepts.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        (correction, editor, pred_id, state,
+         tracking_unlink, correcting_fsync,
+         tracking_open) = self._final_loop_setup(module)
+        real_link_into = module._link_fd_into
+        real_retain = module._retain_backup_name
+        real_resolve = module._effective_dir_path
+        real_open = os.open
+        real_write = os.write
+
+        def failing_bak_link(fd, name, dir_fd,
+                             expected_id):
+            if state["corrected"] \
+                    and name.startswith(".bak-"):
+                return False
+            return real_link_into(fd, name, dir_fd,
+                                  expected_id)
+
+        def arming_retain(*args, **kwargs):
+            result = real_retain(*args, **kwargs)
+            if state["corrected"]:
+                state["armed"] = True
+            return result
+
+        def editing_resolve(dir_fd, fallback):
+            result = real_resolve(dir_fd, fallback)
+            if state["armed"] and not state["acted"]:
+                state["acted"] = True
+                peer_fd = real_open(self.page, os.O_RDWR)
+                try:
+                    os.lseek(peer_fd, 0, os.SEEK_SET)
+                    real_write(peer_fd, b"peer edit\n")
+                    os.ftruncate(peer_fd, 10)
+                finally:
+                    os.close(peer_fd)
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_bak_link), \
+                mock.patch.object(module,
+                                  "_retain_backup_name",
+                                  arming_retain), \
+                mock.patch.object(module,
+                                  "_effective_dir_path",
+                                  editing_resolve), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertTrue(state["acted"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+
+    def test_folder_move_during_final_hash_withholds_receipt(self):
+        # A folder rename landing during the
+        # final predecessor hash must withhold
+        # the success receipt: the folder is
+        # revalidated after the hash before the
+        # pass accepts, so the receipt never
+        # names the stale path.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        (correction, editor, pred_id, state,
+         tracking_unlink, correcting_fsync,
+         tracking_open) = self._final_loop_setup(module)
+        real_hash = module._hash_fd
+        real_resolve = module._effective_dir_path
+        out = self.root / "audit-page"
+        moved = self.root / "audit-page-moved"
+
+        real_link_into = module._link_fd_into
+        real_retain = module._retain_backup_name
+
+        def failing_bak_link(fd, name, dir_fd,
+                             expected_id):
+            if state["corrected"] \
+                    and name.startswith(".bak-"):
+                return False
+            return real_link_into(fd, name, dir_fd,
+                                  expected_id)
+
+        def arming_retain(*args, **kwargs):
+            result = real_retain(*args, **kwargs)
+            if state["corrected"]:
+                state["armed"] = True
+            return result
+
+        def moving_hash(fd):
+            digest = real_hash(fd)
+            bound = os.fstat(fd)
+            if state["armed"] and state["resolves"] >= 1 \
+                    and (bound.st_dev, bound.st_ino) \
+                    == pred_id and not state["acted"]:
+                state["acted"] = True
+                os.rename(out, moved)
+            return digest
+
+        def counting_resolve(dir_fd, fallback):
+            if state["armed"]:
+                state["resolves"] += 1
+            return real_resolve(dir_fd, fallback)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "unlink",
+                                  tracking_unlink), \
+                mock.patch.object(module.os, "fsync",
+                                  correcting_fsync), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module, "_link_fd_into",
+                                  failing_bak_link), \
+                mock.patch.object(module,
+                                  "_retain_backup_name",
+                                  arming_retain), \
+                mock.patch.object(module, "_hash_fd",
+                                  moving_hash), \
+                mock.patch.object(module,
+                                  "_effective_dir_path",
+                                  counting_resolve), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertTrue(state["acted"], state)
+        self.assertEqual(code, 4, buf.getvalue())
+
 
 
 if __name__ == "__main__":
