@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -870,6 +871,77 @@ else:
         self.assertEqual(self.post("/do", issue)[0], 200)
         self.assertEqual(self.caps(), {"open_issue": 2},
                          "the second rejection earns its own fresh charge")
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 3, self.hand_calls())
+
+    def test_a_standing_fresh_charge_passes_the_route_cap_check_at_a_spent_cap(self):
+        # Cap of two: the first send is rejected
+        # (charge one); the retry spends the fresh
+        # charge (charge two) and the broker dies
+        # mid-send, before the charge can settle
+        # or release. The day now reads spent,
+        # yet the bound fresh charge still stands
+        # for the same rejection, so the next
+        # retry must pass the route's cap check
+        # and reuse it instead of being refused
+        # before the charge step can see the
+        # standing binding.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys, time
+body = sys.stdin.read()
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:],
+                         "body": json.loads(body) if body.strip() else None}) + "\n")
+sends = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        if json.loads(line)["argv"][:1] == ["open-issue"]:
+            sends += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    print(json.dumps({"outcome": "failed", "rejections": 1} if sends >= 1
+                     else {"outcome": "not_sent"}))
+elif sends == 1:
+    print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
+    sys.exit(2)
+elif sends == 2:
+    time.sleep(30)
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="2")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        code, out = self.post("/do", issue)
+        self.assertEqual((code, out["status"]), (403, "refused"), out)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        # The retry charges the fresh slot, then
+        # the broker is killed while its send is
+        # still in flight: the bound charge
+        # stands, unsettled and unreleased.
+        def interrupted_post():
+            try:
+                self.post("/do", issue)
+            except Exception:  # the broker dies under it
+                pass
+
+        interrupted = threading.Thread(target=interrupted_post, daemon=True)
+        interrupted.start()
+        deadline = time.monotonic() + 15
+        while self.caps() != {"open_issue": 2}:
+            if time.monotonic() > deadline:
+                self.fail(f"the fresh charge never landed: {self.caps()}")
+            time.sleep(0.05)
+        self.proc.kill()
+        self.proc.wait(timeout=10)
+        interrupted.join(timeout=10)
+        (self.home / ".broker-url").unlink()
+        self.start(MIND_ISSUES_PER_DAY="2")
+        code, out = self.post("/do", issue)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.caps(), {"open_issue": 2},
+                         "the standing fresh charge is reused, never debited again")
         sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
         self.assertEqual(len(sends), 3, self.hand_calls())
 

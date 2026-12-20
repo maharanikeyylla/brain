@@ -706,8 +706,30 @@ def do(body: Json, entry: Json) -> Json:
                     # another write attempt. A refusal
                     # that sent nothing (not_sent without
                     # failed) keeps its charge: its send
-                    # has not happened yet.
-                    counted_retry = False
+                    # has not happened yet. Only a
+                    # fresh charge already bound to
+                    # this same rejection — charged by
+                    # an attempt an interruption then
+                    # stopped before its send settled —
+                    # counts for the route's cap check
+                    # and the charge below: it already
+                    # paid for this send, so the check
+                    # must not refuse at a spent cap
+                    # before the charge step can reuse
+                    # it, and the charge step must not
+                    # debit the day for it again. The
+                    # binding proves that only against
+                    # a rejection count the hand
+                    # actually read: with the count
+                    # unread, a standing binding may
+                    # belong to an earlier rejection
+                    # whose send already went out, so
+                    # it exempts nothing here and the
+                    # fresh charge below decides.
+                    rejections = landed.get("rejections") \
+                        if isinstance(landed.get("rejections"), int) else None
+                    counted_retry = rejections is not None and tick._fresh_charge_standing(
+                        create_op, rejections)
                     rejected_retry = True
                 reconcile_only = bool(landed is not None and landed.get("uncertain"))
                 if landed is not None and landed.get("unreadable") and isinstance(recorded, dict) \

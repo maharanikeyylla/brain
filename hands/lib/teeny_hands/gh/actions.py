@@ -1937,26 +1937,53 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
         return "uncertain", {"at": at, "sending": True}, None
     if len(distinct_titles) > 1:
         if draft_title in distinct_titles:
-            start = min(rowid for rowid, title in intent_titles if title == draft_title)
-            # A retry of the same draft continues
-            # its segment: only another draft's
-            # intent ends it, so a completion
-            # recorded after the retry still
-            # answers for the draft.
-            later = [rowid for rowid, title in intent_titles
-                     if rowid > start and title != draft_title]
-            end = min(later) if later else None
-            segment = [row for row in matched
-                       if row["rowid"] >= start and (end is None or row["rowid"] < end)]
-            state, info = _create_state(segment)
-            # The segment's admitted title rides
+            # Resolve the draft to the admitted
+            # title its intents record, then
+            # evaluate every row of that create
+            # instead of a contiguous row range:
+            # the hand keys sends by admitted
+            # title, so a completion recorded
+            # after another draft intervened
+            # still answers for this draft, and
+            # a range ending at the intervening
+            # draft's first intent would miss it
+            # behind the draft's own old
+            # rejection. A row belongs to the
+            # create when it is one of its
+            # intents, names one of those
+            # intents, or carries its admitted
+            # title; a row naming none of these
+            # proves nothing about this create.
+            # A draft whose intents record more
+            # than one admitted title identifies
+            # no single create and answers
+            # uncertain.
+            admitted_titles = {
+                row["detail"]["title"] for row in matched
+                if row["verb"] == "open-issue-intent"
+                and isinstance(row["detail"].get("title"), str)
+                and (row["detail"]["draft_title"]
+                     if isinstance(row["detail"].get("draft_title"), str)
+                     else row["detail"]["title"]) == draft_title}
+            if len(admitted_titles) != 1:
+                at = min((row["at"] for row in matched), default=0.0)
+                return "uncertain", {"at": at, "sending": True}, None
+            create_title = admitted_titles.pop()
+            intent_ids = {row["rowid"] for row in matched
+                          if row["verb"] == "open-issue-intent"
+                          and row["detail"].get("title") == create_title}
+            create_rows = [row for row in matched
+                           if row["rowid"] in intent_ids
+                           or row["detail"].get("intent_rowid") in intent_ids
+                           or (row["verb"] != "open-issue-intent"
+                               and row["detail"].get("title") == create_title)]
+            state, info = _create_state(create_rows)
+            # The create's admitted title rides
             # the answer — the completion row's
-            # own title, else the segment intent's
-            # — never the raw draft, whose marker
+            # own title, else the intents' —
+            # never the raw draft, whose marker
             # the published issue does not carry.
-            segment_admitted = info.get("title") if isinstance(info.get("title"), str) else next(
-                (row["detail"]["title"] for row in segment
-                 if isinstance(row["detail"].get("title"), str)), draft_title)
+            segment_admitted = info.get("title") if isinstance(info.get("title"), str) else create_title
             return state, info, segment_admitted
         at = min((row["at"] for row in matched), default=0.0)
         return "uncertain", {"at": at, "sending": True}, None

@@ -171,6 +171,36 @@ class RecordedCreateByOpTest(Scratch):
         state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title A")
         self.assertEqual((state, info["number"], admitted), ("opened", 41, "Title A"))
 
+    def test_a_draft_completion_after_an_intervening_draft_is_found(self):
+        # Draft A is definitively rejected, draft
+        # B opens under its own admitted title,
+        # then a retry of A opens: the hand keys
+        # sends by admitted title, so A's
+        # completion stands after B's rows. The
+        # fallback must evaluate all of A's rows,
+        # not stop at B's first intent and answer
+        # from A's old rejection.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A", "draft_title": "Title A"}),
+            ("open-issue-failed", None, {"op": "op1", "title": "Title A", "intent_rowid": 1}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title B", "draft_title": "Title B"}),
+            ("open-issue", "42", {"op": "op1", "title": "Title B", "url": "https://x/42"}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A", "draft_title": "Title A"}),
+            ("open-issue", "41", {"op": "op1", "title": "Title A", "url": "https://x/41"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title A")
+        self.assertEqual((state, info["number"], admitted), ("opened", 41, "Title A"))
+        state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title B")
+        self.assertEqual((state, info["number"], admitted), ("opened", 42, "Title B"))
+
 
 class CreateRepoTest(Scratch):
     def test_creates_under_teenys_account_and_records_it(self):
