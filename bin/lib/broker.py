@@ -816,11 +816,33 @@ def do(body: Json, entry: Json) -> Json:
                           "a revised create needs a new op")
         fresh_rejections = fresh.get("rejections") if isinstance(fresh, dict) \
             and isinstance(fresh.get("rejections"), int) else None
-        if not (fresh is not None and fresh.get("unsent") and fresh.get("failed")
-                and fresh_rejections is not None
-                and tick._fresh_charge_standing(create_op, fresh_rejections)):
+        if fresh is not None and fresh.get("unsent") and fresh.get("failed") \
+                and fresh_rejections is not None \
+                and tick._fresh_charge_standing(create_op, fresh_rejections):
+            # The standing charge pays for this send
+            # only while that rejection stands: the
+            # proven count rides to the hand, whose
+            # send claim re-validates it atomically,
+            # so a rejection landing between this
+            # read and dispatch stops the claim
+            # instead of riding the spent charge.
+            hand_body = {**hand_body, "fresh_rejections": fresh_rejections}
+        else:
             counted_retry = False
-            if isinstance(landed, dict):
+            if isinstance(fresh, dict):
+                # The refreshed lookup is the outcome
+                # that decides, whole: an unreadable
+                # or uncertain refresh over a stale
+                # failure keeps read-only
+                # reconciliation eligible at a spent
+                # cap, exactly as the first read
+                # would have, while the fresh charge
+                # below still decides any POST.
+                landed = {**fresh}
+                reconcile_only = bool(fresh.get("uncertain")) or bool(
+                    fresh.get("unreadable")
+                    and _admission_binding(create_op, hand_body.get("repo"), body.get("title")) is not None)
+            elif isinstance(landed, dict):
                 landed = {**landed, "rejections": fresh_rejections}
     spent_cap: str | None = None
     if verb == "open_issue" and create_op is not None and not counted_retry:
@@ -858,10 +880,17 @@ def do(body: Json, entry: Json) -> Json:
                     # standing for the next one, and
                     # only a rejection of the send it
                     # paid for earns another.
-                    tick._charge_fresh_admission(
-                        verb, create_op,
-                        landed.get("rejections") if isinstance(landed, dict)
-                        and isinstance(landed.get("rejections"), int) else None)
+                    bound_rejections = landed.get("rejections") if isinstance(landed, dict) \
+                        and isinstance(landed.get("rejections"), int) else None
+                    tick._charge_fresh_admission(verb, create_op, bound_rejections)
+                    if bound_rejections is not None:
+                        # The claim re-validates the
+                        # count this charge was bound
+                        # to, so a rejection landing
+                        # before dispatch refuses the
+                        # claim instead of spending
+                        # this charge twice over.
+                        hand_body = {**hand_body, "fresh_rejections": bound_rejections}
                 else:
                     tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count
@@ -883,25 +912,52 @@ def do(body: Json, entry: Json) -> Json:
             # send today cannot pay for.
             spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}
+            hand_body.pop("fresh_rejections", None)
         counted_retry = True
-    try:
-        code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
-    except ValueError as exc:  # the day's cap, spent between the check and the count
-        raise Refused(str(exc)) from None
-    except subprocess.TimeoutExpired:
-        if verb != "open_issue" or create_op is None:
-            raise
-        # The hand subprocess timed out after launch:
-        # GitHub may have accepted the create, so the
-        # answer is the uncertain outcome under the
-        # same op, never an error without the identity
-        # a retry needs to reconcile it.
-        answer = {"status": "error", "exit": 1, "retry": True, "op": create_op,
-                  "result": {"open_uncertain": True, "op": create_op},
-                  "error": ("whether GitHub accepted the create is unknown (the hand timed out): "
-                            f'retry it with "op": "{create_op}" so the hand reconciles it '
-                            "instead of filing it twice")}
-        return _say_filed(answer, entry, name, hand_body)
+    code, out, held = 0, {}, None
+    for _stale_round in range(3):
+        try:
+            code, out, held = tick._send(verb, name, argv, hand_body, 0.0, charge=not counted_retry)
+        except ValueError as exc:  # the day's cap, spent between the check and the count
+            raise Refused(str(exc)) from None
+        except subprocess.TimeoutExpired:
+            if verb != "open_issue" or create_op is None:
+                raise
+            # The hand subprocess timed out after launch:
+            # GitHub may have accepted the create, so the
+            # answer is the uncertain outcome under the
+            # same op, never an error without the identity
+            # a retry needs to reconcile it.
+            answer = {"status": "error", "exit": 1, "retry": True, "op": create_op,
+                      "result": {"open_uncertain": True, "op": create_op},
+                      "error": ("whether GitHub accepted the create is unknown (the hand timed out): "
+                                f'retry it with "op": "{create_op}" so the hand reconciles it '
+                                "instead of filing it twice")}
+            return _say_filed(answer, entry, name, hand_body)
+        result_now = out.get("result") if isinstance(out.get("result"), dict) else out
+        if not (verb == "open_issue" and create_op is not None and code == 0
+                and isinstance(result_now, dict) and result_now.get("stale_charge")):
+            break
+        # The hand's claim proved a newer rejection
+        # than the charge this dispatch rode: it
+        # sent nothing. Charge afresh against the
+        # proven count and dispatch again under
+        # that binding; at a spent cap the retry
+        # reconciles read-only instead, and the
+        # spent allowance answers below.
+        proven = result_now.get("rejections") if isinstance(result_now.get("rejections"), int) else None
+        try:
+            tick._charge_fresh_admission(verb, create_op, proven)
+        except ValueError as exc:
+            spent_cap = str(exc)
+            hand_body = {**hand_body, "reconcile_only": True}
+            hand_body.pop("fresh_rejections", None)
+        else:
+            if proven is not None:
+                hand_body = {**hand_body, "fresh_rejections": proven}
+            else:
+                hand_body.pop("fresh_rejections", None)
+        counted_retry = True
     if not held:
         _settle_reply(verb, body, code, out)
     answer = _hand_answer(code, out, entry)

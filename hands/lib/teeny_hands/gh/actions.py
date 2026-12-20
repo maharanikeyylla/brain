@@ -1464,7 +1464,8 @@ def _recorded_create(repo: str, identity: str, title: str) -> tuple[str | None, 
 def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                        intent_rowid: int | None = None,
                        reserve_allowance: bool = False,
-                       draft_title: str | None = None) -> tuple[str, Json]:
+                       draft_title: str | None = None,
+                       expected_rejections: int | None = None) -> tuple[str, Json]:
     """Publishes this call as the one sender of the
     create IDENTITY, atomically: under the ledger's
     write lock (`BEGIN IMMEDIATE`, so no other process
@@ -1565,6 +1566,31 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                     # and claims normally.
                     outcome = ("retired", {})
                     return outcome
+                if expected_rejections is not None:
+                    # The charge paying for this send
+                    # was bound to EXPECTED_REJECTIONS
+                    # ledger rejections. Validate that
+                    # count here, inside the claim's
+                    # transaction: a rejection recorded
+                    # after the caller's charge decision
+                    # (a concurrent retry's send settling
+                    # rejected) outruns the binding, and
+                    # sending on it would ride a charge
+                    # that send already spent. Refuse
+                    # the claim unsent so the caller can
+                    # charge afresh against the count
+                    # this read proves.
+                    rejections = sum(1 for row in rows if row["verb"] == "open-issue-failed")
+                    if rejections != expected_rejections:
+                        stale = {"rejections": rejections}
+                        try:
+                            _retire_own_preparation()
+                        except Exception as exc:  # noqa: BLE001 - cleanup failure, outcome stands
+                            print(f"hands/gh: could not retire a create preparation on {repo}: "
+                                  f"{type(exc).__name__}", file=sys.stderr)
+                            stale = {**stale, "preparation_retire_failed": True}
+                        outcome = ("stale_charge", stale)
+                        return outcome
                 settled_ids = _settled_intent_ids(rows)
                 intents = [row for row in rows if row["verb"] == "open-issue-intent"
                            and row["rowid"] not in settled_ids]
@@ -1990,12 +2016,18 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
                 at = min((row["at"] for row in matched), default=0.0)
                 return "uncertain", {"at": at, "sending": True}, None
             create_title = admitted_titles.pop()
+            # Every intent for the admitted title
+            # belongs to this create, whichever raw
+            # draft it came from: two drafts can
+            # normalize to the same admitted title,
+            # and dropping a sibling draft's
+            # unresolved intent would answer failed
+            # for a POST that may have landed. The
+            # ambiguity check above still refuses a
+            # draft naming two admitted titles.
             intent_ids = {row["rowid"] for row in matched
                           if row["verb"] == "open-issue-intent"
-                          and row["detail"].get("title") == create_title
-                          and (row["detail"]["draft_title"]
-                               if isinstance(row["detail"].get("draft_title"), str)
-                               else row["detail"]["title"]) == draft_title}
+                          and row["detail"].get("title") == create_title}
             create_rows = [row for row in matched
                            if row["rowid"] in intent_ids
                            or row["detail"].get("intent_rowid") in intent_ids
@@ -2308,7 +2340,10 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # standing always means its POST was attempted.
         claim, claimed = _claim_create_send(repo, False, fields["title"], identity,
                                             intent_rowid=intent_rowid,
-                                            draft_title=_string(body, "title"))
+                                            draft_title=_string(body, "title"),
+                                            expected_rejections=(body.get("fresh_rejections")
+                                                                 if isinstance(body.get("fresh_rejections"), int)
+                                                                 else None))
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                     "html_url": claimed.get("html_url"), "already_opened": True,
@@ -2319,6 +2354,14 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             if claimed.get("preparation_retire_failed"):
                 reconciled = {**reconciled, "preparation_retire_failed": True}
             return reconciled
+        if claim == "stale_charge":
+            # The rejection count outran the charge
+            # bound to it after the caller decided:
+            # nothing was sent, and the count this
+            # claim read rides back so the caller
+            # charges afresh against it.
+            return {"open_not_sent": True, "stale_charge": True,
+                    "rejections": claimed.get("rejections"), "repo": repo, "op": identity}
         if claim == "retired":
             # A read-only reconciliation retired this
             # intent and already answered its caller
@@ -2548,7 +2591,10 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             claim, claimed = _claim_create_send(repo, True, fields["title"], identity,
                                                 draft_title=_string(body, "title"),
                                                 intent_rowid=intent_rowid,
-                                                reserve_allowance=True)
+                                                reserve_allowance=True,
+                                                expected_rejections=(body.get("fresh_rejections")
+                                                                     if isinstance(body.get("fresh_rejections"), int)
+                                                                     else None))
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
@@ -2559,6 +2605,14 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 if claimed.get("preparation_retire_failed"):
                     reconciled = {**reconciled, "preparation_retire_failed": True}
                 return reconciled
+            if claim == "stale_charge":
+                # As on the own-repo path: the count
+                # outran the caller's charge, nothing
+                # was sent, and the proven count rides
+                # back for a fresh charge.
+                return {"open_not_sent": True, "stale_charge": True,
+                        "rejections": claimed.get("rejections"), "repo": repo,
+                        "external": True, "op": identity}
             if claim == "retired":
                 # As on the own-repo path: the intent was
                 # retired by a read-only reconciliation,

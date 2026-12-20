@@ -3505,6 +3505,17 @@ def resume(deadline: float) -> list[Json]:
                 body = {**body, "op": op, "not_after": dt.datetime.fromtimestamp(
                     deferred_at + DEFERRED_MAX_AGE_SECS, dt.timezone.utc).isoformat(
                     timespec="microseconds").replace("+00:00", "Z")}
+                if charge_required and isinstance(create_rejections, int):
+                    # The send's charge is bound to this
+                    # rejection count (standing, or
+                    # charged below): the hand's claim
+                    # re-validates it atomically, so a
+                    # rejection recorded after this
+                    # beat's read refuses the claim
+                    # unsent and the next beat charges
+                    # afresh instead of this send riding
+                    # a charge the newer rejection spent.
+                    body = {**body, "fresh_rejections": create_rejections}
             if item.get("media_ids"):  # made and uploaded before it was deferred
                 body = {**body, "media_ids": item["media_ids"]}
             held_now = None

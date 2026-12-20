@@ -1002,6 +1002,98 @@ else:
         self.assertEqual(len(sends), 3, self.hand_calls())
 
 
+    def test_a_rejection_after_the_brokers_recheck_is_charged_at_the_claim(self):
+        # A tick rejection lands after the broker's
+        # second read but before dispatch: the hand
+        # claim refuses the stale charge, and the
+        # broker spends a fresh charge bound to the
+        # newer rejection before sending again.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = json.loads(sys.stdin.read() or "{}")
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:], "body": body}) + "\n")
+sends = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        if json.loads(line)["argv"][:1] == ["open-issue"]:
+            sends += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    print(json.dumps({"outcome": "not_sent"} if sends == 0
+                     else {"outcome": "failed", "rejections": 1}))
+elif sends == 1:
+    print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
+    sys.exit(2)
+elif sends == 2:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "ledger_unavailable": True}}))
+elif body.get("fresh_rejections") == 1:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "stale_charge": True,
+                                             "rejections": 2}}))
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="3")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        self.post("/do", issue)
+        self.post("/do", issue)
+        self.assertEqual(self.caps(), {"open_issue": 2})
+        code, out = self.post("/do", issue)
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.caps(), {"open_issue": 3},
+                         "the rejection after the recheck spends its own charge at the claim")
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 4, self.hand_calls())
+        self.assertEqual(sends[-1]["body"].get("fresh_rejections"), 2)
+
+    def test_a_refreshed_unreadable_outcome_still_reconciles_at_a_spent_cap(self):
+        # The first lookup proves a rejection, but
+        # the broker's recheck cannot be read: the
+        # refreshed unreadable outcome, not the
+        # stale failure, decides, so at the spent
+        # cap the hand still reconciles read-only
+        # instead of the request refusing outright.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = json.loads(sys.stdin.read() or "{}")
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:], "body": body}) + "\n")
+sends = 0
+outcomes = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        argv = json.loads(line)["argv"]
+        if argv[:1] == ["open-issue"]:
+            sends += 1
+        if argv[:1] == ["create-outcome"]:
+            outcomes += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    if outcomes >= 4:
+        sys.exit(3)
+    print(json.dumps({"outcome": "not_sent"} if sends == 0
+                     else {"outcome": "failed", "rejections": 1}))
+elif sends == 1:
+    print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
+    sys.exit(2)
+elif body.get("reconcile_only"):
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "reconcile_only": True}}))
+else:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "ledger_unavailable": True}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="2")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        self.post("/do", issue)
+        self.post("/do", issue)
+        self.assertEqual(self.caps(), {"open_issue": 2})
+        code, out = self.post("/do", issue)
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 3, self.hand_calls())
+        self.assertTrue(sends[-1]["body"].get("reconcile_only"), sends[-1])
+
+
 class UnicodeTest(BrokerCase):
     def test_a_lone_surrogate_is_refused_and_still_answered_and_ledgered(self):
         self.start(MIND_DRY_RUN="1")

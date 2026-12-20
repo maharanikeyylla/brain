@@ -201,6 +201,67 @@ class RecordedCreateByOpTest(Scratch):
         state, info, admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title B")
         self.assertEqual((state, info["number"], admitted), ("opened", 42, "Title B"))
 
+    def test_a_sibling_drafts_unresolved_send_keeps_the_create_uncertain(self):
+        # Two raw drafts normalize to one admitted
+        # title: the first is rejected, the second
+        # sends and loses its answer. A lookup for
+        # the first draft resolves to that admitted
+        # title and must keep the second draft's
+        # unresolved intent: dropping it answers
+        # failed for a POST that may have landed.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "the model, is down",
+                                         "draft_title": "the model \u2014 is down"}),
+            ("open-issue-failed", None, {"op": "op1", "title": "the model, is down", "intent_rowid": 1}),
+            ("open-issue-intent", None, {"op": "op1", "title": "the model, is down",
+                                         "draft_title": "the model \u2013 is down"}),
+            ("open-issue-sending", None, {"op": "op1", "title": "the model, is down", "intent_rowid": 3}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title B", "draft_title": "Title B"}),
+            ("open-issue", "42", {"op": "op1", "title": "Title B", "url": "https://x/42"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        state, info, admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "the model \u2014 is down")
+        self.assertEqual(state, "uncertain")
+        self.assertTrue(info.get("sending"))
+        self.assertEqual(admitted, "the model, is down")
+
+    def test_a_claim_validates_the_charged_rejection_count(self):
+        # The charge that pays for this send was
+        # bound to one rejection; a second
+        # rejection recorded since must stop the
+        # claim instead of letting the send ride
+        # the stale charge unpaid.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A"}),
+            ("open-issue-failed", None, {"op": "op1", "title": "Title A", "intent_rowid": 1}),
+            ("open-issue-intent", None, {"op": "op1", "title": "Title A"}),
+            ("open-issue-failed", None, {"op": "op1", "title": "Title A", "intent_rowid": 3}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        claim, claimed = actions._claim_create_send(
+            "tiny-terminal/brain", False, "Title A", "op1", expected_rejections=1)
+        self.assertEqual(claim, "stale_charge")
+        self.assertEqual(claimed.get("rejections"), 2)
+        self.assertFalse(any(r["verb"] == "open-issue-sending" for r in ledger()))
+        claim, _claimed = actions._claim_create_send(
+            "tiny-terminal/brain", False, "Title A", "op1", expected_rejections=2)
+        self.assertEqual(claim, "send")
+
     def test_one_draft_under_two_admitted_titles_answers_uncertain(self):
         # One raw draft published under two
         # admitted titles: the draft key is a
