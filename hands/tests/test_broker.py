@@ -170,6 +170,17 @@ class BrokerCase(unittest.TestCase):
             time.sleep(0.05)
         self.url = url_file.read_text().strip()
         self.token = (self.home / ".broker-token").read_text().strip()
+        # The broker publishes .broker-url before its
+        # .broker-ready record; tests that read the
+        # record right after start() must not race
+        # that second write.
+        ready_file = self.home / ".broker-ready"
+        while not ready_file.exists():
+            if self.proc.poll() is not None:
+                self.fail(f"broker exited {self.proc.returncode}: {self.proc.stderr.read()}")
+            if time.monotonic() > deadline:
+                self.fail("broker never wrote its readiness record")
+            time.sleep(0.05)
 
     def post(self, path, body=None, token=None, raw=None, auth=None, tool=None):
         data = raw if raw is not None else json.dumps({} if body is None else body).encode()
