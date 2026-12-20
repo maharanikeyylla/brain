@@ -7105,6 +7105,55 @@ class AuditPageTest(unittest.TestCase):
         self.assertIn((root_st.st_dev, root_st.st_ino),
                       synced_ids)
 
+    def test_retry_syncs_work_root_after_failed_first_sync(self):
+        # A first run that creates audit-page
+        # but fails the work-root sync leaves
+        # the folder behind: a retry must sync
+        # the bound work root before success
+        # instead of skipping the sync on
+        # FileExistsError, or a crash could
+        # lose the folder entry behind a valid
+        # receipt.
+        import contextlib
+        import io
+        from unittest import mock
+        module = self._load_module()
+        real_fsync = os.fsync
+        root_st = os.stat(self.root)
+        root_id = (root_st.st_dev, root_st.st_ino)
+
+        def failing_root_fsync(fd):
+            bound = os.fstat(fd)
+            if (bound.st_dev, bound.st_ino) == root_id:
+                raise OSError(
+                    "simulated work-root sync failure")
+            return real_fsync(fd)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "fsync",
+                                  failing_root_fsync), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            first_code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(first_code, 4, buf.getvalue())
+        self.assertTrue((self.root / "audit-page").is_dir())
+        synced_ids = []
+
+        def recording_fsync(fd):
+            result = real_fsync(fd)
+            bound = os.fstat(fd)
+            synced_ids.append((bound.st_dev, bound.st_ino))
+            return result
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module.os, "fsync",
+                                  recording_fsync), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertIn(root_id, synced_ids)
+
     def test_edit_during_final_sync_withholds_receipt(self):
         # The directory sync must complete before
         # the final receipt checks accept the
@@ -7447,6 +7496,80 @@ class AuditPageTest(unittest.TestCase):
             if name.startswith(".bak-") and result:
                 state["removals"] += 1
                 if state["removals"] == 2 \
+                        and not state["corrected"]:
+                    state["corrected"] = True
+                    os.lseek(editor, 0, os.SEEK_SET)
+                    real_write(editor, correction)
+                    os.ftruncate(editor, len(correction))
+            return result
+
+        def tracking_open(path, flags, mode=0o777, *,
+                          dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) \
+                    and path.startswith(".bak-") \
+                    and flags & os.O_EXCL:
+                copy_fds.add(fd)
+            return fd
+
+        def failing_write(fd, data):
+            if state["corrected"] and fd in copy_fds:
+                raise OSError(errno.ENOSPC,
+                              "simulated rewrite failure")
+            return real_write(fd, data)
+
+        with mock.patch.dict(os.environ,
+                             {"AUDIT_PAGE_WORK_ROOT": str(self.root)}), \
+                mock.patch.object(module, "_remove_if_id",
+                                  correcting_remove), \
+                mock.patch.object(module.os, "open",
+                                  tracking_open), \
+                mock.patch.object(module.os, "write",
+                                  failing_write), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = module.main(["run.py", "eia-audit"])
+        self.assertTrue(state["corrected"], state)
+        self.assertEqual(code, 0, buf.getvalue())
+        receipt = json.loads(buf.getvalue())
+        kept = Path(receipt["previous_page_backup"])
+        self.assertEqual(kept.read_bytes(), correction)
+
+    def test_correction_during_final_guard_removal_survives_rewrite_failure(self):
+        # A correction landing during the final
+        # guard removal must stay named until
+        # the corrected copy is verified: the
+        # final removal is the third successful
+        # .bak- removal (protective, preceding
+        # guard, final guard), and when the
+        # copy rewrite and the fallback
+        # retention both fail (ENOSPC), the
+        # edited bytes must still be reachable
+        # under a name instead of becoming
+        # inaccessible with the last name.
+        import contextlib
+        import errno
+        import io
+        from unittest import mock
+        module = self._load_module()
+        first = self.run_tool("eia-audit")
+        self.assertEqual(first.returncode, 0,
+                         first.stdout + first.stderr)
+        correction = b"editor correction\n"
+        editor = os.open(self.page, os.O_RDWR)
+        self.addCleanup(os.close, editor)
+        real_remove = module._remove_if_id
+        real_open = os.open
+        real_write = os.write
+        state = {"removals": 0, "corrected": False}
+        copy_fds = set()
+
+        def correcting_remove(dir_fd, name, expected_id, tag,
+                              input_ids=None):
+            result = real_remove(dir_fd, name, expected_id,
+                                 tag, input_ids)
+            if name.startswith(".bak-") and result:
+                state["removals"] += 1
+                if state["removals"] == 3 \
                         and not state["corrected"]:
                     state["corrected"] = True
                     os.lseek(editor, 0, os.SEEK_SET)
