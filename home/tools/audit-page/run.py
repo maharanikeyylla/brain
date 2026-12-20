@@ -4052,6 +4052,7 @@ def main(argv) -> int:
                 if tmp_name is None:
                     return fail(4, {"error": "cannot write page: no free temp name"})
                 staged_fd = None
+                copy_fd = None
                 tmp_id = None
                 scratch_ids = set()
                 scratch_names = []
@@ -4651,20 +4652,19 @@ def main(argv) -> int:
                                     dir_fd, captured_name,
                                     page_name, backup_id):
                                 captured_name = None
-                                if backup_name is not None:
-                                    try:
-                                        named = os.stat(
-                                            backup_name,
-                                            dir_fd=dir_fd,
-                                            follow_symlinks=False)
-                                        if _stat_id(named) == \
-                                                backup_id:
-                                            os.unlink(
-                                                backup_name,
-                                                dir_fd=dir_fd)
-                                    except OSError:
-                                        pass
-                                    backup_name = None
+                                # The backup name is now
+                                # redundant, but it is
+                                # dropped by the failure
+                                # cleanup's verified
+                                # redundancy check, not
+                                # unlinked here by name:
+                                # a withdrawal of the
+                                # restored page between a
+                                # check here and a direct
+                                # unlink would turn the
+                                # unlink into deletion of
+                                # the predecessor's last
+                                # name.
                             else:
                                 # A capture holding a
                                 # competing entry (not
@@ -4715,39 +4715,36 @@ def main(argv) -> int:
                                             f"{kept}") from install_exc
                                     raise
                                 # The captured entry is the
-                                # backup's own inode, so the
-                                # capture name is redundant
-                                # only while the backup name
-                                # still holds that inode.
-                                # When a peer removed or
-                                # replaced the backup name,
-                                # the capture may be the
-                                # previous page's last name:
-                                # keep it as the backup
-                                # instead of unlinking it.
-                                backup_holds = False
-                                if backup_name is not None:
-                                    try:
-                                        named = os.stat(
-                                            backup_name,
-                                            dir_fd=dir_fd,
-                                            follow_symlinks=False)
-                                        backup_holds = \
-                                            _stat_id(named) == \
-                                            backup_id
-                                    except OSError:
-                                        pass
-                                if backup_holds:
-                                    try:
-                                        named = os.stat(
-                                            captured_name,
-                                            dir_fd=dir_fd,
-                                            follow_symlinks=False)
-                                        if _stat_id(named) == backup_id:
-                                            os.unlink(captured_name,
-                                                      dir_fd=dir_fd)
-                                    except OSError:
-                                        pass
+                                # backup's own inode. The
+                                # capture stays named until
+                                # recovery is secured under
+                                # this run's control:
+                                # checking the backup name
+                                # and then unlinking the
+                                # capture by name lets a
+                                # withdrawal of the backup
+                                # name in the gap turn the
+                                # unlink into deletion of
+                                # the predecessor's last
+                                # name, leaving only the
+                                # recovery descriptor.
+                                # Retain the capture under
+                                # a durable backup name
+                                # first; the retained name
+                                # holds the predecessor
+                                # whatever happens to the
+                                # other holders. When
+                                # retention fails, the
+                                # capture itself becomes
+                                # the backup name the
+                                # recovery report names.
+                                durable_capture = \
+                                    _retain_captured(
+                                        dir_fd, captured_name,
+                                        tag, input_ids,
+                                        expected_id=backup_id)
+                                if durable_capture is not None:
+                                    backup_name = durable_capture
                                 else:
                                     backup_name = captured_name
                                 captured_name = None
@@ -4950,155 +4947,60 @@ def main(argv) -> int:
                                 # holder (its backup name,
                                 # or the destination
                                 # restored with its exact
-                                # bytes): keeping the
-                                # retained name too would
-                                # leave a second backup
-                                # name for one predecessor.
-                                # Drop the retained name
-                                # only with its descriptor
-                                # bound, so a withdrawal of
-                                # that holder inside the
-                                # drop window is answered
-                                # by re-linking the
-                                # predecessor from the
-                                # descriptor instead of
-                                # losing its last name.
-                                deduped = False
-                                # The predecessor's exact
-                                # bytes, read from the
-                                # retained name verified
-                                # against the backup
-                                # inode: a destination
-                                # restored through a copy
-                                # holds these bytes under
-                                # a different identity.
-                                predecessor_digest = None
+                                # bytes), but that holder
+                                # is not protected through
+                                # a deduplication removal:
+                                # withdrawing it inside the
+                                # removal window would
+                                # turn the removal into
+                                # deletion of the
+                                # predecessor's last name,
+                                # and re-linking from the
+                                # descriptor cannot
+                                # resurrect an inode with
+                                # no surviving name. Keep
+                                # the durable backup name
+                                # on this failed-
+                                # publication path and
+                                # report it: a second
+                                # backup name is harmless,
+                                # a lost predecessor is
+                                # not.
+                                note = (
+                                    f"{note}; the previous "
+                                    "page is also kept as "
+                                    f"{durable}")
+                            else:
+                                # Retention failed: the
+                                # capture itself still
+                                # holds the predecessor
+                                # under its registered
+                                # name, so report that
+                                # name while it still
+                                # holds the backup inode
+                                # instead of reporting no
+                                # recovery path.
                                 try:
-                                    durable_check = os.open(
-                                        durable,
-                                        os.O_RDONLY
-                                        | os.O_NOFOLLOW
-                                        | os.O_NONBLOCK,
-                                        dir_fd=dir_fd)
-                                    try:
-                                        bound_check = os.fstat(
-                                            durable_check)
-                                        if stat.S_ISREG(
-                                                bound_check.st_mode) \
-                                                and _stat_id(
-                                                    bound_check) == \
-                                                backup_id:
-                                            predecessor_digest = \
-                                                _hash_fd(
-                                                    durable_check)
-                                    finally:
-                                        os.close(durable_check)
+                                    named = os.stat(
+                                        extra_capture,
+                                        dir_fd=dir_fd,
+                                        follow_symlinks=False)
+                                    capture_holds = \
+                                        _stat_id(named) == \
+                                        backup_id
                                 except OSError:
-                                    predecessor_digest = None
-
-                                def holder_holds():
-                                    # Another verified
-                                    # holder of the
-                                    # predecessor: its
-                                    # backup name, or the
-                                    # destination restored
-                                    # with its exact bytes
-                                    # (by link or by
-                                    # verified copy).
-                                    if backup_name is not None \
-                                            and backup_name != durable \
-                                            and _is_scratch_name(
-                                                backup_name,
-                                                ".bak-", tag):
-                                        try:
-                                            named = os.stat(
-                                                backup_name,
-                                                dir_fd=dir_fd,
-                                                follow_symlinks=False)
-                                            if _stat_id(named) == \
-                                                    backup_id:
-                                                return True
-                                        except OSError:
-                                            pass
-                                    try:
-                                        page_fd = os.open(
-                                            page_name,
-                                            os.O_RDONLY
-                                            | os.O_NOFOLLOW
-                                            | os.O_NONBLOCK,
-                                            dir_fd=dir_fd)
-                                        try:
-                                            bound_page = \
-                                                os.fstat(page_fd)
-                                            if not stat.S_ISREG(
-                                                    bound_page.st_mode):
-                                                return False
-                                            if predecessor_digest \
-                                                    is not None:
-                                                return _hash_fd(
-                                                    page_fd) == \
-                                                    predecessor_digest
-                                            return _stat_id(
-                                                bound_page) == \
-                                                backup_id
-                                        finally:
-                                            os.close(page_fd)
-                                    except OSError:
-                                        return False
-
-                                if holder_holds():
-                                    durable_fd = None
-                                    try:
-                                        durable_fd = os.open(
-                                            durable,
-                                            os.O_RDONLY
-                                            | os.O_NOFOLLOW
-                                            | os.O_NONBLOCK,
-                                            dir_fd=dir_fd)
-                                        bound = os.fstat(
-                                            durable_fd)
-                                        if not stat.S_ISREG(
-                                                bound.st_mode) \
-                                                or _stat_id(bound) \
-                                                != backup_id:
-                                            os.close(durable_fd)
-                                            durable_fd = None
-                                    except OSError:
-                                        durable_fd = None
-                                    if durable_fd is not None:
-                                        try:
-                                            if _remove_if_id(
-                                                    dir_fd, durable,
-                                                    backup_id, tag,
-                                                    input_ids):
-                                                deduped = \
-                                                    holder_holds()
-                                                if not deduped:
-                                                    retained, _rid = \
-                                                        _retain_backup_name(
-                                                            dir_fd,
-                                                            durable_fd,
-                                                            backup_id,
-                                                            tag)
-                                                    if retained \
-                                                            is not None:
-                                                        durable = retained
-                                                    else:
-                                                        durable = None
-                                        finally:
-                                            os.close(durable_fd)
-                                if not deduped:
-                                    if durable is not None:
-                                        note = (
-                                            f"{note}; the previous "
-                                            "page is also kept as "
-                                            f"{durable}")
-                                    else:
-                                        note = (
-                                            f"{note}; the previous "
-                                            "page could not be "
-                                            "kept under a "
-                                            "verified name")
+                                    capture_holds = False
+                                if capture_holds:
+                                    note = (
+                                        f"{note}; the previous "
+                                        "page is also kept as "
+                                        f"{extra_capture}")
+                                else:
+                                    note = (
+                                        f"{note}; the previous "
+                                        "page could not be "
+                                        "kept under a "
+                                        "verified name")
                         raise OSError(f"{exc}; {note}")
                     # The publication is verified: record
                     # it, so a later run can tell this
@@ -6232,6 +6134,42 @@ def main(argv) -> int:
                                                     copy_id, tag,
                                                     input_ids)
 
+                                        def retain_unverified_capture():
+                                            # The terminal capture
+                                            # could not be examined
+                                            # or restored, but it
+                                            # still holds the
+                                            # predecessor: retain
+                                            # it under a durable
+                                            # name, or name the
+                                            # capture itself while
+                                            # it still holds the
+                                            # backup inode, so the
+                                            # failure reports a
+                                            # reachable recovery
+                                            # path instead of none.
+                                            retained = \
+                                                _retain_captured(
+                                                    dir_fd,
+                                                    guard_name,
+                                                    tag, input_ids,
+                                                    expected_id=backup_id)
+                                            if retained is not None:
+                                                return retained, \
+                                                    backup_id
+                                            try:
+                                                named = os.stat(
+                                                    guard_name,
+                                                    dir_fd=dir_fd,
+                                                    follow_symlinks=False)
+                                                if _stat_id(named) \
+                                                        == backup_id:
+                                                    return guard_name, \
+                                                        backup_id
+                                            except OSError:
+                                                pass
+                                            return None, None
+
                                         def retain_guard():
                                             # The guard
                                             # name still
@@ -6393,6 +6331,7 @@ def main(argv) -> int:
                                                 return False
 
                                             def capture_guard():
+                                                nonlocal guard_name
                                                 capture_name = (
                                                     f".trash-{tag}-"
                                                     f"{os.urandom(6).hex()}.tmp")
@@ -6449,6 +6388,26 @@ def main(argv) -> int:
                                                     if restore_capture(
                                                             capture_name):
                                                         return None, "restored"
+                                                    # The capture may
+                                                    # still hold the
+                                                    # predecessor:
+                                                    # register it so
+                                                    # the retry sweep
+                                                    # can recover it,
+                                                    # and keep it as
+                                                    # the guard name
+                                                    # so the terminal
+                                                    # failure can
+                                                    # name it instead
+                                                    # of reporting no
+                                                    # recovery path.
+                                                    _registry_add(
+                                                        dir_fd, tag,
+                                                        capture_name,
+                                                        backup_id,
+                                                        input_ids)
+                                                    guard_name = \
+                                                        capture_name
                                                     return None, "unverified"
                                                 if _stat_id(
                                                         captured) != backup_id:
@@ -6503,6 +6462,79 @@ def main(argv) -> int:
                                             if capture_name is None:
                                                 return outcome
                                             if predecessor_changed():
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            # The second unlink
+                                            # gets the same spare
+                                            # protection as the
+                                            # first: link a fresh
+                                            # guard name before
+                                            # unlinking the
+                                            # capture, so a
+                                            # correction landing
+                                            # during this unlink
+                                            # stays named by the
+                                            # fresh guard while
+                                            # the copy is
+                                            # rewritten, and a
+                                            # rewrite that fails
+                                            # keeps that guard
+                                            # instead of losing
+                                            # the corrected bytes
+                                            # with the last name.
+                                            spare = (
+                                                f".bak-{tag}-"
+                                                f"{os.urandom(6).hex()}.tmp")
+                                            if not _link_fd_into(
+                                                    backup_fd,
+                                                    spare,
+                                                    dir_fd,
+                                                    backup_id):
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            try:
+                                                os.unlink(
+                                                    capture_name,
+                                                    dir_fd=dir_fd)
+                                            except OSError:
+                                                guard_name = spare
+                                                return "restored"
+                                            guard_name = spare
+                                            if predecessor_changed():
+                                                return "restored"
+                                            capture_name, outcome = capture_guard()
+                                            if capture_name is None:
+                                                return outcome
+                                            if predecessor_changed():
+                                                return "restored" if restore_capture(
+                                                    capture_name) else "lost"
+                                            # Final unlink only
+                                            # while the verified
+                                            # copy holds the
+                                            # predecessor's
+                                            # current bytes: a
+                                            # copy that no longer
+                                            # matches the
+                                            # descriptor keeps
+                                            # the capture as the
+                                            # guard instead.
+                                            try:
+                                                os.lseek(
+                                                    backup_fd, 0,
+                                                    os.SEEK_SET)
+                                                current_digest = \
+                                                    _hash_fd(
+                                                        backup_fd)
+                                                os.lseek(
+                                                    copy_fd, 0,
+                                                    os.SEEK_SET)
+                                                copy_current = \
+                                                    _hash_fd(
+                                                        copy_fd) == \
+                                                    current_digest
+                                            except OSError:
+                                                copy_current = False
+                                            if not copy_current:
                                                 return "restored" if restore_capture(
                                                     capture_name) else "lost"
                                             try:
@@ -6692,11 +6724,15 @@ def main(argv) -> int:
                                                     except OSError:
                                                         os.close(copy_fd)
                                                         copy_fd = None
-                                                        retained_name, retained_id = _retain_backup_name(
-                                                            dir_fd,
-                                                            backup_fd,
-                                                            backup_id,
-                                                            tag)
+                                                        if dropped == \
+                                                                "unverified":
+                                                            retained_name, retained_id = retain_unverified_capture()
+                                                        if retained_name is None:
+                                                            retained_name, retained_id = _retain_backup_name(
+                                                                dir_fd,
+                                                                backup_fd,
+                                                                backup_id,
+                                                                tag)
                                                         if retained_name is None:
                                                             raise OSError(
                                                                 "page published "
@@ -6746,7 +6782,8 @@ def main(argv) -> int:
                                                 drop_last_guard,
                                                 rewrite_copy,
                                                 retain_guard,
-                                                drop_copy)
+                                                drop_copy,
+                                                retain_unverified_capture)
                                             settled = True
                                             break
                                         if not settled:
@@ -6973,7 +7010,8 @@ def main(argv) -> int:
                         # of copying from the descriptor
                         # after the last name was gone.
                         (drop_last_guard, rewrite_copy,
-                         retain_guard, drop_copy) = \
+                         retain_guard, drop_copy,
+                         retain_unverified_capture) = \
                             terminal_helpers
                         dropped = drop_last_guard()
                         if dropped == "restored":
@@ -6999,12 +7037,17 @@ def main(argv) -> int:
                                     try:
                                         rewrite_copy()
                                     except OSError:
-                                        retained_name, retained_id = \
-                                            _retain_backup_name(
-                                                dir_fd,
-                                                backup_fd,
-                                                backup_id,
-                                                tag)
+                                        if dropped == \
+                                                "unverified":
+                                            retained_name, retained_id = \
+                                                retain_unverified_capture()
+                                        if retained_name is None:
+                                            retained_name, retained_id = \
+                                                _retain_backup_name(
+                                                    dir_fd,
+                                                    backup_fd,
+                                                    backup_id,
+                                                    tag)
                                         if retained_name is None:
                                             raise OSError(
                                                 "page published "
@@ -7036,10 +7079,14 @@ def main(argv) -> int:
                                 try:
                                     rewrite_copy()
                                 except OSError:
-                                    retained_name, retained_id = \
-                                        _retain_backup_name(
-                                            dir_fd, backup_fd,
-                                            backup_id, tag)
+                                    if dropped == "unverified":
+                                        retained_name, retained_id = \
+                                            retain_unverified_capture()
+                                    if retained_name is None:
+                                        retained_name, retained_id = \
+                                            _retain_backup_name(
+                                                dir_fd, backup_fd,
+                                                backup_id, tag)
                                     if retained_name is None:
                                         raise OSError(
                                             "page published but "
@@ -7085,30 +7132,99 @@ def main(argv) -> int:
                                             "could not be "
                                             "retained under a "
                                             "verified name")
-                            else:
-                                if copy_fd is not None:
-                                    os.close(copy_fd)
-                                    copy_fd = None
-                                copy_removed = _remove_if_id(
-                                    dir_fd, copy_name,
-                                    copy_id, tag, input_ids)
-                                if copy_removed:
-                                    retained_name = None
-                                    retained_id = None
-                                    if predecessor_changed():
-                                        retained_name, retained_id = \
-                                            _retain_backup_name(
-                                                dir_fd,
-                                                backup_fd,
-                                                backup_id,
-                                                tag)
-                                        if retained_name is None:
-                                            raise OSError(
-                                                "page published "
-                                                "but the previous "
-                                                "page could not be "
-                                                "retained under a "
-                                                "verified name")
+                            if retained_name == copy_name:
+                                # The verified copy stays
+                                # named through the final
+                                # checks below: capture
+                                # it under a registered
+                                # name first, run the
+                                # sync, page, pairing,
+                                # and retention checks
+                                # with that name bound,
+                                # and unlink the capture
+                                # only after every check
+                                # has passed. A check
+                                # that refuses the
+                                # receipt then names the
+                                # capture, which still
+                                # holds the predecessor,
+                                # instead of leaving
+                                # only the recovery
+                                # descriptor.
+                                copy_status, copy_capture = \
+                                    _capture_owned(
+                                        dir_fd, copy_name,
+                                        copy_id, tag,
+                                        input_ids)
+                                if copy_status == "captured" \
+                                        and copy_capture \
+                                        is not None:
+                                    retained_name = \
+                                        copy_capture
+                                    retained_id = copy_id
+                                    sync_output_dir()
+                                    check_final_page()
+                                    if resolve_folder() != \
+                                            dir_path:
+                                        raise OSError(
+                                            "output folder "
+                                            "moved during "
+                                            "the final checks; "
+                                            "the page was "
+                                            "published"
+                                            f"{verified_kept()}")
+                                    if not retained_holds():
+                                        raise OSError(
+                                            "page published "
+                                            "but the previous "
+                                            "page could not be "
+                                            "retained under a "
+                                            "verified name"
+                                            f"{verified_kept()}")
+                                    try:
+                                        named = os.stat(
+                                            copy_capture,
+                                            dir_fd=dir_fd,
+                                            follow_symlinks=False)
+                                        capture_holds = \
+                                            _stat_id(named) \
+                                            == copy_id
+                                    except OSError:
+                                        capture_holds = False
+                                    if capture_holds:
+                                        try:
+                                            os.unlink(
+                                                copy_capture,
+                                                dir_fd=dir_fd)
+                                        except OSError:
+                                            capture_holds = \
+                                                False
+                                    if capture_holds:
+                                        retained_name = None
+                                        retained_id = None
+                                        if copy_fd is not None:
+                                            os.close(copy_fd)
+                                            copy_fd = None
+                                        if predecessor_changed():
+                                            retained_name, retained_id = \
+                                                _retain_backup_name(
+                                                    dir_fd,
+                                                    backup_fd,
+                                                    backup_id,
+                                                    tag)
+                                            if retained_name \
+                                                    is None:
+                                                raise OSError(
+                                                    "page "
+                                                    "published "
+                                                    "but the "
+                                                    "previous "
+                                                    "page could "
+                                                    "not be "
+                                                    "retained "
+                                                    "under a "
+                                                    "verified "
+                                                    "name")
                         sync_output_dir()
                         check_final_page()
                         if resolve_folder() != dir_path:
@@ -7189,6 +7305,8 @@ def main(argv) -> int:
                 finally:
                     if staged_fd is not None:
                         os.close(staged_fd)
+                    if copy_fd is not None:
+                        os.close(copy_fd)
                     if backup_fd is not None:
                         os.close(backup_fd)
             finally:
