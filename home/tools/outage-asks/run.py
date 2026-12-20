@@ -1029,6 +1029,45 @@ def load_state(path, at, dry_run=False):
     return value, False
 
 
+def streak_marker_path(path):
+    return path.with_name("streak-broken.json")
+
+
+def write_streak_marker(path, at):
+    """Persist that a run judged nothing because the
+    state could not be read, so its saved recovery
+    streak must not carry over that run. The marker
+    is its own file: the unreadable state, its
+    checkpointed pair and the recovery credential
+    stand untouched for a later run."""
+    marker = streak_marker_path(path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    temporary = marker.with_name(f".streak-broken-{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, json.dumps({"broken_at": fmt_time(at),
+                                 "reason": "state could not be read"}).encode("utf-8"))
+    finally:
+        os.close(fd)
+    temporary.replace(marker)
+
+
+def streak_marker_stands(path):
+    return streak_marker_path(path).exists()
+
+
+def clear_streak_marker(path):
+    """Consume the marker once a save has landed the
+    streak reset it asked for. A marker that cannot
+    be removed stands: the next run resets again,
+    which only delays recovery by a run."""
+    try:
+        streak_marker_path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def save_state(path, state):
     # The credential lands in its private file
     # first; the checkpoint that follows carries
@@ -2427,7 +2466,11 @@ def run(dry_run=False):
             try:
                 state, _rebuilt = load_state(own_dir() / "state.json", at)
                 lane_order = _lane_order(state)
-                changed = False
+                # A streak marker from an earlier
+                # unreadable-state run is consumed
+                # here too: this path's reset and
+                # save land the same break.
+                changed = streak_marker_stands(own_dir() / "state.json")
                 for record in state["lanes"].values():
                     if record.get("clean_runs"):
                         record["clean_runs"] = 0
@@ -2439,6 +2482,7 @@ def run(dry_run=False):
                 # writes no state, exactly as before.
                 if changed:
                     save_state(own_dir() / "state.json", state)
+                    clear_streak_marker(own_dir() / "state.json")
                 # The unknown result is saved before cleanup
                 # waits on GitHub: slow cleanup (or the box's
                 # time limit inside it) must not decide whether
@@ -2493,13 +2537,26 @@ def run(dry_run=False):
         # The state could not be read: nothing is
         # judged, saved or pruned this run, so a
         # checkpointed pair and its credential
-        # stand for a later run. The unknown
+        # stand for a later run. The run still
+        # judged nothing, so the saved recovery
+        # streak must not carry over it — clean,
+        # unreadable, clean is not two consecutive
+        # clean runs, whatever the pulse said. The
+        # state file itself cannot carry that
+        # reset, so a separate marker records it
+        # and the next readable run consumes it
+        # before counting a clean run. The unknown
         # report still replaces a stale work copy.
         lanes_out = {lane: {"status": "unknown", "since": None,
                             "evidence": f"state could not be read: {exc}",
                             "issue": None, "attempts": 0} for lane in JUDGES}
+        if not dry_run:
+            try:
+                write_streak_marker(directory / "state.json", at)
+            except OSError as marker_exc:
+                errors.append(f"recovery streak invalidation could not be saved: {marker_exc}")
         result = report(at, lanes_out, opened,
-                        [f"state could not be read ({exc}); nothing was saved", *errors])
+                        [f"state could not be read ({exc}); no state was saved", *errors])
         if not dry_run:
             try:
                 write_work_copy(result)
@@ -2516,11 +2573,20 @@ def run(dry_run=False):
     # clean runs. Classification is local (pulse
     # only); duplicate cleanup below stays
     # independent of lane health, as before.
+    # A marker from an unreadable-state run breaks
+    # every saved streak before this run counts
+    # anything: that run judged nothing, so no
+    # clean run before it is consecutive with one
+    # after it. The marker is consumed only once
+    # a save below lands the reset.
+    streak_broken = streak_marker_stands(directory / "state.json")
     judged = {}
     for lane in lane_order:
         record = state["lanes"].setdefault(lane, fresh_lane())
         for key, value in fresh_lane().items():
             record.setdefault(key, value)
+        if streak_broken:
+            record["clean_runs"] = 0
         judged[lane] = JUDGES[lane](pulse, at)
         if judged[lane][0] in ("unknown", "down"):
             # A down verdict breaks the recovery
@@ -2539,6 +2605,8 @@ def run(dry_run=False):
         # keeps it on the next run too.
         try:
             save_state(directory / "state.json", state)
+            if streak_broken:
+                clear_streak_marker(directory / "state.json")
         except OSError:
             # The streak resets above are not on disk:
             # GitHub cleanup must not run ahead of
@@ -2724,6 +2792,8 @@ def run(dry_run=False):
     if not dry_run:
         try:
             save_state(directory / "state.json", state)
+            if streak_broken:
+                clear_streak_marker(directory / "state.json")
             write_work_copy(result)
         except OSError as exc:
             print(f"outage-asks: state could not be written: {exc}", file=sys.stderr)

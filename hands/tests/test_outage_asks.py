@@ -2325,6 +2325,35 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["lanes"]["x"]["status"], "up")
         self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
 
+    def test_an_unreadable_state_breaks_the_recovery_count(self):
+        # Clean, state unreadable, clean is not two
+        # consecutive clean runs either: the
+        # unreadable run judged nothing, so the
+        # saved streak must not carry over it. The
+        # checkpoint and its credential stand
+        # untouched through the unreadable run, and
+        # recovery still needs two clean runs after
+        # it.
+        self.run_tool(x_down_pulse())  # opens 4242, asked
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2
+        self.assertEqual(self.state()["lanes"]["x"]["clean_runs"], 1)
+        saved = (self.state_dir / "state.json").read_text()
+        (self.state_dir / "state.json").rename(self.state_dir / "state.json.saved")
+        (self.state_dir / "state.json").mkdir()
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(code, 1)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual((self.state_dir / "state.json.saved").read_text(), saved)
+        (self.state_dir / "state.json").rmdir()
+        (self.state_dir / "state.json.saved").rename(self.state_dir / "state.json")
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2 again
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
+
     def test_the_open_is_write_ahead_in_the_state_file(self):
         # At the moment GitHub is asked to create, the state file
         # already holds the pre-counted attempt and the pending

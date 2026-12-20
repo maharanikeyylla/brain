@@ -2849,12 +2849,22 @@ def _reopen_closure_verdict(gh: GitHubApi, owner: str, name: str, number: int,
             break
     if not complete or not sequence:
         return "unproven"
-    ours = None
-    for idx, (at, kind) in enumerate(sequence):
-        if kind == "reopened" and abs(at - reopened_at) <= 1:
-            ours = idx
-    if ours is None:
+    candidates = [idx for idx, (at, kind) in enumerate(sequence)
+                  if kind == "reopened" and abs(at - reopened_at) <= 1]
+    if len(candidates) != 1:
+        # No reopen at the PATCH stamp names
+        # nothing; two or more within the same
+        # second cannot be told apart by the stamp
+        # alone — the last of them can be an
+        # operator's reopen after their own close
+        # at the stamp's second, and choosing it
+        # would call the operator's reopen
+        # "replaced" and close their issue. An
+        # ambiguous match is unproven, never a
+        # guess; exactly one matching reopen
+        # still decides below.
         return "unproven"
+    ours = candidates[0]
     preceding = None
     for idx in range(ours - 1, -1, -1):
         if sequence[idx][1] == "closed":
@@ -3770,7 +3780,35 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # this reopen made is this hand's
                         # to answer for, and leaving it
                         # would override the operator's
-                        # decision.
+                        # decision. The restore closes
+                        # only the open state the reopen
+                        # witnessed: the event read and the
+                        # witness record took time, and an
+                        # operator who retitled the issue
+                        # since the witness owns the open
+                        # state now. The issue is read
+                        # again and must still stand open
+                        # under the witness's own title at
+                        # its own update stamp, exactly as
+                        # the older compensation binds its
+                        # close; anything else hands off
+                        # with no close sent.
+                        try:
+                            current = gh.issue(owner, name, number)
+                        except Exception:  # noqa: BLE001 - cannot attribute the open state; do not close on a guess
+                            current = None
+                        if (seen is None
+                                or not _valid_witness(seen.get("title"),
+                                                      seen.get("updated_at"))
+                                or current is None or current.get("state") != "open"
+                                or current.get("title") != seen.get("title")
+                                or current.get("updated_at") != seen.get("updated_at")):
+                            state = (current.get("state")
+                                     if isinstance(current, dict)
+                                     and isinstance(current.get("state"), str)
+                                     and current.get("state")
+                                     else "unknown")
+                            return {**handoff, "target_state": state}
                         try:
                             closed_reply = gh.close_issue(owner, name, number)
                         except Exception:  # noqa: BLE001 - reported below; the caller re-lists

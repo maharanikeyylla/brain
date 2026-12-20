@@ -2630,6 +2630,109 @@ class IssueTest(Scratch):
                                    {"state": "closed", "state_reason": "completed"}])
         self.assertEqual(box["state"], "closed")
 
+    def test_a_retitle_after_the_reopen_reply_keeps_the_replaced_issue(self):
+        # As the replaced-closure restore above, but
+        # the operator retitles the reopened issue
+        # while the event history is being read: the
+        # open state no longer stands under the
+        # reopen witness (its title and update
+        # stamp), so the compensating close must
+        # not land on the retitled issue — the undo
+        # hands off instead.
+        survivor = {"number": 40, "state": "open", "title": "the standing ask",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
+        box = self.tracked(41)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      dict(survivor, state="closed"),
+                      when=lambda seen: box["state"] == "closed")
+
+        def operator_replaced(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None,
+                       operator_closed_at="2026-12-16T12:01:30Z", retitled=True)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "updated_at": "2026-12-16T12:02:00Z",
+                       "closed_at": None, "html_url": "u41"},
+                      when=operator_replaced)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:01:20Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:01:30Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"}],
+                      when=lambda seen: box.get("operator_closed_at") is not None)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the retitled duplicate",
+                       "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                       "created_at": "2026-12-16T11:59:00Z",
+                       "updated_at": "2026-12-16T12:02:30Z",
+                       "closed_at": None, "html_url": "u41", "body": "b"},
+                      when=lambda seen: box.get("retitled"))
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["survivor_closed"], out["reopened"], out["undo_unconfirmed"],
+                          out["operator_handoff"], out.get("target_state")),
+                         (True, True, True, True, "open"))
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+        self.assertEqual(box["state"], "open")
+
+    def test_ambiguous_reopen_events_hand_off_without_a_compensating_close(self):
+        # The hand closes at 12:01:00 and reopens
+        # at 12:02:00; an operator closes at
+        # 12:02:00 and reopens at 12:02:01. Both
+        # reopen events sit within a second of the
+        # PATCH stamp, so timestamp proximity alone
+        # cannot say which reopen the PATCH made:
+        # picking the last would call the operator's
+        # reopen "replaced" and close the
+        # operator-open issue. The ambiguous match
+        # hands off with no compensating close.
+        survivor = {"number": 40, "state": "open", "title": "the standing ask",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
+        box = self.tracked(41)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      dict(survivor, state="closed"),
+                      when=lambda seen: box["state"] == "closed")
+
+        def reopen_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None,
+                       operator_reopened_at="2026-12-16T12:02:01Z")
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "updated_at": "2026-12-16T12:02:00Z",
+                       "closed_at": None, "html_url": "u41"},
+                      when=reopen_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                      [{"event": "closed", "created_at": "2026-12-16T12:01:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "closed", "created_at": "2026-12-16T12:02:00Z"},
+                       {"event": "reopened", "created_at": "2026-12-16T12:02:01Z"}],
+                      when=lambda seen: box.get("operator_reopened_at") is not None)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["survivor_closed"], out["reopened"], out["undo_unconfirmed"],
+                          out["operator_handoff"], out.get("target_state")),
+                         (True, True, True, True, "open"))
+        self.assertNotIn("reclosed", out)
+        patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
+                                   {"state": "open"}])
+        self.assertEqual(box["state"], "open")
+
     def test_a_title_less_reopen_reply_still_records_the_reopen(self):
         # The reopen PATCH confirms the open state
         # but carries no title, and the read-back
