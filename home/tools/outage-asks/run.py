@@ -2519,6 +2519,22 @@ def run(dry_run=False):
                 if changed:
                     save_state(own_dir() / "state.json", state)
             except OSError as state_exc:
+                # The pulse failed and the state path
+                # failed with it: when load_state is
+                # what raised, the state file cannot
+                # carry the streak reset this unknown
+                # run owes, so the marker records it
+                # exactly as the readable-pulse
+                # unreadable-state path does. When a
+                # later save is what raised, the
+                # marker is consumed by the next
+                # readable run after its reset save
+                # and changes nothing else.
+                try:
+                    write_streak_marker(own_dir() / "state.json", at)
+                except OSError as marker_exc:
+                    print(f"outage-asks: recovery streak invalidation could not be saved: {marker_exc}",
+                          file=sys.stderr)
                 print(f"outage-asks: recovery streak could not be broken: {state_exc}",
                       file=sys.stderr)
             result = report(at, lanes_out, opened, [str(exc), *errors])

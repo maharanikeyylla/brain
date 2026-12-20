@@ -2354,6 +2354,35 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["lanes"]["x"]["status"], "up")
         self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
 
+    def test_pulse_and_state_both_unreadable_break_the_recovery_count(self):
+        # Clean, pulse unreadable AND state
+        # unreadable, clean is still not two
+        # consecutive clean runs: the doubly
+        # unknown run judged nothing, so the
+        # saved streak must break exactly as it
+        # does when only the state is unreadable,
+        # even though the pulse failure is the
+        # error that surfaces first.
+        self.run_tool(x_down_pulse())  # opens 4242, asked
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2
+        self.assertEqual(self.state()["lanes"]["x"]["clean_runs"], 1)
+        saved = (self.state_dir / "state.json").read_text()
+        (self.state_dir / "state.json").rename(self.state_dir / "state.json.saved")
+        (self.state_dir / "state.json").mkdir()
+        code, out, _ = self.run_tool(x_down_pulse(), FAKE_PULSE_MODE="exit1")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertEqual((self.state_dir / "state.json.saved").read_text(), saved)
+        (self.state_dir / "state.json").rmdir()
+        (self.state_dir / "state.json.saved").rename(self.state_dir / "state.json")
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "down")  # clean run 1 of 2 again
+        self.assertIn("clean run 1 of 2", out["lanes"]["x"]["evidence"])
+        code, out, _ = self.run_tool(all_up_pulse())
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(self.state()["lanes"]["x"]["recovered_at"], NOW)
+
     def test_the_open_is_write_ahead_in_the_state_file(self):
         # At the moment GitHub is asked to create, the state file
         # already holds the pre-counted attempt and the pending
