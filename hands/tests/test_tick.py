@@ -3061,6 +3061,78 @@ class TickTest(unittest.TestCase):
         self.assertIn("spent", got[0]["result"]["refused"])
         self.assertEqual(calls, [["create-outcome"]])
 
+    def test_a_same_day_rejection_spends_a_fresh_admission_once(self):
+        # GitHub rejected today's POST and the beat
+        # stopped before saving the terminal result:
+        # the replay's send is a new send, so it
+        # spends a fresh admission even though
+        # today's charge stands. That fresh charge
+        # is bound to the rejection it replaces:
+        # when the retry's claim rolls back unsent,
+        # the next replay reuses it instead of
+        # debiting the day again.
+        item = self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=2\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.at(0)
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+        sends = []
+
+        def run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "failed", "rejections": 1}
+            sends.append(argv)
+            if len(sends) == 1:
+                return 0, {"status": "ok", "result": {"open_not_sent": True,
+                                                      "ledger_unavailable": True}}
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 2},
+                         "the new send after today's rejection spends a fresh admission")
+        self.at(900)
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["done"])
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 2},
+                         "the retry that sent nothing reuses the fresh charge")
+        self.assertEqual(len(sends), 2)
+
+    def test_a_same_day_rejection_meets_the_spent_cap(self):
+        # Today's charge paid for the rejected POST
+        # and the day's only slot is spent: the
+        # replay is refused before dispatch instead
+        # of sending another POST on that charge.
+        item = self.held_issue(T0)
+        (self.root / "secrets" / "teeny.env").write_text("MIND_ISSUES_PER_DAY=1\nDRY_RUN=0\n")
+        hand._ENV_CACHE = None
+        os.environ["DRY_RUN"] = "0"
+        op = self.tick_module._issue_op("t", 0, item["intent"])
+        self.at(0)
+        self.tick_module._charge_admission("open_issue", op)
+        self.tick_module._save_deferred([{**item, "op": op, "rule": "open_uncertain",
+                                          "may_have_published": True}])
+        self.at(600)
+        sends = []
+
+        def run_hand(name, argv, body, env=None):
+            if argv == ["create-outcome"]:
+                return 0, {"outcome": "failed", "rejections": 1}
+            sends.append(argv)
+            return 0, {"status": "ok", "result": {"number": 9, "html_url": "u9"}}
+
+        with mock.patch.object(self.tick_module, "_run_hand", side_effect=run_hand):
+            got = self.tick_module.resume(time.monotonic() + 300)
+        self.assertEqual([r["status"] for r in got], ["refused"])
+        self.assertEqual(sends, [])
+        self.assertEqual(self.tick_module._caps_today(), {"open_issue": 1})
+
     def test_an_interrupted_live_settled_retry_keeps_its_uncertainty(self):
         # The ledger settles the earlier attempt, but
         # the live retry may publish: its checkpoint

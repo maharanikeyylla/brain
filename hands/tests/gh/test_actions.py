@@ -2413,6 +2413,47 @@ class IssueTest(Scratch):
         self.assertIn("#40 was closed while this duplicate was being closed", comments[0])
         self.assertEqual([r["verb"] for r in ledger()], ["close-issue-intent", "close-issue-sending", "close-issue-dispatched", "reopen-issue", "comment"])
 
+    def test_a_title_less_reopen_reply_still_records_the_reopen(self):
+        # The reopen PATCH confirms the open state
+        # but carries no title, and the read-back
+        # fails: the PATCH's own confirmation still
+        # records the reopen and invalidates the
+        # cached listing, and the undo answers
+        # reopened-but-unconfirmed instead of
+        # reopen_failed. No explanation posts on an
+        # unverified title.
+        survivor = {"number": 40, "state": "open", "title": "the standing ask",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
+        box = self.tracked(41)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      dict(survivor, state="closed"),
+                      when=lambda seen: box["state"] == "closed")
+
+        def open_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "html_url": "u41"}, when=open_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "boom"}, status=503,
+                      when=lambda seen: box["state"] == "open"
+                      and box["updated_at"].endswith("12:02:00Z"))
+        with mock.patch.object(actions.cache, "forget",
+                               wraps=actions.cache.forget) as forget:
+            out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("reopen_failed", out)
+        self.assertIsNot(out.get("target_restored"), True)
+        self.assertIn("reopen-issue", [r["verb"] for r in ledger()])
+        forget.assert_called_with("issues", "tiny-terminal/brain")
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
+
     def test_a_retitle_after_a_valid_reopen_is_not_reversed(self):
         # The reopen PATCH answers with the issue still
         # reading as the selected ask, so the reopen
@@ -3035,6 +3076,42 @@ class IssueTest(Scratch):
         patches = [r.json() for r in self.gh.requests("PATCH", "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches, [{"state": "closed", "state_reason": "completed"},
                                    {"state": "open"}])
+
+    def test_a_title_less_restore_reply_still_records_the_reopen(self):
+        # The restore's reopen PATCH confirms the
+        # open state but carries no title, and the
+        # read-back fails: the PATCH's own
+        # confirmation records the reopen and
+        # invalidates the cached listing, and the
+        # undo answers reopened-but-unconfirmed
+        # instead of reopen_failed. No explanation
+        # posts on an unverified title.
+        box = self._restore_scaffold([(
+            [{"event": "closed", "created_at": "2026-12-16T12:01:00Z",
+              "actor": {"login": "tiny-terminal"}}],
+            lambda seen: True)])
+
+        def reopen_lands(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None)
+            return True
+
+        self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
+                      {"number": 41, "state": "open", "html_url": "u41"}, when=reopen_lands)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
+                      {"message": "boom"}, status=503,
+                      when=lambda seen: box["state"] == "open"
+                      and box["updated_at"].endswith("12:02:00Z"))
+        with mock.patch.object(actions.cache, "forget",
+                               wraps=actions.cache.forget) as forget:
+            out = self._restore_close()
+        self.assertEqual((out["reopened"], out["undo_unconfirmed"]), (True, True))
+        self.assertNotIn("reopen_failed", out)
+        self.assertIsNot(out.get("target_restored"), True)
+        self.assertIn("reopen-issue", [r["verb"] for r in ledger()])
+        forget.assert_called_with("issues", "tiny-terminal/brain")
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues/41/comments"), [])
 
     def test_an_already_closed_retitled_duplicate_is_not_a_cleanup_success(self):
         # The target stands closed but retitled

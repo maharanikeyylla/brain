@@ -794,8 +794,50 @@ def _caps_state(day: str) -> tuple[dict[str, int], dict[str, str]]:
     return counts, {op: d for op, d in charged.items() if d >= keep_from}
 
 
+def _fresh_bindings(day: str) -> dict[str, str]:
+    """The fresh-charge bindings from the caps file:
+    operation -> "<day>:<rejections>", the fresh
+    admission charged to replace that many ledger
+    rejections. A binding dated before yesterday is
+    spent history and drops out, like a charge."""
+    try:
+        saved = json.loads(_caps_path().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    fresh = saved.get("fresh") if isinstance(saved, dict) else None
+    fresh = {str(k): str(v) for k, v in fresh.items() if isinstance(v, str)} \
+        if isinstance(fresh, dict) else {}
+    keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+    return {op: b for op, b in fresh.items() if b.split(":", 1)[0] >= keep_from}
+
+
+def _fresh_charge_standing(op: str, rejections: int | None = None) -> bool:
+    """Whether a fresh admission charged today stands
+    unused for OP against REJECTIONS ledger
+    rejections: the charge was bound to the rejection
+    it replaced, so while that same rejection stands
+    the charge still pays for the next send — a retry
+    that sent nothing (its claim rolled back) never
+    debits the day twice for one send. A newer
+    rejection (the charged send was itself rejected)
+    outruns the binding and owes a fresh charge. A
+    binding taken while the rejection count could not
+    be read ("<day>:") stands for the day: the
+    interruption it guards against cannot re-prove
+    the count either. With REJECTIONS unread (None),
+    any binding dated today stands."""
+    day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+    binding = _fresh_bindings(day).get(op)
+    if binding is None or not binding.startswith(f"{day}:"):
+        return False
+    if rejections is None:
+        return True
+    return binding in (f"{day}:{rejections}", f"{day}:")
+
+
 def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
-                released: dict[str, str] | None = None) -> None:
+                released: dict[str, str] | None = None,
+                fresh: dict[str, str] | None = None) -> None:
     path = _caps_path()
     # Release tombstones ride every caps write:
     # a later charge write that dropped them
@@ -817,11 +859,21 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
     keep = {op: d for op, d in keep.items() if charged.get(op) != d}
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     keep = {op: d for op, d in keep.items() if d >= keep_from}
+    # Fresh-charge bindings ride every caps write
+    # like the tombstones: a charge write that
+    # dropped one would debit the day again for a
+    # send the standing fresh charge already pays
+    # for. Losing one anyway (an older writer's
+    # rewrite) fails safe — the next retry charges
+    # fresh instead of sending unpaid.
+    if fresh is None:
+        fresh = _fresh_bindings(day)
+    fresh = {op: b for op, b in fresh.items() if b.split(":", 1)[0] >= keep_from}
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps({"day": day, "counts": counts, "charged": charged,
-                                 "released": keep}) + "\n")
+                                 "released": keep, "fresh": fresh}) + "\n")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -874,27 +926,38 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
     return True
 
 
-def _charge_fresh_admission(do: str, op: str) -> bool:
+def _charge_fresh_admission(do: str, op: str, rejections: int | None = None) -> bool:
     """Charges DO's daily allowance for a new send under
     operation OP even when an earlier charge stands under
     it today: the standing charge paid for the send that
     already reached GitHub and was definitively rejected,
-    so this send spends a fresh slot. The count increments
-    and OP re-dates today in the same caps-file replace;
-    refuses (ValueError) when the day is spent. True when
-    this call spent the slot."""
+    so this send spends a fresh slot. The fresh charge is
+    bound to the rejection it replaces (REJECTIONS, the
+    ledger's rejection count): while that same rejection
+    stands, the charge pays for the next send however
+    many retries sent nothing in between, and only a
+    rejection of the send it paid for earns another
+    fresh charge. The count increments, OP re-dates
+    today, and the binding lands in the same caps-file
+    replace; refuses (ValueError) when the day is spent.
+    True when this call spent the slot; False when a
+    bound fresh charge already stands (or a rehearsal)."""
     if hand.dry_run():
         return False
     key = _cap_key(do)
     limit = mind_cap(do) if do in MIND_CAPS else None
     with _caps_lock():
         day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        if _fresh_charge_standing(op, rejections):
+            return False
         counts, charged = _caps_state(day)
         if limit is not None and counts.get(key, 0) >= limit:
             raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
         counts[key] = counts.get(key, 0) + 1
         charged[op] = day
-        _write_caps(day, counts, charged)
+        fresh = _fresh_bindings(day)
+        fresh[op] = f"{day}:{rejections if rejections is not None else ''}"
+        _write_caps(day, counts, charged, fresh=fresh)
     return True
 
 
@@ -919,7 +982,12 @@ def _release_admission(do: str, op: str) -> bool:
         del charged[op]
         if counts.get(key, 0) > 0:
             counts[key] -= 1
-        _write_caps(day, counts, charged, released={op: day})
+        # The released charge takes its fresh binding
+        # with it: a binding left standing would let
+        # the next send ride a slot the day gave back.
+        fresh = _fresh_bindings(day)
+        fresh.pop(op, None)
+        _write_caps(day, counts, charged, released={op: day}, fresh=fresh)
     return True
 
 
@@ -3016,7 +3084,9 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # reached GitHub, so a dispatch that can send
         # another one is a new send for the day's cap,
         # unlike a refusal that sent nothing.
-        return {"unsent": True, "failed": result.get("outcome") == "failed"}
+        rejections = result.get("rejections")
+        return {"unsent": True, "failed": result.get("outcome") == "failed",
+                **({"rejections": rejections} if isinstance(rejections, int) else {})}
     if code != 0:
         # The hand answered with a failure instead of an
         # outcome (its ledger unreadable, say): as with a
@@ -3164,6 +3234,7 @@ def resume(deadline: float) -> list[Json]:
         consumed = False
         create_uncertain = bool(item.get("may_have_published")) or item.get("rule") == "open_uncertain"
         create_rejected = False
+        create_rejections = None
         settled_unsent = False
         try:
             terminal = item.get("terminal")
@@ -3277,6 +3348,8 @@ def resume(deadline: float) -> list[Json]:
                     create_uncertain = False
                     settled_unsent = True
                     create_rejected = bool(landed.get("failed"))
+                    create_rejections = landed.get("rejections") \
+                        if isinstance(landed.get("rejections"), int) else None
                     landed = None
                 if landed is not None:
                     entry["paced"] = {"resumed": True, "deferred_at": item.get("deferred_at"),
@@ -3396,8 +3469,21 @@ def resume(deadline: float) -> list[Json]:
                 # beat's lookup cannot be read: yesterday's
                 # charge never authorizes the new send.
                 charge_required = create_rejected or bool(item.get("charge_required"))
-                counted = (_admission_charged_today(op) if (charge_required or create_uncertain)
-                           else _admission_charged(op))
+                if charge_required:
+                    # Today's standing charge paid for
+                    # the rejected send, never for this
+                    # one: only a fresh charge bound to
+                    # that rejection — charged by an
+                    # attempt that then sent nothing —
+                    # exempts this send from a fresh
+                    # debit. A confirmed opening needs
+                    # none of this: it answered above,
+                    # before any charge.
+                    counted = _fresh_charge_standing(op, create_rejections)
+                elif create_uncertain:
+                    counted = _admission_charged_today(op)
+                else:
+                    counted = _admission_charged(op)
             # An uncertain replay passes the route's cap
             # check so read-only reconciliation can run
             # at a spent cap; the charge below decides
@@ -3499,8 +3585,16 @@ def resume(deadline: float) -> list[Json]:
                 # charge, not a flag, proves.
                 if not counted and not hand.dry_run():
                     try:
-                        charged_this_attempt = _charge_admission(
-                            do, op, today_only=charge_required or create_uncertain)
+                        # After a rejection the debit is
+                        # a fresh one, bound to that
+                        # rejection: an interruption
+                        # before dispatch leaves the
+                        # binding standing, so the next
+                        # replay reuses it instead of
+                        # debiting the day again.
+                        charged_this_attempt = (_charge_fresh_admission(do, op, create_rejections)
+                                                if charge_required else
+                                                _charge_admission(do, op, today_only=create_uncertain))
                     except ValueError:
                         if not create_uncertain:
                             raise

@@ -802,7 +802,16 @@ def do(body: Json, entry: Json) -> Json:
                     # rejected send; this send spends
                     # a fresh slot under the same
                     # identity instead of reusing it.
-                    tick._charge_fresh_admission(verb, create_op)
+                    # The fresh charge is bound to the
+                    # rejection it replaces: a retry
+                    # that then sends nothing leaves it
+                    # standing for the next one, and
+                    # only a rejection of the send it
+                    # paid for earns another.
+                    tick._charge_fresh_admission(
+                        verb, create_op,
+                        landed.get("rejections") if isinstance(landed, dict)
+                        and isinstance(landed.get("rejections"), int) else None)
                 else:
                     tick._charge_admission(verb, create_op, today_only=True)
         except ValueError as exc:  # the day's cap, spent between the check and the count

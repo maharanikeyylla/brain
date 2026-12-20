@@ -826,6 +826,53 @@ else:
         sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
         self.assertEqual(len(sends), 1, self.hand_calls())
 
+    def test_a_fresh_charge_survives_a_retry_that_sends_nothing(self):
+        # The fresh charge after a rejection pays
+        # for the next send, bound to the rejection
+        # it replaces: a retry whose send claim
+        # rolls back (open_not_sent, nothing sent)
+        # leaves that charge standing for the retry
+        # after it, so the day is debited once for
+        # the one send that eventually goes out. A
+        # rejection of that send is a new rejection
+        # and earns its own fresh charge.
+        _exe(self.hands / "gh", r"""#!/usr/bin/env python3
+import json, os, sys
+body = sys.stdin.read()
+with open(os.environ["FAKE_HANDS"], "a") as fh:
+    fh.write(json.dumps({"hand": "gh", "argv": sys.argv[1:],
+                         "body": json.loads(body) if body.strip() else None}) + "\n")
+sends = 0
+with open(os.environ["FAKE_HANDS"]) as fh:
+    for line in fh:
+        if json.loads(line)["argv"][:1] == ["open-issue"]:
+            sends += 1
+if sys.argv[1:2] == ["create-outcome"]:
+    print(json.dumps({"outcome": "failed", "rejections": 2 if sends >= 2 else 1}))
+elif sends == 1:
+    print(json.dumps({"ok": True, "result": {"open_not_sent": True, "ledger_unavailable": True}}))
+elif sends == 2:
+    print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
+    sys.exit(2)
+else:
+    print(json.dumps({"ok": True, "result": {"number": 7}}))
+""")
+        self.start(MIND_ISSUES_PER_DAY="3")
+        issue = {"do": "open_issue", "repo": "tiny-terminal/brain",
+                 "title": "the morning post failed", "text": "see health",
+                 "op": "0123456789abcdef0123456789abcdef"}
+        code, out = self.post("/do", issue)
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        self.assertEqual(self.caps(), {"open_issue": 1})
+        self.post("/do", issue)
+        self.assertEqual(self.caps(), {"open_issue": 1},
+                         "the retry that sent nothing must not debit the day again")
+        self.assertEqual(self.post("/do", issue)[0], 200)
+        self.assertEqual(self.caps(), {"open_issue": 2},
+                         "the second rejection earns its own fresh charge")
+        sends = [c for c in self.hand_calls() if c["argv"][:1] == ["open-issue"]]
+        self.assertEqual(len(sends), 3, self.hand_calls())
+
 
 class UnicodeTest(BrokerCase):
     def test_a_lone_surrogate_is_refused_and_still_answered_and_ledgered(self):

@@ -2668,7 +2668,15 @@ def create_outcome(body: Any) -> Json:
         return {"repo": repo, "outcome": "opened", "number": info.get("number"),
                 "html_url": info.get("html_url"), "title": info.get("title")}
     if state in ("failed", "not_sent", "uncertain"):
-        return {"repo": repo, "outcome": state}
+        # The rejection count names which rejection
+        # stands: a caller that charged a fresh
+        # admission to replace one rejection can tell
+        # that same rejection (its charge still pays
+        # for the next send) from a newer one (the
+        # send that charge paid for was itself
+        # rejected, so another fresh charge is owed).
+        return {"repo": repo, "outcome": state,
+                "rejections": sum(1 for row in matched if row["verb"] == "open-issue-failed")}
     return {"repo": repo, "outcome": "no_record"}
 
 
@@ -3414,6 +3422,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         and _out_of_family(fresh)):
                     return {**base, "reopened": True, "undo_unconfirmed": True,
                             "classification_changed": True}
+                if not isinstance(patched.get("title"), str) and not (
+                        confirmed_by_read is not None
+                        and isinstance(confirmed_by_read.get("title"), str)) and not (
+                        fresh is not None and fresh.get("state") == "open"
+                        and isinstance(fresh.get("title"), str)):
+                    # The PATCH confirmed the open
+                    # state (recorded and invalidated
+                    # above) but no answer since
+                    # carries a readable title: the
+                    # restored ask cannot be
+                    # verified, so the undo answers
+                    # unconfirmed and no explanation
+                    # posts on an unverified subject.
+                    return {**base, "reopened": True, "undo_unconfirmed": True,
+                            "target_state": fresh.get("state")
+                            if isinstance(fresh, dict)
+                            and isinstance(fresh.get("state"), str) else "unknown"}
             def _compensation_owed(extra: Json | None = None,
                                    target_state: str = "unknown") -> Json:
                 # The reopen stands but its compensating
@@ -5192,6 +5217,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # settles it, title included.
             confirming = reply if isinstance(reply, dict) \
                 and reply.get("state") == "open" and reply.get("title") is not None else None
+            back = None
             if confirming is None:
                 try:
                     back = gh.issue(owner, name, number)
@@ -5199,6 +5225,24 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     back = None
                 confirming = back if back is not None and back.get("state") == "open" else None
             if confirming is None:
+                if isinstance(reply, dict) and reply.get("state") == "open":
+                    # The PATCH itself confirmed the
+                    # open state; only its title is
+                    # missing and the read-back could
+                    # not verify one. The reopen
+                    # stands, so it is recorded and
+                    # the cached listing invalidated
+                    # on the PATCH's word — but the
+                    # restored ask is unverified, so
+                    # the undo answers unconfirmed
+                    # and no explanation posts.
+                    _record("reopen-issue", repo, False, number,
+                            url=reply.get("html_url"))
+                    _forget_issues()
+                    return {**base, "reopened": True, "undo_unconfirmed": True,
+                            "target_state": back.get("state")
+                            if isinstance(back, dict)
+                            and isinstance(back.get("state"), str) else "unknown"}
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             # A confirming title that already differs
             # from the witnessed closure is evidence
