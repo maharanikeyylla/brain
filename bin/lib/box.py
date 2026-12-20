@@ -304,6 +304,48 @@ def broker_instance() -> str | None:
     return record[1] if record else None
 
 
+def _broker_pidfd(instance: str | None) -> int | None:
+    """A pidfd bound to the verified broker
+    INSTANCE ("pid:starttime"), for the tool's
+    client to judge that instance's exit by: the
+    handle is opened here, where the record's
+    start time was verified, and re-verified
+    against that start time before it is handed
+    over, so it names the original process even
+    if its pid is later reused — a pidfd the
+    client opened by pid at send time would
+    name the successor instead. None when no
+    handle can be bound to the verified
+    instance (a malformed instance, no pidfd
+    support, or the instance already gone or
+    replaced)."""
+    if not instance:
+        return None
+    pid_text, _, starttime = instance.partition(":")
+    try:
+        pid = int(pid_text)
+    except ValueError:
+        return None
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None or pid <= 0 or not starttime.isdigit():
+        return None
+    try:
+        fd = pidfd_open(pid, 0)
+    except OSError:
+        return None
+    try:
+        import select
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if poller.poll(0) or _starttime(pid) != starttime:
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def network_closed() -> bool:
     """Whether the operator closed a tool's network (BOX_NETWORK=0). Open
     is the default: a tool holds no key either way, and what it says as
@@ -561,6 +603,28 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
             # for, here and after the child exits.
             _revoke_tool_token(tokens, name, tool_token)
             return 1, {"ok": False, "error": f"broker client: {type(exc).__name__}: nothing was run"}
+        # The launch handle for the verified
+        # broker instance rides to the tool with
+        # the instance itself: opened and
+        # re-verified here, it stays bound to
+        # that process, so the client can tell
+        # its exit from a reused pid. A handle
+        # that cannot be bound means the
+        # destination moved since it was
+        # captured: capture it once more, and
+        # name no destination at all rather
+        # than hand over an instance no handle
+        # vouches for (without pidfd support
+        # the client's own checks stand, as
+        # before).
+        broker_fd = _broker_pidfd(instance) if instance else None
+        if instance and broker_fd is None and hasattr(os, "pidfd_open"):
+            port, instance = broker_destination()
+            ports = (() if port is None else (port,)) if closed else None
+            broker_fd = _broker_pidfd(instance) if instance else None
+            if instance and broker_fd is None:
+                port, instance = None, None
+                ports = () if closed else None
         started = time.monotonic()
         env = {"PATH": PATH, "HOME": str(folder), "TMPDIR": str(folder / "tmp"), "LANG": "C.UTF-8",
                "TEENY_BOX": name, "TEENY_CLI": str(client), "TEENY_TOOL_DIR": str(path.parent),
@@ -589,7 +653,8 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                # successor's predecessor record, and not
                # whatever bound the port after a stop.
                **({"TEENY_BROKER_URL": f"http://127.0.0.1:{port}"} if port else {}),
-               **({"TEENY_BROKER_INSTANCE": instance} if instance else {})}
+               **({"TEENY_BROKER_INSTANCE": instance} if instance else {}),
+               **({"TEENY_BROKER_PIDFD": str(broker_fd)} if broker_fd is not None else {})}
         # An orphan of the tool is handed to this process, so it can be found.
         ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
         old = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
@@ -600,6 +665,7 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
         try:
             proc = subprocess.Popen(_argv(path, args), stdin=subprocess.DEVNULL, stdout=write_end,
                                     stderr=subprocess.STDOUT, cwd=folder, env=env, close_fds=True,
+                                    pass_fds=(broker_fd,) if broker_fd is not None else (),
                                     preexec_fn=_jailed([folder, shared], readable, ports))
             os.close(write_end)
             write_end = -1
@@ -616,6 +682,14 @@ def run(name: str, args: list[str]) -> tuple[int, Json]:
                 signal.signal(sig, signal.SIG_IGN)
             if write_end >= 0:
                 os.close(write_end)
+            if broker_fd is not None:
+                # The child holds its own copy of
+                # the launch handle; this process's
+                # copy closes with the run.
+                try:
+                    os.close(broker_fd)
+                except OSError:
+                    pass
             if proc is not None:
                 _reap_all(proc)
             # Nothing of the run is left: its

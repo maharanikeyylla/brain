@@ -113,6 +113,40 @@ class RecordedCreateByOpTest(Scratch):
         state, _info, _admitted = actions._recorded_create_by_op("tiny-terminal/brain", "op1", "Title C")
         self.assertEqual(state, "uncertain")
 
+    def test_a_sole_legacy_create_answers_only_its_exact_draft(self):
+        # One legacy intent written before draft
+        # bindings existed: its admitted title is
+        # the only key the ledger holds. A retry
+        # naming that exact title resolves to the
+        # recorded create; a different raw draft —
+        # including one a styled publish could
+        # have come from — cannot be established
+        # as this create's draft under a reused
+        # operation identity, so it answers
+        # uncertain instead of borrowing the
+        # recorded issue.
+        conn = hand.db()
+        conn.executescript(actions.SCHEMA)
+        rows = [
+            ("open-issue-intent", None, {"op": "op1", "title": "the model, is down"}),
+            ("open-issue", "41", {"op": "op1", "title": "the model, is down", "url": "https://x/41"}),
+        ]
+        for i, (verb, ref, detail) in enumerate(rows):
+            conn.execute(
+                "INSERT INTO gh_actions (at, verb, repo, external, ref, detail) VALUES (?, ?, ?, 0, ?, ?)",
+                (T0 + i, verb, "tiny-terminal/brain", ref, json.dumps(detail)))
+        conn.commit()
+        conn.close()
+        state, info, admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "the model, is down")
+        self.assertEqual((state, info["number"], admitted), ("opened", 41, "the model, is down"))
+        state, _info, _admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "the model — is down")
+        self.assertEqual(state, "uncertain")
+        state, _info, _admitted = actions._recorded_create_by_op(
+            "tiny-terminal/brain", "op1", "Title C")
+        self.assertEqual(state, "uncertain")
+
     def test_a_same_draft_retry_segment_keeps_its_completion(self):
         # The draft retries under the same title
         # before completing, and a second create
@@ -1407,13 +1441,22 @@ class IssueTest(Scratch):
         # `the model — is down`, and its reply was
         # lost: the intent and sending marker stand
         # under the styled title, with no completion
-        # row. The read-only retry's draft is now
-        # refused by the guard, so only the raw
-        # title is at hand — the ledger lookup must
-        # still find the create by its operation
-        # identity and confirm the landed issue,
-        # never answer `open_not_sent` for a POST
-        # that may have landed.
+        # row — and no draft binding, as an intent
+        # written before bindings existed. The
+        # read-only retry's draft is now refused
+        # by the guard, so only the raw title is
+        # at hand. The ledger cannot establish
+        # that this raw draft is the one the
+        # legacy intent published (the same
+        # operation can be reused for a different
+        # draft), so the outcome stays uncertain:
+        # never `open_not_sent` for a POST that
+        # may have landed, and never the recorded
+        # issue borrowed for an unestablished
+        # draft. A bound intent (the rows every
+        # current publish writes) still confirms
+        # by operation, as the retry test below
+        # proves.
         repo = "tiny-terminal/brain"
         op = "5656565656565658"
         styled = "the model, is down"
@@ -1434,8 +1477,8 @@ class IssueTest(Scratch):
                                       "body": "since noon.", "op": op,
                                       "reconcile_only": True})
         self.assertNotIn("open_not_sent", out)
-        self.assertEqual((out["number"], out["already_opened"], out["title"]),
-                         (41, True, styled))
+        self.assertTrue(out["open_uncertain"], out)
+        self.assertNotIn("number", out)
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
     def test_a_guard_refused_reconciliation_keeps_a_styled_create_uncertain(self):

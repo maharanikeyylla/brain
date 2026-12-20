@@ -189,6 +189,32 @@ class BrokerPortTest(Scratch):
         self.assertEqual(box.broker_destination(), (7790, None))
 
 
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "needs pidfd for the launch handle")
+    def test_the_launch_pidfd_names_the_verified_instance(self):
+        # The handle the box passes the tool is
+        # opened for the instance _broker_record
+        # verified by start time, so it stays
+        # bound to that process: readable only
+        # once it exits, whatever later reuses
+        # its pid. A malformed instance opens
+        # nothing.
+        import select
+        import subprocess as sp
+        broker = sp.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(broker.kill)
+        handle = box._broker_pidfd(f"{broker.pid}:{box._starttime(broker.pid)}")
+        self.assertIsNotNone(handle)
+        self.addCleanup(os.close, handle)
+        poller = select.poll()
+        poller.register(handle, select.POLLIN)
+        self.assertFalse(poller.poll(0))
+        broker.kill()
+        broker.wait()
+        self.assertTrue(poller.poll(0))
+        self.assertIsNone(box._broker_pidfd("not-a-pid:1"))
+        self.assertIsNone(box._broker_pidfd(None))
+
+
 class BrokerClientInstanceTest(Scratch):
     """At send time the boxed client re-verifies
     the broker instance the box captured at
@@ -434,6 +460,64 @@ class BrokerClientInstanceTest(Scratch):
             out = self.client._call("/gh", {"verb": "whoami"})
         self.assertEqual(out.get("client_error"), "not_sent", out)
         conn.request.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "needs pidfd for the launch handle")
+    def test_a_reused_pid_cannot_pass_the_launch_pidfd(self):
+        # The box opened a pidfd for the broker it
+        # verified at launch and passed that handle
+        # to this run: the handle names the original
+        # process itself, so it turns readable when
+        # that broker exits even if its pid is
+        # reused. A pidfd opened here by pid would
+        # name the successor instead and prove only
+        # that something runs. With no /proc to
+        # compare start times, the launch handle
+        # must refuse the reused pid — and a live
+        # handle must still let the call out.
+        import subprocess as sp
+        broker = sp.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(broker.kill)
+        handle = os.pidfd_open(broker.pid, 0)
+        self.addCleanup(os.close, handle)
+        pid, starttime = self.instance.split(":")
+        self.ready(f"45678 {pid} {starttime}\n")
+        conn = self._bound_connection()
+        with unittest.mock.patch.dict(os.environ, {"TEENY_BROKER_PIDFD": str(handle)}), \
+                unittest.mock.patch.object(self.client, "_starttime_of", return_value=None), \
+                unittest.mock.patch.object(self.client, "_proc_state", return_value=None), \
+                unittest.mock.patch.object(self.client.http.client, "HTTPConnection", return_value=conn), \
+                unittest.mock.patch.object(self.client, "_peer_is_broker", return_value=None):
+            out = self.client._call("/gh", {"verb": "whoami"})
+            self.assertEqual(out, {"status": "ok"}, out)
+            conn.request.assert_called_once()
+            # The verified broker exits; its pid
+            # stands reused by this live process,
+            # whose own pidfd would read running.
+            broker.kill()
+            broker.wait()
+            conn.request.reset_mock()
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out.get("client_error"), "not_sent", out)
+        conn.request.assert_not_called()
+
+    def test_a_malformed_broker_answer_in_the_fallback_is_unanswered(self):
+        # The unbound fallback reads through
+        # urllib: a malformed status line raises
+        # BadStatusLine, an HTTPException that is
+        # not an OSError, and urllib wraps only
+        # OSError — so the failure must still be
+        # classified unanswered (the request may
+        # already have been sent), exactly as the
+        # bound path classifies it, never escape
+        # as a traceback with no JSON answer.
+        opener = unittest.mock.Mock()
+        opener.open.side_effect = self.client.http.client.BadStatusLine("garbage")
+        with unittest.mock.patch.dict(os.environ) as env, \
+                unittest.mock.patch.object(self.client.urllib.request, "build_opener",
+                                           return_value=opener):
+            env.pop("TEENY_BOX", None)
+            out = self.client._call("/gh", {"verb": "whoami"})
+        self.assertEqual(out.get("client_error"), "unanswered", out)
 
     def test_the_verified_instance_still_sends(self):
         pid, starttime = self.instance.split(":")

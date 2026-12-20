@@ -581,6 +581,34 @@ def _process_gone(pid: int) -> bool | None:
     return waited == pid
 
 
+def _instance_gone(pid: int) -> bool | None:
+    """Whether the broker instance PID names has
+    exited, judged by the identity-bound handle
+    the box passed this run when it holds one: a
+    pidfd the box opened for the process it
+    verified by start time at launch stays bound
+    to that process, so it turns readable when
+    the broker exits even if the pid is reused —
+    a pidfd opened here by pid would name the
+    successor and prove only that something
+    runs. True when the handle proves exit,
+    False while it proves the original still
+    runs, None when a named handle cannot be
+    read either way. Without a handle the
+    by-pid checks in _process_gone decide, as
+    before."""
+    raw = os.environ.get("TEENY_BROKER_PIDFD")
+    if raw is None:
+        return _process_gone(pid)
+    try:
+        fd = int(raw)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        return bool(poller.poll(0))
+    except (ValueError, OSError):
+        return None
+
+
 def _starttime_of(pid: str) -> str | None:
     """A live process's start time from /proc, or
     None when it cannot be read (a jail may not
@@ -722,7 +750,7 @@ def _call(path: str, body: dict) -> dict:
             # before the /proc-less liveness a
             # zombie would pass — while a broker
             # proven still running serves either way.
-            if pid_number is None or _process_gone(pid_number) is True:
+            if pid_number is None or _instance_gone(pid_number) is True:
                 return {"status": "error", "client_error": "not_sent",
                         "error": "the broker instance behind the protected destination "
                                  "is gone; the tool token was not sent"}
@@ -744,7 +772,7 @@ def _call(path: str, body: dict) -> dict:
                 # either way refuses before any
                 # header is set — its released port
                 # may already belong to a successor.
-                if _process_gone(pid_number) is not False:
+                if _instance_gone(pid_number) is not False:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}
@@ -813,7 +841,7 @@ def _call(path: str, body: dict) -> dict:
                 # connection, before any header.
                 ready = _broker_ready()
                 if ready is None or ready[0] != bound_port or ready[1] != bound_instance \
-                        or _process_gone(bound_pid) is not False:
+                        or _instance_gone(bound_pid) is not False:
                     return {"status": "error", "client_error": "not_sent",
                             "error": "the broker instance behind the protected destination "
                                      "could not be verified; the tool token was not sent"}
@@ -849,14 +877,24 @@ def _call(path: str, body: dict) -> dict:
         try:
             with exc:
                 raw = exc.read()
-        except (OSError, http.client.IncompleteRead):
+        except (OSError, http.client.HTTPException):
             # The broker answered with HTTP headers, so
             # the request was sent; a body that cannot
             # be read leaves its fate unknown, never
             # not_sent.
             return {"status": "error", "client_error": "unanswered",
                     "error": f"the broker's error answer at {url} could not be read"}
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        # A malformed status line raises
+        # BadStatusLine, an HTTPException urllib
+        # does not wrap (it wraps only OSError):
+        # the request may already have been sent,
+        # so it classifies unanswered exactly as
+        # the bound path classifies it, never as
+        # a traceback with no JSON answer. The
+        # IncompleteRead clause above stands
+        # first, so a truncated answer keeps its
+        # own wording.
         reason = getattr(exc, "reason", exc)
         # A refused connection proves nothing was
         # sent; any other transport failure (a

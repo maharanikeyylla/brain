@@ -1923,12 +1923,16 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
     # answered with that create's issue, even
     # when the history holds a single create.
     # An intent written before bindings
-    # existed carries none, and its plain
-    # fallback below stands.
-    bound_titles = {row["detail"]["draft_title"] for row in matched
-                    if row["verb"] == "open-issue-intent"
-                    and isinstance(row["detail"].get("draft_title"), str)}
-    if bound_titles and draft_title is not None and draft_title not in bound_titles:
+    # existed keys by its admitted title
+    # alone, so only a draft naming that
+    # title exactly is established as its
+    # own; any other draft — one a styled
+    # publish could have come from included —
+    # cannot be told apart from a different
+    # create under the reused identity, and
+    # answers uncertain rather than borrowing
+    # the recorded issue.
+    if draft_title is not None and intent_titles and draft_title not in distinct_titles:
         at = min((row["at"] for row in matched), default=0.0)
         return "uncertain", {"at": at, "sending": True}, None
     if len(distinct_titles) > 1:
