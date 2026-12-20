@@ -10424,6 +10424,63 @@ class AuditPageTest(unittest.TestCase):
         finally:
             os.close(dir_fd)
 
+    def test_registry_rewrite_install_failure_restores_prior(self):
+        # Staging succeeds but the first write that
+        # installs the replacement into the registry
+        # descriptor fails after truncation: the
+        # proven prior registry must be restored,
+        # not left empty or partial by a swallowed
+        # OSError.
+        from unittest import mock
+        module = self._load_module()
+        out = self.root / "audit-page"
+        out.mkdir()
+        tag = module._scratch_tag("eia-audit.md")
+        first = out / f".tmp-{tag}-abcdef012345.tmp"
+        first.write_text("first scratch\n")
+        second = out / f".tmp-{tag}-012345abcdef.tmp"
+        second.write_text("second scratch\n")
+        dir_fd = os.open(out, os.O_RDONLY)
+        try:
+            first_id = module._entry_id(os.stat(
+                first.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            second_id = module._entry_id(os.stat(
+                second.name, dir_fd=dir_fd,
+                follow_symlinks=False))
+            module._registry_add(dir_fd, tag, first.name,
+                                 first_id)
+            registry = out / module._registry_name(tag)
+            before = registry.read_bytes()
+            replacement = module._registry_render(
+                dir_fd, tag, {second.name: second_id})
+            real_write = os.write
+            state = {"staged": 0, "failed": False}
+
+            def flaky_write(fd, data):
+                if state["staged"] < len(replacement):
+                    n = real_write(fd, data)
+                    state["staged"] += n
+                    return n
+                if not state["failed"]:
+                    state["failed"] = True
+                    raise OSError(
+                        "simulated install failure")
+                return real_write(fd, data)
+
+            with mock.patch.object(module.os, "write",
+                                   flaky_write):
+                module._registry_rewrite(
+                    dir_fd, tag, {second.name: second_id})
+            self.assertTrue(state["failed"])
+            self.assertEqual(registry.read_bytes(), before)
+            self.assertEqual(
+                module._registry_read(dir_fd, tag,
+                                      sweep=True),
+                {first.name: first_id})
+        finally:
+            os.close(dir_fd)
+
     def test_registry_rewrite_short_writes_complete_the_replacement(self):
         # A write that accepts only a few bytes per
         # call must still produce the complete

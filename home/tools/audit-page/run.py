@@ -1431,19 +1431,33 @@ def _registry_rewrite(dir_fd, tag, entries,
             # the descriptor was validated as this
             # tool's proven registry file and the
             # replacement verified on its own
-            # descriptor.
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            view = memoryview(replacement)
-            while view:
-                view = view[os.write(fd, view):]
-            os.lseek(fd, 0, os.SEEK_SET)
-            if _read_fd_limited(fd) != replacement:
+            # descriptor. Installing is all-or-
+            # nothing: a failed or unverifiable
+            # install write restores the proven
+            # prior bytes instead of leaving the
+            # truncated registry empty or partial
+            # behind a swallowed OSError.
+            installed = False
+            try:
                 os.ftruncate(fd, 0)
                 os.lseek(fd, 0, os.SEEK_SET)
-                view = memoryview(prior)
+                view = memoryview(replacement)
                 while view:
                     view = view[os.write(fd, view):]
+                os.lseek(fd, 0, os.SEEK_SET)
+                installed = (
+                    _read_fd_limited(fd) == replacement)
+            except OSError:
+                installed = False
+            if not installed:
+                try:
+                    os.ftruncate(fd, 0)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    view = memoryview(prior)
+                    while view:
+                        view = view[os.write(fd, view):]
+                except OSError:
+                    pass
         except OSError:
             pass
         finally:
