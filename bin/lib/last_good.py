@@ -198,6 +198,7 @@ def _preserve_admission_proof(state: Path) -> None:
     caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
     caps_paid = caps.get("broker_paid") if isinstance(caps.get("broker_paid"), dict) else {}
     caps_owed = caps.get("payer_owed") if isinstance(caps.get("payer_owed"), dict) else {}
+    caps_sent = caps.get("payer_sent") if isinstance(caps.get("payer_sent"), dict) else {}
     caps_released = caps.get("released") if isinstance(caps.get("released"), dict) else {}
     proof = _read(proof_path) or {}
     proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
@@ -208,6 +209,8 @@ def _preserve_admission_proof(state: Path) -> None:
     proof_paid = {str(k): str(v) for k, v in proof_paid.items() if isinstance(v, str)}
     proof_owed = proof.get("payer_owed") if isinstance(proof.get("payer_owed"), dict) else {}
     proof_owed = {str(k): str(v) for k, v in proof_owed.items() if isinstance(v, str)}
+    proof_sent = proof.get("payer_sent") if isinstance(proof.get("payer_sent"), dict) else {}
+    proof_sent = {str(k): str(v) for k, v in proof_sent.items() if isinstance(v, str)}
     proof_released = proof.get("released") if isinstance(proof.get("released"), dict) else {}
     proof_released = {str(k): str(v) for k, v in proof_released.items() if isinstance(v, str)}
     for op, day in charged.items():
@@ -237,6 +240,19 @@ def _preserve_admission_proof(state: Path) -> None:
         for op, binding in caps_owed.items():
             if isinstance(binding, str):
                 proof_owed[str(op)] = binding
+    if isinstance(caps.get("payer_sent"), dict):
+        # The dispatch evidence snapshots whole
+        # like the obligations: a caps file
+        # carrying the map names the complete
+        # record, and merging an older sidecar
+        # copy would resurrect evidence a later
+        # payer's dispatch overwrote.
+        proof_sent = {str(op): binding for op, binding in caps_sent.items()
+                      if isinstance(binding, str)}
+    else:
+        for op, binding in caps_sent.items():
+            if isinstance(binding, str):
+                proof_sent[str(op)] = binding
     for op, day in caps_released.items():
         if isinstance(day, str):
             proof_released[str(op)] = day
@@ -262,11 +278,13 @@ def _preserve_admission_proof(state: Path) -> None:
     # back, so no transfer is owed its payer.
     proof_owed = {op: b for op, b in proof_owed.items()
                   if op not in proof_released}
+    proof_sent = {op: b for op, b in proof_sent.items()
+                  if op not in proof_released}
     if proof_charged or proof_fresh or proof_paid or proof_released or proof_owed \
-            or isinstance(caps.get("payer_owed"), dict):
+            or proof_sent or isinstance(caps.get("payer_owed"), dict):
         _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh,
                             "broker_paid": proof_paid, "released": proof_released,
-                            "payer_owed": proof_owed})
+                            "payer_owed": proof_owed, "payer_sent": proof_sent})
 
 
 def _repair_deferred_queue(state: Path) -> tuple[bool, str]:

@@ -649,20 +649,32 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
     return True
 
 
-def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> bool:
+def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any,
+                            *, landed: bool = False) -> bool:
     """Complete an ownership transfer a paid debit
     already earned: the debit proof names its
     payer atomically with the debit, so when the
     transfer write after that debit failed to
     save, the payer's counted retry finds the
     obligation in the proof and finishes the
-    transfer here, without another slot. True
-    when the recorded owner now stands as
-    PRINCIPAL (transferred now, or already
-    standing); False when no transfer is owed
-    this caller, or the write failed again and
-    the obligation stands in the proof for the
-    next retry."""
+    transfer here, without another slot — but
+    only once the payer's own send reached
+    GitHub: the debit paid for a send, and a
+    send that sent nothing earns no ownership
+    over a create another workflow later sent.
+    Recovery therefore binds to the dispatch
+    evidence the payer's send recorded, never
+    to the payment proof alone. True when the
+    recorded owner now stands as PRINCIPAL
+    (transferred now, or already standing);
+    False when no transfer is owed this
+    caller, or the write failed again and the
+    obligation stands in the proof for the
+    next retry. LANDED says the create already
+    opened: the recorded owner completing it
+    then discharges a payer obligation whose
+    send never dispatched, whose paid send
+    the landed create has mooted."""
     binding = _admission_binding(op, repo, title)
     if binding is None:
         return False
@@ -675,13 +687,35 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> b
         # payer's transfer still stands owed,
         # and its durable record is all that
         # names it once the dated proof ages
-        # out.
-        tick._clear_payer_owed(op, _admission_fingerprint(repo, title),
-                               principal or "")
+        # out. Once the create has landed,
+        # though, an obligation whose payer
+        # never dispatched is spent: the send
+        # it paid for can no longer happen, and
+        # leaving it standing would let that
+        # payer recover ownership of a POST it
+        # never sent. A payer whose dispatch
+        # reached GitHub keeps its obligation:
+        # its transfer still stands owed.
+        fingerprint = _admission_fingerprint(repo, title)
+        tick._clear_payer_owed(op, fingerprint, principal or "")
+        if landed:
+            payer = tick._broker_admission_payer(
+                op, fingerprint, today_only=False)
+            if payer is not None and payer != (principal or "") \
+                    and not tick._payer_dispatched(op, fingerprint, payer):
+                tick._clear_payer_owed(op, fingerprint, payer)
         return True
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
     if payer is None or payer != (principal or ""):
+        return False
+    if not tick._payer_dispatched(
+            op, _admission_fingerprint(repo, title), payer):
+        # The proof names this caller as payer,
+        # but no dispatch of its reached GitHub:
+        # the transfer stays provisional and
+        # the obligation stands for the send
+        # its charge already paid for.
         return False
     return _record_admission(op, repo, title, principal, transfer=True)
 
@@ -739,7 +773,8 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
     return type(rejections) is int and rejections > rejections_before
 
 
-def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any) -> bool:
+def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any,
+                     *, landed: bool = False) -> bool:
     """Whether PRINCIPAL may be answered a create's
     landed issue on a replay path, under the rule
     create-outcome applies: the workflow the
@@ -759,7 +794,17 @@ def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any) -> bool:
         return True
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
-    return payer is not None and payer == (principal or "")
+    if payer is None or payer != (principal or ""):
+        return False
+    # A payer answers its landed create only
+    # once its own dispatch reached GitHub:
+    # before the create lands, the payer's
+    # retry must still dispatch the send its
+    # charge paid for, but a landed create
+    # another workflow sent answers its
+    # sender, never a payer that sent nothing.
+    return not landed or tick._payer_dispatched(
+        op, _admission_fingerprint(repo, title), payer)
 
 
 def _drop_admission(op: str) -> None:
@@ -852,9 +897,9 @@ def do(body: Json, entry: Json) -> Json:
                     # save completes it here first,
                     # from the debit proof.
                     _complete_paid_transfer(create_op, repo, body.get("title"),
-                                            entry.get("principal"))
+                                            entry.get("principal"), landed=True)
                     if not _replay_owner_ok(create_op, repo, body.get("title"),
-                                            entry.get("principal")):
+                                            entry.get("principal"), landed=True):
                         raise Refused("that op's create answers only the workflow "
                                       "that admitted it: naming another workflow's "
                                       "op and title is not ownership — reconcile a "
@@ -1005,10 +1050,10 @@ def do(body: Json, entry: Json) -> Json:
             # save completes it here first.
             _complete_paid_transfer(create_op, hand_body.get("repo"),
                                     hand_body.get("title"),
-                                    entry.get("principal"))
+                                    entry.get("principal"), landed=True)
             if not _replay_owner_ok(create_op, hand_body.get("repo"),
                                     hand_body.get("title"),
-                                    entry.get("principal")):
+                                    entry.get("principal"), landed=True):
                 raise Refused("that op's create answers only the workflow "
                               "that admitted it: naming another workflow's "
                               "op and title is not ownership — reconcile a "
@@ -1228,6 +1273,10 @@ def do(body: Json, entry: Json) -> Json:
             # may have reached GitHub earns its payer's
             # provisional transfer.
             if transfer_pending:
+                tick._mark_payer_sent(
+                    create_op, _admission_fingerprint(
+                        hand_body.get("repo"), hand_body.get("title")),
+                    entry.get("principal") or "")
                 _record_admission(create_op, hand_body.get("repo"),
                                   hand_body.get("title"), entry.get("principal"),
                                   transfer=True)
@@ -1290,10 +1339,10 @@ def do(body: Json, entry: Json) -> Json:
                 # and takes no ownership.
                 transfer_pending = True
         counted_retry = True
-    if transfer_pending and create_op is not None \
-            and _dispatch_reached_github(create_op, hand_body.get("repo"),
-                                         hand_body.get("title"), code, out,
-                                         rejections_before):
+    reached_github = create_op is not None and _dispatch_reached_github(
+        create_op, hand_body.get("repo"), hand_body.get("title"),
+        code, out, rejections_before)
+    if transfer_pending and reached_github:
         # The payer's send reached GitHub, so
         # the provisional transfer completes:
         # the payer owns the admission and its
@@ -1301,9 +1350,25 @@ def do(body: Json, entry: Json) -> Json:
         # that sent nothing leaves the recorded
         # owner standing and the payer's
         # obligation owed for its next send.
+        # The dispatch evidence records first,
+        # so a transfer write that then fails
+        # still binds the payer's recovery to
+        # its own send.
+        tick._mark_payer_sent(
+            create_op, _admission_fingerprint(
+                hand_body.get("repo"), hand_body.get("title")),
+            entry.get("principal") or "")
         _record_admission(create_op, hand_body.get("repo"),
                           hand_body.get("title"), entry.get("principal"),
                           transfer=True)
+    elif reached_github:
+        # The recorded owner's own send reached
+        # GitHub: a payer obligation whose send
+        # never dispatched is spent with the
+        # landed create it can no longer send.
+        _complete_paid_transfer(create_op, hand_body.get("repo"),
+                                hand_body.get("title"),
+                                entry.get("principal"), landed=True)
     if verb == "open_issue" and create_op is not None and code == 0 \
             and not hand.dry_run():
         result_now = out.get("result") if isinstance(out.get("result"), dict) else out
@@ -2832,7 +2897,19 @@ def gh(body: Json, entry: Json) -> Json:
                     # GitHub, as on the /do route:
                     # a replay the hand refuses
                     # before any POST takes nothing
-                    # from the recorded owner.
+                    # from the recorded owner. A
+                    # create already landed before
+                    # this dispatch proves nothing
+                    # about this caller's send: the
+                    # hand replays another
+                    # workflow's POST, so recovery
+                    # and the owner answer bind to
+                    # the caller's own dispatch
+                    # evidence exactly as on /do.
+                    prior = tick._reconciled_create(
+                        gh_identity, args.get("repo"), args.get("title"))
+                    gh_landed = isinstance(prior, dict) \
+                        and prior.get("status") == "ok"
                     if _transfer_owed(gh_identity, args.get("repo"),
                                       args.get("title"),
                                       entry.get("principal")):
@@ -2840,10 +2917,23 @@ def gh(body: Json, entry: Json) -> Json:
                     else:
                         _complete_paid_transfer(gh_identity, args.get("repo"),
                                                 args.get("title"),
-                                                entry.get("principal"))
+                                                entry.get("principal"),
+                                                landed=gh_landed)
+                    if gh_landed and gh_transfer_pending:
+                        # The payer's transfer
+                        # completes from its own
+                        # dispatch evidence or not
+                        # at all: this dispatch
+                        # sends nothing new.
+                        _complete_paid_transfer(gh_identity, args.get("repo"),
+                                                args.get("title"),
+                                                entry.get("principal"),
+                                                landed=True)
+                        gh_transfer_pending = False
                     if not _replay_owner_ok(gh_identity, args.get("repo"),
                                             args.get("title"),
-                                            entry.get("principal")):
+                                            entry.get("principal"),
+                                            landed=gh_landed):
                         raise Refused("that op's create answers only the workflow "
                                       "that admitted it: naming another workflow's "
                                       "op and title is not ownership — reconcile a "
@@ -2861,12 +2951,21 @@ def gh(body: Json, entry: Json) -> Json:
             if isinstance(prior, dict) and type(prior.get("rejections")) is int:
                 gh_rejections_before = prior["rejections"]
         gh_code, gh_out = tick._run_hand("gh", [verb], args)
-        if gh_transfer_pending and _dispatch_reached_github(
-                gh_identity, args.get("repo"), args.get("title"),
-                gh_code, gh_out, gh_rejections_before):
+        gh_reached = gh_identity is not None and _dispatch_reached_github(
+            gh_identity, args.get("repo"), args.get("title"),
+            gh_code, gh_out, gh_rejections_before)
+        if gh_transfer_pending and gh_reached:
+            tick._mark_payer_sent(
+                gh_identity, _admission_fingerprint(
+                    args.get("repo"), args.get("title")),
+                entry.get("principal") or "")
             _record_admission(gh_identity, args.get("repo"),
                               args.get("title"), entry.get("principal"),
                               transfer=True)
+        elif gh_reached and verb == "open-issue":
+            _complete_paid_transfer(gh_identity, args.get("repo"),
+                                    args.get("title"),
+                                    entry.get("principal"), landed=True)
         answer = _hand_answer(gh_code, gh_out, entry)
         if verb == "create-outcome" and answer["status"] == "ok":
             hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}

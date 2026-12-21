@@ -1008,6 +1008,74 @@ def _clear_payer_owed(op: str, fingerprint: str | None = None,
     return True
 
 
+def _payer_sent() -> dict[str, str]:
+    """The durable dispatch evidence: operation ->
+    "<fingerprint>:<payer>", the workflow whose
+    paid send reached GitHub. A payer debit
+    alone earns no ownership: the transfer
+    completes only once the payer's send
+    reaches GitHub, and recovery from the
+    payment proof binds to this evidence, so a
+    payer whose send sent nothing cannot take
+    the create-outcome from the workflow that
+    later sent the POST. The marker lands in
+    the caps replace beside the obligation,
+    rides every caps write without a date
+    prune, and a later payer's dispatch
+    overwrites it: the latest dispatched
+    payer is the one recovery can name. The
+    rollback sidecar's copy rejoins like the
+    obligation's."""
+    try:
+        saved = json.loads(_caps_path().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    sent = saved.get("payer_sent") if isinstance(saved, dict) else None
+    sent = {str(k): str(v) for k, v in sent.items() if isinstance(v, str)} \
+        if isinstance(sent, dict) else {}
+    try:
+        proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
+    except (OSError, ValueError):
+        proof = {}
+    proof_sent = proof.get("payer_sent") if isinstance(proof, dict) else None
+    if isinstance(proof_sent, dict) and not isinstance(saved.get("payer_sent"), dict):
+        for op, binding in proof_sent.items():
+            if isinstance(binding, str) and str(op) not in sent:
+                sent[str(op)] = binding
+    return sent
+
+
+def _mark_payer_sent(op: str, fingerprint: str, payer: str) -> bool:
+    """Record that PAYER's paid send for OP's
+    words reached GitHub, before the transfer
+    write it earns is attempted: a transfer
+    write that then fails leaves this
+    evidence standing, so the payer's retry
+    completes the transfer from its proof
+    bound to its own dispatch — and a payer
+    with no such record recovers nothing.
+    Best-effort — a failed mark leaves the
+    transfer to complete on the payer's next
+    dispatch instead."""
+    try:
+        with _caps_lock():
+            sent = _payer_sent()
+            sent[op] = f"{fingerprint}:{payer}"
+            day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+            counts, charged = _caps_state(day)
+            _write_caps(day, counts, charged, payer_sent=sent)
+    except OSError:
+        return False
+    return True
+
+
+def _payer_dispatched(op: str, fingerprint: str, payer: str) -> bool:
+    """Whether the dispatch evidence names
+    PAYER's paid send for OP's words as
+    having reached GitHub."""
+    return _payer_sent().get(op) == f"{fingerprint}:{payer}"
+
+
 def _broker_admission_paid(op: str, fingerprint: str, *, today_only: bool = True) -> bool:
     """Whether the broker's own debit for OP's
     admission binding stands: the proof names
@@ -1070,7 +1138,8 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
                 released: dict[str, str] | None = None,
                 fresh: dict[str, str] | None = None,
                 broker_paid: dict[str, str] | None = None,
-                payer_owed: dict[str, str] | None = None) -> None:
+                payer_owed: dict[str, str] | None = None,
+                payer_sent: dict[str, str] | None = None) -> None:
     path = _caps_path()
     # Release tombstones ride every caps write:
     # a later charge write that dropped them
@@ -1119,13 +1188,21 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
     # turns.
     if payer_owed is None:
         payer_owed = _payer_owed()
+    # Dispatch evidence rides every caps
+    # write like the obligations, without a
+    # date prune: recovery binds to it for
+    # as long as the obligation it can
+    # complete stands.
+    if payer_sent is None:
+        payer_sent = _payer_sent()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps({"day": day, "counts": counts, "charged": charged,
                                  "released": keep, "fresh": fresh,
                                  "broker_paid": broker_paid,
-                                 "payer_owed": payer_owed}) + "\n")
+                                 "payer_owed": payer_owed,
+                                 "payer_sent": payer_sent}) + "\n")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
