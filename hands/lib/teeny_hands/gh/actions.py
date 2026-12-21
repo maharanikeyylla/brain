@@ -3373,6 +3373,33 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
             # classification change instead of a survivor
             # loss, and the target stands as selected when
             # it still carries the witness title exactly.
+            # One shared budget bounds every
+            # corrective PATCH this undo sends —
+            # the corrective reopen, the
+            # compensation closes and reopens,
+            # the restore ladder's closes, the
+            # retitle compensation's reopen and
+            # restore, and each repair rung's
+            # reopen and close. Without it, a
+            # maintainer racing every rung
+            # re-enters the compensation helper
+            # from each restore close its reply
+            # retitles, and the corrective
+            # mutations multiply rung over rung
+            # instead of stopping at a fixed
+            # bound. A rung whose budget is
+            # spent refuses its PATCH and hands
+            # its witness off unconfirmed,
+            # exactly as an unconfirmed PATCH
+            # does.
+            corrections_left = [12]
+
+            def _spend_correction() -> bool:
+                if corrections_left[0] <= 0:
+                    return False
+                corrections_left[0] -= 1
+                return True
+
             def _stands_as_selected(issue: Json) -> bool:
                 if witness_title is not None:
                     # A witness undo stands on the exact
@@ -3563,7 +3590,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     and pre.get("closed_at") != authorizing_closed_at):
                 return {**base, "reopen_failed": True, "undo_unconfirmed": True}
             try:
-                reply = gh.reopen_issue(owner, name, number)
+                reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
             except Exception:  # noqa: BLE001 - reported, never hidden: the caller re-lists
                 return {**base, "reopen_failed": True}
             # Only the PATCH reply itself can witness
@@ -3851,7 +3878,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                    and isinstance(current.get("state"), str)
                                    and current.get("state") else "unknown"), None
                 try:
-                    closed_reply = gh.close_issue(owner, name, number)
+                    closed_reply = (gh.close_issue(owner, name, number) if _spend_correction() else None)
                 except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                     closed_reply = None
                 reply_confirmed = (isinstance(closed_reply, dict)
@@ -3994,7 +4021,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             and standing.get("closed_at") == close_stamp):
                         return False, None
                     try:
-                        reply = gh.reopen_issue(owner, name, number)
+                        reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
                     except Exception:  # noqa: BLE001 - reported below
                         reply = None
                     reopened = (isinstance(reply, dict)
@@ -4096,8 +4123,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 == witness.get("updated_at")):
                             return True, witness
                         try:
-                            restore_reply = gh.close_issue(
-                                owner, name, number)
+                            restore_reply = (gh.close_issue(
+                                owner, name, number) if _spend_correction() else None)
                         except Exception:  # noqa: BLE001 - reported below
                             restore_reply = None
                         restore_confirmed = (
@@ -4223,8 +4250,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 == restore_title):
                             return True, witness
                         try:
-                            repair_reply = gh.reopen_issue(
-                                owner, name, number)
+                            repair_reply = (gh.reopen_issue(
+                                owner, name, number) if _spend_correction() else None)
                         except Exception:  # noqa: BLE001 - reported below
                             repair_reply = None
                         repaired = (isinstance(repair_reply, dict)
@@ -4319,8 +4346,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                         "updated_at")):
                                 return True, repair_witness
                             try:
-                                final_reply = gh.close_issue(
-                                    owner, name, number)
+                                final_reply = (gh.close_issue(
+                                    owner, name, number) if _spend_correction() else None)
                             except Exception:  # noqa: BLE001 - reported below
                                 final_reply = None
                             final_confirmed = (
@@ -4460,8 +4487,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                         == bound_title):
                                     return True, repair_witness
                                 try:
-                                    bound_reply = gh.reopen_issue(
-                                        owner, name, number)
+                                    bound_reply = (gh.reopen_issue(
+                                        owner, name, number) if _spend_correction() else None)
                                 except Exception:  # noqa: BLE001 - reported below
                                     bound_reply = None
                                 bound_reopened = (
@@ -4603,8 +4630,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                             == len(prescan) - 1):
                                         return True, bound_witness
                                     try:
-                                        restore_reply = gh.close_issue(
-                                            owner, name, number)
+                                        restore_reply = (gh.close_issue(
+                                            owner, name, number) if _spend_correction() else None)
                                     except Exception:  # noqa: BLE001 - reported below
                                         restore_reply = None
                                     reply_closed = (
@@ -4809,8 +4836,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                                 == expected_title):
                                             return True, bound_witness
                                         try:
-                                            repair_reply = gh.reopen_issue(
-                                                owner, name, number)
+                                            repair_reply = (gh.reopen_issue(
+                                                owner, name, number) if _spend_correction() else None)
                                         except Exception:  # noqa: BLE001 - reported below
                                             repair_reply = None
                                         repaired = (
@@ -4920,8 +4947,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                                     == len(succ_prescan) - 1):
                                                 return True, repair_witness
                                             try:
-                                                succ_reply = gh.close_issue(
-                                                    owner, name, number)
+                                                succ_reply = (gh.close_issue(
+                                                    owner, name, number) if _spend_correction() else None)
                                             except Exception:  # noqa: BLE001 - reported below
                                                 succ_reply = None
                                             succ_closed = (
@@ -5092,7 +5119,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 for _at, kind in
                                 sequence[candidates[0] + 1:restore_closes[0]])):
                     try:
-                        repair_reply = gh.reopen_issue(owner, name, number)
+                        repair_reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
                     except Exception:  # noqa: BLE001 - reported below
                         repair_reply = None
                     repaired = (isinstance(repair_reply, dict)
@@ -5229,7 +5256,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 and standing.get("updated_at") == repair_witness.get("updated_at")):
                             return False, _fresh_state(), repair_witness
                         try:
-                            successor_reply = gh.close_issue(owner, name, number)
+                            successor_reply = (gh.close_issue(owner, name, number) if _spend_correction() else None)
                         except Exception:  # noqa: BLE001 - reported below
                             successor_reply = None
                         successor_reply_confirmed = (
@@ -5322,8 +5349,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     == len(retitle_prescan) - 1):
                                 return False, _fresh_state(), repair_witness
                             try:
-                                retitle_reply = gh.reopen_issue(
-                                    owner, name, number)
+                                retitle_reply = (gh.reopen_issue(
+                                    owner, name, number) if _spend_correction() else None)
                             except Exception:  # noqa: BLE001 - reported below
                                 retitle_reply = None
                             retitle_reopened = (
@@ -5478,8 +5505,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                                 retitle_witness)
                                     try:
                                         retitle_restore_reply = \
-                                            gh.close_issue(
-                                                owner, name, number)
+                                            (gh.close_issue(
+                                                owner, name, number) if _spend_correction() else None)
                                     except Exception:  # noqa: BLE001 - reported below
                                         retitle_restore_reply = None
                                     retitle_restore_confirmed = (
@@ -5646,7 +5673,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 and rescan_closes[0] == len(rescan) - 1):
                             return False, _fresh_state(), repair_witness
                         try:
-                            reopen_reply = gh.reopen_issue(owner, name, number)
+                            reopen_reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
                         except Exception:  # noqa: BLE001 - reported below
                             reopen_reply = None
                         reopened = (isinstance(reopen_reply, dict)
@@ -5779,8 +5806,8 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     return (False, _fresh_state(),
                                             reopen_witness)
                                 try:
-                                    restore_reply = gh.close_issue(
-                                        owner, name, number)
+                                    restore_reply = (gh.close_issue(
+                                        owner, name, number) if _spend_correction() else None)
                                 except Exception:  # noqa: BLE001 - reported below
                                     restore_reply = None
                                 restore_confirmed = (
@@ -5978,7 +6005,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                       and isinstance(current.get("state"), str)
                                       else "unknown"))
                 try:
-                    closed_reply = gh.close_issue(owner, name, number)
+                    closed_reply = (gh.close_issue(owner, name, number) if _spend_correction() else None)
                 except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                     return _compensation_owed({"restore_failed": True}, target_state="unknown")
                 # The compensation counts only when the
@@ -6197,7 +6224,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                     # from before this PATCH.
                     back = None
                     try:
-                        reopened_reply = gh.reopen_issue(owner, name, number)
+                        reopened_reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
                     except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                         reopened_reply = None
                     reopened = (isinstance(reopened_reply, dict)
@@ -6322,7 +6349,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                      else "unknown")
                             return {**handoff, "target_state": state}
                         try:
-                            closed_reply = gh.close_issue(owner, name, number)
+                            closed_reply = (gh.close_issue(owner, name, number) if _spend_correction() else None)
                         except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                             closed_reply = None
                         confirmed = (isinstance(closed_reply, dict)
@@ -6535,7 +6562,7 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             # this reopen.
                             back = None
                             try:
-                                reopened_reply = gh.reopen_issue(owner, name, number)
+                                reopened_reply = (gh.reopen_issue(owner, name, number) if _spend_correction() else None)
                             except Exception:  # noqa: BLE001 - reported below; the caller re-lists
                                 reopened_reply = None
                             reopened = (isinstance(reopened_reply, dict)

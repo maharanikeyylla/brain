@@ -322,6 +322,65 @@ class GhVerbsTest(GhCase):
         code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
         self.assertEqual(out["status"], "refused", out)
 
+    def test_a_gh_open_issue_records_its_admission_owner(self):
+        # A create sent through /gh open-issue
+        # records no admission of its own: the
+        # same caller naming repo+nonce+exact
+        # title at create-outcome is refused
+        # every recorded outcome, though the
+        # create is its own. The /gh path
+        # records the authenticated owner
+        # before dispatch, so the owner
+        # reconciles its create and another
+        # workflow naming the same words is
+        # still refused.
+        op = "0123456789abcdef"
+        self.start(env={"FAKE_GH_OPENED_OP": op,
+                        "FAKE_GH_OPENED_TITLE": "crash on empty input"})
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain",
+                                           "title": "crash on empty input",
+                                           "body": "b", "op": op})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        lookup = {"repo": "tiny-terminal/brain", "nonce": op,
+                  "title": "crash on empty input"}
+        code, out = self.gh("create-outcome", lookup)
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+
+    def test_a_retry_that_cannot_pay_keeps_the_recorded_owner(self):
+        # The mind's uncertain create from
+        # yesterday is retried by another
+        # workflow with today's allowance
+        # spent: the retry reconciles read-only
+        # and pays nothing, so the admission
+        # still names the mind — recording the
+        # retrying workflow before the debit
+        # would hand it the create-outcome and
+        # take the owner's away.
+        import datetime as dt
+        op = "abababababababab"
+        self.start(MIND_ISSUES_PER_DAY="1",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        caps["charged"][op] = yesterday
+        caps["broker_paid"][op] = yesterday + caps["broker_paid"][op][len(day):]
+        caps["charged"]["f" * 32] = day
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("other-tool"))
+        self.assertEqual((code, out["status"], out["retry"]), (500, "error", True), out)
+        admissions = json.loads(
+            (self.root / "state" / "broker" / "create-admissions.json").read_text())
+        self.assertIsNone(admissions[op].get("principal"), admissions[op])
+
     def test_a_recovery_binds_to_the_authenticated_tool_not_the_asserted_owner(self):
         # The shared bearer alone does not entitle a
         # recovery: a caller that read a checkpoint

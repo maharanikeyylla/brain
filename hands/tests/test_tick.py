@@ -6388,6 +6388,46 @@ class LastGoodTickLockTest(unittest.TestCase):
         self.assertEqual(proof["charged"], {op: "2026-09-14"})
         self.assertEqual(proof["fresh"], {op: "2026-09-14:1"})
 
+    def test_the_repair_preserves_the_release_tombstone_and_broker_proof(self):
+        # A released charge's tombstone and a
+        # standing broker debit proof ride in
+        # admission-proof.json beside the
+        # charges: the older caps writer drops
+        # the tombstone that invalidates the
+        # copied charge (resurrecting a released
+        # slot as paid) and the proof a broker
+        # retry still needs (paying twice or
+        # refused at the cap). The released
+        # operation's charge, binding and proof
+        # drop out of the sidecar; the standing
+        # operation's proof rides.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        released_op = "0123456789abcdef" * 2
+        paid_op = "fedcba9876543210" * 2
+        (self.queue_dir / "deferred-fenced.json").write_text("[]")
+        (self.queue_dir / "deferred.json").write_text("[]")
+        # An earlier preserve already copied the
+        # released operation's charge, binding
+        # and proof into the sidecar; the caps
+        # file now stands released (its charge
+        # gone, the tombstone standing).
+        (self.queue_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {released_op: "2026-09-14"},
+             "fresh": {released_op: "2026-09-14:1"},
+             "broker_paid": {released_op: "2026-09-14:fp1"}}))
+        (self.queue_dir / "caps.json").write_text(json.dumps(
+            {"day": "2026-09-14", "counts": {"open_issue": 2},
+             "charged": {paid_op: "2026-09-14"},
+             "broker_paid": {paid_op: "2026-09-14:fp2"},
+             "released": {released_op: "2026-09-14"}}))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
+        self.assertEqual(proof.get("released"), {released_op: "2026-09-14"})
+        self.assertEqual(proof["charged"], {paid_op: "2026-09-14"})
+        self.assertEqual(proof.get("fresh") or {}, {})
+        self.assertEqual(proof.get("broker_paid"), {paid_op: "2026-09-14:fp2"})
+
     def test_the_repair_preserves_the_proof_without_queue_files(self):
         # A direct Broker create charges the
         # shared cap without ever creating the
@@ -6495,6 +6535,70 @@ class TickAdmissionReleaseTest(unittest.TestCase):
                 hold_until=self.tick.hand.now() - 1)
         self.assertEqual(len(calls), 1)
         self.assertTrue(paced["hold_expired"])
+
+    def test_the_proof_sidecars_own_tombstone_outranks_its_charge(self):
+        # The fallback preserved the release
+        # tombstone beside the charge it
+        # invalidates; an older caps writer then
+        # dropped the tombstone from caps.json.
+        # The sidecar's tombstone must still
+        # outrank its copied charge and fresh
+        # binding, or the forward reader
+        # resurrects a released slot as paid.
+        op = "ab" * 16
+        tick_dir = self.state / "tick"
+        tick_dir.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.fromtimestamp(self.tick.hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        (tick_dir / "caps.json").write_text(json.dumps({"day": day, "counts": {"open_issue": 1}}))
+        (tick_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {op: day}, "fresh": {op: f"{day}:1"}, "released": {op: day}}))
+        self.assertFalse(self.tick._admission_charged(op))
+        self.assertFalse(self.tick._fresh_charge_standing(op, 1))
+
+    def test_the_proof_sidecar_rejoins_the_broker_debit_proof(self):
+        # The rollback repair preserved the
+        # broker's debit proof beside its charge;
+        # an older writer's caps rewrite dropped
+        # it. The proof rejoins like the charge,
+        # or a same-day retry whose next send
+        # still needs it pays twice or is refused
+        # at the cap — and a release tombstone
+        # outranks it like the charge.
+        op = "cd" * 16
+        tick_dir = self.state / "tick"
+        tick_dir.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.fromtimestamp(self.tick.hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        (tick_dir / "caps.json").write_text(json.dumps({"day": day, "counts": {"open_issue": 1}}))
+        (tick_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {op: day}, "broker_paid": {op: f"{day}:fp1"}}))
+        self.assertTrue(self.tick._broker_admission_paid(op, "fp1"))
+        (tick_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {op: day}, "broker_paid": {op: f"{day}:fp1"},
+             "released": {op: day}}))
+        self.assertFalse(self.tick._broker_admission_paid(op, "fp1"))
+
+    def test_reconciled_create_looks_up_the_draft_title(self):
+        # The hand binds a draft title to the
+        # admitted title it published; the
+        # lookup must name the draft it can
+        # resolve, never a recomputed styled
+        # title that may match neither the
+        # recorded draft nor the admitted
+        # title — a selector miss answers
+        # uncertain over a settled rejection,
+        # and the retry then rides the spent
+        # admission instead of charging fresh.
+        seen = {}
+
+        def fake_run(name, argv, body, **kwargs):
+            seen.update(body)
+            return 0, {"result": {"outcome": "failed", "rejections": 1}}
+
+        with mock.patch.object(self.tick, "_run_hand", side_effect=fake_run):
+            landed = self.tick._reconciled_create(
+                "ab" * 16, "tiny-terminal/brain", "the model \u2014 is down")
+        self.assertEqual(seen.get("title"), "the model \u2014 is down")
+        self.assertEqual(landed, {"unsent": True, "failed": True, "rejections": 1})
 
     def test_a_released_proof_charge_stays_released(self):
         op = "ef" * 16

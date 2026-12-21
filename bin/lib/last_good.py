@@ -174,24 +174,71 @@ def _preserve_admission_proof(state: Path) -> None:
     next send after a rejection is bound to that
     rejection count, and the charge date alone
     would leave the forward tick debiting the
-    retry twice or denying it at the cap."""
+    retry twice or denying it at the cap. The
+    broker's debit proof rides beside them
+    too: it alone ties a broker debit to the
+    admission words it paid for, and losing
+    it leaves the same-day retry paying twice
+    or refused at the cap. A released
+    charge's tombstone rides as well, and
+    the released operation's charge, binding
+    and proof drop out of the sidecar: the
+    live tombstone masks the copied payment
+    only while the caps file survives, and
+    an older writer dropping the tombstone
+    would let the forward reader resurrect
+    the released slot as paid. A charge the
+    caps file records again the same day
+    after its release stands over its spent
+    tombstone, exactly as the caps writer
+    reads it."""
     proof_path = state / "tick" / "admission-proof.json"
     caps = _read(state / "tick" / "caps.json") or {}
     charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
     caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
+    caps_paid = caps.get("broker_paid") if isinstance(caps.get("broker_paid"), dict) else {}
+    caps_released = caps.get("released") if isinstance(caps.get("released"), dict) else {}
     proof = _read(proof_path) or {}
     proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
     proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
     proof_fresh = proof.get("fresh") if isinstance(proof.get("fresh"), dict) else {}
     proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
+    proof_paid = proof.get("broker_paid") if isinstance(proof.get("broker_paid"), dict) else {}
+    proof_paid = {str(k): str(v) for k, v in proof_paid.items() if isinstance(v, str)}
+    proof_released = proof.get("released") if isinstance(proof.get("released"), dict) else {}
+    proof_released = {str(k): str(v) for k, v in proof_released.items() if isinstance(v, str)}
     for op, day in charged.items():
         if isinstance(day, str):
             proof_charged[str(op)] = day
     for op, binding in caps_fresh.items():
         if isinstance(binding, str):
             proof_fresh[str(op)] = binding
-    if proof_charged or proof_fresh:
-        _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh})
+    for op, binding in caps_paid.items():
+        if isinstance(binding, str):
+            proof_paid[str(op)] = binding
+    for op, day in caps_released.items():
+        if isinstance(day, str):
+            proof_released[str(op)] = day
+    # A tombstone beside a same-day charge the
+    # caps file itself records is spent: the
+    # operation was charged again after its
+    # release, and that charge stands. Every
+    # other tombstone takes its operation's
+    # copied charge, binding and proof with
+    # it, so the sidecar never resurrects a
+    # released slot once the caps file's own
+    # tombstone is gone.
+    proof_released = {op: d for op, d in proof_released.items()
+                      if charged.get(op) != d}
+    proof_charged = {op: d for op, d in proof_charged.items()
+                     if proof_released.get(op) != d}
+    proof_fresh = {op: b for op, b in proof_fresh.items()
+                   if proof_released.get(op) != b.split(":", 1)[0]}
+    proof_paid = {op: b for op, b in proof_paid.items()
+                  if proof_released.get(op) != b.split(":", 1)[0]}
+    if proof_charged or proof_fresh or proof_paid or proof_released:
+        _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh,
+                            "broker_paid": proof_paid, "released": proof_released})
 
 
 def _repair_deferred_queue(state: Path) -> tuple[bool, str]:

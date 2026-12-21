@@ -590,7 +590,8 @@ def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = Tru
         op, _admission_fingerprint(repo, title), today_only=today_only)
 
 
-def _record_admission(op: str, repo: Any, title: Any, principal: Any = None) -> bool:
+def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
+                      *, transfer: bool = False) -> bool:
     """Persist the admission binding; False when it
     could not be saved. The hand ledger cannot recover
     a paid admission whose binding was never recorded,
@@ -602,12 +603,26 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None) -> 
     mind's shared bearer): a create-outcome answers
     only that workflow, or a grant's ask families,
     so naming another workflow's words is never
-    ownership. Re-recording on a paying retry
-    transfers the admission to the payer."""
+    ownership. Re-recording a binding that
+    already stands for these words keeps the
+    recorded owner: the record lands before
+    the debit, and a retry that then cannot
+    pay — a spent cap, a read-only
+    reconciliation — must not take the
+    create-outcome from the workflow that
+    admitted the create. Ownership moves to
+    a payer only once its debit lands (the
+    charge step re-records with TRANSFER)."""
     path = _admissions_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         got = _admissions()
+        standing = got.get(op)
+        if not transfer and isinstance(standing, dict) \
+                and standing.get("repo") == repo \
+                and standing.get("title") == _request_title(title) \
+                and "principal" in standing:
+            principal = standing["principal"]
         got[op] = {"repo": repo, "title": title, "principal": principal,
                    "day": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")}
         tmp = path.with_suffix(".tmp")
@@ -958,6 +973,19 @@ def do(body: Json, entry: Json) -> Json:
             spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}
             hand_body.pop("fresh_rejections", None)
+        if admission_debited:
+            # The debit landed: the payer owns
+            # the admission from here, and its
+            # create-outcome answers it. A debit
+            # that never landed leaves the
+            # recorded owner standing (the
+            # binding written above preserved
+            # it), so a retry that could not pay
+            # takes nothing from the workflow
+            # that admitted the create.
+            _record_admission(create_op, hand_body.get("repo"),
+                              hand_body.get("title"), entry.get("principal"),
+                              transfer=True)
         counted_retry = True
     if verb == "open_issue" and create_op is not None and not hand.dry_run() \
             and "fresh_rejections" not in hand_body and not hand_body.get("reconcile_only"):
@@ -1041,6 +1069,12 @@ def do(body: Json, entry: Json) -> Json:
                 hand_body = {**hand_body, "fresh_rejections": proven}
             else:
                 hand_body.pop("fresh_rejections", None)
+            # The fresh charge landed: this
+            # payer owns the admission, as at
+            # the first charge step.
+            _record_admission(create_op, hand_body.get("repo"),
+                              hand_body.get("title"), entry.get("principal"),
+                              transfer=True)
         counted_retry = True
     if not held:
         _settle_reply(verb, body, code, out)
@@ -2511,6 +2545,39 @@ def gh(body: Json, entry: Json) -> Json:
                 answer["omitted"] = omitted
         return _gh_next(answer, verb, args)
     if verb != "push":
+        if verb == "open-issue":
+            # A create sent through /gh records
+            # its admission owner before
+            # dispatch, like /do: without the
+            # record, the workflow that sent it
+            # naming repo+nonce+exact title at
+            # create-outcome is refused its own
+            # create. The identity is the op
+            # the caller named, or the [oa:]
+            # mark its title carries — the names
+            # the hand deduplicates by. A
+            # standing binding for these words
+            # keeps its owner (a replay pays
+            # nothing here); a binding that
+            # cannot be saved stops the create
+            # before anything is sent.
+            gh_identity = args.get("op")
+            if not (isinstance(gh_identity, str) and gh_identity):
+                mark = re.search(r"\[oa:([0-9a-f]{8,64})\]",
+                                 args.get("title") or "")
+                gh_identity = mark.group(1) if mark else None
+            if gh_identity is not None:
+                recorded = _admissions().get(gh_identity)
+                if isinstance(recorded, dict) and _admission_binding(
+                        gh_identity, args.get("repo"), args.get("title")) is None:
+                    raise Refused("that op already names a different create; "
+                                  "a revised create needs a new op")
+                if not isinstance(recorded, dict) and not _record_admission(
+                        gh_identity, args.get("repo"),
+                        _request_title(args.get("title")),
+                        entry.get("principal")):
+                    raise Refused("the create's admission could not be recorded; "
+                                  "nothing was sent, retry it under the same op")
         answer = _hand_answer(*tick._run_hand("gh", [verb], args), entry)
         if verb == "create-outcome" and answer["status"] == "ok":
             hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}

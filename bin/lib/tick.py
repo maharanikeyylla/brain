@@ -774,6 +774,20 @@ def _caps_state(day: str) -> tuple[dict[str, int], dict[str, str]]:
     released = saved.get("released")
     released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
         if isinstance(released, dict) else {}
+    # The tombstones the rollback repair
+    # preserved beside the charges outrank
+    # them too: an older writer's rewrite
+    # drops the caps file's tombstone, and
+    # the sidecar's copy is the only marker
+    # left invalidating its charge. The caps
+    # file's own tombstone wins where both
+    # stand; either filters only the
+    # imported proof, never a charge the
+    # caps file itself records.
+    if isinstance(proof, dict) and isinstance(proof.get("released"), dict):
+        for op, d in proof["released"].items():
+            if isinstance(d, str):
+                released.setdefault(str(op), d)
     if isinstance(proof, dict) and isinstance(proof.get("charged"), dict):
         for op, d in proof["charged"].items():
             # A released charge stays released: the
@@ -822,6 +836,10 @@ def _fresh_bindings(day: str) -> dict[str, str]:
     released = saved.get("released") if isinstance(saved, dict) else None
     released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
         if isinstance(released, dict) else {}
+    if isinstance(proof, dict) and isinstance(proof.get("released"), dict):
+        for op, d in proof["released"].items():
+            if isinstance(d, str):
+                released.setdefault(str(op), d)
     proof_fresh = proof.get("fresh") if isinstance(proof, dict) else None
     if isinstance(proof_fresh, dict):
         for op, binding in proof_fresh.items():
@@ -864,13 +882,17 @@ def _broker_paid(day: str) -> dict[str, str]:
     repo+title). A charge record alone names only
     op->day and cannot say whose debit it was, so
     the broker's retry exemption reads this proof,
-    never the bare charge. Unlike the fresh
-    bindings, the proof is not imported from the
-    admission-proof sidecar: losing it (an older
-    writer's rewrite) fails safe — the retry
-    debits its own slot instead of riding a debit
-    no proof ties to its words. A proof dated
-    before yesterday drops out, like a charge."""
+    never the bare charge. The proof the
+    rollback repair preserved in the
+    admission-proof sidecar rejoins like the
+    charge it paid for: an older writer's
+    rewrite drops it, and a same-day retry
+    whose next send still needs it would pay
+    twice or be refused at the cap. A release
+    tombstone outranks the preserved proof —
+    the released slot took its proof with it.
+    A proof dated before yesterday drops out,
+    like a charge."""
     try:
         saved = json.loads(_caps_path().read_text())
     except (OSError, ValueError):
@@ -878,6 +900,23 @@ def _broker_paid(day: str) -> dict[str, str]:
     paid = saved.get("broker_paid") if isinstance(saved, dict) else None
     paid = {str(k): str(v) for k, v in paid.items() if isinstance(v, str)} \
         if isinstance(paid, dict) else {}
+    try:
+        proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
+    except (OSError, ValueError):
+        proof = {}
+    released = saved.get("released") if isinstance(saved, dict) else None
+    released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
+        if isinstance(released, dict) else {}
+    if isinstance(proof, dict) and isinstance(proof.get("released"), dict):
+        for op, d in proof["released"].items():
+            if isinstance(d, str):
+                released.setdefault(str(op), d)
+    proof_paid = proof.get("broker_paid") if isinstance(proof, dict) else None
+    if isinstance(proof_paid, dict):
+        for op, binding in proof_paid.items():
+            if isinstance(binding, str) and str(op) not in paid \
+                    and released.get(str(op)) != binding.split(":", 1)[0]:
+                paid[str(op)] = binding
     keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
     return {op: b for op, b in paid.items() if b.split(":", 1)[0] >= keep_from}
 
@@ -3182,10 +3221,23 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
     eligibility instead of the lookup's failure reading
     as proof the create settled unsent."""
     try:
-        admitted = _admitted_title(title) if isinstance(title, str) else None
+        # The lookup names the draft title, the
+        # words the hand's intent rows bind to
+        # the admitted title they published:
+        # the hand resolves that exact binding
+        # before filtering. A recomputed styled
+        # title can match neither the recorded
+        # draft nor the admitted title (the
+        # guard rewrites further than the style
+        # pass), and that selector miss answers
+        # uncertain over a settled rejection —
+        # the retry then rides the admission
+        # that rejection already spent instead
+        # of charging fresh for its next send.
+        draft = title.strip() if isinstance(title, str) and title.strip() else None
         code, out = _run_hand("gh", ["create-outcome"],
                               {"repo": repo, "nonce": op,
-                               **({"title": admitted} if admitted else {})})
+                               **({"title": draft} if draft else {})})
     except (OSError, subprocess.SubprocessError):
         # The lookup itself could not be read (a timeout,
         # a spawn failure): that proves nothing about the
