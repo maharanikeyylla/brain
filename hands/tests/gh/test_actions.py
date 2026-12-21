@@ -4577,6 +4577,7 @@ class IssueTest(Scratch):
                              term_restore_borrowed_stamp=False,
                              term_restore_retitled=False,
                              term_restore_overwrite=False,
+                             term_repair_retitled=False,
                              comp_retitled_during_scan=False,
                              comp_reply_unconfirmed=False,
                              stamp_reopen_dup=False,
@@ -5769,6 +5770,27 @@ class IssueTest(Scratch):
                                 {"event": "reopened",
                                  "created_at": "2026-12-16T12:14:00Z"}],
                             when=lambda seen: box.get("term_repair_seen"))
+                        if term_repair_retitled:
+                            # The maintainer retitles the
+                            # closed issue after the
+                            # restore reply (12:13) and
+                            # before the repair reopen:
+                            # the attribution scan keeps
+                            # only closed and reopened
+                            # events, so only a fresh
+                            # standing read can refuse
+                            # the reopen by number.
+                            self.gh.route(
+                                "GET",
+                                "/repos/tiny-terminal/brain/issues/41",
+                                dict(view("closed",
+                                          "2026-12-16T12:13:00Z",
+                                          "2026-12-16T12:13:00Z"),
+                                     title="retitled once more "
+                                           "by a maintainer"),
+                                when=lambda seen: box.get(
+                                    "comp_final_restore_seen")
+                                and not box.get("term_repair_seen"))
         return box
 
     def _corrective_close(self):
@@ -6553,6 +6575,37 @@ class IssueTest(Scratch):
             (out["reopen_witness_title"],
              out["reopen_witness_updated_at"]),
             ("retitled by a maintainer", "2026-12-16T12:14:00Z"))
+
+    def test_a_retitle_after_the_terminal_restore_reply_refuses_the_repair_reopen(self):
+        # The terminal restore close (12:13)
+        # landed on the maintainer's newer
+        # open state, but they retitle the
+        # closed issue before the repair
+        # reopen: the attribution scan keeps
+        # only closed and reopened events,
+        # so the repair must bind a fresh
+        # standing read to the restore
+        # reply's title and stamp, or the
+        # reopen lands by number on a
+        # renamed issue.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True, comp_final_overwrite=True,
+            comp_final_repair_reversed=True,
+            term_restore_overwrite=True,
+            term_repair_retitled=True)
+        out = self._corrective_close()
+        self.assertIn("comp_final_restore_seen", box)
+        self.assertNotIn("term_repair_seen", box)
+        self.assertEqual(box["state"], "closed")
+        self.assertEqual(
+            (out["operator_handoff"], out["target_state"]),
+            (True, "closed"))
+        self.assertEqual(
+            (out["reopen_witness_title"],
+             out["reopen_witness_updated_at"]),
+            ("retitled by a maintainer", "2026-12-16T12:12:00Z"))
 
     def test_a_retitle_during_the_compensation_scan_refuses_the_reopen(self):
         # The maintainer retitles the closed

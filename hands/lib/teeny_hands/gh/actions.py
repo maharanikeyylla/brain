@@ -4774,6 +4774,40 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                         # further race hands a
                                         # witness off
                                         # unconfirmed.
+                                        # The attribution scan
+                                        # keeps only closed and
+                                        # reopened events, so a
+                                        # retitle after the
+                                        # restore reply is
+                                        # invisible there:
+                                        # re-read the standing
+                                        # issue immediately
+                                        # before the PATCH and
+                                        # require this close
+                                        # still standing under
+                                        # the title its reply
+                                        # confirmed, or the
+                                        # reopen by number
+                                        # lands on a renamed
+                                        # issue.
+                                        expected_title = (
+                                            reply_title
+                                            if isinstance(reply_title, str)
+                                            and reply_title
+                                            else bound_witness.get("title"))
+                                        try:
+                                            standing = gh.issue(
+                                                owner, name, number)
+                                        except Exception:  # noqa: BLE001 - cannot bind the reopen
+                                            standing = None
+                                        if not (isinstance(standing, dict)
+                                                and standing.get("state")
+                                                == "closed"
+                                                and standing.get("closed_at")
+                                                == restore_stamp
+                                                and standing.get("title")
+                                                == expected_title):
+                                            return True, bound_witness
                                         try:
                                             repair_reply = gh.reopen_issue(
                                                 owner, name, number)
