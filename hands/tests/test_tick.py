@@ -2208,6 +2208,38 @@ class TickTest(unittest.TestCase):
         self.assertEqual(json.loads(tick._fenced_path().read_text()), [])
         self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
 
+    def test_an_interrupted_repair_merges_the_mail_twins_by_admission(self):
+        # The rollback repair writes the fenced file
+        # before the shared rewrite, so a stop
+        # between the two leaves one undecided mail
+        # admission standing in both files. The
+        # loader's twin checks cover creates,
+        # operation keys and terminal records, but
+        # a mail reply carries none of those: both
+        # copies loaded, the reply dispatched
+        # twice, and the mail hand's second-answer
+        # refusal marked the message refused over
+        # its own reply. The copies merge by their
+        # admission identity — the beat and slot —
+        # the fenced copy stands, and a distinct
+        # admission still loads on its own.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        mail = {"do": "reply_mail", "tick": "t", "n": 0,
+                "intent": {"do": "reply_mail", "message_id": "<m1@x>", "text": "thanks"},
+                "deferred_at": T0, "rule": "judge"}
+        tick._fenced_path().parent.mkdir(parents=True, exist_ok=True)
+        tick._fenced_path().write_text(json.dumps([{**mail, "fenced": True}]) + "\n")
+        other = {**mail, "n": 1,
+                 "intent": {"do": "reply_mail", "message_id": "<m2@x>", "text": "hi"}}
+        tick._deferred_path().write_text(json.dumps([mail, other]) + "\n")
+        loaded = tick._load_deferred()
+        self.assertEqual([(i["do"], i["n"]) for i in loaded],
+                         [("reply_mail", 0), ("reply_mail", 1)])
+        self.assertTrue(loaded[0]["fenced"])
+
     def test_an_unreadable_queue_file_is_never_overwritten(self):
         # A fenced file that cannot be read is not
         # an empty queue: loading refuses, and a

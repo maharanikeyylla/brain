@@ -3065,6 +3065,7 @@ def _load_deferred(account_orphans: bool = True) -> list[Json]:
     fenced_create_keys: set[str] = set()
     fenced_admitting_keys: set[str] = set()
     fenced_terminal_admissions: set[str] = set()
+    fenced_undecided_admissions: set[str] = set()
     seen: set[str] = set()
     for raw in _read_queue(_fenced_path()):
         item = {**raw, "do": "open_issue", "fenced": True} \
@@ -3090,6 +3091,23 @@ def _load_deferred(account_orphans: bool = True) -> list[Json]:
             # terminal, and merges into this record
             # below instead of dispatching beside it.
             fenced_terminal_admissions.add(
+                f"{item.get('tick')}:{item.get('n', 0)}")
+        elif item.get("do") in ("reply_x", "post_x", "post_moltbook",
+                                "comment_moltbook", "reply_mail"):
+            # An undecided held write's admission
+            # identity. The rollback repair writes
+            # this fenced copy before the shared
+            # rewrite, so a stop between the two
+            # leaves the same admission standing in
+            # both files; held writes carry no
+            # operation key, so the shared twin
+            # merges into this copy by admission
+            # below instead of dispatching beside
+            # it — a mail reply sent twice is
+            # refused the second time and the
+            # refusal marks the message refused
+            # over its own reply.
+            fenced_undecided_admissions.add(
                 f"{item.get('tick')}:{item.get('n', 0)}")
         fenced.append(item)
     # An undecided fenced copy beside its own
@@ -3155,6 +3173,18 @@ def _load_deferred(account_orphans: bool = True) -> list[Json]:
             # under a later guard decision (an
             # expired or refused post must never
             # publish beside its own refusal).
+            continue
+        if not isinstance(item.get("terminal"), dict) \
+                and f"{item.get('tick')}:{item.get('n', 0)}" in fenced_undecided_admissions:
+            # The shared twin of an undecided fenced
+            # held write: the repair fenced the
+            # admission and stopped before the
+            # shared rewrite removed this copy. The
+            # fenced copy is the checkpoint and
+            # stands; this one would dispatch the
+            # same held write a second time beside
+            # it. A distinct admission — another
+            # beat or slot — is untouched.
             continue
         if item.get("do") == "open_issue_fenced":
             # A fenced record an older build of this
