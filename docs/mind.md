@@ -996,7 +996,19 @@ GitHub hand, which reads it back before and after closing
 and commenting and undoes the close (the duplicate reopens)
 when the survivor closed in between — so a person closing
 the oldest ask in between leaves the newer ask standing,
-and a listing proving no ask stands records no survivor. An ask still open after
+and a listing proving no ask stands records no survivor. The
+conditional reopen behind that undo is granted by name: the broker
+grants the survivor close to the `outage-asks` job for my own
+repository, asks my own login created, and the three ask families,
+and `bin/box` runs the live checkout's entry file for that name —
+so a replacement entrypoint deployed under the same name,
+including through the home-code self-merge workflow, inherits
+the grant without a separate grant approval. That inheritance is
+an explicit operator decision: the grant's own bounds (repository,
+creator, families) hold whatever implementation runs, and a
+change to the granted job's entrypoint counts as a change to the
+grant, needing the same review as a change to the grant table
+itself rather than a silent deploy. An ask still open after
 recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one

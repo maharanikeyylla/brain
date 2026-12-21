@@ -2372,7 +2372,18 @@ GH_WRITES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 #: plain close verb never granted. The grant binds
 #: initiation to the one job whose workflow the
 #: survivor close exists for, on my own repository,
-#: for asks my own login created.
+#: for asks my own login created. The grant follows
+#: the job's name, not the reviewed entrypoint file:
+#: bin/box runs the live checkout's entry for that
+#: name, so a replacement deployed under the same
+#: name (including through the home-code self-merge
+#: workflow) inherits the grant. That inheritance
+#: is an explicit operator decision, bounded by
+#: the grant itself — this repository, asks my own
+#: login created, these families only — and a
+#: change to the granted job's entrypoint is a
+#: change to the grant: it needs the same review
+#: as a change to this table, not a silent deploy.
 SURVIVOR_CLOSE_GRANTS: dict[str, frozenset[str]] = {
     "outage-asks": frozenset({
         "Needs a person: top up the X API credits",

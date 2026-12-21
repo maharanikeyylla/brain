@@ -5845,8 +5845,9 @@ class HealthTest(unittest.TestCase):
         self.assertIn("playbook:book:1", loaded["playbook_recovery"]["book"])
 
     def test_a_fallback_playbook_watcher_raises_a_successor_and_keeps_the_predecessor(self):
-        # The fallback itself, not this version: the
-        # merge-base watcher loads the checkpoint by
+        # The fallback's handoff, simulated step for
+        # step (the merge-base watcher itself is not
+        # imported): it loads the checkpoint by
         # merging the whole written state over its
         # fresh defaults, raises a successor into the
         # book's free alarm slot, and saves the state
@@ -6035,8 +6036,10 @@ class HealthTest(unittest.TestCase):
         self.assertIsNone(written["act_recovery"])
 
     def test_a_fallback_act_watcher_raises_a_successor_and_keeps_the_predecessor(self):
-        # The act lane's fallback, run as the
-        # merge-base watcher runs it: load by
+        # The act lane's fallback handoff, simulated
+        # step for step as the merge-base watcher
+        # runs it (the base watcher is not imported):
+        # load by
         # merging the whole written state over the
         # merge-base fresh defaults, raise a
         # successor into the free act_alarm slot,
