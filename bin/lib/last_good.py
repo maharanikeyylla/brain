@@ -281,7 +281,7 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             move_fenced(item, {**item, "fenced": True})
             continue
         queued.append(item)
-    # The admission-charge proof for every fenced
+    # The admission-charge proof for every charged
     # create rides in its own file: the older
     # writer rewrites the shared caps file without
     # the per-operation charges, and a same-day
@@ -290,6 +290,13 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     # flag is no substitute — its checkpoint can
     # precede the actual debit — so only charges
     # the caps file itself records are copied.
+    # Every caps charge is copied, not only the
+    # fenced queue creates': a direct Broker
+    # create debits the shared cap without ever
+    # standing in the queue, and its operation
+    # binding alone does not prove payment — a
+    # retry that still needs to send would pay
+    # again or be refused at the cap.
     proof_path = state / "tick" / "admission-proof.json"
     caps = _read(state / "tick" / "caps.json") or {}
     charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
@@ -305,14 +312,12 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
     proof_fresh = proof.get("fresh") if isinstance(proof.get("fresh"), dict) else {}
     proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
-    for item in [*fenced_raw, *moved]:
-        if item.get("do") not in ("open_issue", "open_issue_fenced"):
-            continue
-        op = _op_key(item) or _issue_op(item.get("tick"), item.get("n", 0), item.get("intent") or {})
-        if isinstance(charged.get(op), str):
-            proof_charged[op] = charged[op]
-        if isinstance(caps_fresh.get(op), str):
-            proof_fresh[op] = caps_fresh[op]
+    for op, day in charged.items():
+        if isinstance(day, str):
+            proof_charged[str(op)] = day
+    for op, binding in caps_fresh.items():
+        if isinstance(binding, str):
+            proof_fresh[str(op)] = binding
     try:
         if proof_charged or proof_fresh:
             _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh})

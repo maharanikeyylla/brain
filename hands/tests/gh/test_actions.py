@@ -1705,6 +1705,67 @@ class IssueTest(Scratch):
         self.assertNotIn("open_not_sent", out)
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
+    def _ambiguous_refused_retry(self, op, listing):
+        # One raw draft published under two
+        # admitted titles, both sends standing
+        # with no completion row: the draft
+        # names two creates, so the ledger
+        # alone answers uncertain. The retry
+        # is guard-refused and read-only.
+        repo = "tiny-terminal/brain"
+        for admitted in ("Title A", "Title B"):
+            intent = actions._record_intent(repo, False, admitted, op,
+                                            draft_title="the draft")
+            claim, _ = actions._claim_create_send(repo, False, admitted, op,
+                                                  intent_rowid=intent,
+                                                  draft_title="the draft")
+            self.assertEqual(claim, "send")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", listing)
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            return actions.open_issue({"repo": repo, "title": "the draft",
+                                       "body": "since noon.", "op": op,
+                                       "reconcile_only": True})
+
+    def test_an_ambiguous_refused_retry_recognizes_the_unique_landed_create(self):
+        # The listing holds only Title B's
+        # title-bound marker: reconciliation
+        # tries each recorded admitted title
+        # and the unique match answers opened
+        # under Title B, without another POST.
+        op = "5656565656565661"
+        mark_b = actions._op_mark(op, "Title B")
+        out = self._ambiguous_refused_retry(op, [
+            {"number": 42, "title": "Title B", "state": "open",
+             "created_at": "2026-09-14T07:00:00Z",
+             "html_url": "https://github.com/tiny-terminal/brain/issues/42",
+             "body": f"since noon.\n\n{mark_b}"}])
+        self.assertEqual((out.get("number"), out.get("title")), (42, "Title B"), out)
+        self.assertTrue(out.get("already_opened"), out)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
+    def test_an_ambiguous_refused_retry_stays_uncertain_when_both_candidates_landed(self):
+        # Both admitted titles' markers stand
+        # in the listing: the candidates
+        # remain ambiguous, so the retry stays
+        # uncertain and sends no POST.
+        op = "5656565656565662"
+        listing = [
+            {"number": 41, "title": "Title A", "state": "open",
+             "created_at": "2026-09-14T07:00:00Z",
+             "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+             "body": f"since noon.\n\n{actions._op_mark(op, 'Title A')}"},
+            {"number": 42, "title": "Title B", "state": "open",
+             "created_at": "2026-09-14T07:01:00Z",
+             "html_url": "https://github.com/tiny-terminal/brain/issues/42",
+             "body": f"since noon.\n\n{actions._op_mark(op, 'Title B')}"}]
+        out = self._ambiguous_refused_retry(op, listing)
+        self.assertTrue(out["open_uncertain"], out)
+        self.assertNotIn("number", out)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def test_a_styled_create_persists_its_draft_title_binding(self):
         # The intent row names both titles: the
         # admitted one the hand publishes and the

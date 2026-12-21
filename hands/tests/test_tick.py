@@ -6367,6 +6367,27 @@ class LastGoodTickLockTest(unittest.TestCase):
         self.assertEqual(proof["charged"], {op: "2026-09-14"})
         self.assertEqual(proof["fresh"], {op: "2026-09-14:1"})
 
+    def test_the_repair_preserves_a_direct_broker_admission_proof(self):
+        # A direct Broker create charges the
+        # shared cap without ever standing in
+        # the deferred queue: its proof must
+        # still ride in admission-proof.json,
+        # or the older caps writer erases the
+        # payment and a retry pays twice or is
+        # refused at the cap.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        op = "fedcba9876543210" * 2
+        (self.queue_dir / "deferred-fenced.json").write_text("[]")
+        (self.queue_dir / "deferred.json").write_text("[]")
+        (self.queue_dir / "caps.json").write_text(json.dumps(
+            {"day": "2026-09-14", "counts": {"open_issue": 1},
+             "charged": {op: "2026-09-14"}, "fresh": {op: "2026-09-14:1"}}))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
+        self.assertEqual(proof["charged"], {op: "2026-09-14"})
+        self.assertEqual(proof["fresh"], {op: "2026-09-14:1"})
+
 
 class TickAdmissionReleaseTest(unittest.TestCase):
     """The charge a terminal pre-dispatch refusal

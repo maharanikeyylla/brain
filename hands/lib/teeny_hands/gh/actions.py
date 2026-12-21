@@ -1768,7 +1768,8 @@ def _all_issues_by_creator(gh: GitHubApi, owner: str, name: str) -> list[Json]:
 
 def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
                                 identity: str, title: str, intent_at: float,
-                                sending: bool, external: bool) -> Json | None:
+                                sending: bool, external: bool,
+                                candidate_titles: Any = ()) -> Json | None:
     """An intent with no completion: the POST may have
     landed and its record been lost. GitHub itself
     settles it before any second POST, by the operation
@@ -1805,11 +1806,28 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
         listing = _all_issues_by_creator(gh, owner, name)
     except Exception:  # noqa: BLE001 - unreadable is retryable, never absence
         return uncertain
-    mark = _op_mark(identity, title)
+    # A draft the ledger binds to more than one
+    # admitted title names several creates: its
+    # reconciliation tries each candidate's
+    # title-bound marker, and only a unique
+    # match answers. Two candidates standing
+    # in the listing keep the outcome
+    # uncertain — answering with either would
+    # combine one create's issue with the
+    # other's title. The primary title always
+    # rides first; the legacy marker below
+    # answers for it alone.
+    titles: list[str] = []
+    for candidate in (title, *(candidate_titles or ())):
+        if isinstance(candidate, str) and candidate and candidate not in titles:
+            titles.append(candidate)
+    marks = {candidate: _op_mark(identity, candidate) for candidate in titles}
     legacy_mark = _op_mark(identity)
+    hits: list[tuple[Json, list[str]]] = []
     for issue in listing:
         body_text = issue.get("body") or ""
-        if mark not in body_text:
+        matched = [candidate for candidate in titles if marks[candidate] in body_text]
+        if not matched:
             # A marker written before titles were bound
             # names the identity alone: it answers this
             # create only while the issue still carries
@@ -1821,6 +1839,14 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
             # wrong create.
             if legacy_mark not in body_text or issue.get("title") != title:
                 continue
+            matched = [title]
+        hits.append((issue, matched))
+    if len(hits) > 1:
+        return uncertain
+    for issue, matched in hits:
+        if len(matched) != 1:
+            return uncertain
+        title = matched[0]
         number = _valid_issue_number(issue.get("number"))
         if number is None:
             # The mark names this create, but the listing
@@ -1981,7 +2007,22 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
                  else any(len(titles) > 1 for titles in admitted_by_draft.values()))
     if ambiguous:
         at = min((row["at"] for row in matched), default=0.0)
-        return "uncertain", {"at": at, "sending": True}, None
+        # The admitted titles this draft names
+        # ride with the verdict: reconciliation
+        # tries each candidate's title-bound
+        # marker and answers only a unique
+        # match, instead of falling back to
+        # the raw draft title whose marker no
+        # filed issue carries. A draft the
+        # ledger never bound names no
+        # candidates — its uncertainty is the
+        # unestablished-draft kind above, and
+        # no recorded title may be borrowed
+        # for it.
+        candidates = (sorted(admitted_by_draft.get(draft_title, ()))
+                      if draft_title is not None else [])
+        return "uncertain", {"at": at, "sending": True,
+                             "candidate_titles": candidates}, None
     if len(distinct_titles) > 1:
         if draft_title in distinct_titles:
             # Resolve the draft to the admitted
@@ -2014,7 +2055,8 @@ def _recorded_create_by_op(repo: str, identity: str, draft_title: str | None = N
                      else row["detail"]["title"]) == draft_title}
             if len(admitted_titles) != 1:
                 at = min((row["at"] for row in matched), default=0.0)
-                return "uncertain", {"at": at, "sending": True}, None
+                return "uncertain", {"at": at, "sending": True,
+                                     "candidate_titles": sorted(admitted_titles)}, None
             create_title = admitted_titles.pop()
             # Every intent for the admitted title
             # belongs to this create, whichever raw
@@ -2113,7 +2155,8 @@ def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, na
     if state == "uncertain":
         return _reconcile_uncertain_create(
             gh, owner, name, repo, identity, admitted, recorded["at"],
-            bool(recorded.get("sending")), external)
+            bool(recorded.get("sending")), external,
+            recorded.get("candidate_titles") or ())
     return None
 
 
@@ -2250,7 +2293,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         if state == "uncertain":
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
-                bool(recorded.get("sending")), False)
+                bool(recorded.get("sending")), False,
+                recorded.get("candidate_titles") or ())
             if reconciled is not None:
                 return reconciled
             # No candidate and no sending marker: the
@@ -2509,7 +2553,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             if state == "uncertain":
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
-                    bool(recorded.get("sending")), True)
+                    bool(recorded.get("sending")), True,
+                    recorded.get("candidate_titles") or ())
                 if reconciled is not None:
                     return reconciled
                 # No candidate and no sending marker: the
