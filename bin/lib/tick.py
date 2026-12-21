@@ -973,18 +973,31 @@ def _payer_owed() -> dict[str, str]:
     return owed
 
 
-def _clear_payer_owed(op: str) -> bool:
+def _clear_payer_owed(op: str, fingerprint: str | None = None,
+                      payer: str | None = None) -> bool:
     """Discharge OP's payer obligation: its
     ownership transfer stands recorded, so
     the durable record that outlived the
-    debit proof is spent. Best-effort — a
-    failed clear leaves an obligation the
-    next completion discharges again, and
-    the recorded owner already answers."""
+    debit proof is spent. With FINGERPRINT
+    and PAYER named, only the obligation
+    that names that payer for those words
+    discharges: the recorded owner replaying
+    its own landed issue completes no
+    transfer of another payer's, and
+    clearing by operation alone would spend
+    that payer's durable record while its
+    transfer still stands owed. Best-effort
+    — a failed clear leaves an obligation
+    the next completion discharges again,
+    and the recorded owner already
+    answers."""
     try:
         with _caps_lock():
             owed = _payer_owed()
             if op not in owed:
+                return False
+            if fingerprint is not None and payer is not None \
+                    and owed[op] != f"{fingerprint}:{payer}":
                 return False
             del owed[op]
             day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")

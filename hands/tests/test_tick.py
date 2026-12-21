@@ -6367,6 +6367,29 @@ class LastGoodTickLockTest(unittest.TestCase):
         self.assertEqual(proof["charged"], {op: "2026-09-14"})
         self.assertEqual(proof["fresh"], {op: "2026-09-14:1"})
 
+    def test_a_discharged_payer_obligation_leaves_the_sidecar(self):
+        # The caps file carries a payer_owed
+        # map, so it is the complete obligation
+        # snapshot: an obligation the caps map
+        # no longer names was discharged, and
+        # the rollback repair must not keep
+        # its stale sidecar copy — an older
+        # writer dropping the key later would
+        # let the forward reader resurrect a
+        # transfer its payer no longer owes.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        op = "0123456789abcdef" * 2
+        (self.queue_dir / "caps.json").write_text(json.dumps(
+            {"day": "2026-09-14", "counts": {"open_issue": 1},
+             "charged": {op: "2026-09-14"}, "payer_owed": {}}))
+        (self.queue_dir / "admission-proof.json").write_text(json.dumps(
+            {"charged": {op: "2026-09-14"},
+             "payer_owed": {op: "fp1:workflow-b"}}))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        proof = json.loads((self.queue_dir / "admission-proof.json").read_text())
+        self.assertNotIn(op, proof.get("payer_owed", {}), proof.get("payer_owed"))
+
     def test_the_repair_preserves_a_direct_broker_admission_proof(self):
         # A direct Broker create charges the
         # shared cap without ever standing in

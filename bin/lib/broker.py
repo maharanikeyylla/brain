@@ -641,8 +641,11 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
     if transfer:
         # The ownership this debit earned now
         # stands recorded: the payer obligation
-        # the debit left behind is discharged.
-        tick._clear_payer_owed(op)
+        # this payer's debit left behind for
+        # these words is discharged — never an
+        # obligation naming another payer.
+        tick._clear_payer_owed(op, _admission_fingerprint(repo, title),
+                               principal or "")
     return True
 
 
@@ -664,7 +667,17 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> b
     if binding is None:
         return False
     if binding.get("principal") == principal and "principal" in binding:
-        tick._clear_payer_owed(op)
+        # This caller already stands recorded:
+        # only an obligation naming this caller
+        # as payer for these words discharges.
+        # An obligation naming another payer
+        # survives the owner's replay — that
+        # payer's transfer still stands owed,
+        # and its durable record is all that
+        # names it once the dated proof ages
+        # out.
+        tick._clear_payer_owed(op, _admission_fingerprint(repo, title),
+                               principal or "")
         return True
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)

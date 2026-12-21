@@ -219,9 +219,24 @@ def _preserve_admission_proof(state: Path) -> None:
     for op, binding in caps_paid.items():
         if isinstance(binding, str):
             proof_paid[str(op)] = binding
-    for op, binding in caps_owed.items():
-        if isinstance(binding, str):
-            proof_owed[str(op)] = binding
+    if isinstance(caps.get("payer_owed"), dict):
+        # A caps file carrying the payer_owed
+        # map names the complete obligation
+        # snapshot: an obligation it no
+        # longer names was discharged, and
+        # merging it into the sidecar's older
+        # map would keep the discharged copy
+        # alive for a later older-writer
+        # rewrite to resurrect. Only a caps
+        # file an older writer left without
+        # the key falls back to the sidecar's
+        # map, merged below.
+        proof_owed = {str(op): binding for op, binding in caps_owed.items()
+                      if isinstance(binding, str)}
+    else:
+        for op, binding in caps_owed.items():
+            if isinstance(binding, str):
+                proof_owed[str(op)] = binding
     for op, day in caps_released.items():
         if isinstance(day, str):
             proof_released[str(op)] = day
@@ -247,7 +262,8 @@ def _preserve_admission_proof(state: Path) -> None:
     # back, so no transfer is owed its payer.
     proof_owed = {op: b for op, b in proof_owed.items()
                   if op not in proof_released}
-    if proof_charged or proof_fresh or proof_paid or proof_released or proof_owed:
+    if proof_charged or proof_fresh or proof_paid or proof_released or proof_owed \
+            or isinstance(caps.get("payer_owed"), dict):
         _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh,
                             "broker_paid": proof_paid, "released": proof_released,
                             "payer_owed": proof_owed})

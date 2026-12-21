@@ -1142,6 +1142,53 @@ class GhDoOpenIssueTest(GhCase):
         caps = json.loads(caps_path.read_text())
         self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
 
+    def test_the_recorded_owners_replay_does_not_discharge_another_payers_obligation(self):
+        # Workflow B paid for a retry owned by A
+        # but its transfer write failed, so the
+        # durable obligation names B while A
+        # still stands recorded. A's own replay
+        # of the landed issue is valid — and
+        # must not discharge B's obligation
+        # merely because A remains the owner:
+        # once the dated proof expires, B can
+        # still complete its paid transfer.
+        import datetime as dt
+        op = "dddddddddddddddd"
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        admissions = json.loads(admissions_path.read_text())
+        admissions[op]["principal"] = "workflow-a"
+        admissions_path.write_text(json.dumps(admissions))
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        old = (dt.date.fromisoformat(day) - dt.timedelta(days=3)).isoformat()
+        fingerprint = caps["broker_paid"][op].split(":")[1]
+        caps["broker_paid"][op] = old + caps["broker_paid"][op][len(day):]
+        caps.setdefault("payer_owed", {})[op] = f"{fingerprint}:workflow-b"
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-a"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(out["result"]["number"], 41)
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps.get("payer_owed", {}).get(op),
+                         f"{fingerprint}:workflow-b", caps.get("payer_owed"))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(out["result"]["number"], 41)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-b", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
+
     def test_a_refreshed_landed_issue_answers_only_the_admitting_workflow(self):
         # The counted-retry refresh re-reads the
         # create at the charge step: a tick send
