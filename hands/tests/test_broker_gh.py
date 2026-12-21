@@ -1830,6 +1830,43 @@ class GhDoOpenIssueTest(GhCase):
         admissions = json.loads(admissions_path.read_text())
         self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
 
+    def test_a_settlement_write_failure_refuses_before_the_fresh_debit(self):
+        # The earlier payer's dispatch stands
+        # proven but the transfer write fails:
+        # settling must refuse before any
+        # fresh debit replaces the proof
+        # naming that payer, or its transfer
+        # can never be recorded. Without
+        # dispatch evidence there is nothing
+        # to settle and no refusal.
+        import importlib.util
+        import sys as _sys
+        lib = str(REPO / "bin" / "lib")
+        if lib not in _sys.path:
+            _sys.path.insert(0, lib)
+        spec = importlib.util.spec_from_file_location(
+            "broker_under_test_626", REPO / "bin" / "lib" / "broker.py")
+        broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(broker)
+        from unittest import mock
+        with mock.patch.object(broker.tick, "_broker_admission_payer",
+                               return_value="workflow-a"), \
+                mock.patch.object(broker, "_payer_dispatch_evidenced",
+                                  return_value=True), \
+                mock.patch.object(broker, "_complete_paid_transfer",
+                                  return_value=False):
+            with self.assertRaises(broker.Refused):
+                broker._settle_earlier_payer(
+                    "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
+        with mock.patch.object(broker.tick, "_broker_admission_payer",
+                               return_value="workflow-a"), \
+                mock.patch.object(broker, "_payer_dispatch_evidenced",
+                                  return_value=False), \
+                mock.patch.object(broker, "_complete_paid_transfer",
+                                  return_value=False):
+            broker._settle_earlier_payer(
+                "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
+
     def test_a_failed_hand_with_the_payers_own_uncertain_create_completes_the_transfer(self):
         # B's hand failed after its dispatch
         # claimed the send, and the refreshed

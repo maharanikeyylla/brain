@@ -784,8 +784,11 @@ def _settle_earlier_payer(op: str, repo: Any, title: Any, caller: Any) -> None:
     live obligation."""
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
-    if payer is not None and payer != (caller or ""):
-        _complete_paid_transfer(op, repo, title, payer or None)
+    if payer is not None and payer != (caller or "") \
+            and _payer_dispatch_evidenced(op, repo, title, payer) \
+            and not _complete_paid_transfer(op, repo, title, payer or None):
+        raise Refused("the earlier payer's transfer could not be saved; "
+                      "nothing was charged or sent, retry it under the same op")
 
 
 def _payer_dispatch_evidenced(op: str, repo: Any, title: Any, payer: str) -> bool:

@@ -2681,6 +2681,38 @@ class NotesAppendTest(BrokerCase):
             listener.terminate()
             listener.wait()
 
+    def test_a_connect_failure_before_transmission_is_not_sent(self):
+        # conn.connect() raising before
+        # conn.request() runs means no HTTP
+        # request was sent: the bound path
+        # must answer not_sent, reserving
+        # unanswered for failures during
+        # transmission or response handling.
+        from unittest import mock
+        module = self._broker_client_module()
+        home = Path(tempfile.mkdtemp())
+        port = 9
+        (home / ".broker-url").write_text(f"http://127.0.0.1:{port}\n")
+        (home / ".broker-token").write_text("token\n")
+        pid = os.getpid()
+        instance = f"{pid}:{module._starttime_of(str(pid))}"
+
+        class TimingOut:
+            def connect(self):
+                raise TimeoutError("timed out")
+
+            def close(self):
+                pass
+
+        env = {"TEENY_BROKER_HOME": str(home), "TEENY_BOX": "1",
+               "TEENY_BROKER_URL": f"http://127.0.0.1:{port}",
+               "TEENY_BROKER_INSTANCE": instance}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(module, "_broker_ready", return_value=(port, instance)), \
+                mock.patch.object(module.http.client, "HTTPConnection", return_value=TimingOut()):
+            answer = module._call("/do", {"do": "x"})
+        self.assertEqual(answer["client_error"], "not_sent", answer)
+
     def test_an_argument_nested_too_deeply_is_a_clean_error_not_a_traceback(self):
         # _object() parses the client's JSON argument with json.loads and
         # main() turns a ValueError into a clean {"status": "error"}: nested

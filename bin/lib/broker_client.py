@@ -871,7 +871,10 @@ def _call(path: str, body: dict) -> dict:
             return {"status": "error", "client_error": "not_sent",
                     "error": f"the broker is not answering at {url}: connection refused"}
         except OSError as exc:
-            return {"status": "error", "client_error": "unanswered",
+            # connect() failed before request()
+            # ran: no HTTP request was sent, so
+            # this is not_sent, never unanswered.
+            return {"status": "error", "client_error": "not_sent",
                     "error": f"the broker is not answering at {url}: {exc}"}
         try:
             peer = _peer_is_broker(conn.sock, bound_pid)
