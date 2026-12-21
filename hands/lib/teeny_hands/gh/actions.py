@@ -4406,8 +4406,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                 # state: reopen it
                                 # once, bound to this
                                 # close still standing
-                                # under the repair
-                                # witness's title, and
+                                # under the title its
+                                # reply confirmed —
+                                # the final scan
+                                # retains only closed
+                                # and reopened events,
+                                # so a retitle during
+                                # it (even back to the
+                                # repair witness's
+                                # title) is invisible
+                                # there and only this
+                                # standing read can
+                                # refuse it — and
                                 # attribute the
                                 # reopen before
                                 # handing its open
@@ -4426,6 +4436,12 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     and final_reply.get("state")
                                     == "closed"
                                     else None)
+                                bound_title = (
+                                    final_reply.get("title")
+                                    if isinstance(final_reply, dict)
+                                    and final_reply.get("state")
+                                    == "closed"
+                                    else None)
                                 if bound_stamp is None:
                                     return True, repair_witness
                                 try:
@@ -4433,14 +4449,15 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                         owner, name, number)
                                 except Exception:  # noqa: BLE001 - cannot bind the reopen
                                     standing = None
-                                if not (isinstance(standing, dict)
+                                if not (isinstance(bound_title, str)
+                                        and bound_title
+                                        and isinstance(standing, dict)
                                         and standing.get("state")
                                         == "closed"
                                         and standing.get("closed_at")
                                         == bound_stamp
                                         and standing.get("title")
-                                        == repair_witness.get(
-                                            "title")):
+                                        == bound_title):
                                     return True, repair_witness
                                 try:
                                     bound_reply = gh.reopen_issue(
@@ -4499,6 +4516,142 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     return False, None
                                 bound_witness = _corrective_witness(
                                     bound_reply, bound_back)
+                                if bound_verdict == "replaced" \
+                                        and bound_witness is not None:
+                                    # The reopen reversed
+                                    # a maintainer closure
+                                    # that replaced the
+                                    # terminal close
+                                    # between the standing
+                                    # read and the PATCH:
+                                    # restore it once,
+                                    # bound to the reopen
+                                    # witness with a fresh
+                                    # scan and re-read,
+                                    # and attribute that
+                                    # close before
+                                    # claiming it; any
+                                    # further race hands
+                                    # the reopen witness
+                                    # off unconfirmed.
+                                    try:
+                                        current = gh.issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - cannot bind the close
+                                        current = None
+                                    if not (isinstance(current, dict)
+                                            and current.get("state")
+                                            == "open"
+                                            and current.get("title")
+                                            == bound_witness.get("title")
+                                            and current.get("updated_at")
+                                            == bound_witness.get(
+                                                "updated_at")):
+                                        return True, bound_witness
+                                    rescan, rescan_ok = _scan_sequence()
+                                    bound_at = _epoch(
+                                        bound_witness.get("updated_at"))
+                                    rescan_reopens = [
+                                        idx for idx, (at, kind)
+                                        in enumerate(rescan)
+                                        if kind == "reopened"
+                                        and bound_at is not None
+                                        and abs(at - bound_at) <= 1]
+                                    if not (rescan_ok
+                                            and len(rescan_reopens) == 1
+                                            and rescan_reopens[0]
+                                            == len(rescan) - 1):
+                                        return True, bound_witness
+                                    try:
+                                        current = gh.issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - cannot bind the close
+                                        current = None
+                                    if not (isinstance(current, dict)
+                                            and current.get("state")
+                                            == "open"
+                                            and current.get("title")
+                                            == bound_witness.get("title")
+                                            and current.get("updated_at")
+                                            == bound_witness.get(
+                                                "updated_at")):
+                                        return True, bound_witness
+                                    try:
+                                        restore_reply = gh.close_issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - reported below
+                                        restore_reply = None
+                                    restored = (
+                                        isinstance(restore_reply, dict)
+                                        and restore_reply.get("state")
+                                        == "closed")
+                                    if restored:
+                                        _forget_issues()
+                                    try:
+                                        restore_back = gh.issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                                        restore_back = None
+                                    if (isinstance(restore_back, dict)
+                                            and isinstance(
+                                                restore_back.get("state"), str)
+                                            and restore_back.get("state")):
+                                        restored = (
+                                            restore_back.get("state")
+                                            == "closed")
+                                    if not restored:
+                                        return True, bound_witness
+                                    if not (isinstance(restore_reply, dict)
+                                            and restore_reply.get("state")
+                                            == "closed"):
+                                        _forget_issues()
+                                    _record("close-issue", repo, False,
+                                            number,
+                                            url=((restore_reply.get(
+                                                "html_url")
+                                                if isinstance(
+                                                    restore_reply, dict)
+                                                else None)
+                                                 or bound_witness.get(
+                                                     "html_url")))
+                                    restore_stamp = (
+                                        restore_reply.get("closed_at")
+                                        if isinstance(restore_reply, dict)
+                                        and restore_reply.get("state")
+                                        == "closed"
+                                        else (restore_back.get("closed_at")
+                                              if isinstance(
+                                                  restore_back, dict)
+                                              else None))
+                                    restore_at = _epoch(restore_stamp)
+                                    attribution, attribution_ok = \
+                                        _scan_sequence()
+                                    attribution_reopens = [
+                                        idx for idx, (at, kind)
+                                        in enumerate(attribution)
+                                        if kind == "reopened"
+                                        and bound_at is not None
+                                        and abs(at - bound_at) <= 1]
+                                    attribution_closes = [
+                                        idx for idx, (at, kind)
+                                        in enumerate(attribution)
+                                        if kind == "closed"
+                                        and restore_at is not None
+                                        and abs(at - restore_at) <= 1]
+                                    if (attribution_ok
+                                            and len(attribution_reopens) == 1
+                                            and len(attribution_closes) == 1
+                                            and attribution_closes[0]
+                                            == len(attribution) - 1
+                                            and attribution_reopens[0]
+                                            < attribution_closes[0]
+                                            and not any(
+                                                kind == "reopened"
+                                                for _at, kind in attribution[
+                                                    attribution_reopens[0] + 1:
+                                                    attribution_closes[0]])):
+                                        return False, None
+                                    return True, bound_witness
                                 return True, (bound_witness
                                               if bound_witness
                                               is not None
