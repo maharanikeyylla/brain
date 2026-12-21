@@ -797,6 +797,36 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual(out["status"], "refused", out)
         self.assertIn("spent", out["reason"])
 
+    def test_a_direct_create_cannot_ride_a_charge_no_binding_proves(self):
+        # A charge stands under the op in
+        # tick's caps file (a tick admission
+        # debited it), but no broker binding
+        # proves that debit paid for this
+        # request's words. Recording a fresh
+        # binding must not let the send ride
+        # the standing debit for free: the
+        # dispatch debits its own slot, so
+        # one slot never pays for two
+        # creates under one identity.
+        self.start(MIND_ISSUES_PER_DAY="2",
+                   env={"FAKE_GH_ECHO_OP": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        caps["charged"]["bbbbbbbbbbbbbbbb"] = caps["day"]
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "other words", "text": "b2",
+                                      "op": "bbbbbbbbbbbbbbbb"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]
+                and c["body"].get("op") == "bbbbbbbbbbbbbbbb"]
+        self.assertEqual(len(sent), 1)
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps["counts"]["open_issue"], 2)
+
     def test_a_retry_whose_create_already_opened_answers_the_issue(self):
         # Reconciliation finds the create already
         # opened: the retry answers that issue, sends

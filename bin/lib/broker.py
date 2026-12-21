@@ -894,6 +894,23 @@ def do(body: Json, entry: Json) -> Json:
                         hand_body = {**hand_body, "fresh_rejections": bound_rejections}
                 else:
                     admission_debited = tick._charge_admission(verb, create_op, today_only=True)
+                    if not admission_debited:
+                        # A charge stands under this
+                        # identity, but no binding
+                        # proved it paid for these
+                        # words — a counted retry
+                        # would have skipped this
+                        # block whole. The standing
+                        # debit is another
+                        # admission's (a tick charge
+                        # under a reused op, say):
+                        # this send debits its own
+                        # slot instead of riding
+                        # that debit for free, so
+                        # one slot never pays for
+                        # two creates.
+                        admission_debited = tick._charge_fresh_admission(
+                            verb, create_op, None)
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
                 if not rejected_retry:
