@@ -3239,14 +3239,17 @@ def _resides_fenced(item: Mapping[str, Any]) -> bool:
     request."""
     return _fenced_create(item) or (
         item.get("do") == "open_issue" and item.get("fenced") is True) or (
-        # An undecided held X write the rollback
-        # fence moved here stays fenced until it
+        # An undecided held write the rollback
+        # fence moved here — an X or Moltbook
+        # publication, a mail reply held by a
+        # judge outage — stays fenced until it
         # settles: moving it back to the shared
         # file is the one a stop between the two
         # replacements turns into a lost action,
         # and the fenced copy is its only copy
         # until a save lands whole.
-        item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook")
+        item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook",
+                           "reply_mail")
         and item.get("fenced") is True) or (
         # A decided outcome lives fenced whatever
         # its verb: the merge-base reader ignores

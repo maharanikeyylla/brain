@@ -2175,6 +2175,39 @@ class TickTest(unittest.TestCase):
         self.assertEqual(len(loaded), 1)
         self.assertEqual(loaded[0]["do"], "open_issue")
 
+    def test_a_fenced_mail_reply_stays_fenced_until_it_settles(self):
+        # The rollback repair fences an undecided
+        # held mail reply with the held X and
+        # Moltbook writes: the merge-base reader
+        # dispatches it before it checks the
+        # hold's age, so a reply whose hold
+        # expires before its first beat under
+        # that reader would be sent late, and
+        # the mail hand's second-answer refusal
+        # cannot stop a first send. Once fenced,
+        # it keeps its fenced home through this
+        # reader's saves until it settles — a
+        # save moving it back to the shared file
+        # is the move a stop between replacements
+        # turns into a lost reply.
+        tick = _tick_module()
+        patcher = mock.patch.object(tick, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        mail = {"do": "reply_mail", "tick": "t", "n": 0,
+                "intent": {"do": "reply_mail", "message_id": "<m1@x>", "text": "thanks"},
+                "deferred_at": T0, "rule": "judge", "fenced": True}
+        tick._save_deferred([mail])
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+        fenced = json.loads(tick._fenced_path().read_text())
+        self.assertEqual([(i["do"], i["tick"]) for i in fenced], [("reply_mail", "t")])
+        loaded = tick._load_deferred()
+        self.assertEqual([(i["do"], i["tick"]) for i in loaded], [("reply_mail", "t")])
+        # Settled for good, it leaves both files.
+        tick._save_deferred([])
+        self.assertEqual(json.loads(tick._fenced_path().read_text()), [])
+        self.assertEqual(json.loads(tick._deferred_path().read_text()), [])
+
     def test_an_unreadable_queue_file_is_never_overwritten(self):
         # A fenced file that cannot be read is not
         # an empty queue: loading refuses, and a
@@ -6317,6 +6350,30 @@ class LastGoodTickLockTest(unittest.TestCase):
         fenced = json.loads((self.queue_dir / "deferred-fenced.json").read_text())
         self.assertEqual(sorted((item["do"], item["tick"]) for item in fenced),
                          [("post_x", "t3"), ("reply_x", "t1")])
+
+    def test_the_repair_fences_an_undecided_held_mail_reply(self):
+        # A mail reply held by a judge outage is
+        # an undecided held write like the held
+        # X and Moltbook ones: the older reader
+        # sends it before it checks the hold's
+        # age, so the repair fences it out of
+        # the shared queue — left there, a reply
+        # whose hold expires before its first
+        # beat under that reader goes out late,
+        # and no second-answer refusal stops a
+        # first send.
+        self.enterContext(mock.patch.dict(os.environ, {"SPINE_LAB": "0"}))
+        (self.queue_dir / "deferred-fenced.json").write_text("[]")
+        (self.queue_dir / "deferred.json").write_text(json.dumps([
+            {"do": "reply_mail", "tick": "t4", "n": 0, "rule": "judge",
+             "deferred_at": 0.0,
+             "intent": {"do": "reply_mail", "message_id": "<m1@x>", "text": "thanks"}}]))
+        ok, _detail = self.last_good.fallback(self.root, self.state, "the doctor failed")
+        self.assertTrue(ok)
+        self.assertEqual(json.loads((self.queue_dir / "deferred.json").read_text()), [])
+        fenced = json.loads((self.queue_dir / "deferred-fenced.json").read_text())
+        self.assertEqual([(item["do"], item["tick"]) for item in fenced],
+                         [("reply_mail", "t4")])
 
     def test_a_queue_nested_past_the_decoder_limit_is_unreadable(self):
         # RecursionError from a deeply nested

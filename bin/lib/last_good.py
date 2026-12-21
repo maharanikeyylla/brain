@@ -415,17 +415,22 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             # record and would dispatch the work again.
             move_fenced(item, {**item, "fenced": True})
             continue
-        if item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook"):
+        if item.get("do") in ("reply_x", "post_x", "post_moltbook", "comment_moltbook",
+                              "reply_mail"):
             # An undecided held publication lives
-            # fenced too — X and Moltbook alike: the
-            # older reader dispatches it before it
-            # ever checks the hold's age, so a post
-            # whose hold expires before its first
-            # beat would publish late. Fenced, it
-            # waits where only a reader that enforces
-            # expiry before dispatch can reach it —
-            # dispatching it fresh or refusing it
-            # expired.
+            # fenced too — X, Moltbook and mail
+            # alike: the older reader dispatches
+            # it before it ever checks the hold's
+            # age, so a post whose hold expires
+            # before its first beat would publish
+            # late, and a mail reply held by a
+            # judge outage would be sent late as
+            # a first send no second-answer
+            # refusal can stop. Fenced, it waits
+            # where only a reader that enforces
+            # expiry before dispatch can reach
+            # it — dispatching it fresh or
+            # refusing it expired.
             move_fenced(item, {**item, "fenced": True})
             continue
         queued.append(item)

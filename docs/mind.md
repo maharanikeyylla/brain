@@ -683,8 +683,9 @@ refused by hand the same way before the older dispatcher runs: it is
 not a held item with a terminal twin, but its hold can expire under
 the older tick, which would then publish a create the current tick
 never decided, against the pre-send rule. A plain undecided held
-publication — a `reply_x`, `post_x`, `post_moltbook` or
-`comment_moltbook` item with no terminal record anywhere — is
+publication — a `reply_x`, `post_x`, `post_moltbook`,
+`comment_moltbook` or `reply_mail` item with no terminal record
+anywhere — is
 fenced or refused by hand the same way before the older dispatcher
 runs: it is neither a held item with a terminal twin nor a create,
 but its hold can expire before its first beat under the older tick,
