@@ -5844,6 +5844,49 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(opened, [f"playbook:book:{int(T0 - 600)}"])
         self.assertIn("playbook:book:1", loaded["playbook_recovery"]["book"])
 
+    def test_a_fallback_playbook_watcher_raises_a_successor_and_keeps_the_predecessor(self):
+        # The fallback itself, not this version: the
+        # merge-base watcher loads the checkpoint by
+        # merging the whole written state over its
+        # fresh defaults, raises a successor into the
+        # book's free alarm slot, and saves the state
+        # whole. The predecessor recovery must still
+        # be in that saved state afterwards — it
+        # rides its own record, which the fallback
+        # neither reads nor drops, and the free slot
+        # is what lets the successor raise at all (a
+        # slot mirror would stand in the successor's
+        # place as a standing alarm).
+        state = {"playbook_alarm": {}, "playbook_recovery": {"book": {
+            "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                "since": T0 - 3600, "issue": 41,
+                                "recovered_at": T0 - 900, "close_note": "Closing.",
+                                "pending": True, "cache_forget_owed": True}}}}
+        health.save(state)
+        written = json.loads(health._path().read_text())
+        base_fresh = {"failures": 0, "first_failed_at": None, "last_failed_at": None,
+                      "last_ok_at": None, "last_error": None, "alarm": None,
+                      "cron_alarm": None, "act_alarm": None}
+        loaded = {**base_fresh, **written}
+        alarms = dict(loaded.get("playbook_alarm") or {})
+        if "book" not in alarms:
+            alarms["book"] = {"ref": f"playbook:book:{int(T0 - 600)}",
+                              "opened_at": T0, "since": T0 - 600, "issue": 43}
+        loaded["playbook_alarm"] = alarms
+        health._path().write_text(json.dumps(loaded, indent=2, sort_keys=True) + "\n")
+        saved = json.loads(health._path().read_text())
+        self.assertEqual(saved["playbook_alarm"]["book"]["issue"], 43)
+        record = saved["playbook_recovery"]["book"]["playbook:book:1"]
+        self.assertEqual(record["issue"], 41)
+        self.assertTrue(record["cache_forget_owed"])
+        self.assertTrue(record["pending"])
+        # This version loading the fallback's saved
+        # state still finds the predecessor record
+        # beside the successor alarm.
+        reloaded = health.load()
+        self.assertIn("playbook:book:1", reloaded["playbook_recovery"]["book"])
+        self.assertEqual(reloaded["playbook_alarm"]["book"]["issue"], 43)
+
     def test_the_mirrored_playbook_slot_copy_is_not_a_second_alarm(self):
         # This version loading its own written form
         # finds the recovery in both places: the
@@ -5990,6 +6033,48 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(out["act_alarm"], "cleared")
         self.assertIsNone(written["act_alarm"])
         self.assertIsNone(written["act_recovery"])
+
+    def test_a_fallback_act_watcher_raises_a_successor_and_keeps_the_predecessor(self):
+        # The act lane's fallback, run as the
+        # merge-base watcher runs it: load by
+        # merging the whole written state over the
+        # merge-base fresh defaults, raise a
+        # successor into the free act_alarm slot,
+        # save the state whole. The predecessor
+        # recovery record must remain in that saved
+        # state — the fallback carries keys it does
+        # not know through its load and save, and
+        # the slot stands free for the successor
+        # because the record no longer rides it as
+        # a mirror.
+        record = {"ref": "act:100", "opened_at": T0 - 3600,
+                  "since": T0 - 3600, "issue": 41,
+                  "recovered_at": T0 - 900, "close_note": "Closing.",
+                  "pending": True, "recovered": True,
+                  "close_superseded_by_retitle": True}
+        state = {"act_alarm": None, "act_recovery": {"act:100": record}}
+        health.save(state)
+        written = json.loads(health._path().read_text())
+        base_fresh = {"failures": 0, "first_failed_at": None, "last_failed_at": None,
+                      "last_ok_at": None, "last_error": None, "alarm": None,
+                      "cron_alarm": None, "act_alarm": None}
+        loaded = {**base_fresh, **written}
+        if not loaded.get("act_alarm"):
+            loaded["act_alarm"] = {"ref": f"act:{int(T0 - 600)}",
+                                   "opened_at": T0, "since": T0 - 600, "issue": 43}
+        health._path().write_text(json.dumps(loaded, indent=2, sort_keys=True) + "\n")
+        saved = json.loads(health._path().read_text())
+        self.assertEqual(saved["act_alarm"]["issue"], 43)
+        kept = saved["act_recovery"]["act:100"]
+        self.assertEqual(kept["issue"], 41)
+        self.assertTrue(kept["close_superseded_by_retitle"])
+        self.assertTrue(kept["pending"])
+        # This version loading the fallback's saved
+        # state still finds the predecessor record
+        # beside the successor alarm.
+        reloaded = health.load()
+        self.assertIn("act:100", reloaded["act_recovery"])
+        self.assertEqual(reloaded["act_alarm"]["issue"], 43)
 
     def test_the_playbook_recovery_transition_is_saved_before_the_close(self):
         # As the act lane: the playbook's recovery
