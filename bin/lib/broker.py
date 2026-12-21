@@ -986,18 +986,21 @@ def do(body: Json, entry: Json) -> Json:
         # proven count and dispatch again under
         # that binding; at a spent cap the retry
         # reconciles read-only instead, and the
-        # spent allowance answers below. A slot
-        # this request debited paid for no send —
-        # the claim refused it unsent — so it is
-        # released before the fresh charge: one
-        # POST costs one slot, and a send that
-        # does not happen keeps none. A charge
-        # that already stood before this request
-        # is not this request's to release.
+        # spent allowance answers below. The
+        # stale verdict itself proves the slot
+        # this request debited was spent: the
+        # claim fires only when the ledger's
+        # rejections outrun the charge's
+        # binding, so a concurrent send under
+        # this identity reached GitHub, was
+        # rejected, and consumed that slot.
+        # Releasing it would refund that send
+        # and undercount the day, so the debit
+        # stands and the fresh charge below
+        # pays for this retry alone (or finds
+        # the concurrent sender's binding
+        # already standing and spends nothing).
         proven = result_now.get("rejections") if isinstance(result_now.get("rejections"), int) else None
-        if admission_debited:
-            tick._release_admission(verb, create_op)
-            admission_debited = False
         try:
             admission_debited = tick._charge_fresh_admission(verb, create_op, proven)
         except ValueError as exc:

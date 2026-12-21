@@ -4144,13 +4144,23 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # and anything short of that
                         # proof hands the witness
                         # off unconfirmed.
+                        # Only the restore PATCH
+                        # reply's own closed stamp
+                        # names this close: a
+                        # readback stamp can be a
+                        # maintainer's newer
+                        # closure, and borrowing it
+                        # would let the repair
+                        # below reopen their
+                        # closure. Without the
+                        # reply's stamp no close
+                        # is attributed and the
+                        # witness hands off.
                         restore_stamp = (
                             restore_reply.get("closed_at")
                             if isinstance(restore_reply, dict)
                             and restore_reply.get("state") == "closed"
-                            else (restore_back.get("closed_at")
-                                  if isinstance(restore_back, dict)
-                                  else None))
+                            else None)
                         restore_at = _epoch(restore_stamp)
                         postscan, postscan_ok = _scan_sequence()
                         postscan_reopens = [
@@ -4183,18 +4193,34 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         # maintainer's newer open
                         # state: reopen it once,
                         # bound to this close still
-                        # standing last, and
-                        # attribute the repair
-                        # before handing its open
-                        # state off.
+                        # standing last under the
+                        # title its reply confirmed
+                        # — the postscan retains
+                        # only closed and reopened
+                        # events, so a retitle
+                        # during it is invisible
+                        # there and only this
+                        # standing read can refuse
+                        # it — and attribute the
+                        # repair before handing its
+                        # open state off.
+                        restore_title = (
+                            restore_reply.get("title")
+                            if isinstance(restore_reply, dict)
+                            and restore_reply.get("state") == "closed"
+                            else None)
                         try:
                             standing = gh.issue(owner, name, number)
                         except Exception:  # noqa: BLE001 - cannot bind the reopen
                             standing = None
-                        if not (isinstance(standing, dict)
+                        if not (isinstance(restore_title, str)
+                                and restore_title
+                                and isinstance(standing, dict)
                                 and standing.get("state") == "closed"
                                 and standing.get("closed_at")
-                                == restore_stamp):
+                                == restore_stamp
+                                and standing.get("title")
+                                == restore_title):
                             return True, witness
                         try:
                             repair_reply = gh.reopen_issue(
@@ -4367,6 +4393,116 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                             final_reopens[0] + 1:
                                             final_closes[0]])):
                                 return False, None
+                            if (finalscan_ok
+                                    and len(final_reopens) == 1
+                                    and len(final_closes) == 1
+                                    and final_closes[0]
+                                    == len(finalscan) - 1
+                                    and final_reopens[0]
+                                    < final_closes[0]):
+                                # This terminal close
+                                # closed over a newer
+                                # maintainer open
+                                # state: reopen it
+                                # once, bound to this
+                                # close still standing
+                                # under the repair
+                                # witness's title, and
+                                # attribute the
+                                # reopen before
+                                # handing its open
+                                # state off. Only the
+                                # close reply's own
+                                # stamp authorizes
+                                # it — a readback
+                                # stamp can be a
+                                # maintainer's newer
+                                # closure — and no
+                                # further ladder
+                                # follows this repair.
+                                bound_stamp = (
+                                    final_reply.get("closed_at")
+                                    if isinstance(final_reply, dict)
+                                    and final_reply.get("state")
+                                    == "closed"
+                                    else None)
+                                if bound_stamp is None:
+                                    return True, repair_witness
+                                try:
+                                    standing = gh.issue(
+                                        owner, name, number)
+                                except Exception:  # noqa: BLE001 - cannot bind the reopen
+                                    standing = None
+                                if not (isinstance(standing, dict)
+                                        and standing.get("state")
+                                        == "closed"
+                                        and standing.get("closed_at")
+                                        == bound_stamp
+                                        and standing.get("title")
+                                        == repair_witness.get(
+                                            "title")):
+                                    return True, repair_witness
+                                try:
+                                    bound_reply = gh.reopen_issue(
+                                        owner, name, number)
+                                except Exception:  # noqa: BLE001 - reported below
+                                    bound_reply = None
+                                bound_reopened = (
+                                    isinstance(bound_reply, dict)
+                                    and bound_reply.get("state")
+                                    == "open")
+                                bound_back = None
+                                if not bound_reopened or (
+                                        _corrective_witness(
+                                            bound_reply, None)
+                                        is None):
+                                    try:
+                                        bound_back = gh.issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                                        bound_back = None
+                                    bound_reopened = (
+                                        bound_reopened or (
+                                            isinstance(bound_back, dict)
+                                            and bound_back.get("state")
+                                            == "open"))
+                                if not bound_reopened:
+                                    return True, repair_witness
+                                _forget_issues()
+                                _record("reopen-issue", repo,
+                                        False, number,
+                                        url=((bound_reply.get(
+                                            "html_url")
+                                            if isinstance(
+                                                bound_reply, dict)
+                                            else None)
+                                             or (bound_back.get(
+                                                 "html_url")
+                                                 if isinstance(
+                                                     bound_back, dict)
+                                                 else None)))
+                                bound_verdict = (
+                                    _reopen_closure_verdict(
+                                        gh, owner, name, number,
+                                        bound_stamp,
+                                        bound_reply.get(
+                                            "updated_at")
+                                        if isinstance(
+                                            bound_reply, dict)
+                                        else None))
+                                if bound_verdict == "superseded":
+                                    # A later maintainer
+                                    # close stands over
+                                    # the reopen: their
+                                    # state stands,
+                                    # nothing is owed.
+                                    return False, None
+                                bound_witness = _corrective_witness(
+                                    bound_reply, bound_back)
+                                return True, (bound_witness
+                                              if bound_witness
+                                              is not None
+                                              else repair_witness)
                             return True, repair_witness
                         return True, (repair_witness
                                       if repair_witness is not None
