@@ -986,7 +986,8 @@ if sys.argv[1:2] == ["create-outcome"]:
     if sends == 0:
         print(json.dumps({"outcome": "not_sent"}))
     else:
-        print(json.dumps({"outcome": "failed", "rejections": 2 if outcomes >= 4 else 1}))
+        print(json.dumps({"outcome": "failed", "rejections": 2 if outcomes >= 4 else 1,
+                          "dispatch_payer": ""}))
 elif sends == 1:
     print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
     sys.exit(2)
@@ -1126,7 +1127,8 @@ if sys.argv[1:2] == ["create-outcome"]:
     if outcomes >= 4:
         sys.exit(3)
     print(json.dumps({"outcome": "not_sent"} if sends == 0
-                     else {"outcome": "failed", "rejections": 1}))
+                     else {"outcome": "failed", "rejections": 1,
+                           "dispatch_payer": ""}))
 elif sends == 1:
     print(json.dumps({"ok": False, "error": "422 Validation Failed"}))
     sys.exit(2)

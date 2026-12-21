@@ -1497,6 +1497,24 @@ class IssueTest(Scratch):
         self.assertEqual(actions.create_outcome(
             {"repo": "tiny-terminal/brain", "nonce": "1212121212121212"})["outcome"], "failed")
 
+    def test_a_rejected_post_records_its_dispatching_payer(self):
+        # A rejected POST reached GitHub, and the
+        # ledger must name whose dispatch it was:
+        # the rejection count alone cannot bind a
+        # payer's transfer to its own send, so the
+        # failed outcome carries the payer the
+        # sender dispatched for.
+        self.gh.route("POST", "/repos/tiny-terminal/brain/issues",
+                      {"message": "Validation Failed"}, status=422)
+        with self.assertRaises(hand.HandError):
+            actions.open_issue({"repo": "tiny-terminal/brain", "title": "t", "body": "b",
+                                "op": "3434343434343434", "payer": "workflow-b"})
+        outcome = actions.create_outcome(
+            {"repo": "tiny-terminal/brain", "nonce": "3434343434343434"})
+        self.assertEqual(outcome["outcome"], "failed")
+        self.assertEqual(outcome.get("dispatch_payer"), "workflow-b")
+        self.assertEqual(outcome.get("rejections"), 1)
+
     def test_a_row_with_an_op_answers_only_to_that_op(self):
         # The title carries one create's mark, the op
         # names another: the row answers to its op alone,

@@ -1475,6 +1475,18 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
                              **({"sending_payer": payer}
                                 if isinstance(payer, str) else {})}
     if settled_state is not None:
+        if settled_state == "failed":
+            # The standing rejection names its
+            # dispatcher when the sender recorded
+            # one: a rejected POST reached GitHub,
+            # and the payer it was dispatched for
+            # is the durable evidence binding that
+            # rejection to its payer — the count
+            # alone names no sender.
+            failed = [row for row in outcomes if row["verb"] == "open-issue-failed"]
+            payer = failed[-1]["detail"].get("payer") if failed else None
+            return settled_state, {**({"dispatch_payer": payer}
+                                       if isinstance(payer, str) else {})}
         return settled_state, {}
     return None, {}
 
@@ -2568,7 +2580,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # (attempt stands) from one refused unsent.
         _record("open-issue-failed", repo, False, None, title=fields["title"],
                 intent_rowid=(claimed.get("intent_rowid") if identity is not None else intent_rowid),
-                **({"op": identity} if identity else {}))
+                **({"op": identity} if identity else {}),
+                **({"payer": payer} if payer is not None else {}))
         raise
     try:
         # The next listing of THIS repository must see this issue
@@ -2844,7 +2857,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                         **({"op": identity} if identity else {})}
             _record("open-issue-failed", repo, True, None, title=fields["title"],
                     intent_rowid=(claimed.get("intent_rowid") if identity is not None else intent_rowid),
-                    **({"op": identity} if identity else {}))
+                    **({"op": identity} if identity else {}),
+                    **({"payer": payer} if payer is not None else {}))
             raise
         number = _valid_issue_number(opened.get("number"))
         if number is None:

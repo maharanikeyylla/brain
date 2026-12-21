@@ -793,9 +793,11 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
     """Whether a dispatch proves its send
     reached GitHub: the issue landed by this
     dispatch's own POST, the hand cannot tell
-    whether GitHub accepted it, or the
-    ledger's rejection count advanced past
-    the count the dispatch started from. A
+    whether GitHub accepted it, or a
+    rejection the ledger binds to the
+    payer's own dispatch advanced the count
+    past the count the dispatch started
+    from. A
     hand that proves it sent nothing —
     refused before any POST, or open_not_sent
     — reaches nothing, and an unreadable
@@ -845,6 +847,17 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
     fresh = tick._reconciled_create(op, repo, title)
     if not isinstance(fresh, dict):
         return False
+    # The payer-bound evidence this read proved
+    # stands even when the outcome settles
+    # before the proof reads the ledger again:
+    # an uncertain outcome naming the payer
+    # that becomes failed between the reads
+    # still proves the payer's dispatch.
+    payer = tick._broker_admission_payer(
+        op, _admission_fingerprint(repo, title), today_only=False)
+    proven = payer is not None and (
+        fresh.get("dispatch_payer") == payer
+        or _payer_dispatch_proven(op, repo, title))
     if fresh.get("status") == "ok":
         # The hand failed, yet the create
         # stands opened: a landing this
@@ -853,7 +866,7 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
         # uncertainty — so it proves the
         # payer's dispatch only on the payer's
         # own dispatch evidence, as above.
-        return _payer_dispatch_proven(op, repo, title)
+        return proven
     if fresh.get("uncertain"):
         # The refreshed outcome is an intent
         # with no completion: it can stand for
@@ -868,9 +881,16 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
         # persisted; a standing sending claim
         # alone proves no POST — exactly as a
         # landed create does above.
-        return _payer_dispatch_proven(op, repo, title)
+        return proven
     rejections = fresh.get("rejections")
-    return type(rejections) is int and rejections > rejections_before
+    # The count names the operation and title,
+    # never the sender: an advanced count
+    # proves some dispatch reached GitHub and
+    # was rejected, and it completes this
+    # payer's transfer only when the ledger
+    # binds that rejection to the payer's own
+    # dispatch.
+    return type(rejections) is int and rejections > rejections_before and proven
 
 
 def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any,
@@ -1369,10 +1389,16 @@ def do(body: Json, entry: Json) -> Json:
             # GitHub may have accepted the create, so the
             # answer is the uncertain outcome under the
             # same op, never an error without the identity
-            # a retry needs to reconcile it. A send that
-            # may have reached GitHub earns its payer's
-            # provisional transfer.
-            if transfer_pending:
+            # a retry needs to reconcile it. Launch is
+            # not proof of a POST — the hand may have
+            # stopped before sending — so the payer's
+            # transfer completes only when the ledger
+            # proves the payer's own dispatch; until
+            # then the obligation stands provisional
+            # and recovery completes it from that
+            # evidence.
+            if transfer_pending and _payer_dispatch_proven(
+                    create_op, hand_body.get("repo"), hand_body.get("title")):
                 tick._mark_payer_sent(
                     create_op, _admission_fingerprint(
                         hand_body.get("repo"), hand_body.get("title")),

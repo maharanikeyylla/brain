@@ -3504,7 +3504,9 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # unlike a refusal that sent nothing.
         rejections = result.get("rejections")
         return {"unsent": True, "failed": result.get("outcome") == "failed",
-                **({"rejections": rejections} if isinstance(rejections, int) else {})}
+                **({"rejections": rejections} if isinstance(rejections, int) else {}),
+                **({"dispatch_payer": result["dispatch_payer"]}
+                   if isinstance(result.get("dispatch_payer"), str) else {})}
     if code != 0:
         # The hand answered with a failure instead of an
         # outcome (its ledger unreadable, say): as with a

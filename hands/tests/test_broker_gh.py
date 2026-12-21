@@ -1661,6 +1661,97 @@ class GhDoOpenIssueTest(GhCase):
         self.assertNotEqual(caps.get("payer_sent", {}).get(op),
                             f"{fingerprint}:workflow-b", caps.get("payer_sent"))
 
+    def _reached_github(self, outcomes):
+        # _dispatch_reached_github over a scripted
+        # ledger: OUTCOMES answers each
+        # _reconciled_create read in turn, and the
+        # admission proof names workflow-b.
+        import sys
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        import broker
+
+        reads = iter(outcomes)
+        with mock.patch.object(broker.tick, "_reconciled_create",
+                               side_effect=lambda *a: next(reads)), \
+                mock.patch.object(broker.tick, "_broker_admission_payer",
+                                  return_value="workflow-b"), \
+                mock.patch.object(broker.tick, "_payer_dispatched",
+                                  return_value=False):
+            return broker._dispatch_reached_github(
+                "abababababababab", "tiny-terminal/brain", "t",
+                1, {"status": "error"}, 0)
+
+    def test_another_senders_rejection_does_not_prove_the_payers_dispatch(self):
+        # The rejection count names the operation
+        # and title, never the sender: a count
+        # that advanced on another workflow's
+        # rejected POST proves that send reached
+        # GitHub, not the payer's. Only a
+        # rejection the ledger binds to the payer
+        # completes the payer's transfer.
+        self.assertFalse(self._reached_github([
+            {"unsent": True, "failed": True, "rejections": 1,
+             "dispatch_payer": "workflow-a"},
+            {"unsent": True, "failed": True, "rejections": 1,
+             "dispatch_payer": "workflow-a"},
+        ]))
+        self.assertTrue(self._reached_github([
+            {"unsent": True, "failed": True, "rejections": 1,
+             "dispatch_payer": "workflow-b"},
+        ]))
+
+    def test_payer_evidence_survives_the_outcome_settling_between_reads(self):
+        # The refreshed outcome names B's dispatch,
+        # then settles to failed before the proof
+        # reads the ledger again: the evidence the
+        # first read proved must not be discarded
+        # by the second.
+        self.assertTrue(self._reached_github([
+            {"uncertain": True, "dispatch_payer": "workflow-b"},
+            {"unsent": True, "failed": True, "rejections": 1},
+        ]))
+
+    def test_a_hand_timeout_without_dispatch_evidence_keeps_the_transfer_provisional(self):
+        # The hand subprocess timed out after
+        # launch, but launch is not proof of a
+        # POST: the hand may have stopped before
+        # sending anything. The payer's transfer
+        # completes only when the ledger proves
+        # the payer's own dispatch; until then
+        # the obligation stands provisional and
+        # no dispatch marker is manufactured.
+        import sys
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        import broker
+
+        self.settings(MIND_ISSUES_PER_DAY="5")
+        op = "abababababababab"
+        caps_path, fingerprint = self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        reads = iter([{"no_record": True, "rejections": 0},
+                      {"uncertain": True},
+                      {"uncertain": True}])
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(broker.tick, "_send",
+                                  side_effect=subprocess.TimeoutExpired("gh", 300)), \
+                mock.patch.object(broker.tick, "_reconciled_create",
+                                  side_effect=lambda *a: next(reads)):
+            out = broker.do({"do": "open_issue", "repo": "tiny-terminal/brain",
+                             "title": "t", "text": "b", "op": op},
+                            {"principal": "workflow-b"})
+        self.assertEqual(out["status"], "error", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotEqual(caps.get("payer_sent", {}).get(op),
+                            f"{fingerprint}:workflow-b", caps.get("payer_sent"))
+        self.assertEqual(caps.get("payer_owed", {}).get(op),
+                         f"{fingerprint}:workflow-b", caps.get("payer_owed"))
+
     def test_a_failed_hand_with_the_payers_own_uncertain_create_completes_the_transfer(self):
         # B's hand failed after its dispatch
         # claimed the send, and the refreshed
