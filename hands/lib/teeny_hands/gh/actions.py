@@ -1386,14 +1386,27 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
         if row["verb"] == "open-issue":
             number = _valid_issue_number(row["ref"])
             if number is not None:
+                # The completion names the payer
+                # whose dispatch sent the POST
+                # that opened it, when the sender
+                # recorded one: the durable
+                # evidence a broker interrupted
+                # before its own marker recovers
+                # the payer's transfer from.
+                payer = row["detail"].get("payer")
                 return "opened", {"number": number, "html_url": row["detail"].get("url"),
-                                  "title": row["detail"].get("title")}
+                                  "title": row["detail"].get("title"),
+                                  **({"dispatch_payer": payer}
+                                     if isinstance(payer, str) else {})}
     for row in outcomes:
         if row["verb"] == "open-issue":
             intents = [r for r in outcomes
                        if r["verb"] == "open-issue-intent" and r["rowid"] < row["rowid"]]
             at = min((r["at"] for r in intents), default=row["at"])
-            return "uncertain", {"at": at, "sending": True}
+            payer = row["detail"].get("payer")
+            return "uncertain", {"at": at, "sending": True,
+                                 **({"dispatch_payer": payer}
+                                    if isinstance(payer, str) else {})}
     sending_intents = {row["detail"].get("intent_rowid") for row in rows
                        if row["verb"] == "open-issue-sending"}
     # Settlement is per intent, never a boundary past
@@ -1439,9 +1452,18 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
     intents = [row for row in intent_rows if row["rowid"] not in settled_intents]
     if intents:
         intent_ids = {row["rowid"] for row in intents}
-        sending = any(row["verb"] == "open-issue-sending"
-                      and row["detail"].get("intent_rowid") in intent_ids for row in rows)
-        return "uncertain", {"at": min(row["at"] for row in intents), "sending": sending}
+        sendings = [row for row in rows if row["verb"] == "open-issue-sending"
+                    and row["detail"].get("intent_rowid") in intent_ids]
+        # The standing sending row names the
+        # payer whose dispatch claimed the
+        # POST attempt: beside `sending`, it
+        # is what tells a read-only uncertain
+        # answer whose attempt stands.
+        payer = sendings[-1]["detail"].get("payer") if sendings else None
+        return "uncertain", {"at": min(row["at"] for row in intents),
+                             "sending": bool(sendings),
+                             **({"dispatch_payer": payer}
+                                if isinstance(payer, str) else {})}
     if settled_state is not None:
         return settled_state, {}
     return None, {}
@@ -1465,7 +1487,8 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                        intent_rowid: int | None = None,
                        reserve_allowance: bool = False,
                        draft_title: str | None = None,
-                       expected_rejections: int | None = None) -> tuple[str, Json]:
+                       expected_rejections: int | None = None,
+                       payer: str | None = None) -> tuple[str, Json]:
     """Publishes this call as the one sender of the
     create IDENTITY, atomically: under the ledger's
     write lock (`BEGIN IMMEDIATE`, so no other process
@@ -1622,7 +1645,8 @@ def _claim_create_send(repo: str, external: bool, title: str, identity: str,
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (hand.now(), "open-issue-sending", repo, int(external), None,
                      json.dumps({"title": title, "op": identity,
-                                 "intent_rowid": intent["rowid"], "intent_at": intent["at"]},
+                                 "intent_rowid": intent["rowid"], "intent_at": intent["at"],
+                                 **({"payer": payer} if payer is not None else {})},
                                 ensure_ascii=False)),
                 )
                 if reserve_allowance:
@@ -1769,7 +1793,8 @@ def _all_issues_by_creator(gh: GitHubApi, owner: str, name: str) -> list[Json]:
 def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
                                 identity: str, title: str, intent_at: float,
                                 sending: bool, external: bool,
-                                candidate_titles: Any = ()) -> Json | None:
+                                candidate_titles: Any = (),
+                                dispatch_payer: str | None = None) -> Json | None:
     """An intent with no completion: the POST may have
     landed and its record been lost. GitHub itself
     settles it before any second POST, by the operation
@@ -1800,7 +1825,20 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     was then deleted therefore stays uncertain for
     good; that is the accepted price of never
     publishing the same create twice."""
+    # The uncertain answer says whether a POST
+    # attempt stands behind it: `sending` is
+    # the marker a dispatch claims immediately
+    # before its POST, so an answer with the
+    # marker standing follows a real attempt
+    # (whose payer the sending row names),
+    # while one without it is a read-only
+    # answer that sent nothing. A caller
+    # binding ownership to a send needs the
+    # two told apart.
     uncertain: Json = {"open_uncertain": True, "repo": repo, "op": identity,
+                       "post_attempted": bool(sending),
+                       **({"dispatch_payer": dispatch_payer}
+                          if dispatch_payer is not None else {}),
                        **({"external": True} if external else {})}
     try:
         listing = _all_issues_by_creator(gh, owner, name)
@@ -1868,7 +1906,8 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
         except Exception:  # noqa: BLE001 - the issue stands either way
             pass
         _record("open-issue", repo, external, number, url=issue.get("html_url"),
-                title=title, op=identity, reconciled=True)
+                title=title, op=identity, reconciled=True,
+                **({"payer": dispatch_payer} if dispatch_payer is not None else {}))
         # The admitted title rides the answer, as on
         # the fresh and ledger paths: health binds
         # its close checks to the title the hand
@@ -2214,7 +2253,7 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
     — behind the broker's lock, say — is refused `open_not_sent` instead of
     publishing on evidence that has gone stale since the caller decided."""
     body = _body(body, ("repo", "title", "body"), ("labels", "not_after", "op", "reconcile_only",
-                                                  "fresh_rejections"))
+                                                  "fresh_rejections", "payer"))
     if "fresh_rejections" in body and (type(body["fresh_rejections"]) is not int
                                        or body["fresh_rejections"] < 0):
         # The count a retry's fresh charge was bound
@@ -2229,6 +2268,15 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # both the own-repo and external paths (this
         # validation runs before the split).
         raise hand.HandError('"reconcile_only" must be true or false')
+    if "payer" in body and not isinstance(body["payer"], str):
+        # The payer names whose paid send this
+        # dispatch is, recorded with the send
+        # claim so an interrupted caller's
+        # transfer recovers from the ledger: a
+        # malformed one must never record a
+        # send under a name no proof can match.
+        raise hand.HandError('"payer" is the workflow whose paid send this dispatch is')
+    payer = body.get("payer")
     reconcile_only = body.get("reconcile_only") is True
     deadline = _create_deadline(body)
     owner, name = split_repo(body["repo"])
@@ -2294,7 +2342,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
                 bool(recorded.get("sending")), False,
-                recorded.get("candidate_titles") or ())
+                recorded.get("candidate_titles") or (),
+                recorded.get("dispatch_payer"))
             if reconciled is not None:
                 return reconciled
             # No candidate and no sending marker: the
@@ -2328,9 +2377,19 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                     return {"opened_issue": repo, "number": rinfo.get("number"), "title": fields["title"],
                             "html_url": rinfo.get("html_url"), "already_opened": True}
                 if retired != "retired":
-                    return {"open_uncertain": True, "repo": repo, "op": identity}
+                    # A send stands claimed meanwhile:
+                    # a POST attempt exists, but this
+                    # read-only answer names no payer
+                    # for it — the claimant's own
+                    # dispatch records that evidence.
+                    return {"open_uncertain": True, "post_attempted": True,
+                            "repo": repo, "op": identity}
             elif state == "uncertain":
-                return {"open_uncertain": True, "repo": repo, "op": identity}
+                return {"open_uncertain": True,
+                        "post_attempted": bool(recorded.get("sending")),
+                        **({"dispatch_payer": recorded["dispatch_payer"]}
+                           if isinstance(recorded.get("dispatch_payer"), str) else {}),
+                        "repo": repo, "op": identity}
             return {"open_not_sent": True, "reconcile_only": True, "repo": repo, "op": identity}
     if reconcile_only:
         return {"open_not_sent": True, "reconcile_only": True, "repo": repo}
@@ -2396,14 +2455,16 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                                             draft_title=_string(body, "title"),
                                             expected_rejections=(body.get("fresh_rejections")
                                                                  if type(body.get("fresh_rejections")) is int
-                                                                 else None))
+                                                                 else None),
+                                            payer=payer)
         if claim == "opened":
             return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                     "html_url": claimed.get("html_url"), "already_opened": True,
                     **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
         if claim == "uncertain":
             reconciled = _reconcile_uncertain_create(
-                gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False)
+                gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False,
+                dispatch_payer=claimed.get("dispatch_payer"))
             if claimed.get("preparation_retire_failed"):
                 reconciled = {**reconciled, "preparation_retire_failed": True}
             return reconciled
@@ -2456,7 +2517,8 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
             # HandError reads as an ordinary failure, and
             # a caller that drops the create on it loses
             # the identity that would reconcile it.
-            return {"open_uncertain": True, "repo": repo,
+            return {"open_uncertain": True, "post_attempted": True, "repo": repo,
+                    **({"dispatch_payer": payer} if payer is not None else {}),
                     **({"op": identity} if identity else {})}
         # The create reached GitHub and was rejected: ledger
         # it under its title, so a caller whose answer was
@@ -2482,10 +2544,12 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
         # uncertain, and a retry reconciles by the
         # operation mark instead of answering with a
         # number this reply never gave.
-        return {"open_uncertain": True, "repo": repo,
+        return {"open_uncertain": True, "post_attempted": True, "repo": repo,
+                **({"dispatch_payer": payer} if payer is not None else {}),
                 **({"op": identity} if identity else {})}
     _record("open-issue", repo, False, number, url=opened.get("html_url"), title=fields["title"],
-            **({"op": identity} if identity else {}))
+            **({"op": identity} if identity else {}),
+            **({"payer": payer} if payer is not None else {}))
     out = {"opened_issue": repo, "number": number, "html_url": opened.get("html_url"),
            "title": fields["title"]}
     if labels:
@@ -2508,6 +2572,7 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
     the project's own policy on AI contributions. No labels: those are the
     maintainers'. A rehearsal asks GitHub nothing."""
     repo = f"{owner}/{name}"
+    payer = body.get("payer") if isinstance(body.get("payer"), str) else None
     if max_external_issues() == 0:
         _spend_external("issues", 0, "GH_MAX_EXTERNAL_ISSUES_PER_DAY", 0)  # refuses, saying so
     try:
@@ -2554,7 +2619,8 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
                     bool(recorded.get("sending")), True,
-                    recorded.get("candidate_titles") or ())
+                    recorded.get("candidate_titles") or (),
+                    recorded.get("dispatch_payer"))
                 if reconciled is not None:
                     return reconciled
                 # No candidate and no sending marker: the
@@ -2576,9 +2642,14 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                                 "html_url": rinfo.get("html_url"), "already_opened": True,
                                 "external": True}
                     if retired != "retired":
-                        return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
+                        return {"open_uncertain": True, "post_attempted": True,
+                                "repo": repo, "external": True, "op": identity}
                 elif state == "uncertain":
-                    return {"open_uncertain": True, "repo": repo, "external": True, "op": identity}
+                    return {"open_uncertain": True,
+                            "post_attempted": bool(recorded.get("sending")),
+                            **({"dispatch_payer": recorded["dispatch_payer"]}
+                               if isinstance(recorded.get("dispatch_payer"), str) else {}),
+                            "repo": repo, "external": True, "op": identity}
                 return {"open_not_sent": True, "reconcile_only": True, "repo": repo,
                         "external": True, "op": identity}
         if body.get("reconcile_only") is True:
@@ -2648,14 +2719,16 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                                                 reserve_allowance=True,
                                                 expected_rejections=(body.get("fresh_rejections")
                                                                      if type(body.get("fresh_rejections")) is int
-                                                                     else None))
+                                                                     else None),
+                                                payer=payer)
             if claim == "opened":
                 return {"opened_issue": repo, "number": claimed.get("number"), "title": fields["title"],
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
                         **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
             if claim == "uncertain":
                 reconciled = _reconcile_uncertain_create(
-                    gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True)
+                    gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True,
+                    dispatch_payer=claimed.get("dispatch_payer"))
                 if claimed.get("preparation_retire_failed"):
                     reconciled = {**reconciled, "preparation_retire_failed": True}
                 return reconciled
@@ -2721,7 +2794,9 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                 # answer is an uncertain outcome with its
                 # own result, never a plain failure a
                 # caller drops the identity on.
-                return {"open_uncertain": True, "repo": repo, "external": True,
+                return {"open_uncertain": True, "post_attempted": True, "repo": repo,
+                        "external": True,
+                        **({"dispatch_payer": payer} if payer is not None else {}),
                         **({"op": identity} if identity else {})}
             _record("open-issue-failed", repo, True, None, title=fields["title"],
                     intent_rowid=(claimed.get("intent_rowid") if identity is not None else intent_rowid),
@@ -2733,11 +2808,14 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
             # that names no issue records no completion;
             # the intent stands and the outcome stays
             # uncertain for a retry to reconcile.
-            return {"open_uncertain": True, "repo": repo, "external": True,
+            return {"open_uncertain": True, "post_attempted": True, "repo": repo,
+                    "external": True,
+                    **({"dispatch_payer": payer} if payer is not None else {}),
                     **({"op": identity} if identity else {})}
         _record("open-issue", repo, True, number, url=opened.get("html_url"), title=fields["title"],
                 intent_rowid=send_intent_rowid,
-                **({"op": identity} if identity else {}))
+                **({"op": identity} if identity else {}),
+                **({"payer": payer} if payer is not None else {}))
         return {"opened_issue": repo, "number": number, "title": fields["title"],
                 "html_url": opened.get("html_url"), "external": True}
 
@@ -2868,7 +2946,9 @@ def create_outcome(body: Any) -> Json:
         # words, and pairing its title with the later
         # row's number would refuse an exact replay.
         return {"repo": repo, "outcome": "opened", "number": info.get("number"),
-                "html_url": info.get("html_url"), "title": info.get("title")}
+                "html_url": info.get("html_url"), "title": info.get("title"),
+                **({"dispatch_payer": info["dispatch_payer"]}
+                   if isinstance(info.get("dispatch_payer"), str) else {})}
     if state in ("failed", "not_sent", "uncertain"):
         # The rejection count names which rejection
         # stands: a caller that charged a fresh
@@ -2891,6 +2971,8 @@ def create_outcome(body: Any) -> Json:
                   if isinstance(row["detail"].get("title"), str)), None))
         return {"repo": repo, "outcome": state,
                 **({"title": create_title} if create_title else {}),
+                **({"dispatch_payer": info["dispatch_payer"]}
+                   if isinstance(info.get("dispatch_payer"), str) else {}),
                 "rejections": sum(1 for row in matched if row["verb"] == "open-issue-failed")}
     return {"repo": repo, "outcome": "no_record"}
 

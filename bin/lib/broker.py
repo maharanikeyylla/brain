@@ -702,21 +702,28 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any,
             payer = tick._broker_admission_payer(
                 op, fingerprint, today_only=False)
             if payer is not None and payer != (principal or "") \
-                    and not tick._payer_dispatched(op, fingerprint, payer):
+                    and not _payer_dispatch_evidenced(op, repo, title, payer):
                 tick._clear_payer_owed(op, fingerprint, payer)
         return True
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
     if payer is None or payer != (principal or ""):
         return False
-    if not tick._payer_dispatched(
-            op, _admission_fingerprint(repo, title), payer):
+    if not _payer_dispatch_evidenced(op, repo, title, payer):
         # The proof names this caller as payer,
         # but no dispatch of its reached GitHub:
         # the transfer stays provisional and
         # the obligation stands for the send
         # its charge already paid for.
         return False
+    # The evidence stands — the broker's own
+    # marker, or the hand's ledger record of
+    # this payer's dispatch, which an
+    # interruption may have left as the only
+    # record: persist the marker from it
+    # before the transfer write, so later
+    # reads bind to the same proof.
+    tick._mark_payer_sent(op, _admission_fingerprint(repo, title), payer)
     return _record_admission(op, repo, title, principal, transfer=True)
 
 
@@ -740,6 +747,30 @@ def _transfer_owed(op: str, repo: Any, title: Any, principal: Any) -> bool:
     return payer is not None and payer == (principal or "")
 
 
+def _payer_dispatch_evidenced(op: str, repo: Any, title: Any, payer: str) -> bool:
+    """Whether PAYER's paid send for OP's words
+    stands proven to have reached GitHub, by
+    either durable record its dispatch left:
+    the broker's own dispatch marker, or the
+    hand's payer-bound ledger evidence — the
+    sending row its claim wrote and the
+    completion its POST recorded, naming the
+    payer whose dispatch sent them. The hand
+    records its evidence before it answers,
+    so a broker interrupted between the
+    hand's completion and its own marker
+    still recovers the payer's transfer from
+    the ledger; a landing another workflow's
+    send made names that sender there, never
+    this payer, so the evidence binds the
+    transfer to the payer's own dispatch
+    exactly as the marker does."""
+    if tick._payer_dispatched(op, _admission_fingerprint(repo, title), payer):
+        return True
+    fresh = tick._reconciled_create(op, repo, title)
+    return isinstance(fresh, dict) and fresh.get("dispatch_payer") == payer
+
+
 def _payer_dispatch_proven(op: str, repo: Any, title: Any) -> bool:
     """Whether the dispatch evidence names the
     payer a debit proof stands for OP's words
@@ -749,7 +780,7 @@ def _payer_dispatch_proven(op: str, repo: Any, title: Any) -> bool:
     landing some other workflow's send made."""
     fingerprint = _admission_fingerprint(repo, title)
     payer = tick._broker_admission_payer(op, fingerprint, today_only=False)
-    return payer is not None and tick._payer_dispatched(op, fingerprint, payer)
+    return payer is not None and _payer_dispatch_evidenced(op, repo, title, payer)
 
 
 def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
@@ -780,6 +811,23 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
     if code == 0 and isinstance(result, dict):
         if result.get("open_not_sent"):
             return False
+        if result.get("open_uncertain"):
+            # Uncertainty alone proves no send:
+            # the hand answers it from read-only
+            # reconciliation too, having sent
+            # nothing. It counts as this payer's
+            # dispatch reaching GitHub only when
+            # the hand marks a POST attempt
+            # behind the answer and names this
+            # proof's payer as the dispatcher —
+            # an attempt another workflow's send
+            # made proves that send, never this
+            # payer's.
+            if result.get("post_attempted") is not True:
+                return False
+            fingerprint = _admission_fingerprint(repo, title)
+            payer = tick._broker_admission_payer(op, fingerprint, today_only=False)
+            return payer is not None and result.get("dispatch_payer") == payer
         if result.get("already_opened"):
             return _payer_dispatch_proven(op, repo, title)
         # A completed create call that neither
@@ -837,8 +885,7 @@ def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any,
     # charge paid for, but a landed create
     # another workflow sent answers its
     # sender, never a payer that sent nothing.
-    return not landed or tick._payer_dispatched(
-        op, _admission_fingerprint(repo, title), payer)
+    return not landed or _payer_dispatch_evidenced(op, repo, title, payer)
 
 
 def _drop_admission(op: str) -> None:
@@ -1040,7 +1087,8 @@ def do(body: Json, entry: Json) -> Json:
         if token is not None:
             tick._counted_replay.reset(token)
     if verb == "open_issue" and create_op is not None:
-        hand_body = {**hand_body, "op": create_op}
+        hand_body = {**hand_body, "op": create_op,
+                     "payer": entry.get("principal") or ""}
     if hand.dry_run() and name not in REHEARSING_HANDS:
         # This hand has no dry run of its own: what it writes is real, and a
         # live worker would act on it (a queued browser task, a build
@@ -2992,6 +3040,8 @@ def gh(body: Json, entry: Json) -> Json:
                                             args.get("title"))
             if isinstance(prior, dict) and type(prior.get("rejections")) is int:
                 gh_rejections_before = prior["rejections"]
+        if verb == "open-issue" and gh_identity is not None:
+            args = {**args, "payer": entry.get("principal") or ""}
         gh_code, gh_out = tick._run_hand("gh", [verb], args)
         gh_reached = gh_identity is not None and _dispatch_reached_github(
             gh_identity, args.get("repo"), args.get("title"),

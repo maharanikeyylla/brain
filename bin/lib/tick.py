@@ -3483,7 +3483,9 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # of riding the spent admission.
         rejections = result.get("rejections")
         return {"uncertain": True,
-                **({"rejections": rejections} if type(rejections) is int else {})}
+                **({"rejections": rejections} if type(rejections) is int else {}),
+                **({"dispatch_payer": result["dispatch_payer"]}
+                   if isinstance(result.get("dispatch_payer"), str) else {})}
     if code == 0 and result.get("outcome") == "no_record":
         # A readable ledger with no row for this
         # identity proves zero rejections stand:
@@ -3524,8 +3526,11 @@ def _reconciled_create(op: str, repo: Any, title: Any = None) -> Json | None:
         # when it does not. The replay is refused as a
         # mismatch; the landed issue stands as itself.
         return {"mismatch": True, "landed_title": result.get("title")}
-    return {"status": "ok", "result": {"opened_issue": repo, "number": result.get("number"),
-                                       "html_url": result.get("html_url"), "already_opened": True}}
+    return {"status": "ok",
+            **({"dispatch_payer": result["dispatch_payer"]}
+               if isinstance(result.get("dispatch_payer"), str) else {}),
+            "result": {"opened_issue": repo, "number": result.get("number"),
+                       "html_url": result.get("html_url"), "already_opened": True}}
 
 
 def _landed(entry: Json, do: str, intent: Mapping[str, Any], code: int, out: Json,

@@ -43,21 +43,28 @@ if verb == "create-outcome":
     # names it, so a retry can only reconcile the
     # operation the first request really sent.
     sent_ops = []
+    sent_payers = {}
     try:
         for line in Path(os.environ["FAKE_HANDS"]).read_text().splitlines():
             prior = json.loads(line)
             if prior.get("argv") == ["open-issue"] and isinstance(prior.get("body"), dict):
                 sent_ops.append(prior["body"].get("op"))
+                if isinstance(prior["body"].get("payer"), str):
+                    sent_payers[prior["body"].get("op")] = prior["body"]["payer"]
     except (OSError, ValueError):
         pass
     if nonce in sent_ops and os.environ.get("FAKE_GH_OUTCOME_FAIL"):
         print(json.dumps({"status": "error", "error": "ledger unreadable"}))
         sys.exit(1)
     if nonce in sent_ops and nonce == os.environ.get("FAKE_GH_UNCERTAIN_OP"):
-        print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain"}}))
+        print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "uncertain",
+                                                     **({"dispatch_payer": sent_payers[nonce]}
+                                                        if nonce in sent_payers else {})}}))
     elif nonce in sent_ops and nonce == os.environ.get("FAKE_GH_OPENED_OP"):
         print(json.dumps({"status": "ok", "result": {"repo": body.get("repo"), "outcome": "opened",
                                                      "number": 41, "html_url": "u41",
+                                                     **({"dispatch_payer": sent_payers[nonce]}
+                                                        if nonce in sent_payers else {}),
                                                      "title": os.environ.get("FAKE_GH_OPENED_TITLE") or "t"}}))
     else:
         print(json.dumps({"status": "ok", "result": {"repo": (body or {}).get("repo"),
@@ -77,7 +84,10 @@ if verb == "open-issue" and os.environ.get("FAKE_GH_ECHO_OP"):
     # The returned identity is derived from the
     # request, never fixed: a /do that dropped the op
     # would answer with no identity to retry under.
-    print(json.dumps({"status": "ok", "result": {"open_uncertain": True, "repo": body.get("repo"),
+    print(json.dumps({"status": "ok", "result": {"open_uncertain": True, "post_attempted": True,
+                                                 **({"dispatch_payer": body["payer"]}
+                                                    if isinstance(body.get("payer"), str) else {}),
+                                                 "repo": body.get("repo"),
                                                  "op": body.get("op")}}))
     sys.exit(0)
 print(json.dumps({"ok": True, "verb": verb, "dry_run": bool(os.environ.get("DRY_RUN")),
@@ -1471,6 +1481,154 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual(answered["number"], 41)
         caps = json.loads(caps_path.read_text())
         self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
+
+    def _seed_payer_obligation(self, op):
+        import hashlib
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        import datetime as dt
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        fingerprint = hashlib.sha256(
+            f"tiny-terminal/brain\0t".encode()).hexdigest()[:32]
+        caps = {"day": day, "counts": {"open_issue": 1},
+                "charged": {op: day},
+                "broker_paid": {op: f"{day}:{fingerprint}:workflow-b"},
+                "payer_owed": {op: f"{fingerprint}:workflow-b"}}
+        caps_path.write_text(json.dumps(caps))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-a")
+        return caps_path, fingerprint
+
+    def test_a_payer_recovers_ownership_from_the_hands_dispatch_evidence(self):
+        # B paid for the retry and B's dispatch
+        # sent the POST: the hand opened the
+        # issue and recorded its completion
+        # naming B as the dispatching payer,
+        # but the broker stopped before it
+        # wrote its own dispatch marker. The
+        # hand's payer-bound completion is the
+        # durable evidence of B's send, so B's
+        # retry recovers ownership from it —
+        # on /do and /gh alike — instead of
+        # being refused the create it sent.
+        op = "abababababababab"
+        opened = {"status": "ok", "result": {
+            "repo": "tiny-terminal/brain", "outcome": "opened",
+            "number": 41, "html_url": "u41", "title": "t",
+            "dispatch_payer": "workflow-b"}}
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        caps_path, fingerprint = self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        answered = out["result"].get("result") or out["result"]
+        self.assertEqual(answered["number"], 41)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-b", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps.get("payer_sent", {}).get(op),
+                         f"{fingerprint}:workflow-b", caps.get("payer_sent"))
+        self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
+
+    def test_a_payer_recovers_ownership_from_hand_evidence_on_gh(self):
+        # The same interrupted dispatch, retried
+        # through /gh: the hand's completion
+        # evidence naming B completes B's
+        # transfer there too.
+        op = "cdcdcdcdcdcdcdcd"
+        opened = {"status": "ok", "result": {
+            "repo": "tiny-terminal/brain", "outcome": "opened",
+            "number": 41, "html_url": "u41", "title": "t",
+            "dispatch_payer": "workflow-b"}}
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain",
+                                           "title": "t", "body": "b", "op": op},
+                            tool=self.as_tool("workflow-b"))
+        self.assertEqual(out["status"], "ok", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-b", admissions[op])
+
+    def test_a_read_only_uncertain_answer_does_not_transfer_to_the_payer(self):
+        # B paid for the retry, but B's dispatch
+        # answered open_uncertain from a
+        # read-only reconciliation: the hand
+        # sent nothing and its answer carries
+        # no post-attempted marker. Uncertainty
+        # without a POST attempt is not B's
+        # send reaching GitHub, so the transfer
+        # stays provisional and no dispatch
+        # marker is written for B.
+        op = "abababababababab"
+        uncertain = json.dumps({"status": "ok", "result": {
+            "open_uncertain": True, "repo": "tiny-terminal/brain", "op": op}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_OPEN_ISSUE": uncertain})
+        caps_path, fingerprint = self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotEqual(caps.get("payer_sent", {}).get(op),
+                            f"{fingerprint}:workflow-b", caps.get("payer_sent"))
+
+    def test_an_attempted_uncertain_answer_transfers_only_to_its_own_payer(self):
+        # An open_uncertain answer whose POST
+        # attempt the hand marks as another
+        # workflow's dispatch proves that
+        # workflow's send, never B's: B takes
+        # no ownership from it. The same answer
+        # marked as B's own attempt completes
+        # B's transfer.
+        op = "abababababababab"
+        attempted_a = json.dumps({"status": "ok", "result": {
+            "open_uncertain": True, "post_attempted": True,
+            "dispatch_payer": "workflow-a",
+            "repo": "tiny-terminal/brain", "op": op}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_OPEN_ISSUE": attempted_a})
+        caps_path, fingerprint = self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotEqual(caps.get("payer_sent", {}).get(op),
+                            f"{fingerprint}:workflow-b", caps.get("payer_sent"))
+
+    def test_an_attempted_uncertain_answer_completes_its_own_payers_transfer(self):
+        # The hand marked the uncertain answer
+        # as B's own POST attempt: the attempt
+        # may have reached GitHub, so B's
+        # provisional transfer completes and
+        # the dispatch marker stands for B.
+        op = "abababababababab"
+        attempted_b = json.dumps({"status": "ok", "result": {
+            "open_uncertain": True, "post_attempted": True,
+            "dispatch_payer": "workflow-b",
+            "repo": "tiny-terminal/brain", "op": op}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_OPEN_ISSUE": attempted_b})
+        caps_path, fingerprint = self._seed_payer_obligation(op)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-b", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps.get("payer_sent", {}).get(op),
+                         f"{fingerprint}:workflow-b", caps.get("payer_sent"))
 
     def test_a_refused_debit_keeps_a_standing_admission_it_did_not_create(self):
         # A standing admission names workflow A
