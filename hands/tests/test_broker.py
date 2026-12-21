@@ -2710,8 +2710,10 @@ class NotesAppendTest(BrokerCase):
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(module, "_broker_ready", return_value=(port, instance)), \
                 mock.patch.object(module.http.client, "HTTPConnection", return_value=TimingOut()):
+            os.environ.pop("TEENY_BROKER_PIDFD", None)
             answer = module._call("/do", {"do": "x"})
         self.assertEqual(answer["client_error"], "not_sent", answer)
+        self.assertIn("timed out", answer["error"], answer)
 
     def test_an_argument_nested_too_deeply_is_a_clean_error_not_a_traceback(self):
         # _object() parses the client's JSON argument with json.loads and

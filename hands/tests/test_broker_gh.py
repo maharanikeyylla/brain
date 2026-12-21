@@ -1851,7 +1851,7 @@ class GhDoOpenIssueTest(GhCase):
         from unittest import mock
         with mock.patch.object(broker.tick, "_broker_admission_payer",
                                return_value="workflow-a"), \
-                mock.patch.object(broker, "_payer_dispatch_evidenced",
+                mock.patch.object(broker, "_payer_dispatch_evidence",
                                   return_value=True), \
                 mock.patch.object(broker, "_complete_paid_transfer",
                                   return_value=False):
@@ -1860,12 +1860,58 @@ class GhDoOpenIssueTest(GhCase):
                     "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
         with mock.patch.object(broker.tick, "_broker_admission_payer",
                                return_value="workflow-a"), \
-                mock.patch.object(broker, "_payer_dispatch_evidenced",
+                mock.patch.object(broker, "_payer_dispatch_evidence",
                                   return_value=False), \
                 mock.patch.object(broker, "_complete_paid_transfer",
                                   return_value=False):
             broker._settle_earlier_payer(
                 "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
+
+    def test_an_unreadable_evidence_read_refuses_settlement_before_the_fresh_debit(self):
+        # The earlier payer left no broker
+        # dispatch marker (the broker stopped
+        # before writing it) and the hand
+        # lookup that could prove its
+        # dispatch cannot be read: that
+        # proves neither dispatch nor its
+        # absence, so settlement must refuse
+        # before a fresh debit replaces the
+        # proof naming that payer. A readable
+        # lookup proving no dispatch still
+        # settles as a no-op.
+        import importlib.util
+        import sys as _sys
+        lib = str(REPO / "bin" / "lib")
+        if lib not in _sys.path:
+            _sys.path.insert(0, lib)
+        spec = importlib.util.spec_from_file_location(
+            "broker_under_test_628", REPO / "bin" / "lib" / "broker.py")
+        broker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(broker)
+        from unittest import mock
+        with mock.patch.object(broker.tick, "_broker_admission_payer",
+                               return_value="workflow-a"), \
+                mock.patch.object(broker.tick, "_payer_dispatched",
+                                  return_value=False), \
+                mock.patch.object(broker.tick, "_reconciled_create",
+                                  return_value={"unreadable": True}), \
+                mock.patch.object(broker, "_complete_paid_transfer",
+                                  return_value=False) as complete:
+            with self.assertRaises(broker.Refused):
+                broker._settle_earlier_payer(
+                    "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
+            complete.assert_not_called()
+        with mock.patch.object(broker.tick, "_broker_admission_payer",
+                               return_value="workflow-a"), \
+                mock.patch.object(broker.tick, "_payer_dispatched",
+                                  return_value=False), \
+                mock.patch.object(broker.tick, "_reconciled_create",
+                                  return_value={"rejected": True}), \
+                mock.patch.object(broker, "_complete_paid_transfer",
+                                  return_value=False) as complete:
+            broker._settle_earlier_payer(
+                "abababababababab", "tiny-terminal/brain", "t", "workflow-b")
+            complete.assert_not_called()
 
     def test_a_failed_hand_with_the_payers_own_uncertain_create_completes_the_transfer(self):
         # B's hand failed after its dispatch

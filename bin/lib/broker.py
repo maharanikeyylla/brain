@@ -784,9 +784,14 @@ def _settle_earlier_payer(op: str, repo: Any, title: Any, caller: Any) -> None:
     live obligation."""
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
-    if payer is not None and payer != (caller or "") \
-            and _payer_dispatch_evidenced(op, repo, title, payer) \
-            and not _complete_paid_transfer(op, repo, title, payer or None):
+    if payer is None or payer == (caller or ""):
+        return
+    evidence = _payer_dispatch_evidence(op, repo, title, payer)
+    if evidence is None:
+        raise Refused("the earlier payer's dispatch evidence could not be "
+                      "read; nothing was charged or sent, retry it under "
+                      "the same op")
+    if evidence and not _complete_paid_transfer(op, repo, title, payer or None):
         raise Refused("the earlier payer's transfer could not be saved; "
                       "nothing was charged or sent, retry it under the same op")
 
@@ -814,9 +819,25 @@ def _payer_dispatch_evidenced(op: str, repo: Any, title: Any, payer: str) -> boo
     this payer, so the evidence binds the
     transfer to the payer's own dispatch
     exactly as the marker does."""
+    return _payer_dispatch_evidence(op, repo, title, payer) is True
+
+
+def _payer_dispatch_evidence(op: str, repo: Any, title: Any, payer: str) -> bool | None:
+    """Tri-state form of _payer_dispatch_evidenced:
+    True when PAYER's dispatch stands proven,
+    False when the records readably prove no
+    such dispatch, and None when the hand
+    lookup could not be read and no broker
+    marker stands — that proves neither
+    dispatch nor its absence, so a caller
+    about to replace the payer's proof must
+    refuse rather than read it as no
+    evidence."""
     if tick._payer_dispatched(op, _admission_fingerprint(repo, title), payer):
         return True
     fresh = tick._reconciled_create(op, repo, title)
+    if isinstance(fresh, dict) and fresh.get("unreadable"):
+        return None
     return isinstance(fresh, dict) and fresh.get("dispatch_payer") == payer
 
 
