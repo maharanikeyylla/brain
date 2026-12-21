@@ -1232,6 +1232,48 @@ def save(state: Mapping[str, Any]) -> None:
                     records.append(dict(alarm))
                 written[records_key] = records
                 written[slot] = None
+    # The act and playbook lanes' retained
+    # recoveries ride their alarm slots in the
+    # written form while a slot stands free: the
+    # older checker reads only those slots, so a
+    # recovery saved solely in its recovery
+    # record would be invisible to a fallback
+    # that boots after the transition save, and
+    # the predecessor issue would stay open with
+    # nothing retrying its close. In the slot
+    # the older checker closes it from the
+    # record's own ref, since and issue; this
+    # version loading the written form drops
+    # the slot copy beside its recovery record
+    # (see the two watchers), so the mirror is
+    # never a second alarm here. A record with
+    # no issue owes no close and needs no
+    # mirror. The in-memory slots stay free.
+    def _recovery_records(stored: Any) -> dict[str, Json]:
+        if isinstance(stored, dict) and stored.get("ref"):
+            return {str(stored["ref"]): stored}
+        if isinstance(stored, dict):
+            return {str(k): v for k, v in stored.items() if isinstance(v, dict)}
+        return {}
+
+    if not isinstance(written.get("act_alarm"), dict):
+        _act_records = _recovery_records(written.get("act_recovery"))
+        for _ref in sorted(_act_records):
+            if _act_records[_ref].get("issue"):
+                written["act_alarm"] = dict(_act_records[_ref])
+                break
+    _playbook_alarms: Json = dict(written.get("playbook_alarm") or {})
+    _playbook_recoveries = written.get("playbook_recovery")
+    if isinstance(_playbook_recoveries, dict):
+        for _book in sorted(_playbook_recoveries):
+            if isinstance(_playbook_alarms.get(_book), dict):
+                continue
+            _book_records = _recovery_records(_playbook_recoveries[_book])
+            for _ref in sorted(_book_records):
+                if _book_records[_ref].get("issue"):
+                    _playbook_alarms[_book] = dict(_book_records[_ref])
+                    break
+    written["playbook_alarm"] = _playbook_alarms
     # The watch's mark is taken over the written
     # form: the next check recomputes it over what
     # it loads, and a mismatch proves another
@@ -6075,6 +6117,14 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
         recoveries[str(stored["ref"])] = stored
     elif isinstance(stored, dict):
         recoveries = {str(k): v for k, v in stored.items() if isinstance(v, dict)}
+    if isinstance(alarm, dict) and str(alarm.get("ref")) in recoveries:
+        # The written form mirrors a retained
+        # recovery into the free alarm slot for
+        # the older checker (see save): beside
+        # its recovery record the slot copy is
+        # that mirror, not a standing alarm, and
+        # the recovery record governs the close.
+        alarm = None
     recovery_closed: Json | None = None
     for ref in sorted(recoveries):
         recovery = recoveries[ref]
@@ -6521,6 +6571,16 @@ def _watch_playbooks(state: Json, now: float) -> Json:
             recoveries[_book] = {str(_value["ref"]): _value}
         elif isinstance(_value, dict):
             recoveries[_book] = {str(k): v for k, v in _value.items() if isinstance(v, dict)}
+    for _book in list(alarms):
+        _alarm = alarms.get(_book)
+        if isinstance(_alarm, dict) and str(_alarm.get("ref")) in (recoveries.get(_book) or {}):
+            # The written form mirrors a retained
+            # recovery into the free alarm slot for
+            # the older checker (see save): beside
+            # its recovery record the slot copy is
+            # that mirror, not a standing alarm,
+            # and the recovery record governs.
+            alarms.pop(_book)
     out: dict[str, str] = {}
     problems: list[str] = []
     for book in sorted(set(alarms) | set(recoveries) | {b for b, f in found.items() if f["runs"] >= threshold}):
