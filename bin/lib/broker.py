@@ -850,7 +850,20 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
         # own dispatch evidence, as above.
         return _payer_dispatch_proven(op, repo, title)
     if fresh.get("uncertain"):
-        return True
+        # The refreshed outcome is an intent
+        # with no completion: it can stand for
+        # another workflow's send, or for an
+        # intent no send marker backs, while
+        # this dispatch's hand failed before
+        # sending anything. It proves this
+        # dispatch reached GitHub only on the
+        # payer's own dispatch evidence — the
+        # sending row the hand's ledger names
+        # the payer on, or the broker marker
+        # that evidence already persisted —
+        # exactly as a landed create does
+        # above.
+        return _payer_dispatch_proven(op, repo, title)
     rejections = fresh.get("rejections")
     return type(rejections) is int and rejections > rejections_before
 
