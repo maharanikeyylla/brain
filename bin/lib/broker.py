@@ -612,7 +612,14 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
     create-outcome from the workflow that
     admitted the create. Ownership moves to
     a payer only once its debit lands (the
-    charge step re-records with TRANSFER)."""
+    charge step re-records with TRANSFER).
+    The stored title is the normalized
+    request title the binding compares
+    against, never the caller's raw words:
+    a recovered transfer completed by a
+    padded retry must not save the padding
+    and refuse the next identical retry as
+    a different create."""
     path = _admissions_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -623,13 +630,19 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
                 and standing.get("title") == _request_title(title) \
                 and "principal" in standing:
             principal = standing["principal"]
-        got[op] = {"repo": repo, "title": title, "principal": principal,
+        got[op] = {"repo": repo, "title": _request_title(title),
+                   "principal": principal,
                    "day": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(got, sort_keys=True) + "\n")
         tmp.replace(path)
     except OSError:
         return False
+    if transfer:
+        # The ownership this debit earned now
+        # stands recorded: the payer obligation
+        # the debit left behind is discharged.
+        tick._clear_payer_owed(op)
     return True
 
 
@@ -651,6 +664,7 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> b
     if binding is None:
         return False
     if binding.get("principal") == principal and "principal" in binding:
+        tick._clear_payer_owed(op)
         return True
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
@@ -912,6 +926,26 @@ def do(body: Json, entry: Json) -> Json:
         # the count this read proved.
         fresh = tick._reconciled_create(create_op, hand_body.get("repo"), hand_body.get("title"))
         if fresh is not None and fresh.get("status") == "ok":
+            # A tick send landed the issue
+            # between the two reads: the
+            # refreshed ok answers only the
+            # workflow the admission recorded,
+            # as the first replay and the
+            # post-dispatch check already do —
+            # the broker lock serializes broker
+            # requests only, never a tick beat.
+            # A payer whose transfer failed to
+            # save completes it here first.
+            _complete_paid_transfer(create_op, hand_body.get("repo"),
+                                    hand_body.get("title"),
+                                    entry.get("principal"))
+            if not _replay_owner_ok(create_op, hand_body.get("repo"),
+                                    hand_body.get("title"),
+                                    entry.get("principal")):
+                raise Refused("that op's create answers only the workflow "
+                              "that admitted it: naming another workflow's "
+                              "op and title is not ownership — reconcile a "
+                              "create you sent under the job that sent it")
             answer = _hand_answer(0, fresh.get("result") or fresh, entry)
             answer["op"] = create_op
             return _say_filed(answer, entry, "gh", {"repo": hand_body.get("repo"), "op": create_op})

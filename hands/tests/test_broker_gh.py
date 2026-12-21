@@ -1064,6 +1064,120 @@ class GhDoOpenIssueTest(GhCase):
         charged_after = json.loads(caps_path.read_text())["counts"]["open_issue"]
         self.assertEqual(charged_after, charged_before)
 
+    def test_a_recovered_transfer_stores_the_normalized_request_title(self):
+        # The payer retries with padded words:
+        # the binding lookup normalizes, so the
+        # transfer completes — but the record it
+        # saves must store the normalized request
+        # title, or the next identical retry
+        # compares the padded stored value
+        # against the normalized request and
+        # refuses its own create as a different
+        # one.
+        op = "cccccccccccccccc"
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        admissions = json.loads(admissions_path.read_text())
+        admissions[op]["principal"] = "workflow-a"
+        admissions_path.write_text(json.dumps(admissions))
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        charged_before = json.loads(caps_path.read_text())["counts"]["open_issue"]
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": " t ", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op]["title"], "t", admissions[op])
+        self.assertIsNone(admissions[op].get("principal"), admissions[op])
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertNotEqual(out.get("status"), "refused", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op]["title"], "t", admissions[op])
+        charged_after = json.loads(caps_path.read_text())["counts"]["open_issue"]
+        self.assertEqual(charged_after, charged_before)
+
+    def test_a_payers_transfer_obligation_outlives_the_two_day_proof(self):
+        # The debit proof ages out after the
+        # second UTC date, but the payer's
+        # transfer obligation must not: a debit
+        # whose transfer write failed still owes
+        # its payer the landed outcome when the
+        # queued create is finally retried, and
+        # no other durable record names the
+        # payer once the proof is pruned.
+        import datetime as dt
+        op = "dddddddddddddddd"
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        admissions = json.loads(admissions_path.read_text())
+        admissions[op]["principal"] = "workflow-a"
+        admissions_path.write_text(json.dumps(admissions))
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        old = (dt.date.fromisoformat(day) - dt.timedelta(days=3)).isoformat()
+        fingerprint = caps["broker_paid"][op].split(":")[1]
+        caps["broker_paid"][op] = old + caps["broker_paid"][op][len(day):]
+        # The transfer write failed after this
+        # debit landed, so the obligation the
+        # debit recorded beside its proof still
+        # stands (a landed transfer clears it):
+        # restore that standing obligation.
+        caps.setdefault("payer_owed", {})[op] = f"{fingerprint}:"
+        caps_path.write_text(json.dumps(caps))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(out["result"]["number"], 41)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertIsNone(admissions[op].get("principal"), admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
+
+    def test_a_refreshed_landed_issue_answers_only_the_admitting_workflow(self):
+        # The counted-retry refresh re-reads the
+        # create at the charge step: a tick send
+        # that landed the issue between the two
+        # reads must not hand its number and URL
+        # to a caller the admission does not
+        # name. The refreshed ok return carries
+        # the same owner check as the first
+        # replay and the post-dispatch check.
+        import sys
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        sys.path.insert(0, str(REPO / "hands" / "lib"))
+        import broker
+        op = "0123456789abcdef"
+        admissions = {op: {"repo": "tiny-terminal/brain", "title": "t",
+                           "principal": "workflow-a", "day": "2026-12-21"}}
+        reads = [{"unsent": True, "failed": True, "rejections": 1},
+                 {"status": "ok", "result": {"number": 41, "html_url": "u41"}}]
+        route = lambda body: ("gh", ["open-issue"],  # noqa: E731
+                              {"repo": body.get("repo"), "title": body.get("title"),
+                               "text": body.get("text")})
+        with mock.patch.dict(broker.tick.ROUTES, {"open_issue": route}), \
+                mock.patch.object(broker.tick, "_reconciled_create", side_effect=reads), \
+                mock.patch.object(broker.tick, "_fresh_charge_standing", return_value=True), \
+                mock.patch.object(broker.tick, "_broker_admission_paid", return_value=False), \
+                mock.patch.object(broker.tick, "_broker_admission_payer", return_value=None), \
+                mock.patch.object(broker, "_admissions", return_value=admissions), \
+                mock.patch.object(broker.hand, "dry_run", return_value=False), \
+                mock.patch.object(broker, "_say_filed",
+                                  side_effect=lambda answer, entry, name, hand_body: answer):
+            with self.assertRaises(broker.Refused):
+                broker.do({"do": "open_issue", "repo": "tiny-terminal/brain",
+                           "title": "t", "text": "b", "op": op},
+                          {"principal": "other-tool"})
+
     def test_an_open_issue_replay_answers_only_the_admitting_workflow(self):
         # The /do replay of a landed create
         # answers the issue only to the workflow

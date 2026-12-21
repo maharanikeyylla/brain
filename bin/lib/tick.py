@@ -921,6 +921,80 @@ def _broker_paid(day: str) -> dict[str, str]:
     return {op: b for op, b in paid.items() if b.split(":", 1)[0] >= keep_from}
 
 
+def _payer_owed() -> dict[str, str]:
+    """The durable payer obligations: operation ->
+    "<fingerprint>:<payer>", the workflow whose
+    broker debit paid for those words and whose
+    ownership transfer may still be owed. The
+    debit proof beside it ages out after the
+    second UTC date like a charge, but a
+    transfer obligation must not: a queued
+    create a stalled tick finally retries
+    still owes its payer the landed outcome,
+    and no other record names the payer once
+    the proof is pruned. The obligation lands
+    atomically with the debit in the caps
+    replace, rides every caps write without a
+    date prune, and clears when the transfer
+    stands recorded or the charge is
+    released. The rollback sidecar's copy
+    rejoins like the proof's, masked by a
+    release tombstone."""
+    try:
+        saved = json.loads(_caps_path().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    owed = saved.get("payer_owed") if isinstance(saved, dict) else None
+    owed = {str(k): str(v) for k, v in owed.items() if isinstance(v, str)} \
+        if isinstance(owed, dict) else {}
+    try:
+        proof = json.loads((hand.state_dir() / "tick" / "admission-proof.json").read_text())
+    except (OSError, ValueError):
+        proof = {}
+    released = saved.get("released") if isinstance(saved, dict) else None
+    released = {str(k): str(v) for k, v in released.items() if isinstance(v, str)} \
+        if isinstance(released, dict) else {}
+    if isinstance(proof, dict) and isinstance(proof.get("released"), dict):
+        for op, d in proof["released"].items():
+            if isinstance(d, str):
+                released.setdefault(str(op), d)
+    proof_owed = proof.get("payer_owed") if isinstance(proof, dict) else None
+    # A caps file carrying the payer_owed key
+    # is authoritative: a discharged
+    # obligation must not rejoin from the
+    # sidecar copy the rollback repair kept.
+    # Only an older writer's rewrite, which
+    # drops the key, lets the sidecar speak.
+    if isinstance(proof_owed, dict) and not isinstance(saved.get("payer_owed"), dict):
+        for op, binding in proof_owed.items():
+            if isinstance(binding, str) and str(op) not in owed \
+                    and str(op) not in released:
+                owed[str(op)] = binding
+    return owed
+
+
+def _clear_payer_owed(op: str) -> bool:
+    """Discharge OP's payer obligation: its
+    ownership transfer stands recorded, so
+    the durable record that outlived the
+    debit proof is spent. Best-effort — a
+    failed clear leaves an obligation the
+    next completion discharges again, and
+    the recorded owner already answers."""
+    try:
+        with _caps_lock():
+            owed = _payer_owed()
+            if op not in owed:
+                return False
+            del owed[op]
+            day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+            counts, charged = _caps_state(day)
+            _write_caps(day, counts, charged, payer_owed=owed)
+    except OSError:
+        return False
+    return True
+
+
 def _broker_admission_paid(op: str, fingerprint: str, *, today_only: bool = True) -> bool:
     """Whether the broker's own debit for OP's
     admission binding stands: the proof names
@@ -951,23 +1025,39 @@ def _broker_admission_payer(op: str, fingerprint: str, *, today_only: bool = Tru
     obligation: a debit whose ownership transfer
     then failed to save still names its payer
     here, so the payer's counted retry completes
-    the transfer without another slot."""
+    the transfer without another slot. With
+    TODAY_ONLY off, a proof pruned past the
+    second UTC date still answers through
+    the durable payer obligation the debit
+    recorded beside it."""
     day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
     proof = _broker_paid(day).get(op)
-    if proof is None:
+    if proof is not None:
+        parts = proof.split(":", 2)
+        if len(parts) >= 3 and parts[1] == fingerprint:
+            if today_only and parts[0] != day:
+                return None
+            return parts[2]
+    if today_only:
         return None
-    parts = proof.split(":", 2)
-    if len(parts) < 3 or parts[1] != fingerprint:
+    # The proof aged out (or predates payer
+    # naming): the durable obligation the
+    # debit left behind still names the payer
+    # until its transfer lands.
+    owed = _payer_owed().get(op)
+    if owed is None:
         return None
-    if today_only and parts[0] != day:
+    parts = owed.split(":", 1)
+    if len(parts) < 2 or parts[0] != fingerprint:
         return None
-    return parts[2]
+    return parts[1]
 
 
 def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
                 released: dict[str, str] | None = None,
                 fresh: dict[str, str] | None = None,
-                broker_paid: dict[str, str] | None = None) -> None:
+                broker_paid: dict[str, str] | None = None,
+                payer_owed: dict[str, str] | None = None) -> None:
     path = _caps_path()
     # Release tombstones ride every caps write:
     # a later charge write that dropped them
@@ -1008,12 +1098,21 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
     if broker_paid is None:
         broker_paid = _broker_paid(day)
     broker_paid = {op: b for op, b in broker_paid.items() if b.split(":", 1)[0] >= keep_from}
+    # Payer obligations ride every caps write
+    # like the proofs, but without the date
+    # prune: the obligation ends when its
+    # transfer lands or its charge is
+    # released, never when a calendar page
+    # turns.
+    if payer_owed is None:
+        payer_owed = _payer_owed()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps({"day": day, "counts": counts, "charged": charged,
                                  "released": keep, "fresh": fresh,
-                                 "broker_paid": broker_paid}) + "\n")
+                                 "broker_paid": broker_paid,
+                                 "payer_owed": payer_owed}) + "\n")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -1099,7 +1198,9 @@ def _charge_broker_admission(do: str, op: str, fingerprint: str,
         charged[op] = day
         paid = _broker_paid(day)
         paid[op] = f"{day}:{fingerprint}:{principal or ''}"
-        _write_caps(day, counts, charged, broker_paid=paid)
+        owed = _payer_owed()
+        owed[op] = f"{fingerprint}:{principal or ''}"
+        _write_caps(day, counts, charged, broker_paid=paid, payer_owed=owed)
     return True
 
 
@@ -1144,7 +1245,11 @@ def _charge_fresh_admission(do: str, op: str, rejections: int | None = None,
             # retry reads this debit — never a
             # stranger's — as its payment.
             paid[op] = f"{day}:{fingerprint}:{principal or ''}"
-        _write_caps(day, counts, charged, fresh=fresh, broker_paid=paid)
+        owed = _payer_owed()
+        if fingerprint is not None:
+            owed[op] = f"{fingerprint}:{principal or ''}"
+        _write_caps(day, counts, charged, fresh=fresh, broker_paid=paid,
+                    payer_owed=owed)
     return True
 
 
@@ -1179,8 +1284,10 @@ def _release_admission(do: str, op: str) -> bool:
         fresh.pop(op, None)
         paid = _broker_paid(day)
         paid.pop(op, None)
+        owed = _payer_owed()
+        owed.pop(op, None)
         _write_caps(day, counts, charged, released={op: day}, fresh=fresh,
-                    broker_paid=paid)
+                    broker_paid=paid, payer_owed=owed)
     return True
 
 

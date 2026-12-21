@@ -6267,6 +6267,21 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             back is not None and back.get("state") == "open")
                     if reopened:
                         _forget_issues()
+                        # The corrective reopen stands
+                        # confirmed by the reply or the
+                        # readback above: record its
+                        # completion now, as every
+                        # confirmed reopen does,
+                        # whatever the attribution
+                        # below decides — a return or
+                        # a further repair must not
+                        # leave a write this hand made
+                        # out of the ledger.
+                        _record("reopen-issue", repo, False, number,
+                                url=((reopened_reply.get("html_url")
+                                      if isinstance(reopened_reply, dict) else None)
+                                     or (back.get("html_url")
+                                         if isinstance(back, dict) else None)))
                         # Landing is not attribution:
                         # an operator who reopened
                         # and reclosed after the
@@ -6609,6 +6624,18 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                                     and back.get("state") == "open")
                             if reopened:
                                 _forget_issues()
+                                # The corrective reopen
+                                # stands confirmed:
+                                # record its completion
+                                # now, as every confirmed
+                                # reopen does, whatever
+                                # the attribution below
+                                # decides.
+                                _record("reopen-issue", repo, False, number,
+                                        url=((reopened_reply.get("html_url")
+                                              if isinstance(reopened_reply, dict) else None)
+                                             or (back.get("html_url")
+                                                 if isinstance(back, dict) else None)))
                                 # Attribute the
                                 # corrective reopen
                                 # against this close's

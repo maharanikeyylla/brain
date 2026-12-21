@@ -3386,14 +3386,15 @@ class IssueTest(Scratch):
         # answers a PATCH this hand sent.
         sent_reopens = [p for p in patches if p.get("state") == "open"]
         recorded_reopens = [r for r in ledger() if r["verb"] == "reopen-issue"]
-        # Six reopens were sent; the last rung's
-        # reopen hands off unconfirmed before its
-        # record, so five rows stand. The
+        # Six reopens were sent and six stand
+        # confirmed: every confirmed corrective
+        # reopen records its completion, the
+        # handoff rung included. The
         # budget-skipped rung adds none: the
         # operator's reopen its fallback read
         # shows is not a write this hand made.
         self.assertEqual(len(sent_reopens), 6, patches)
-        self.assertEqual(len(recorded_reopens), 5,
+        self.assertEqual(len(recorded_reopens), 6,
                          (recorded_reopens, patches, out, box))
         # The skipped rung answers a distinct
         # budget-exhausted result, not a

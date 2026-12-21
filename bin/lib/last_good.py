@@ -197,6 +197,7 @@ def _preserve_admission_proof(state: Path) -> None:
     charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
     caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
     caps_paid = caps.get("broker_paid") if isinstance(caps.get("broker_paid"), dict) else {}
+    caps_owed = caps.get("payer_owed") if isinstance(caps.get("payer_owed"), dict) else {}
     caps_released = caps.get("released") if isinstance(caps.get("released"), dict) else {}
     proof = _read(proof_path) or {}
     proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
@@ -205,6 +206,8 @@ def _preserve_admission_proof(state: Path) -> None:
     proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
     proof_paid = proof.get("broker_paid") if isinstance(proof.get("broker_paid"), dict) else {}
     proof_paid = {str(k): str(v) for k, v in proof_paid.items() if isinstance(v, str)}
+    proof_owed = proof.get("payer_owed") if isinstance(proof.get("payer_owed"), dict) else {}
+    proof_owed = {str(k): str(v) for k, v in proof_owed.items() if isinstance(v, str)}
     proof_released = proof.get("released") if isinstance(proof.get("released"), dict) else {}
     proof_released = {str(k): str(v) for k, v in proof_released.items() if isinstance(v, str)}
     for op, day in charged.items():
@@ -216,6 +219,9 @@ def _preserve_admission_proof(state: Path) -> None:
     for op, binding in caps_paid.items():
         if isinstance(binding, str):
             proof_paid[str(op)] = binding
+    for op, binding in caps_owed.items():
+        if isinstance(binding, str):
+            proof_owed[str(op)] = binding
     for op, day in caps_released.items():
         if isinstance(day, str):
             proof_released[str(op)] = day
@@ -236,9 +242,15 @@ def _preserve_admission_proof(state: Path) -> None:
                    if proof_released.get(op) != b.split(":", 1)[0]}
     proof_paid = {op: b for op, b in proof_paid.items()
                   if proof_released.get(op) != b.split(":", 1)[0]}
-    if proof_charged or proof_fresh or proof_paid or proof_released:
+    # A released operation's payer obligation
+    # drops with its proof: the slot came
+    # back, so no transfer is owed its payer.
+    proof_owed = {op: b for op, b in proof_owed.items()
+                  if op not in proof_released}
+    if proof_charged or proof_fresh or proof_paid or proof_released or proof_owed:
         _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh,
-                            "broker_paid": proof_paid, "released": proof_released})
+                            "broker_paid": proof_paid, "released": proof_released,
+                            "payer_owed": proof_owed})
 
 
 def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
