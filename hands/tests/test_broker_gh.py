@@ -1774,6 +1774,12 @@ class GhDoOpenIssueTest(GhCase):
                                   side_effect=subprocess.TimeoutExpired("gh", 300)), \
                 mock.patch.object(broker.tick, "_reconciled_create",
                                   side_effect=lambda *a: next(reads)):
+            # An inherited DRY_RUN would answer
+            # the create as a dry-run success
+            # before the mocked send is reached,
+            # so the timeout under test would
+            # never happen.
+            os.environ.pop("DRY_RUN", None)
             out = broker.do({"do": "open_issue", "repo": "tiny-terminal/brain",
                              "title": "t", "text": "b", "op": op},
                             {"principal": "workflow-b"})
