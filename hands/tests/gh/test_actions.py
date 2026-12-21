@@ -4566,6 +4566,8 @@ class IssueTest(Scratch):
                              restore_prescan_raced=False,
                              comp_reply_retitled=False,
                              comp_raced=False,
+                             comp_restore_retitled_during_prescan=False,
+                             comp_restore_raced=False,
                              comp_retitled_during_scan=False,
                              comp_reply_unconfirmed=False,
                              stamp_reopen_dup=False,
@@ -5088,7 +5090,12 @@ class IssueTest(Scratch):
                     return False
                 box.update(state="open",
                            updated_at="2026-12-16T12:08:00Z",
-                           closed_at=None, comp_reopen_seen=True)
+                           closed_at=None, comp_reopen_seen=True,
+                           events_at_comp_reopen=len(
+                               [s for s in self.gh.seen
+                                if s.method == "GET"
+                                and s.path
+                                == "/repos/tiny-terminal/brain/issues/41/events"]))
                 return True
 
             self.gh.route(
@@ -5189,6 +5196,90 @@ class IssueTest(Scratch):
                         {"event": "closed",
                          "created_at": "2026-12-16T12:09:00Z"}],
                     when=lambda seen: box.get("maint_restore_seen"))
+            if comp_restore_retitled_during_prescan:
+                # The maintainer retitles the
+                # reopened issue during the
+                # restore's prescan — the second
+                # events read after the
+                # compensating reopen (the
+                # attribution scan is the
+                # first). The scan retains only
+                # closed and reopened events, so
+                # only a witness re-read after
+                # it can refuse the close.
+                def prescan_retitled(seen):
+                    if (not box.get("comp_reopen_seen")
+                            or box.get("maint_restore_seen")):
+                        return False
+                    reads = [s for s in self.gh.seen
+                             if s.method == "GET"
+                             and s.path
+                             == "/repos/tiny-terminal/brain/issues/41/events"]
+                    return len(reads) >= box.get(
+                        "events_at_comp_reopen", 0) + 2
+
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("open", "2026-12-16T12:08:30Z", None),
+                         title="retitled again during the prescan"),
+                    when=prescan_retitled)
+            if comp_restore_raced:
+                # The maintainer closes and
+                # reopens (12:08:30, 12:08:45)
+                # after the restore's prescan
+                # and before its close PATCH
+                # lands at 12:09, so the close
+                # closes their newer open
+                # state: only the post-close
+                # scan can see the intervening
+                # reopen, and their open state
+                # is owed a repair reopen.
+                raced_events = restore_events + [
+                    {"event": "reopened",
+                     "created_at": "2026-12-16T12:07:30Z"},
+                    {"event": "closed",
+                     "created_at": "2026-12-16T12:07:45Z"},
+                    {"event": "reopened",
+                     "created_at": "2026-12-16T12:08:00Z"},
+                    {"event": "closed",
+                     "created_at": "2026-12-16T12:08:30Z"},
+                    {"event": "reopened",
+                     "created_at": "2026-12-16T12:08:45Z"},
+                    {"event": "closed",
+                     "created_at": "2026-12-16T12:09:00Z"}]
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41/events",
+                    raced_events,
+                    when=lambda seen: box.get("maint_restore_seen")
+                    and not box.get("comp_repair_seen"))
+
+                def comp_repair_lands(seen):
+                    if (seen.json().get("state") != "open"
+                            or not box.get("maint_restore_seen")):
+                        return False
+                    if box.get("comp_repair_seen"):
+                        return False
+                    box.update(state="open",
+                               updated_at="2026-12-16T12:10:00Z",
+                               closed_at=None, comp_repair_seen=True)
+                    return True
+
+                self.gh.route(
+                    "PATCH", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("open", "2026-12-16T12:10:00Z", None),
+                         title="retitled by a maintainer"),
+                    when=comp_repair_lands)
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("open", "2026-12-16T12:10:00Z", None),
+                         title="retitled by a maintainer"),
+                    when=lambda seen: box.get("comp_repair_seen"))
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41/events",
+                    raced_events + [
+                        {"event": "reopened",
+                         "created_at": "2026-12-16T12:10:00Z"}],
+                    when=lambda seen: box.get("comp_repair_seen"))
         return box
 
     def _corrective_close(self):
@@ -5718,6 +5809,49 @@ class IssueTest(Scratch):
             (out["operator_handoff"], out.get("restore_failed"),
              out["target_state"]),
             (True, True, "closed"))
+
+    def test_a_retitle_during_the_restore_prescan_refuses_the_close(self):
+        # The compensating reopen reversed a
+        # maintainer reclose, so their closure
+        # is owed a restore — but the
+        # maintainer retitles the reopened
+        # issue during the restore's prescan,
+        # which retains only closed and
+        # reopened events. The witness is
+        # re-read after the prescan, and the
+        # retitled issue is handed off open
+        # instead of closed by number.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_retitled_during_prescan=True)
+        out = self._corrective_close()
+        self.assertIn("comp_reopen_seen", box)
+        self.assertNotIn("maint_restore_seen", box)
+        self.assertEqual(box["state"], "open")
+        self.assertEqual(out["target_state"], "open")
+
+    def test_a_restore_close_over_a_newer_open_state_is_repaired(self):
+        # The maintainer closes and reopens
+        # after the restore's prescan and
+        # before its close PATCH, so the
+        # restore closes their newer open
+        # state. The post-close scan sees the
+        # intervening reopen: the close is
+        # attributed as an overwrite, their
+        # open state is reopened once, and
+        # the issue is handed off open —
+        # never claimed restored on a close
+        # that closed over the maintainer.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True)
+        out = self._corrective_close()
+        self.assertIn("maint_restore_seen", box)
+        self.assertIn("comp_repair_seen", box)
+        self.assertEqual(box["state"], "open")
+        self.assertEqual(out["target_state"], "open")
 
     def test_a_retitle_during_the_compensation_scan_refuses_the_reopen(self):
         # The maintainer retitles the closed

@@ -827,6 +827,28 @@ class GhDoOpenIssueTest(GhCase):
         caps = json.loads(caps_path.read_text())
         self.assertEqual(caps["counts"]["open_issue"], 2)
 
+    def test_a_stale_claim_releases_the_slot_this_request_debited(self):
+        # The hand's claim refuses every
+        # dispatch as a stale charge: it sent
+        # nothing, so the day must not keep
+        # two debits for zero POSTs. The
+        # admission this request debited is
+        # released before the fresh charge
+        # that pays for the retry, and one
+        # slot stands for the send that never
+        # happened.
+        stale = {"status": "ok", "result": {"open_not_sent": True,
+                                            "stale_charge": True, "rejections": 0,
+                                            "repo": "tiny-terminal/brain"}}
+        self.start(MIND_ISSUES_PER_DAY="5", env={"FAKE_GH_OUT_OPEN_ISSUE": json.dumps(stale)})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b"})
+        self.assertEqual(code, 500, out)
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertGreaterEqual(len(sent), 2)
+        caps = json.loads((self.root / "state" / "tick" / "caps.json").read_text())
+        self.assertEqual(caps["counts"]["open_issue"], 1)
+
     def test_a_retry_whose_create_already_opened_answers_the_issue(self):
         # Reconciliation finds the create already
         # opened: the retry answers that issue, sends

@@ -883,7 +883,8 @@ def do(body: Json, entry: Json) -> Json:
                     # paid for earns another.
                     bound_rejections = landed.get("rejections") if isinstance(landed, dict) \
                         and isinstance(landed.get("rejections"), int) else None
-                    tick._charge_fresh_admission(verb, create_op, bound_rejections)
+                    admission_debited = tick._charge_fresh_admission(
+                        verb, create_op, bound_rejections)
                     if bound_rejections is not None:
                         # The claim re-validates the
                         # count this charge was bound
@@ -985,10 +986,20 @@ def do(body: Json, entry: Json) -> Json:
         # proven count and dispatch again under
         # that binding; at a spent cap the retry
         # reconciles read-only instead, and the
-        # spent allowance answers below.
+        # spent allowance answers below. A slot
+        # this request debited paid for no send —
+        # the claim refused it unsent — so it is
+        # released before the fresh charge: one
+        # POST costs one slot, and a send that
+        # does not happen keeps none. A charge
+        # that already stood before this request
+        # is not this request's to release.
         proven = result_now.get("rejections") if isinstance(result_now.get("rejections"), int) else None
+        if admission_debited:
+            tick._release_admission(verb, create_op)
+            admission_debited = False
         try:
-            tick._charge_fresh_admission(verb, create_op, proven)
+            admission_debited = tick._charge_fresh_admission(verb, create_op, proven)
         except ValueError as exc:
             spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}

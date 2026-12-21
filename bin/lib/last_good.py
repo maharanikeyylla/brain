@@ -151,6 +151,49 @@ def _admission(item: dict) -> str:
     return f"{item.get('tick')}:{item.get('n', 0)}"
 
 
+def _preserve_admission_proof(state: Path) -> None:
+    """Copy every caps charge and fresh-charge
+    binding into admission-proof.json, where the
+    older caps writer cannot replace them: the
+    older writer rewrites the shared caps file
+    without the per-operation charges, and a
+    same-day forward deployment must still find
+    the slot each create paid for. The queue's
+    `counted` flag is no substitute — its
+    checkpoint can precede the actual debit — so
+    only charges the caps file itself records
+    are copied. Every caps charge is copied, not
+    only the fenced queue creates': a direct
+    Broker create debits the shared cap without
+    ever standing in the queue, and its
+    operation binding alone does not prove
+    payment — a retry that still needs to send
+    would pay again or be refused at the cap.
+    The fresh-charge binding rides beside the
+    charge: a create that already paid for its
+    next send after a rejection is bound to that
+    rejection count, and the charge date alone
+    would leave the forward tick debiting the
+    retry twice or denying it at the cap."""
+    proof_path = state / "tick" / "admission-proof.json"
+    caps = _read(state / "tick" / "caps.json") or {}
+    charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
+    caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
+    proof = _read(proof_path) or {}
+    proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
+    proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
+    proof_fresh = proof.get("fresh") if isinstance(proof.get("fresh"), dict) else {}
+    proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
+    for op, day in charged.items():
+        if isinstance(day, str):
+            proof_charged[str(op)] = day
+    for op, binding in caps_fresh.items():
+        if isinstance(binding, str):
+            proof_fresh[str(op)] = binding
+    if proof_charged or proof_fresh:
+        _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh})
+
+
 def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     """Merge the deferred queue once, as the current tick's
     `_load_deferred` + `_save_deferred` would, and save the
@@ -168,6 +211,18 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
     fenced_path = state / "tick" / "deferred-fenced.json"
     orphan_path = state / "tick" / "terminal-orphans.json"
     if not shared_path.exists() and not fenced_path.exists() and not orphan_path.exists():
+        # No queue stands to repair, but a
+        # direct Broker create charges the
+        # shared cap without ever creating
+        # these files: its admission proof
+        # is still owed before the older
+        # tick boots, or the older caps
+        # writer erases the payment.
+        try:
+            _preserve_admission_proof(state)
+        except OSError as exc:
+            return False, (f"the deferred queue could not be repaired ({type(exc).__name__}); "
+                           "the older tick stays stopped")
         return True, ""
     try:
         fenced_raw = _read_queue(fenced_path)
@@ -281,46 +336,8 @@ def _repair_deferred_queue(state: Path) -> tuple[bool, str]:
             move_fenced(item, {**item, "fenced": True})
             continue
         queued.append(item)
-    # The admission-charge proof for every charged
-    # create rides in its own file: the older
-    # writer rewrites the shared caps file without
-    # the per-operation charges, and a same-day
-    # forward deployment must still find the slot
-    # this create paid for. The queue's `counted`
-    # flag is no substitute — its checkpoint can
-    # precede the actual debit — so only charges
-    # the caps file itself records are copied.
-    # Every caps charge is copied, not only the
-    # fenced queue creates': a direct Broker
-    # create debits the shared cap without ever
-    # standing in the queue, and its operation
-    # binding alone does not prove payment — a
-    # retry that still needs to send would pay
-    # again or be refused at the cap.
-    proof_path = state / "tick" / "admission-proof.json"
-    caps = _read(state / "tick" / "caps.json") or {}
-    charged = caps.get("charged") if isinstance(caps.get("charged"), dict) else {}
-    # The fresh-charge binding rides beside the
-    # charge: a create that already paid for its
-    # next send after a rejection is bound to that
-    # rejection count, and the charge date alone
-    # would leave the forward tick debiting the
-    # retry twice or denying it at the cap.
-    caps_fresh = caps.get("fresh") if isinstance(caps.get("fresh"), dict) else {}
-    proof = _read(proof_path) or {}
-    proof_charged = proof.get("charged") if isinstance(proof.get("charged"), dict) else {}
-    proof_charged = {str(k): str(v) for k, v in proof_charged.items() if isinstance(v, str)}
-    proof_fresh = proof.get("fresh") if isinstance(proof.get("fresh"), dict) else {}
-    proof_fresh = {str(k): str(v) for k, v in proof_fresh.items() if isinstance(v, str)}
-    for op, day in charged.items():
-        if isinstance(day, str):
-            proof_charged[str(op)] = day
-    for op, binding in caps_fresh.items():
-        if isinstance(binding, str):
-            proof_fresh[str(op)] = binding
     try:
-        if proof_charged or proof_fresh:
-            _write(proof_path, {"charged": proof_charged, "fresh": proof_fresh})
+        _preserve_admission_proof(state)
         # The fenced file lands first: a stop between the
         # writes leaves the shared copies beside the fenced
         # records that merge them away, never a record in
