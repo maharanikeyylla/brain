@@ -1414,6 +1414,64 @@ class GhDoOpenIssueTest(GhCase):
         admissions = json.loads(admissions_path.read_text())
         self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
 
+    def test_a_create_landing_mid_dispatch_does_not_transfer_to_the_undispatched_payer(self):
+        # The race the landed replay cannot see:
+        # B paid for a retry of A's create and
+        # B's transfer stands provisional, B
+        # never dispatched. B's retry reads the
+        # create before it lands, a concurrent
+        # tick lands it, and B's hand answers
+        # already_opened without sending a POST.
+        # That success proves a landing, never
+        # B's dispatch: the transfer binds to
+        # evidence of B's own dispatch, and the
+        # landed issue answers only A, on /do
+        # and /gh alike.
+        import hashlib
+        op = "abababababababab"
+        already = json.dumps({"status": "ok", "result": {
+            "opened_issue": "tiny-terminal/brain", "number": 41,
+            "html_url": "u41", "title": "t", "already_opened": True}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_OPEN_ISSUE": already})
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        import datetime as dt
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        fingerprint = hashlib.sha256(
+            f"tiny-terminal/brain\0t".encode()).hexdigest()[:32]
+        caps = {"day": day, "counts": {"open_issue": 1},
+                "charged": {op: day},
+                "broker_paid": {op: f"{day}:{fingerprint}:workflow-b"},
+                "payer_owed": {op: f"{fingerprint}:workflow-b"}}
+        caps_path.write_text(json.dumps(caps))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-a")
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        self.assertEqual(out["status"], "refused", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        caps = json.loads(caps_path.read_text())
+        self.assertNotEqual(caps.get("payer_sent", {}).get(op),
+                            f"{fingerprint}:workflow-b", caps.get("payer_sent"))
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain",
+                                           "title": "t", "body": "b", "op": op},
+                            tool=self.as_tool("workflow-b"))
+        self.assertEqual(out["status"], "refused", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-a"))
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        answered = out["result"].get("result") or out["result"]
+        self.assertEqual(answered["number"], 41)
+        caps = json.loads(caps_path.read_text())
+        self.assertNotIn(op, caps.get("payer_owed", {}), caps.get("payer_owed"))
+
     def test_a_refused_debit_keeps_a_standing_admission_it_did_not_create(self):
         # A standing admission names workflow A
         # for a known unsent create. A beat

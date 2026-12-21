@@ -740,34 +740,68 @@ def _transfer_owed(op: str, repo: Any, title: Any, principal: Any) -> bool:
     return payer is not None and payer == (principal or "")
 
 
+def _payer_dispatch_proven(op: str, repo: Any, title: Any) -> bool:
+    """Whether the dispatch evidence names the
+    payer a debit proof stands for OP's words
+    as having sent a dispatch that reached
+    GitHub: the payer's own send, proven by
+    the record its dispatch left, never by a
+    landing some other workflow's send made."""
+    fingerprint = _admission_fingerprint(repo, title)
+    payer = tick._broker_admission_payer(op, fingerprint, today_only=False)
+    return payer is not None and tick._payer_dispatched(op, fingerprint, payer)
+
+
 def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
                              out: Json, rejections_before: int) -> bool:
     """Whether a dispatch proves its send
-    reached GitHub: the issue landed, the
-    hand cannot tell whether GitHub accepted
-    it, or the ledger's rejection count
-    advanced past the count the dispatch
-    started from. A hand that proves it sent
-    nothing — refused before any POST, or
-    open_not_sent — reaches nothing, and an
-    unreadable ledger proves neither way, so
-    the transfer stays provisional and the
+    reached GitHub: the issue landed by this
+    dispatch's own POST, the hand cannot tell
+    whether GitHub accepted it, or the
+    ledger's rejection count advanced past
+    the count the dispatch started from. A
+    hand that proves it sent nothing —
+    refused before any POST, or open_not_sent
+    — reaches nothing, and an unreadable
+    ledger proves neither way, so the
+    transfer stays provisional and the
     payer's obligation stands for the send
-    its charge already paid for."""
+    its charge already paid for. A success
+    that reconciled a create already opened
+    proves a landing, never this dispatch's
+    POST: the create can land between the
+    broker's lookup and the hand's
+    reconciliation, sent by a concurrent
+    tick, while this dispatch's hand sends
+    nothing — so an already-opened answer
+    counts only on evidence of the payer's
+    own dispatch."""
     result = out.get("result") if isinstance(out.get("result"), dict) else out
     if code == 0 and isinstance(result, dict):
         if result.get("open_not_sent"):
             return False
-        # A completed create call that does not
-        # prove itself unsent either posted or
-        # reconciled the posting: the hand
-        # answers a create it sent nothing for
-        # as open_not_sent, never as a success.
+        if result.get("already_opened"):
+            return _payer_dispatch_proven(op, repo, title)
+        # A completed create call that neither
+        # proves itself unsent nor reconciles an
+        # earlier opening posted itself: the
+        # hand answers a create it sent nothing
+        # for as open_not_sent or already_opened,
+        # never as a fresh success.
         return True
     fresh = tick._reconciled_create(op, repo, title)
     if not isinstance(fresh, dict):
         return False
-    if fresh.get("status") == "ok" or fresh.get("uncertain"):
+    if fresh.get("status") == "ok":
+        # The hand failed, yet the create
+        # stands opened: a landing this
+        # dispatch did not post — its own POST
+        # would have answered success or
+        # uncertainty — so it proves the
+        # payer's dispatch only on the payer's
+        # own dispatch evidence, as above.
+        return _payer_dispatch_proven(op, repo, title)
+    if fresh.get("uncertain"):
         return True
     rejections = fresh.get("rejections")
     return type(rejections) is int and rejections > rejections_before
@@ -1342,6 +1376,9 @@ def do(body: Json, entry: Json) -> Json:
     reached_github = create_op is not None and _dispatch_reached_github(
         create_op, hand_body.get("repo"), hand_body.get("title"),
         code, out, rejections_before)
+    dispatched_result = out.get("result") if isinstance(out.get("result"), dict) else out
+    reconciled_landed = code == 0 and isinstance(dispatched_result, dict) \
+        and bool(dispatched_result.get("already_opened"))
     if transfer_pending and reached_github:
         # The payer's send reached GitHub, so
         # the provisional transfer completes:
@@ -1361,11 +1398,15 @@ def do(body: Json, entry: Json) -> Json:
         _record_admission(create_op, hand_body.get("repo"),
                           hand_body.get("title"), entry.get("principal"),
                           transfer=True)
-    elif reached_github:
+    elif reached_github or reconciled_landed:
         # The recorded owner's own send reached
-        # GitHub: a payer obligation whose send
+        # GitHub, or the dispatch reconciled a
+        # create a concurrent send landed while
+        # it ran: a payer obligation whose send
         # never dispatched is spent with the
-        # landed create it can no longer send.
+        # landed create it can no longer send,
+        # and a payer whose own dispatch stands
+        # proven completes its transfer here.
         _complete_paid_transfer(create_op, hand_body.get("repo"),
                                 hand_body.get("title"),
                                 entry.get("principal"), landed=True)
@@ -1375,7 +1416,8 @@ def do(body: Json, entry: Json) -> Json:
         if isinstance(result_now, dict) and result_now.get("number") is not None \
                 and not _replay_owner_ok(create_op, hand_body.get("repo"),
                                          hand_body.get("title"),
-                                         entry.get("principal")):
+                                         entry.get("principal"),
+                                         landed=bool(result_now.get("already_opened"))):
             # The dispatch reconciled a landed
             # issue for a caller the admission
             # does not name: its number and URL
@@ -2954,6 +2996,9 @@ def gh(body: Json, entry: Json) -> Json:
         gh_reached = gh_identity is not None and _dispatch_reached_github(
             gh_identity, args.get("repo"), args.get("title"),
             gh_code, gh_out, gh_rejections_before)
+        gh_result = gh_out.get("result") if isinstance(gh_out.get("result"), dict) else gh_out
+        gh_reconciled_landed = gh_code == 0 and isinstance(gh_result, dict) \
+            and bool(gh_result.get("already_opened"))
         if gh_transfer_pending and gh_reached:
             tick._mark_payer_sent(
                 gh_identity, _admission_fingerprint(
@@ -2962,10 +3007,26 @@ def gh(body: Json, entry: Json) -> Json:
             _record_admission(gh_identity, args.get("repo"),
                               args.get("title"), entry.get("principal"),
                               transfer=True)
-        elif gh_reached and verb == "open-issue":
+        elif (gh_reached or gh_reconciled_landed) and verb == "open-issue":
             _complete_paid_transfer(gh_identity, args.get("repo"),
                                     args.get("title"),
                                     entry.get("principal"), landed=True)
+        if verb == "open-issue" and gh_identity is not None and gh_reconciled_landed \
+                and isinstance(gh_result, dict) and gh_result.get("number") is not None \
+                and not _replay_owner_ok(gh_identity, args.get("repo"),
+                                         args.get("title"),
+                                         entry.get("principal"), landed=True):
+            # The create landed between the
+            # pre-dispatch read and the hand's
+            # reconciliation, sent by another
+            # workflow: its number and URL answer
+            # only the admitting workflow, as the
+            # pre-dispatch read answers a create
+            # already landed before dispatch.
+            raise Refused("that op's create answers only the workflow "
+                          "that admitted it: naming another workflow's "
+                          "op and title is not ownership — reconcile a "
+                          "create you sent under the job that sent it")
         answer = _hand_answer(gh_code, gh_out, entry)
         if verb == "create-outcome" and answer["status"] == "ok":
             hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}
