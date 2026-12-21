@@ -1737,6 +1737,73 @@ class IssueTest(Scratch):
         self.assertNotIn("open_not_sent", out)
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
+    def test_an_unsent_send_claim_earns_no_dispatch_evidence(self):
+        # The sending row is claimed immediately
+        # before the POST, but a sender that stops
+        # between the claim and the POST sent
+        # nothing: its payer-tagged marker prevents
+        # a duplicate, yet it is not evidence any
+        # dispatch reached GitHub. A read-only
+        # retry and the create-outcome read both
+        # stay uncertain without naming that payer
+        # as dispatch evidence, so no ownership
+        # transfer can complete on an unsent claim.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565660"
+        intent = actions._record_intent(repo, False, "crash", op)
+        claim, _ = actions._claim_create_send(repo, False, "crash", op,
+                                              intent_rowid=intent,
+                                              payer="workflow-b")
+        self.assertEqual(claim, "send")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": op, "reconcile_only": True})
+        self.assertTrue(out["open_uncertain"], out)
+        self.assertNotIn("dispatch_payer", out)
+        outcome = actions.create_outcome({"repo": repo, "nonce": op, "title": "crash"})
+        self.assertEqual(outcome["outcome"], "uncertain")
+        self.assertNotIn("dispatch_payer", outcome)
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
+    def test_a_guard_refused_reconciliation_records_the_sending_payer(self):
+        # The earlier POST landed but its completion
+        # record was lost, and the guard now refuses
+        # the draft: the read-only reconciliation
+        # finds the landed issue by its operation
+        # mark, and the completion it writes must
+        # name the payer the standing sending row
+        # records — the landed issue corroborates
+        # that dispatch, and a completion without
+        # the payer would strand the payer's
+        # transfer behind the sending row it
+        # replaces.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565661"
+        intent = actions._record_intent(repo, False, "crash", op)
+        claim, _ = actions._claim_create_send(repo, False, "crash", op,
+                                              intent_rowid=intent,
+                                              payer="workflow-b")
+        self.assertEqual(claim, "send")
+        mark = actions._op_mark(op, "crash")
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues",
+                      [{"number": 41, "title": "crash", "state": "open",
+                        "created_at": "2026-09-14T07:00:00Z",
+                        "html_url": "https://github.com/tiny-terminal/brain/issues/41",
+                        "body": f"steps.\n\n{mark}"}])
+        refusing = mock.Mock(return_value=SimpleNamespace(
+            kind="refuse", reason="the words are refused now", rewrite=True,
+            field="body", hold_id=None))
+        with mock.patch.object(actions, "check_fields", refusing):
+            out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                      "op": op})
+        self.assertEqual((out["number"], out["already_opened"]), (41, True))
+        state, recorded = actions._recorded_create(repo, op, "crash")
+        self.assertEqual(state, "opened")
+        self.assertEqual(recorded.get("dispatch_payer"), "workflow-b")
+        outcome = actions.create_outcome({"repo": repo, "nonce": op, "title": "crash"})
+        self.assertEqual(outcome.get("dispatch_payer"), "workflow-b")
+        self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
+
     def _ambiguous_refused_retry(self, op, listing):
         # One raw draft published under two
         # admitted titles, both sends standing

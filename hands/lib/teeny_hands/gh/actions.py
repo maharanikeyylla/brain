@@ -1456,13 +1456,23 @@ def _create_state(rows: list[Json]) -> tuple[str | None, Json]:
                     and row["detail"].get("intent_rowid") in intent_ids]
         # The standing sending row names the
         # payer whose dispatch claimed the
-        # POST attempt: beside `sending`, it
-        # is what tells a read-only uncertain
-        # answer whose attempt stands.
+        # POST attempt. The claim commits
+        # before the POST, so a sender that
+        # stopped between the two sent
+        # nothing: the row proves whose
+        # attempt stands (and bars a
+        # duplicate), never that a dispatch
+        # reached GitHub. It rides as
+        # `sending_payer`, apart from the
+        # `dispatch_payer` a completion row
+        # proves, and only corroboration —
+        # the landed issue a reconciliation
+        # finds — may promote it to dispatch
+        # evidence.
         payer = sendings[-1]["detail"].get("payer") if sendings else None
         return "uncertain", {"at": min(row["at"] for row in intents),
                              "sending": bool(sendings),
-                             **({"dispatch_payer": payer}
+                             **({"sending_payer": payer}
                                 if isinstance(payer, str) else {})}
     if settled_state is not None:
         return settled_state, {}
@@ -1790,11 +1800,32 @@ def _all_issues_by_creator(gh: GitHubApi, owner: str, name: str) -> list[Json]:
             raise hand.HandError("the issue listing did not end")
 
 
+def _payer_evidence(recorded: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """The payer a recorded create names, and
+    whether separate evidence already proves
+    its dispatch reached GitHub: a completion
+    row's `dispatch_payer` proves it, while a
+    standing sending row's `sending_payer`
+    names only whose attempt stands — the
+    claim commits before the POST, so an
+    unsent claim must not earn ownership.
+    The payer rides either way so a landed
+    issue this reconciliation finds can
+    corroborate the sending row and record
+    its payer on the completion."""
+    proven = recorded.get("dispatch_payer")
+    if isinstance(proven, str):
+        return proven, True
+    sending = recorded.get("sending_payer")
+    return (sending if isinstance(sending, str) else None), False
+
+
 def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
                                 identity: str, title: str, intent_at: float,
                                 sending: bool, external: bool,
                                 candidate_titles: Any = (),
-                                dispatch_payer: str | None = None) -> Json | None:
+                                dispatch_payer: str | None = None,
+                                payer_proven: bool = False) -> Json | None:
     """An intent with no completion: the POST may have
     landed and its record been lost. GitHub itself
     settles it before any second POST, by the operation
@@ -1829,16 +1860,23 @@ def _reconcile_uncertain_create(gh: GitHubApi, owner: str, name: str, repo: str,
     # attempt stands behind it: `sending` is
     # the marker a dispatch claims immediately
     # before its POST, so an answer with the
-    # marker standing follows a real attempt
-    # (whose payer the sending row names),
-    # while one without it is a read-only
-    # answer that sent nothing. A caller
-    # binding ownership to a send needs the
-    # two told apart.
+    # marker standing follows a claimed
+    # attempt, while one without it is a
+    # read-only answer that sent nothing. The
+    # claim alone is no dispatch evidence —
+    # a sender can stop between claiming and
+    # posting — so the answer names a
+    # `dispatch_payer` only when separate
+    # evidence (`payer_proven`, a completion
+    # row) already proves that payer's POST
+    # reached GitHub. An unproven sending
+    # payer still rides into the completion
+    # below when the listing corroborates it
+    # with the landed issue itself.
     uncertain: Json = {"open_uncertain": True, "repo": repo, "op": identity,
                        "post_attempted": bool(sending),
                        **({"dispatch_payer": dispatch_payer}
-                          if dispatch_payer is not None else {}),
+                          if payer_proven and dispatch_payer is not None else {}),
                        **({"external": True} if external else {})}
     try:
         listing = _all_issues_by_creator(gh, owner, name)
@@ -2192,10 +2230,12 @@ def _reconcile_refused_create(body: Mapping[str, Any], repo: str, owner: str, na
         return {"opened_issue": repo, "number": recorded.get("number"), "title": admitted,
                 "html_url": recorded.get("html_url"), "already_opened": True, **ext}
     if state == "uncertain":
+        payer, proven = _payer_evidence(recorded)
         return _reconcile_uncertain_create(
             gh, owner, name, repo, identity, admitted, recorded["at"],
             bool(recorded.get("sending")), external,
-            recorded.get("candidate_titles") or ())
+            recorded.get("candidate_titles") or (),
+            dispatch_payer=payer, payer_proven=proven)
     return None
 
 
@@ -2339,11 +2379,12 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                     "html_url": recorded.get("html_url"), "already_opened": True}
         proven_unsent = False
         if state == "uncertain":
+            payer, proven = _payer_evidence(recorded)
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
                 bool(recorded.get("sending")), False,
                 recorded.get("candidate_titles") or (),
-                recorded.get("dispatch_payer"))
+                dispatch_payer=payer, payer_proven=proven)
             if reconciled is not None:
                 return reconciled
             # No candidate and no sending marker: the
@@ -2462,9 +2503,10 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                     "html_url": claimed.get("html_url"), "already_opened": True,
                     **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
         if claim == "uncertain":
+            payer, proven = _payer_evidence(claimed)
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], claimed["at"], True, False,
-                dispatch_payer=claimed.get("dispatch_payer"))
+                dispatch_payer=payer, payer_proven=proven)
             if claimed.get("preparation_retire_failed"):
                 reconciled = {**reconciled, "preparation_retire_failed": True}
             return reconciled
@@ -2616,11 +2658,12 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                         "html_url": recorded.get("html_url"), "already_opened": True, "external": True}
             proven_unsent = False
             if state == "uncertain":
+                payer, proven = _payer_evidence(recorded)
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
                     bool(recorded.get("sending")), True,
                     recorded.get("candidate_titles") or (),
-                    recorded.get("dispatch_payer"))
+                    dispatch_payer=payer, payer_proven=proven)
                 if reconciled is not None:
                     return reconciled
                 # No candidate and no sending marker: the
@@ -2726,9 +2769,10 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                         "html_url": claimed.get("html_url"), "already_opened": True, "external": True,
                         **({"preparation_retire_failed": True} if claimed.get("preparation_retire_failed") else {})}
             if claim == "uncertain":
+                payer, proven = _payer_evidence(claimed)
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], claimed["at"], True, True,
-                    dispatch_payer=claimed.get("dispatch_payer"))
+                    dispatch_payer=payer, payer_proven=proven)
                 if claimed.get("preparation_retire_failed"):
                     reconciled = {**reconciled, "preparation_retire_failed": True}
                 return reconciled

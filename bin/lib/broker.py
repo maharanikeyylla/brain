@@ -752,13 +752,18 @@ def _payer_dispatch_evidenced(op: str, repo: Any, title: Any, payer: str) -> boo
     stands proven to have reached GitHub, by
     either durable record its dispatch left:
     the broker's own dispatch marker, or the
-    hand's payer-bound ledger evidence — the
-    sending row its claim wrote and the
-    completion its POST recorded, naming the
-    payer whose dispatch sent them. The hand
-    records its evidence before it answers,
-    so a broker interrupted between the
-    hand's completion and its own marker
+    hand's payer-bound completion — the
+    record its POST wrote, or the one a
+    reconciliation wrote on finding the
+    landed issue, naming the payer whose
+    dispatch sent it. A standing sending
+    row alone proves no dispatch: its claim
+    commits before the POST, so the hand
+    never surfaces its payer as evidence
+    until a landing corroborates it. The
+    hand records its evidence before it
+    answers, so a broker interrupted between
+    the hand's completion and its own marker
     still recovers the payer's transfer from
     the ledger; a landing another workflow's
     send made names that sender there, never
@@ -857,12 +862,12 @@ def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
         # this dispatch's hand failed before
         # sending anything. It proves this
         # dispatch reached GitHub only on the
-        # payer's own dispatch evidence — the
-        # sending row the hand's ledger names
-        # the payer on, or the broker marker
-        # that evidence already persisted —
-        # exactly as a landed create does
-        # above.
+        # payer's own dispatch evidence — a
+        # completion naming the payer, or the
+        # broker marker that evidence already
+        # persisted; a standing sending claim
+        # alone proves no POST — exactly as a
+        # landed create does above.
         return _payer_dispatch_proven(op, repo, title)
     rejections = fresh.get("rejections")
     return type(rejections) is int and rejections > rejections_before
