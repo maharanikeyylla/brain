@@ -508,6 +508,15 @@ def _recovery_bearing(path: str, body: dict) -> bool:
     did not name, principal or no principal."""
     if path != "/gh":
         return False
+    if body.get("verb") == "create-outcome":
+        # The ledger answer is scoped to the
+        # workflow that admitted the create:
+        # a boxed run without a registered
+        # principal would reach the broker
+        # bearer-only, indistinguishable from
+        # the mind, so the lookup is refused
+        # here like a recovery.
+        return True
     args = body.get("args")
     return isinstance(args, dict) and ("recovery_nonce" in args or args.get("reopen_owed") is True)
 
@@ -833,7 +842,7 @@ def _call(path: str, body: dict) -> dict:
             # destination as before.
             return {"status": "error", "client_error": "not_sent",
                     "error": "this run holds no registered broker principal, so its "
-                             "recovery call was not sent; checkpoint again on a run "
+                             "principal-scoped call was not sent; run it again on a run "
                              "whose principal registers"}
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     tool, tool_token = os.environ.get("TEENY_BOX"), os.environ.get("TEENY_BOX_TOKEN")

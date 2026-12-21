@@ -2391,12 +2391,20 @@ def open_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) ->
                     "html_url": recorded.get("html_url"), "already_opened": True}
         proven_unsent = False
         if state == "uncertain":
-            payer, proven = _payer_evidence(recorded)
+            # The historical payer evidence rides
+            # apart: it names the earlier attempt
+            # for reconciliation, never this
+            # request's payer — an intent-only
+            # record proves no payer, and the
+            # send this call may claim below must
+            # record the payer that actually pays
+            # for it.
+            hist_payer, proven = _payer_evidence(recorded)
             reconciled = _reconcile_uncertain_create(
                 gh, owner, name, repo, identity, fields["title"], recorded["at"],
                 bool(recorded.get("sending")), False,
                 recorded.get("candidate_titles") or (),
-                dispatch_payer=payer, payer_proven=proven)
+                dispatch_payer=hist_payer, payer_proven=proven)
             if reconciled is not None:
                 return reconciled
             # No candidate and no sending marker: the
@@ -2671,12 +2679,16 @@ def _open_external_issue(body: Mapping[str, Any], owner: str, name: str, gh: Git
                         "html_url": recorded.get("html_url"), "already_opened": True, "external": True}
             proven_unsent = False
             if state == "uncertain":
-                payer, proven = _payer_evidence(recorded)
+                # As on the own-repo path: the
+                # historical evidence rides apart
+                # from this request's payer, whose
+                # send the claim below records.
+                hist_payer, proven = _payer_evidence(recorded)
                 reconciled = _reconcile_uncertain_create(
                     gh, owner, name, repo, identity, fields["title"], recorded["at"],
                     bool(recorded.get("sending")), True,
                     recorded.get("candidate_titles") or (),
-                    dispatch_payer=payer, payer_proven=proven)
+                    dispatch_payer=hist_payer, payer_proven=proven)
                 if reconciled is not None:
                     return reconciled
                 # No candidate and no sending marker: the

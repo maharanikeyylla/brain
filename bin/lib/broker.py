@@ -590,6 +590,15 @@ def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = Tru
         op, _admission_fingerprint(repo, title), today_only=today_only)
 
 
+#: A tool identity was presented but could not be
+#: verified: distinct from None, the mind's
+#: bearer-only request carrying no tool identity.
+#: The shared bearer authenticates boxed tools
+#: too, so an unverified identity must never
+#: inherit the mind's ownership answers.
+_UNVERIFIED_PRINCIPAL = "!unverified"
+
+
 def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
                       *, transfer: bool = False) -> bool:
     """Persist the admission binding; False when it
@@ -620,6 +629,12 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
     padded retry must not save the padding
     and refuse the next identical retry as
     a different create."""
+    if principal == _UNVERIFIED_PRINCIPAL:
+        # An unverified tool identity earns no
+        # admission: recording it would let the
+        # same unverified caller answer its own
+        # create-outcome as owner.
+        return False
     path = _admissions_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -675,6 +690,8 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any,
     then discharges a payer obligation whose
     send never dispatched, whose paid send
     the landed create has mooted."""
+    if principal == _UNVERIFIED_PRINCIPAL:
+        return False
     binding = _admission_binding(op, repo, title)
     if binding is None:
         return False
@@ -737,6 +754,8 @@ def _transfer_owed(op: str, repo: Any, title: Any, principal: Any) -> bool:
     paid for a send the hand then refused
     before any POST takes nothing from the
     workflow that admitted the create."""
+    if principal == _UNVERIFIED_PRINCIPAL:
+        return False
     binding = _admission_binding(op, repo, title)
     if binding is None:
         return False
@@ -745,6 +764,28 @@ def _transfer_owed(op: str, repo: Any, title: Any, principal: Any) -> bool:
     payer = tick._broker_admission_payer(
         op, _admission_fingerprint(repo, title), today_only=False)
     return payer is not None and payer == (principal or "")
+
+
+def _settle_earlier_payer(op: str, repo: Any, title: Any, caller: Any) -> None:
+    """Settle an earlier payer's dispatch-proven
+    transfer before a fresh debit replaces its
+    proof. A paid send GitHub rejected, with the
+    broker stopped before committing ownership,
+    leaves the earlier payer's obligation in the
+    proof alone: a fresh debit naming a new
+    payer would replace that proof before the
+    new payer sends anything, and the earlier
+    payer's recovery — which requires the proof
+    still to name it — would strand. Completing
+    its transfer first (only on its own dispatch
+    evidence, as _complete_paid_transfer binds)
+    records its ownership durably, so the fresh
+    debit replaces a settled proof, never a
+    live obligation."""
+    payer = tick._broker_admission_payer(
+        op, _admission_fingerprint(repo, title), today_only=False)
+    if payer is not None and payer != (caller or ""):
+        _complete_paid_transfer(op, repo, title, payer or None)
 
 
 def _payer_dispatch_evidenced(op: str, repo: Any, title: Any, payer: str) -> bool:
@@ -905,6 +946,8 @@ def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any,
     binding for these words records no owner to
     scope against, and the replay answers as it
     did before admissions were kept."""
+    if principal == _UNVERIFIED_PRINCIPAL:
+        return False
     binding = _admission_binding(op, repo, title)
     if binding is None:
         return True
@@ -1271,6 +1314,8 @@ def do(body: Json, entry: Json) -> Json:
                     # paid for earns another.
                     bound_rejections = landed.get("rejections") if isinstance(landed, dict) \
                         and isinstance(landed.get("rejections"), int) else None
+                    _settle_earlier_payer(create_op, hand_body.get("repo"),
+                                          hand_body.get("title"), entry.get("principal"))
                     admission_debited = tick._charge_fresh_admission(
                         verb, create_op, bound_rejections,
                         fingerprint=_admission_fingerprint(
@@ -1437,6 +1482,8 @@ def do(body: Json, entry: Json) -> Json:
         # the concurrent sender's binding
         # already standing and spends nothing).
         proven = result_now.get("rejections") if isinstance(result_now.get("rejections"), int) else None
+        _settle_earlier_payer(create_op, hand_body.get("repo"),
+                              hand_body.get("title"), entry.get("principal"))
         try:
             admission_debited = tick._charge_fresh_admission(
                 verb, create_op, proven,
@@ -3148,6 +3195,7 @@ def gh(body: Json, entry: Json) -> Json:
                 binding = _admission_binding(nonce_arg, repo_arg, title_arg) \
                     if isinstance(nonce_arg, str) else None
                 owner_ok = (binding is not None and "principal" in binding
+                            and entry.get("principal") != _UNVERIFIED_PRINCIPAL
                             and entry.get("principal") == binding.get("principal"))
                 legacy_mind_ok = (binding is not None and "principal" not in binding
                                   and entry.get("principal") is None)
@@ -3251,15 +3299,25 @@ class Handler(BaseHTTPRequestHandler):
         the job, so a recovery binds to the job
         that checkpointed its close by proof, not
         by the name the request asserts."""
-        name, _, given = (self.headers.get("X-Teeny-Tool") or "").partition(":")
-        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or not given:
+        raw = self.headers.get("X-Teeny-Tool") or ""
+        if not raw.strip():
             return None
+        name, _, given = raw.partition(":")
+        # A tool identity was presented: every
+        # failure below answers the unverified
+        # sentinel, never None — None is the
+        # mind, whose request carries no tool
+        # identity at all, and a boxed caller
+        # whose identity cannot be proved must
+        # not inherit the mind's answers.
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or not given:
+            return _UNVERIFIED_PRINCIPAL
         try:
             lines = (hand.state_dir() / "box" / "tool-tokens" / name).read_text().splitlines()
         except OSError:
-            return None
+            return _UNVERIFIED_PRINCIPAL
         if not lines or not hmac.compare_digest(given.strip().encode(), lines[0].strip().encode()):
-            return None
+            return _UNVERIFIED_PRINCIPAL
         # The token names a run, not a tool
         # forever: the entry carries the box
         # process that minted it (pid and its
@@ -3272,20 +3330,20 @@ class Handler(BaseHTTPRequestHandler):
         # cleanup could revoke it.
         owner = lines[1].split() if len(lines) > 1 else []
         if len(owner) != 2 or not owner[0].isdigit() or not owner[1]:
-            return None
+            return _UNVERIFIED_PRINCIPAL
         try:
             stat = Path(f"/proc/{owner[0]}/stat").read_text()
             fields = stat.rsplit(")", 1)[1].split()
             state, live = fields[0], fields[19]
         except (OSError, IndexError):
-            return None
+            return _UNVERIFIED_PRINCIPAL
         # An exited box its parent has not reaped
         # yet keeps its stat entry, start time
         # included: state Z (or X) is a run that
         # already ended, however fresh the entry
         # looks. bin/box's own descendant walk
         # refuses Z for the same reason.
-        return name if state not in ("Z", "X") and live == owner[1] else None
+        return name if state not in ("Z", "X") and live == owner[1] else _UNVERIFIED_PRINCIPAL
 
     def _body(self) -> Json:
         if self.headers.get("Transfer-Encoding"):

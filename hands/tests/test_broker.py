@@ -2660,11 +2660,18 @@ class NotesAppendTest(BrokerCase):
              "import socket,sys,time\n"
              "s=socket.socket();s.bind(('127.0.0.1',0));s.listen(1)\n"
              "print(s.getsockname()[1],flush=True)\n"
-             "c,_=s.accept();time.sleep(30)\n"],
+             "c,_=s.accept();print('accepted',flush=True);time.sleep(30)\n"],
             stdout=subprocess.PIPE, text=True)
         try:
             port = int(listener.stdout.readline())
             client = socket.create_connection(("127.0.0.1", port))
+            # The handshake can finish before
+            # accept() returns; until the child
+            # acknowledges, the accepted socket
+            # is not in its fd table and the
+            # peer proof reads a scheduling
+            # delay as a stranger.
+            self.assertEqual(listener.stdout.readline().strip(), "accepted")
             try:
                 self.assertIs(module._peer_is_broker(client, listener.pid), True)
                 self.assertIs(module._peer_is_broker(client, os.getpid()), False)

@@ -1658,6 +1658,31 @@ class IssueTest(Scratch):
         self.assertEqual((out["open_not_sent"], out["reconcile_only"]), (True, True))
         self.assertEqual(self.gh.requests("POST", "/repos/tiny-terminal/brain/issues"), [])
 
+    def test_an_intent_only_retry_records_its_own_payer(self):
+        # The earlier writer stopped after its
+        # intent, before claiming the send: the
+        # recorded intent names no payer. The
+        # retry's reconciliation proves the
+        # filing unsent and this call sends —
+        # under its own payer, which the claim
+        # and the completion must record. The
+        # historical evidence (none) must not
+        # replace the request's payer, or the
+        # broker could never confirm this
+        # payer's transfer from the ledger.
+        repo = "tiny-terminal/brain"
+        op = "5656565656565663"
+        self.assertTrue(actions._record_intent(repo, False, "crash", op))
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues", [])
+        out = actions.open_issue({"repo": repo, "title": "crash", "body": "steps.",
+                                  "op": op, "payer": "workflow-b"})
+        self.assertEqual(out["number"], 41, out)
+        state, recorded = actions._recorded_create(repo, op, "crash")
+        self.assertEqual(state, "opened")
+        self.assertEqual(recorded.get("dispatch_payer"), "workflow-b")
+        outcome = actions.create_outcome({"repo": repo, "nonce": op, "title": "crash"})
+        self.assertEqual(outcome.get("dispatch_payer"), "workflow-b")
+
     def test_a_guard_refusal_does_not_block_a_read_only_reconciliation(self):
         # The create already landed; the guard now
         # refuses the saved draft. Confirming the

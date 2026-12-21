@@ -1,7 +1,7 @@
 {
   "method": "openhuman.cron_add",
   "call_sites": [
-    "bin/lib/broker.py:1759",
+    "bin/lib/broker.py:1806",
     "bin/seed-cron:127"
   ],
   "params": {

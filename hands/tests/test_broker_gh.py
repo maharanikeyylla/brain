@@ -333,6 +333,39 @@ class GhVerbsTest(GhCase):
         code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
         self.assertEqual(out["status"], "refused", out)
 
+    def test_an_unverified_tool_identity_is_not_the_mind_at_create_outcome(self):
+        # A boxed caller presenting a tool
+        # identity the broker cannot verify —
+        # a token no live box registered — is
+        # not the mind: the shared bearer
+        # alone proves authentication, never
+        # which principal speaks. The
+        # mind-admitted create (principal
+        # None) and the legacy ownerless
+        # record answer the mind, whose
+        # request carries no tool identity,
+        # and refuse the unverified one
+        # naming the same words.
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "crash on empty input"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef",
+                  "title": "crash on empty input"}
+        self._seed_admission("0123456789abcdef", "tiny-terminal/brain",
+                             "crash on empty input", principal=None)
+        code, out = self.gh("create-outcome", lookup, tool="other-tool:not-a-registered-token")
+        self.assertEqual(out["status"], "refused", out)
+        code, out = self.gh("create-outcome", lookup)
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self._seed_admission("0123456789abcdef", "tiny-terminal/brain",
+                             "crash on empty input")
+        code, out = self.gh("create-outcome", lookup, tool="other-tool:not-a-registered-token")
+        self.assertEqual(out["status"], "refused", out)
+        code, out = self.gh("create-outcome", lookup)
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+
     def test_a_gh_open_issue_records_its_admission_owner(self):
         # A create sent through /gh open-issue
         # records no admission of its own: the
@@ -1736,6 +1769,7 @@ class GhDoOpenIssueTest(GhCase):
                       {"uncertain": True},
                       {"uncertain": True}])
         with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(broker.hand, "_ENV_CACHE", None), \
                 mock.patch.object(broker.tick, "_send",
                                   side_effect=subprocess.TimeoutExpired("gh", 300)), \
                 mock.patch.object(broker.tick, "_reconciled_create",
@@ -1751,6 +1785,50 @@ class GhDoOpenIssueTest(GhCase):
                             f"{fingerprint}:workflow-b", caps.get("payer_sent"))
         self.assertEqual(caps.get("payer_owed", {}).get(op),
                          f"{fingerprint}:workflow-b", caps.get("payer_owed"))
+
+    def test_a_fresh_debit_settles_the_earlier_payers_dispatch_proven_transfer(self):
+        # A paid for a send GitHub rejected,
+        # and the broker stopped before it
+        # committed A's ownership: the ledger
+        # binds the rejection to A's dispatch,
+        # but the admission still names C and
+        # the debit proof names A. B's fresh
+        # debit for that rejection must settle
+        # A's dispatch-proven transfer before
+        # it replaces the proof — replacing
+        # it first would strand A, whose
+        # recovery requires the proof still
+        # to name it. B's own send then
+        # proves unsent, so B takes nothing.
+        import datetime as dt
+        import hashlib
+        op = "abababababababab"
+        failed = {"status": "ok", "result": {
+            "repo": "tiny-terminal/brain", "outcome": "failed",
+            "rejections": 1, "dispatch_payer": "workflow-a"}}
+        not_sent = json.dumps({"status": "ok", "result": {
+            "open_not_sent": True, "repo": "tiny-terminal/brain", "op": op}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(failed),
+                        "FAKE_GH_OUT_OPEN_ISSUE": not_sent})
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        fingerprint = hashlib.sha256(
+            "tiny-terminal/brain\0t".encode()).hexdigest()[:32]
+        caps_path.write_text(json.dumps({
+            "day": day, "counts": {"open_issue": 1},
+            "charged": {op: day},
+            "broker_paid": {op: f"{day}:{fingerprint}:workflow-a"},
+            "payer_owed": {op: f"{fingerprint}:workflow-a"}}))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-c")
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
 
     def test_a_failed_hand_with_the_payers_own_uncertain_create_completes_the_transfer(self):
         # B's hand failed after its dispatch
