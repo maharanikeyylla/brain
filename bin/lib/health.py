@@ -1233,47 +1233,23 @@ def save(state: Mapping[str, Any]) -> None:
                 written[records_key] = records
                 written[slot] = None
     # The act and playbook lanes' retained
-    # recoveries ride their alarm slots in the
-    # written form while a slot stands free: the
-    # older checker reads only those slots, so a
-    # recovery saved solely in its recovery
-    # record would be invisible to a fallback
-    # that boots after the transition save, and
-    # the predecessor issue would stay open with
-    # nothing retrying its close. In the slot
-    # the older checker closes it from the
-    # record's own ref, since and issue; this
-    # version loading the written form drops
-    # the slot copy beside its recovery record
-    # (see the two watchers), so the mirror is
-    # never a second alarm here. A record with
-    # no issue owes no close and needs no
-    # mirror. The in-memory slots stay free.
-    def _recovery_records(stored: Any) -> dict[str, Json]:
-        if isinstance(stored, dict) and stored.get("ref"):
-            return {str(stored["ref"]): stored}
-        if isinstance(stored, dict):
-            return {str(k): v for k, v in stored.items() if isinstance(v, dict)}
-        return {}
-
-    if not isinstance(written.get("act_alarm"), dict):
-        _act_records = _recovery_records(written.get("act_recovery"))
-        for _ref in sorted(_act_records):
-            if _act_records[_ref].get("issue"):
-                written["act_alarm"] = dict(_act_records[_ref])
-                break
-    _playbook_alarms: Json = dict(written.get("playbook_alarm") or {})
-    _playbook_recoveries = written.get("playbook_recovery")
-    if isinstance(_playbook_recoveries, dict):
-        for _book in sorted(_playbook_recoveries):
-            if isinstance(_playbook_alarms.get(_book), dict):
-                continue
-            _book_records = _recovery_records(_playbook_recoveries[_book])
-            for _ref in sorted(_book_records):
-                if _book_records[_ref].get("issue"):
-                    _playbook_alarms[_book] = dict(_book_records[_ref])
-                    break
-    written["playbook_alarm"] = _playbook_alarms
+    # recoveries ride only their own records in
+    # the written form, never the alarm slots:
+    # the older checker's load merges the whole
+    # state over its fresh defaults and its save
+    # writes the state whole, so a recovery
+    # record survives a fallback save on its
+    # own and this version retries its close
+    # from the record. A slot copy would instead
+    # block a successor alarm behind the
+    # predecessor's ref, expose records that owe
+    # more than a plain close (an undo, a cache
+    # invalidation, a superseded close) to a
+    # closer that knows only plain closes, and
+    # lose the repo the record itself names.
+    # The watchers still drop a slot copy found
+    # beside its recovery record, for written
+    # forms an older save mirrored.
     # The watch's mark is taken over the written
     # form: the next check recomputes it over what
     # it loads, and a mismatch proves another
@@ -6118,13 +6094,18 @@ def _watch_act(state: Json, now: float) -> tuple[Json, Json]:
     elif isinstance(stored, dict):
         recoveries = {str(k): v for k, v in stored.items() if isinstance(v, dict)}
     if isinstance(alarm, dict) and str(alarm.get("ref")) in recoveries:
-        # The written form mirrors a retained
-        # recovery into the free alarm slot for
-        # the older checker (see save): beside
-        # its recovery record the slot copy is
-        # that mirror, not a standing alarm, and
-        # the recovery record governs the close.
+        # A written form from an older save may
+        # mirror a retained recovery into the
+        # free alarm slot: beside its recovery
+        # record the slot copy is that mirror,
+        # not a standing alarm, and the recovery
+        # record governs the close. The copy
+        # leaves the shared state too, so a
+        # checkpoint save inside another
+        # recovery's close cannot write the
+        # settled mirror back as a standing alarm.
         alarm = None
+        state["act_alarm"] = None
     recovery_closed: Json | None = None
     for ref in sorted(recoveries):
         recovery = recoveries[ref]
@@ -6574,13 +6555,20 @@ def _watch_playbooks(state: Json, now: float) -> Json:
     for _book in list(alarms):
         _alarm = alarms.get(_book)
         if isinstance(_alarm, dict) and str(_alarm.get("ref")) in (recoveries.get(_book) or {}):
-            # The written form mirrors a retained
-            # recovery into the free alarm slot for
-            # the older checker (see save): beside
-            # its recovery record the slot copy is
-            # that mirror, not a standing alarm,
-            # and the recovery record governs.
+            # A written form from an older save may
+            # mirror a retained recovery into the
+            # free alarm slot: beside its recovery
+            # record the slot copy is that mirror,
+            # not a standing alarm, and the recovery
+            # record governs.
             alarms.pop(_book)
+    # The pop lands in the shared state before
+    # any recovery close runs: a checkpoint save
+    # inside a close writes the whole state, and
+    # a mirror still standing there would ride
+    # back as a standing alarm after its own
+    # recovery settled.
+    state["playbook_alarm"] = alarms
     out: dict[str, str] = {}
     problems: list[str] = []
     for book in sorted(set(alarms) | set(recoveries) | {b for b, f in found.items() if f["runs"] >= threshold}):
@@ -6681,7 +6669,13 @@ def _watch_playbooks(state: Json, now: float) -> Json:
                 _open_issue(alarm, _playbook_issue(book, now_found))
             problems += [f"{book}: {alarm['issue_error']}"] if alarm.get("issue_error") else []
             out[book] = "open"
-        elif not state.get("failures"):
+        elif not state.get("failures") and now_found.get("runs", 0) >= threshold:
+            # A book standing in the loop on a
+            # retained recovery alone carries no
+            # `since` (the runs fill it only while
+            # failures stand): raising needs the
+            # failure threshold met, never a bare
+            # absence of a standing alarm.
             alarm = alarms[book] = {"ref": f"playbook:{book}:{int(now_found['since'])}", "opened_at": now,
                                     "since": now_found["since"], "issue": None}
             _open_issue(alarm, _playbook_issue(book, now_found))

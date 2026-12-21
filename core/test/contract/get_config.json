@@ -1,7 +1,7 @@
 {
   "method": "openhuman.get_config",
   "call_sites": [
-    "bin/lib/health.py:6848",
+    "bin/lib/health.py:6902",
     "bin/lib/model_window.py:124"
   ],
   "params": {

@@ -1276,6 +1276,59 @@ class GhDoOpenIssueTest(GhCase):
                            "title": "t", "text": "b", "op": op},
                           {"principal": "other-tool"})
 
+    def test_a_counted_retry_dispatches_only_for_its_owner_or_payer(self):
+        # A counted retry rides a standing admission
+        # straight to the hand: the authority check
+        # must run before dispatch, because the
+        # post-dispatch check cannot undo a GitHub
+        # write the hand already sent. A caller the
+        # admission does not name, and who did not
+        # pay for the send, is refused with the hand
+        # never called; the recorded owner dispatches
+        # on the same standing charge.
+        import sys
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "bin" / "lib"))
+        sys.path.insert(0, str(REPO / "hands" / "lib"))
+        import broker
+        op = "0123456789abcdef"
+        admissions = {op: {"repo": "tiny-terminal/brain", "title": "t",
+                           "principal": "workflow-a", "day": "2026-12-21"}}
+        route = lambda body: ("gh", ["open-issue"],  # noqa: E731
+                              {"repo": body.get("repo"), "title": body.get("title"),
+                               "text": body.get("text")})
+        sent = []
+
+        def run_hand(name, argv, hand_body):
+            sent.append(hand_body.get("op"))
+            return 0, {"status": "ok", "result": {"number": 41, "html_url": "u41"}}
+
+        with mock.patch.dict(broker.tick.ROUTES, {"open_issue": route}), \
+                mock.patch.object(broker.tick, "_reconciled_create",
+                                  return_value={"unsent": True}), \
+                mock.patch.object(broker, "_admission_charged", return_value=True), \
+                mock.patch.object(broker.tick, "_broker_admission_payer", return_value=None), \
+                mock.patch.object(broker, "_admissions", return_value=admissions), \
+                mock.patch.object(broker.hand, "dry_run", return_value=False), \
+                mock.patch.object(broker.tick, "_run_hand", side_effect=run_hand), \
+                mock.patch.object(broker, "_transfer_owed", return_value=False), \
+                mock.patch.object(broker, "_complete_paid_transfer", return_value=None), \
+                mock.patch.object(broker, "_settle_reply", return_value=None), \
+                mock.patch.object(broker, "_hand_answer",
+                                  side_effect=lambda code, out, entry: dict(out)), \
+                mock.patch.object(broker, "_say_filed",
+                                  side_effect=lambda answer, entry, name, hand_body: answer):
+            with self.assertRaises(broker.Refused):
+                broker.do({"do": "open_issue", "repo": "tiny-terminal/brain",
+                           "title": "t", "text": "b", "op": op},
+                          {"principal": "other-tool"})
+            self.assertEqual(sent, [])
+            answer = broker.do({"do": "open_issue", "repo": "tiny-terminal/brain",
+                                "title": "t", "text": "b", "op": op},
+                               {"principal": "workflow-a"})
+            self.assertEqual(sent, [op])
+            self.assertEqual(answer["result"]["number"], 41)
+
     def test_an_open_issue_replay_answers_only_the_admitting_workflow(self):
         # The /do replay of a landed create
         # answers the issue only to the workflow

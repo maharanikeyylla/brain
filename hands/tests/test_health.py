@@ -5724,11 +5724,10 @@ class HealthTest(unittest.TestCase):
 
         with mock.patch.object(health, "_close_issue", side_effect=close):
             out, _ = health._watch_act(state, T0)
-        # The written slot carries the recovery
-        # record as the older checker's mirror
-        # (see save); the recovery record itself
-        # is the governing copy.
-        self.assertEqual(seen["act_alarm"]["ref"], "act:100")
+        # The written slot stands free and the
+        # recovery record itself is the governing
+        # copy (see save).
+        self.assertIsNone(seen["act_alarm"])
         self.assertEqual(seen["act_recovery"]["act:100"]["issue"], 41)
         self.assertTrue(seen["act_recovery"]["act:100"]["recovered"])
         self.assertEqual(out["act_alarm"], "closing")
@@ -5798,27 +5797,52 @@ class HealthTest(unittest.TestCase):
         record = state["playbook_recovery"]["book"]["playbook:book:1"]
         self.assertEqual(record["issue_error"], owed["issue_error"])
 
-    def test_a_saved_playbook_recovery_rides_the_alarm_slot_for_the_older_checker(self):
-        # The merge-base checker reads only
-        # playbook_alarm: a recovery saved solely in
-        # playbook_recovery is invisible to it, so a
-        # fallback after the transition save would
-        # leave the predecessor issue open forever.
-        # The written state therefore also carries
-        # the retained record in the book's alarm
-        # slot (the older checker closes it from
-        # there), while the in-memory slot stays
-        # free for a successor alarm.
+    def test_a_saved_playbook_recovery_stays_in_its_record_not_the_alarm_slot(self):
+        # The retained recovery rides only its own
+        # record in the written state: the merge-base
+        # load merges the whole state over its fresh
+        # defaults and its save writes the state
+        # whole, so the record survives a fallback
+        # without occupying the alarm slot — a slot
+        # copy would block a successor alarm, expose
+        # records that owe more than a close to a
+        # closer that knows only plain closes, and
+        # lose the record's own repo. The slot stays
+        # free, and a successor run of failures
+        # raises its own alarm beside the record.
         state = {"playbook_alarm": {}, "playbook_recovery": {"book": {
             "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
                                 "since": T0 - 3600, "issue": 41,
                                 "recovered_at": T0 - 900, "close_note": "Closing.",
-                                "pending": True}}}}
+                                "pending": True, "cache_forget_owed": True}}}}
         health.save(state)
         written = json.loads(health._path().read_text())
-        self.assertEqual(written["playbook_alarm"]["book"]["ref"], "playbook:book:1")
-        self.assertEqual(written["playbook_alarm"]["book"]["issue"], 41)
+        self.assertNotIn("book", written["playbook_alarm"])
+        record = written["playbook_recovery"]["book"]["playbook:book:1"]
+        self.assertEqual(record["issue"], 41)
+        self.assertTrue(record["cache_forget_owed"])
         self.assertEqual(state["playbook_alarm"], {})
+        # A merge-base style load keeps the record,
+        # and this version raises a successor alarm
+        # in the free slot while the retained close
+        # still retries from its record.
+        loaded = {**json.loads(json.dumps(health.FRESH)), **written}
+        found = {"book": {"runs": 99, "ok_at": None, "recent": True,
+                          "since": T0 - 600, "last": T0 - 60, "error": "boom"}}
+        opened = []
+
+        def opens(alarm, issue, checkpoint=None):
+            opened.append(alarm["ref"])
+            alarm["issue"] = 43
+
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue",
+                                  return_value={"issue_error": "the close was not confirmed"}), \
+                mock.patch.object(health, "_open_issue", side_effect=opens):
+            out = health._watch_playbooks(loaded, T0)
+        self.assertEqual(out["playbook_alarm"], {"book": "raised"})
+        self.assertEqual(opened, [f"playbook:book:{int(T0 - 600)}"])
+        self.assertIn("playbook:book:1", loaded["playbook_recovery"]["book"])
 
     def test_the_mirrored_playbook_slot_copy_is_not_a_second_alarm(self):
         # This version loading its own written form
@@ -5850,21 +5874,108 @@ class HealthTest(unittest.TestCase):
         self.assertNotIn("book", state["playbook_recovery"])
         self.assertNotIn("book", state["playbook_alarm"])
 
-    def test_a_saved_act_recovery_rides_the_alarm_slot_for_the_older_checker(self):
-        # The act lane's same shape: the written
-        # state carries the retained recovery in
-        # act_alarm while the slot is free, and
-        # this version loading that form closes it
-        # once from the recovery record.
-        record = {"ref": "act:100", "opened_at": T0 - 3600,
+    def test_a_recovery_only_playbook_with_no_failures_does_not_crash_on_since(self):
+        # A healthy book carrying only a retained
+        # recovery: its runs carry no `since` (that
+        # key is set only while failures stand), so
+        # the raise branch must stay shut below the
+        # failure threshold instead of reading a
+        # `since` that is not there — the crash
+        # would abort the check before its save.
+        state = {"playbook_recovery": {"book": {
+            "playbook:book:1": {"ref": "playbook:book:1", "opened_at": T0 - 3600,
+                                "since": T0 - 3600, "issue": 41,
+                                "recovered_at": T0 - 900, "close_note": "Closing.",
+                                "pending": True}}}}
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": False}}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", return_value={}):
+            out = health._watch_playbooks(state, T0)
+        self.assertEqual(out["playbook_alarm"], {"book": "cleared"})
+        self.assertNotIn("book", state["playbook_recovery"])
+
+    def test_the_act_mirror_copy_leaves_the_shared_state_before_any_checkpoint(self):
+        # A written form from an older save carries
+        # recovery A's mirror in act_alarm: dropping
+        # it only in a local variable would let the
+        # checkpoint save inside recovery B's close
+        # write the settled mirror back as a standing
+        # alarm. The shared state itself clears
+        # before any close runs.
+        record_a = {"ref": "act:100", "opened_at": T0 - 3600, "since": T0 - 3600,
+                    "issue": 41, "close_note": "Closing.", "pending": True}
+        record_b = {"ref": "act:200", "opened_at": T0 - 1800, "since": T0 - 1800,
+                    "issue": 42, "close_note": "Closing.", "pending": True}
+        state = {"act_alarm": dict(record_a),
+                 "act_recovery": {"act:100": record_a, "act:200": record_b}}
+        self.act_runs("moltbook-general", (-300, self.ANSWERED))
+        seen_slots = []
+
+        def close(rec, note, checkpoint=None):
+            seen_slots.append(state.get("act_alarm"))
+            checkpoint()
+            seen_slots.append(json.loads(health._path().read_text())["act_alarm"])
+            return {}
+
+        with mock.patch.object(health, "_close_issue", side_effect=close):
+            health._watch_act(state, T0)
+        self.assertEqual(seen_slots, [None, None, None, None])
+        self.assertIsNone(state["act_alarm"])
+
+    def test_the_playbook_mirror_copy_leaves_the_shared_state_before_any_checkpoint(self):
+        # The playbook lane's same shape: the mirror
+        # pop must land in state["playbook_alarm"]
+        # before the recovery closes run, or a
+        # checkpoint save inside another book's
+        # close writes the settled mirror back as a
+        # standing alarm.
+        record = {"ref": "playbook:book:1", "opened_at": T0 - 3600,
                   "since": T0 - 3600, "issue": 41,
                   "recovered_at": T0 - 900, "close_note": "Closing.",
                   "pending": True, "recovered": True}
+        other = {"ref": "playbook:other:1", "opened_at": T0 - 1800,
+                 "since": T0 - 1800, "issue": 42,
+                 "recovered_at": T0 - 600, "close_note": "Closing.",
+                 "pending": True}
+        state = {"failures": {"provider": True},
+                 "playbook_alarm": {"book": dict(record)},
+                 "playbook_recovery": {"book": {"playbook:book:1": record},
+                                       "other": {"playbook:other:1": other}}}
+        seen_slots = []
+
+        def close(rec, note, checkpoint=None):
+            seen_slots.append("book" in state["playbook_alarm"])
+            checkpoint()
+            written = json.loads(health._path().read_text())
+            seen_slots.append("book" in written["playbook_alarm"])
+            return {}
+
+        found = {"book": {"runs": 0, "ok_at": T0 - 300, "recent": False},
+                 "other": {"runs": 0, "ok_at": T0 - 300, "recent": False}}
+        with mock.patch.object(health, "_playbook_runs", return_value=found), \
+                mock.patch.object(health, "_close_issue", side_effect=close):
+            health._watch_playbooks(state, T0)
+        self.assertEqual(seen_slots, [False, False, False, False])
+        self.assertNotIn("book", state["playbook_alarm"])
+
+    def test_a_saved_act_recovery_stays_in_its_record_not_the_alarm_slot(self):
+        # The act lane's same shape: the written
+        # state keeps the retained recovery in its
+        # own record with the alarm slot free (the
+        # record survives a whole-state fallback
+        # save on its own), and this version loading
+        # that form closes it once from the record.
+        record = {"ref": "act:100", "opened_at": T0 - 3600,
+                  "since": T0 - 3600, "issue": 41,
+                  "recovered_at": T0 - 900, "close_note": "Closing.",
+                  "pending": True, "recovered": True,
+                  "close_superseded_by_retitle": True}
         state = {"act_alarm": None, "act_recovery": {"act:100": record}}
         health.save(state)
         written = json.loads(health._path().read_text())
-        self.assertEqual(written["act_alarm"]["ref"], "act:100")
-        self.assertEqual(written["act_alarm"]["issue"], 41)
+        self.assertIsNone(written["act_alarm"])
+        self.assertEqual(written["act_recovery"]["act:100"]["issue"], 41)
+        self.assertTrue(written["act_recovery"]["act:100"]["close_superseded_by_retitle"])
         self.assertIsNone(state["act_alarm"])
         self.act_runs("moltbook-general", (-300, self.ANSWERED))
         closes = []
@@ -5897,11 +6008,10 @@ class HealthTest(unittest.TestCase):
         with mock.patch.object(health, "_playbook_runs", return_value=found), \
                 mock.patch.object(health, "_close_issue", side_effect=close):
             out = health._watch_playbooks(state, T0)
-        # The written slot carries the recovery
-        # record as the older checker's mirror
-        # (see save); the recovery record itself
-        # is the governing copy.
-        self.assertEqual(seen["playbook_alarm"]["book"]["ref"], "playbook:book:1")
+        # The written slot stands free and the
+        # recovery record itself is the governing
+        # copy (see save).
+        self.assertNotIn("book", seen["playbook_alarm"])
         self.assertEqual(seen["playbook_recovery"]["book"]["playbook:book:1"]["issue"], 41)
         self.assertEqual(out["playbook_alarm"], {"book": "closing"})
 

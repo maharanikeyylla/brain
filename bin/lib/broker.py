@@ -1281,6 +1281,28 @@ def do(body: Json, entry: Json) -> Json:
                     and _admission_binding(create_op, hand_body.get("repo"), body.get("title")) is not None)
             elif isinstance(landed, dict):
                 landed = {**landed, "rejections": fresh_rejections}
+    if verb == "open_issue" and create_op is not None and counted_retry \
+            and not _replay_owner_ok(create_op, hand_body.get("repo"),
+                                     hand_body.get("title"),
+                                     entry.get("principal"), landed=False):
+        # A counted retry rides a standing
+        # admission straight to the hand, so its
+        # authority is proved before dispatch:
+        # the owner checks on the replayed and
+        # completed answers cannot undo a GitHub
+        # write the hand already sent. The
+        # recorded owner dispatches, and so does
+        # the payer whose paid send has not landed
+        # yet (landed=False); anyone else is
+        # refused with nothing sent. A fresh
+        # charge below needs no such gate: its
+        # payer is this caller, proved by the
+        # debit it is about to make.
+        raise Refused("that op's create dispatches only for the workflow "
+                      "that admitted it or the payer of its standing "
+                      "charge: naming another workflow's op and title "
+                      "is not ownership — reconcile a create you sent "
+                      "under the job that sent it")
     spent_cap: str | None = None
     if verb == "open_issue" and create_op is not None and counted_retry:
         # A counted retry whose debit proof names
