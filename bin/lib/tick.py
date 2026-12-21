@@ -856,9 +856,51 @@ def _fresh_charge_standing(op: str, rejections: int | None = None) -> bool:
     return _fresh_bindings(day).get(op) == f"{day}:{rejections}"
 
 
+def _broker_paid(day: str) -> dict[str, str]:
+    """The broker debit proofs from the caps file:
+    operation -> "<day>:<fingerprint>", the debit
+    the broker itself landed for the admission
+    binding those words (the fingerprint binds
+    repo+title). A charge record alone names only
+    op->day and cannot say whose debit it was, so
+    the broker's retry exemption reads this proof,
+    never the bare charge. Unlike the fresh
+    bindings, the proof is not imported from the
+    admission-proof sidecar: losing it (an older
+    writer's rewrite) fails safe — the retry
+    debits its own slot instead of riding a debit
+    no proof ties to its words. A proof dated
+    before yesterday drops out, like a charge."""
+    try:
+        saved = json.loads(_caps_path().read_text())
+    except (OSError, ValueError):
+        saved = {}
+    paid = saved.get("broker_paid") if isinstance(saved, dict) else None
+    paid = {str(k): str(v) for k, v in paid.items() if isinstance(v, str)} \
+        if isinstance(paid, dict) else {}
+    keep_from = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+    return {op: b for op, b in paid.items() if b.split(":", 1)[0] >= keep_from}
+
+
+def _broker_admission_paid(op: str, fingerprint: str, *, today_only: bool = True) -> bool:
+    """Whether the broker's own debit for OP's
+    admission binding stands: the proof names
+    this binding's words (FINGERPRINT), landed
+    atomically with the debit. With TODAY_ONLY
+    the debit must be dated today; otherwise a
+    proof from yesterday still names the words
+    it paid for."""
+    day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+    proof = _broker_paid(day).get(op)
+    if proof is None:
+        return False
+    return proof == f"{day}:{fingerprint}" if today_only else proof.endswith(f":{fingerprint}")
+
+
 def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
                 released: dict[str, str] | None = None,
-                fresh: dict[str, str] | None = None) -> None:
+                fresh: dict[str, str] | None = None,
+                broker_paid: dict[str, str] | None = None) -> None:
     path = _caps_path()
     # Release tombstones ride every caps write:
     # a later charge write that dropped them
@@ -890,11 +932,21 @@ def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
     if fresh is None:
         fresh = _fresh_bindings(day)
     fresh = {op: b for op, b in fresh.items() if b.split(":", 1)[0] >= keep_from}
+    # Broker debit proofs ride every caps write
+    # like the fresh bindings: a write that
+    # dropped one would debit the day again for
+    # a create the standing proof already pays
+    # for. Losing one anyway fails safe — the
+    # retry debits its own slot.
+    if broker_paid is None:
+        broker_paid = _broker_paid(day)
+    broker_paid = {op: b for op, b in broker_paid.items() if b.split(":", 1)[0] >= keep_from}
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".caps.", suffix=".new")
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps({"day": day, "counts": counts, "charged": charged,
-                                 "released": keep, "fresh": fresh}) + "\n")
+                                 "released": keep, "fresh": fresh,
+                                 "broker_paid": broker_paid}) + "\n")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -947,7 +999,44 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
     return True
 
 
-def _charge_fresh_admission(do: str, op: str, rejections: int | None = None) -> bool:
+def _charge_broker_admission(do: str, op: str, fingerprint: str) -> bool:
+    """Charges DO's daily allowance for the broker
+    admission OP binding FINGERPRINT's words: the
+    count, the charge record and the debit proof
+    naming those words land in one caps-file
+    replace under the caps lock, so the proof a
+    retry reads can only ever name a debit that
+    actually spent the slot. True when this call
+    spent the slot; False when a proof for these
+    words already stands today (the send is paid
+    for) or a rehearsal. A charge standing under
+    OP without this proof — a tick debit under a
+    reused identity, or a binding an interruption
+    left beside one — never waives this debit:
+    this send spends its own slot. Refuses
+    (ValueError) when the day is spent, as
+    _charge_admission does."""
+    if hand.dry_run():
+        return False
+    key = _cap_key(do)
+    limit = mind_cap(do) if do in MIND_CAPS else None
+    with _caps_lock():
+        day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+        if _broker_paid(day).get(op) == f"{day}:{fingerprint}":
+            return False
+        counts, charged = _caps_state(day)
+        if limit is not None and counts.get(key, 0) >= limit:
+            raise ValueError(f"today's {limit} {CAP_LABELS.get(key, key)} intent(s) are spent (UTC day)")
+        counts[key] = counts.get(key, 0) + 1
+        charged[op] = day
+        paid = _broker_paid(day)
+        paid[op] = f"{day}:{fingerprint}"
+        _write_caps(day, counts, charged, broker_paid=paid)
+    return True
+
+
+def _charge_fresh_admission(do: str, op: str, rejections: int | None = None,
+                            fingerprint: str | None = None) -> bool:
     """Charges DO's daily allowance for a new send under
     operation OP even when an earlier charge stands under
     it today: the standing charge paid for the send that
@@ -978,7 +1067,15 @@ def _charge_fresh_admission(do: str, op: str, rejections: int | None = None) -> 
         charged[op] = day
         fresh = _fresh_bindings(day)
         fresh[op] = f"{day}:{rejections if rejections is not None else ''}"
-        _write_caps(day, counts, charged, fresh=fresh)
+        paid = _broker_paid(day)
+        if fingerprint is not None:
+            # The fresh debit is the broker's own:
+            # its proof names the words it pays
+            # for, in the same replace, so a later
+            # retry reads this debit — never a
+            # stranger's — as its payment.
+            paid[op] = f"{day}:{fingerprint}"
+        _write_caps(day, counts, charged, fresh=fresh, broker_paid=paid)
     return True
 
 
@@ -1006,9 +1103,15 @@ def _release_admission(do: str, op: str) -> bool:
         # The released charge takes its fresh binding
         # with it: a binding left standing would let
         # the next send ride a slot the day gave back.
+        # Its broker debit proof goes too, for the
+        # same reason: the proof names a debit the
+        # day has returned.
         fresh = _fresh_bindings(day)
         fresh.pop(op, None)
-        _write_caps(day, counts, charged, released={op: day}, fresh=fresh)
+        paid = _broker_paid(day)
+        paid.pop(op, None)
+        _write_caps(day, counts, charged, released={op: day}, fresh=fresh,
+                    broker_paid=paid)
     return True
 
 

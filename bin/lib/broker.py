@@ -128,6 +128,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -552,16 +553,31 @@ def _admission_binding(op: str, repo: Any, title: Any) -> dict | None:
     return got
 
 
+def _admission_fingerprint(repo: Any, title: Any) -> str:
+    """The words an admission binding names, as a
+    fingerprint tick's debit proof can carry: the
+    proof a retry reads must name this binding's
+    own debit, and the caps charge record alone
+    (op->day) cannot say whose debit it was."""
+    words = f"{repo}\0{_request_title(title) or ''}"
+    return hashlib.sha256(words.encode()).hexdigest()[:32]
+
+
 def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = True) -> bool:
     """Whether a durable charge stands for the create OP
     on REPO titled TITLE: the broker's admission binds
-    the identity to its words, and tick's caps file
-    proves the slot was spent — the binding alone,
-    written before the charge, never waives one, so a
-    broker stopped between the two writes leaves a
-    retry that is charged before it can send. With
-    TODAY_ONLY (the default) the charge must be dated
-    today: a dispatch that can send a new POST after
+    the identity to its words, and tick's debit proof
+    — landed atomically with the debit, naming those
+    words — proves this binding's slot was spent. The
+    binding alone, written before the charge, never
+    waives one, and neither does a charge record
+    under the identity: a tick debit under the same
+    op proves a slot was spent, never that it paid
+    for these words, so a broker stopped between the
+    binding and its debit leaves a retry that is
+    charged before it can send. With TODAY_ONLY (the
+    default) the debit must be dated today: a
+    dispatch that can send a new POST after
     yesterday's rejection spends today's allowance,
     while a confirmed opening needs no charge at all
     and an uncertain create — whose retry may still
@@ -570,22 +586,29 @@ def _admission_charged(op: str, repo: Any, title: Any, *, today_only: bool = Tru
     dispatch that can send."""
     if _admission_binding(op, repo, title) is None:
         return False
-    return tick._admission_charged_today(op) if today_only else tick._admission_charged(op)
+    return tick._broker_admission_paid(
+        op, _admission_fingerprint(repo, title), today_only=today_only)
 
 
-def _record_admission(op: str, repo: Any, title: Any) -> bool:
+def _record_admission(op: str, repo: Any, title: Any, principal: Any = None) -> bool:
     """Persist the admission binding; False when it
     could not be saved. The hand ledger cannot recover
     a paid admission whose binding was never recorded,
     so a new create stops before charging or
     dispatching on a failed save; read-only
     reconciliation of an operation the hand ledger
-    already holds stays available."""
+    already holds stays available. PRINCIPAL names
+    the workflow admitting the create (None: the
+    mind's shared bearer): a create-outcome answers
+    only that workflow, or a grant's ask families,
+    so naming another workflow's words is never
+    ownership. Re-recording on a paying retry
+    transfers the admission to the payer."""
     path = _admissions_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         got = _admissions()
-        got[op] = {"repo": repo, "title": title,
+        got[op] = {"repo": repo, "title": title, "principal": principal,
                    "day": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(got, sort_keys=True) + "\n")
@@ -856,7 +879,8 @@ def do(body: Json, entry: Json) -> Json:
         # (the exemption reads tick's proof), and a
         # charge refused for a spent day drops the
         # binding it could not pay for.
-        unrecorded = not _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"))
+        unrecorded = not _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"),
+                                           entry.get("principal"))
         if unrecorded:
             if landed is not None and (landed.get("uncertain") or landed.get("unreadable")):
                 # The hand ledger already holds this
@@ -884,7 +908,9 @@ def do(body: Json, entry: Json) -> Json:
                     bound_rejections = landed.get("rejections") if isinstance(landed, dict) \
                         and isinstance(landed.get("rejections"), int) else None
                     admission_debited = tick._charge_fresh_admission(
-                        verb, create_op, bound_rejections)
+                        verb, create_op, bound_rejections,
+                        fingerprint=_admission_fingerprint(
+                            hand_body.get("repo"), hand_body.get("title")))
                     if bound_rejections is not None:
                         # The claim re-validates the
                         # count this charge was bound
@@ -894,24 +920,24 @@ def do(body: Json, entry: Json) -> Json:
                         # this charge twice over.
                         hand_body = {**hand_body, "fresh_rejections": bound_rejections}
                 else:
-                    admission_debited = tick._charge_admission(verb, create_op, today_only=True)
-                    if not admission_debited:
-                        # A charge stands under this
-                        # identity, but no binding
-                        # proved it paid for these
-                        # words — a counted retry
-                        # would have skipped this
-                        # block whole. The standing
-                        # debit is another
-                        # admission's (a tick charge
-                        # under a reused op, say):
-                        # this send debits its own
-                        # slot instead of riding
-                        # that debit for free, so
-                        # one slot never pays for
-                        # two creates.
-                        admission_debited = tick._charge_fresh_admission(
-                            verb, create_op, None)
+                    # The debit and its proof land
+                    # together, the proof naming
+                    # these words: a counted retry
+                    # would have skipped this block
+                    # whole, so a charge standing
+                    # under this identity without
+                    # this proof is another
+                    # admission's debit (a tick
+                    # charge under a reused op, or
+                    # a binding an interruption left
+                    # beside one) — this send
+                    # debits its own slot instead
+                    # of riding that debit for
+                    # free, so one slot never pays
+                    # for two creates.
+                    admission_debited = tick._charge_broker_admission(
+                        verb, create_op, _admission_fingerprint(
+                            hand_body.get("repo"), hand_body.get("title")))
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
                 if not rejected_retry:
@@ -1002,7 +1028,10 @@ def do(body: Json, entry: Json) -> Json:
         # already standing and spends nothing).
         proven = result_now.get("rejections") if isinstance(result_now.get("rejections"), int) else None
         try:
-            admission_debited = tick._charge_fresh_admission(verb, create_op, proven)
+            admission_debited = tick._charge_fresh_admission(
+                verb, create_op, proven,
+                fingerprint=_admission_fingerprint(
+                    hand_body.get("repo"), hand_body.get("title")))
         except ValueError as exc:
             spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}
@@ -1819,7 +1848,9 @@ GH_EXAMPLES = {
                        '(what the hand\'s ledger proves about an earlier open-issue whose answer was lost: '
                        'opened, failed, not_sent, uncertain or no_record; a title-less lookup needs the '
                        'reconciliation job\'s grant on my own repository — name the create\'s exact '
-                       '"title" to reconcile a create of your own)'),
+                       '"title" to reconcile a create of your own; the answer is bound to the job '
+                       'that admitted the create, so naming another workflow\'s title answers '
+                       'nothing)'),
     "comment": 'teeny gh comment \'{"repo": "owner/name", "number": 12, "body": "..."}\'',
     "close-issue": ('teeny gh close-issue \'{"repo": "tiny-terminal/my-tool", "number": 3, "comment": "..."}\' '
                     '(optional "survivor": another issue number that must still be open for the close to go ahead; '
@@ -2392,17 +2423,19 @@ def gh(body: Json, entry: Json) -> Json:
         # granted to the job whose reconciliation
         # workflow it serves, on my own repository,
         # like the exhaustive listing; any other
-        # caller reconciles its own create by
-        # naming that create's exact title, which
-        # scopes the answer to the create it can
-        # already name. The grant itself is
-        # scoped below, once the hand answers: a
-        # title-less lookup answers only a create
-        # whose admitted title stands in one of
-        # the ask families the grant names, so
-        # the reconciliation job cannot read
-        # another workflow's create off the own
-        # repository's ledger by nonce alone.
+        # caller names its create's exact title —
+        # necessary, never sufficient: the nonce
+        # rides in the landed issue's public title
+        # mark, so naming repo+nonce+title proves
+        # nothing. The answer is scoped below,
+        # once the hand answers: it answers the
+        # granted job only inside the ask families
+        # its grant names, and any caller only for
+        # a create whose admission record names
+        # that caller as the workflow that
+        # admitted it, so no caller reads another
+        # workflow's create off the ledger by
+        # naming its words.
         own_repo = mindclone.selfclone.repo().lower()
         granted = SURVIVOR_CLOSE_GRANTS.get(entry.get("principal") or "")
         repo_arg = args.get("repo")
@@ -2479,20 +2512,41 @@ def gh(body: Json, entry: Json) -> Json:
         return _gh_next(answer, verb, args)
     if verb != "push":
         answer = _hand_answer(*tick._run_hand("gh", [verb], args), entry)
-        if verb == "create-outcome" and granted_lookup \
-                and not (isinstance(title_arg, str) and title_arg) \
-                and answer["status"] == "ok":
+        if verb == "create-outcome" and answer["status"] == "ok":
             hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}
             outcome = hand_out.get("result") if isinstance(hand_out.get("result"), dict) else hand_out
             if outcome.get("outcome") not in (None, "no_record"):
+                # The answer is scoped to its owner
+                # however the lookup was phrased:
+                # naming repo+nonce+exact title is
+                # not ownership (the nonce rides in
+                # the landed issue's public title
+                # mark). It answers the granted job
+                # inside its ask families, or the
+                # workflow the admission recorded
+                # as admitting the create when the
+                # caller names the words that record
+                # binds. A record written before
+                # principals were kept answers the
+                # mind alone, so an in-flight create
+                # reconciles without opening legacy
+                # records to boxed tools.
                 create_title = outcome.get("title")
-                if not (isinstance(create_title, str)
-                        and any(create_title.startswith(family) for family in granted)):
-                    raise Refused("a title-less create-outcome lookup answers only the ask "
-                                  "families this job's grant names: the ledger is granted to "
-                                  "the reconciliation it serves, not to every create on my "
-                                  "own repository — name the create's exact title, or run "
-                                  "the job whose create it is")
+                family_ok = (granted_lookup and isinstance(create_title, str)
+                             and any(create_title.startswith(family) for family in granted))
+                nonce_arg = args.get("nonce")
+                binding = _admission_binding(nonce_arg, repo_arg, title_arg) \
+                    if isinstance(nonce_arg, str) else None
+                owner_ok = (binding is not None and "principal" in binding
+                            and entry.get("principal") == binding.get("principal"))
+                legacy_mind_ok = (binding is not None and "principal" not in binding
+                                  and entry.get("principal") is None)
+                if not (family_ok or owner_ok or legacy_mind_ok):
+                    raise Refused("a create-outcome answers only the workflow that admitted "
+                                  "the create, or the ask families this job's grant names: "
+                                  "naming another workflow's exact title is not ownership — "
+                                  "reconcile a create you sent under the job that sent it, "
+                                  "or run the granted job")
         return _gh_next(answer, verb, args)
     rel = _home_rel(args["workdir"])
     copy = _Copy(rel)

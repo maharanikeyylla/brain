@@ -256,6 +256,72 @@ class GhVerbsTest(GhCase):
         code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
 
+    def _seed_admission(self, op, repo, title, principal="__absent__"):
+        path = self.root / "state" / "broker" / "create-admissions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        got = json.loads(path.read_text()) if path.exists() else {}
+        record = {"repo": repo, "title": title, "day": "2026-12-21"}
+        if principal != "__absent__":
+            record["principal"] = principal
+        got[op] = record
+        path.write_text(json.dumps(got))
+
+    def test_a_named_title_does_not_answer_another_workflows_create(self):
+        # Naming repo+nonce+exact title is not
+        # ownership: the nonce rides in the landed
+        # issue's public title mark, so any caller
+        # can name all three. The answer binds to
+        # the workflow the admission recorded as
+        # admitting the create — here the mind
+        # (principal None) — and another tool
+        # naming the same words is refused.
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "crash on empty input"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        self._seed_admission("0123456789abcdef", "tiny-terminal/brain",
+                             "crash on empty input", principal=None)
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef",
+                  "title": "crash on empty input"}
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+
+    def test_a_named_title_answers_the_workflow_that_admitted_the_create(self):
+        # The workflow that admitted the create
+        # reconciles its own lost answer by naming
+        # its words: the recorded principal
+        # matches the caller, so the answer lands.
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "crash on empty input"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        self._seed_admission("0123456789abcdef", "tiny-terminal/brain",
+                             "crash on empty input", principal=None)
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef",
+                  "title": "crash on empty input"}
+        code, out = self.gh("create-outcome", lookup)
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+
+    def test_a_granted_job_naming_a_title_stays_inside_its_families(self):
+        # The grant scopes the job to its ask
+        # families however the lookup is phrased:
+        # naming a title outside those families
+        # does not widen the grant into another
+        # workflow's create.
+        opened = {"status": "ok", "result": {"repo": "tiny-terminal/brain",
+                                             "outcome": "opened", "number": 41,
+                                             "html_url": "u41",
+                                             "title": "crash on empty input"}}
+        self.start(env={"FAKE_GH_OUT_CREATE_OUTCOME": json.dumps(opened)})
+        self._seed_admission("0123456789abcdef", "tiny-terminal/brain",
+                             "crash on empty input", principal=None)
+        lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef",
+                  "title": "crash on empty input"}
+        code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
+        self.assertEqual(out["status"], "refused", out)
+
     def test_a_recovery_binds_to_the_authenticated_tool_not_the_asserted_owner(self):
         # The shared bearer alone does not entitle a
         # recovery: a caller that read a checkpoint
@@ -827,6 +893,46 @@ class GhDoOpenIssueTest(GhCase):
         caps = json.loads(caps_path.read_text())
         self.assertEqual(caps["counts"]["open_issue"], 2)
 
+    def test_an_interrupted_admission_cannot_ride_a_tick_debit(self):
+        # The binding is written before the
+        # debit: a broker stopped between the
+        # two leaves a binding beside a Tick
+        # same-day debit under the same op
+        # that never paid for these words.
+        # The caps charge record names only
+        # op->day, so the retry must prove
+        # its own debit — bound to the words
+        # — or debit its own slot: one slot
+        # never pays for two creates.
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1"})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": "aaaaaaaaaaaaaaaa"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps = json.loads(caps_path.read_text())
+        # A Tick debit under bbbb... spent
+        # the second slot; the broker's
+        # binding for bbbb... landed, its
+        # debit never did.
+        caps["charged"]["bbbbbbbbbbbbbbbb"] = caps["day"]
+        caps["counts"]["open_issue"] = 2
+        caps_path.write_text(json.dumps(caps))
+        adm_path = self.root / "state" / "broker" / "create-admissions.json"
+        adm = json.loads(adm_path.read_text())
+        adm["bbbbbbbbbbbbbbbb"] = {"repo": "tiny-terminal/brain",
+                                   "title": "other words", "day": caps["day"]}
+        adm_path.write_text(json.dumps(adm))
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "other words", "text": "b2",
+                                      "op": "bbbbbbbbbbbbbbbb"})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]
+                and c["body"].get("op") == "bbbbbbbbbbbbbbbb"]
+        self.assertEqual(len(sent), 1)
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps["counts"]["open_issue"], 3)
+
     def test_a_stale_claim_keeps_the_rejected_sends_debit(self):
         # The hand's claim refuses the
         # dispatch as stale only when the
@@ -913,6 +1019,9 @@ class GhDoOpenIssueTest(GhCase):
         day = caps["day"]
         yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
         caps["charged"][op] = yesterday
+        # Yesterday's debit proof ages with its charge:
+        # the proof names the day its debit landed.
+        caps["broker_paid"][op] = yesterday + caps["broker_paid"][op][len(day):]
         caps["charged"]["f" * 32] = day
         caps_path.write_text(json.dumps(caps))
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
@@ -941,6 +1050,9 @@ class GhDoOpenIssueTest(GhCase):
         day = caps["day"]
         yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
         caps["charged"][op] = yesterday
+        # Yesterday's debit proof ages with its charge:
+        # the proof names the day its debit landed.
+        caps["broker_paid"][op] = yesterday + caps["broker_paid"][op][len(day):]
         caps["charged"]["f" * 32] = day
         caps_path.write_text(json.dumps(caps))
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
@@ -980,6 +1092,9 @@ class GhDoOpenIssueTest(GhCase):
         day = caps["day"]
         yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
         caps["charged"][op] = yesterday
+        # Yesterday's debit proof ages with its charge:
+        # the proof names the day its debit landed.
+        caps["broker_paid"][op] = yesterday + caps["broker_paid"][op][len(day):]
         caps["charged"]["f" * 32] = day
         caps_path.write_text(json.dumps(caps))
         outcomes_before = [c for c in self.hand_calls() if c["argv"] == ["create-outcome"]]
@@ -1020,6 +1135,9 @@ class GhDoOpenIssueTest(GhCase):
         day = caps["day"]
         yesterday = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
         caps["charged"][op] = yesterday
+        # Yesterday's debit proof ages with its charge:
+        # the proof names the day its debit landed.
+        caps["broker_paid"][op] = yesterday + caps["broker_paid"][op][len(day):]
         caps["charged"]["f" * 32] = day
         caps_path.write_text(json.dumps(caps))
         code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
