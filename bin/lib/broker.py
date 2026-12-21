@@ -686,6 +686,59 @@ def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> b
     return _record_admission(op, repo, title, principal, transfer=True)
 
 
+def _transfer_owed(op: str, repo: Any, title: Any, principal: Any) -> bool:
+    """Whether a debit proof (or its durable
+    obligation) names PRINCIPAL as the payer
+    whose ownership transfer still stands
+    unrecorded for these words. The transfer
+    itself completes only once the payer's
+    send reaches GitHub, so a caller that
+    paid for a send the hand then refused
+    before any POST takes nothing from the
+    workflow that admitted the create."""
+    binding = _admission_binding(op, repo, title)
+    if binding is None:
+        return False
+    if binding.get("principal") == principal and "principal" in binding:
+        return False
+    payer = tick._broker_admission_payer(
+        op, _admission_fingerprint(repo, title), today_only=False)
+    return payer is not None and payer == (principal or "")
+
+
+def _dispatch_reached_github(op: str, repo: Any, title: Any, code: int,
+                             out: Json, rejections_before: int) -> bool:
+    """Whether a dispatch proves its send
+    reached GitHub: the issue landed, the
+    hand cannot tell whether GitHub accepted
+    it, or the ledger's rejection count
+    advanced past the count the dispatch
+    started from. A hand that proves it sent
+    nothing — refused before any POST, or
+    open_not_sent — reaches nothing, and an
+    unreadable ledger proves neither way, so
+    the transfer stays provisional and the
+    payer's obligation stands for the send
+    its charge already paid for."""
+    result = out.get("result") if isinstance(out.get("result"), dict) else out
+    if code == 0 and isinstance(result, dict):
+        if result.get("open_not_sent"):
+            return False
+        # A completed create call that does not
+        # prove itself unsent either posted or
+        # reconciled the posting: the hand
+        # answers a create it sent nothing for
+        # as open_not_sent, never as a success.
+        return True
+    fresh = tick._reconciled_create(op, repo, title)
+    if not isinstance(fresh, dict):
+        return False
+    if fresh.get("status") == "ok" or fresh.get("uncertain"):
+        return True
+    rejections = fresh.get("rejections")
+    return type(rejections) is int and rejections > rejections_before
+
+
 def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any) -> bool:
     """Whether PRINCIPAL may be answered a create's
     landed issue on a replay path, under the rule
@@ -746,6 +799,7 @@ def do(body: Json, entry: Json) -> Json:
     counted_retry = False
     rejected_retry = False
     admission_debited = False
+    transfer_pending = False
     landed = None
     reconcile_only = False
     if verb == "open_issue":
@@ -1000,9 +1054,18 @@ def do(body: Json, entry: Json) -> Json:
         # A counted retry whose debit proof names
         # this caller as payer completes any
         # ownership transfer that debit earned but
-        # could not save, without another slot.
-        _complete_paid_transfer(create_op, hand_body.get("repo"),
-                                hand_body.get("title"), entry.get("principal"))
+        # could not save, without another slot —
+        # once this dispatch's send reaches
+        # GitHub, never before the hand decides
+        # it can send. A caller already standing
+        # recorded discharges only its own
+        # obligation here, as before.
+        if _transfer_owed(create_op, hand_body.get("repo"),
+                          hand_body.get("title"), entry.get("principal")):
+            transfer_pending = True
+        else:
+            _complete_paid_transfer(create_op, hand_body.get("repo"),
+                                    hand_body.get("title"), entry.get("principal"))
     if verb == "open_issue" and create_op is not None and not counted_retry:
         # The admission and its cap charge commit
         # together, in that order: the binding names
@@ -1013,6 +1076,8 @@ def do(body: Json, entry: Json) -> Json:
         # (the exemption reads tick's proof), and a
         # charge refused for a spent day drops the
         # binding it could not pay for.
+        binding_stood = _admission_binding(
+            create_op, hand_body.get("repo"), hand_body.get("title")) is not None
         unrecorded = not _record_admission(create_op, hand_body.get("repo"), hand_body.get("title"),
                                            entry.get("principal"))
         if unrecorded:
@@ -1076,7 +1141,14 @@ def do(body: Json, entry: Json) -> Json:
                         principal=entry.get("principal"))
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
-                if not rejected_retry:
+                if not rejected_retry and not binding_stood:
+                    # Only a binding this call
+                    # created drops with its unpaid
+                    # debit: a standing admission
+                    # this call merely preserved
+                    # keeps its owner when a beat
+                    # spends the last slot between
+                    # the route check and the debit.
                     _drop_admission(create_op)
                 # A rejected retry keeps its binding:
                 # the identity's words stand recorded
@@ -1095,27 +1167,24 @@ def do(body: Json, entry: Json) -> Json:
             hand_body = {**hand_body, "reconcile_only": True}
             hand_body.pop("fresh_rejections", None)
         if admission_debited:
-            # The debit landed: the payer owns
-            # the admission from here, and its
-            # create-outcome answers it. A debit
-            # that never landed leaves the
-            # recorded owner standing (the
-            # binding written above preserved
-            # it), so a retry that could not pay
-            # takes nothing from the workflow
-            # that admitted the create.
-            if not _record_admission(create_op, hand_body.get("repo"),
-                                     hand_body.get("title"), entry.get("principal"),
-                                     transfer=True):
-                # The transfer could not be
-                # saved: the debit proof names
-                # this payer, so the payer's
-                # counted retry completes the
-                # transfer from the proof
-                # instead of the recorded owner
-                # standing against its own
-                # create-outcome forever.
-                pass
+            # The debit landed, but ownership
+            # moves only once this payer's send
+            # reaches GitHub: the hand may still
+            # refuse the draft before any POST,
+            # and a send that sent nothing must
+            # not take the create-outcome from
+            # the workflow that admitted the
+            # create. The transfer stays
+            # provisional until the dispatch
+            # below proves a POST; the debit
+            # proof and its payer obligation
+            # stand meanwhile, so the payer's
+            # next retry completes the transfer
+            # from the proof without another
+            # slot, and a transfer that then
+            # cannot be saved stands owed the
+            # same way.
+            transfer_pending = True
         counted_retry = True
     if verb == "open_issue" and create_op is not None and not hand.dry_run() \
             and "fresh_rejections" not in hand_body and not hand_body.get("reconcile_only"):
@@ -1140,6 +1209,8 @@ def do(body: Json, entry: Json) -> Json:
         elif not admission_debited and not rejected_retry and isinstance(landed, dict) \
                 and (landed.get("uncertain") or landed.get("unreadable")):
             hand_body = {**hand_body, "reconcile_only": True}
+    rejections_before = landed.get("rejections") if isinstance(landed, dict) \
+        and type(landed.get("rejections")) is int else 0
     code, out, held = 0, {}, None
     for _stale_round in range(3):
         try:
@@ -1153,7 +1224,13 @@ def do(body: Json, entry: Json) -> Json:
             # GitHub may have accepted the create, so the
             # answer is the uncertain outcome under the
             # same op, never an error without the identity
-            # a retry needs to reconcile it.
+            # a retry needs to reconcile it. A send that
+            # may have reached GitHub earns its payer's
+            # provisional transfer.
+            if transfer_pending:
+                _record_admission(create_op, hand_body.get("repo"),
+                                  hand_body.get("title"), entry.get("principal"),
+                                  transfer=True)
             answer = {"status": "error", "exit": 1, "retry": True, "op": create_op,
                       "result": {"open_uncertain": True, "op": create_op},
                       "error": ("whether GitHub accepted the create is unknown (the hand timed out): "
@@ -1202,20 +1279,31 @@ def do(body: Json, entry: Json) -> Json:
                 hand_body.pop("fresh_rejections", None)
             if admission_debited:
                 # The fresh charge landed: this
-                # payer owns the admission, as at
-                # the first charge step. A bound
-                # fresh charge already standing
-                # debited nothing for this call —
-                # a concurrent payer's slot, or a
-                # rehearsal — and takes no
-                # ownership; a transfer that
-                # cannot be saved stands owed in
-                # the debit proof, as at the
-                # first charge step.
-                _record_admission(create_op, hand_body.get("repo"),
-                                  hand_body.get("title"), entry.get("principal"),
-                                  transfer=True)
+                # payer's transfer stays
+                # provisional until the dispatch
+                # it paid for reaches GitHub, as
+                # at the first charge step. A
+                # bound fresh charge already
+                # standing debited nothing for
+                # this call — a concurrent
+                # payer's slot, or a rehearsal —
+                # and takes no ownership.
+                transfer_pending = True
         counted_retry = True
+    if transfer_pending and create_op is not None \
+            and _dispatch_reached_github(create_op, hand_body.get("repo"),
+                                         hand_body.get("title"), code, out,
+                                         rejections_before):
+        # The payer's send reached GitHub, so
+        # the provisional transfer completes:
+        # the payer owns the admission and its
+        # create-outcome answers it. A dispatch
+        # that sent nothing leaves the recorded
+        # owner standing and the payer's
+        # obligation owed for its next send.
+        _record_admission(create_op, hand_body.get("repo"),
+                          hand_body.get("title"), entry.get("principal"),
+                          transfer=True)
     if verb == "open_issue" and create_op is not None and code == 0 \
             and not hand.dry_run():
         result_now = out.get("result") if isinstance(out.get("result"), dict) else out
@@ -2701,6 +2789,8 @@ def gh(body: Json, entry: Json) -> Json:
                 answer["omitted"] = omitted
         return _gh_next(answer, verb, args)
     if verb != "push":
+        gh_transfer_pending = False
+        gh_identity = None
         if verb == "open-issue":
             # A create sent through /gh records
             # its admission owner before
@@ -2734,13 +2824,23 @@ def gh(body: Json, entry: Json) -> Json:
                     # that replays the landed
                     # issue: it answers only the
                     # workflow the admission
-                    # recorded (a payer whose
+                    # recorded, as create-outcome
+                    # answers. A payer whose
                     # transfer could not be saved
-                    # completes it here first), as
-                    # create-outcome answers.
-                    _complete_paid_transfer(gh_identity, args.get("repo"),
-                                            args.get("title"),
-                                            entry.get("principal"))
+                    # completes it only once this
+                    # dispatch's send reaches
+                    # GitHub, as on the /do route:
+                    # a replay the hand refuses
+                    # before any POST takes nothing
+                    # from the recorded owner.
+                    if _transfer_owed(gh_identity, args.get("repo"),
+                                      args.get("title"),
+                                      entry.get("principal")):
+                        gh_transfer_pending = True
+                    else:
+                        _complete_paid_transfer(gh_identity, args.get("repo"),
+                                                args.get("title"),
+                                                entry.get("principal"))
                     if not _replay_owner_ok(gh_identity, args.get("repo"),
                                             args.get("title"),
                                             entry.get("principal")):
@@ -2754,7 +2854,20 @@ def gh(body: Json, entry: Json) -> Json:
                         entry.get("principal")):
                     raise Refused("the create's admission could not be recorded; "
                                   "nothing was sent, retry it under the same op")
-        answer = _hand_answer(*tick._run_hand("gh", [verb], args), entry)
+        gh_rejections_before = 0
+        if gh_transfer_pending:
+            prior = tick._reconciled_create(gh_identity, args.get("repo"),
+                                            args.get("title"))
+            if isinstance(prior, dict) and type(prior.get("rejections")) is int:
+                gh_rejections_before = prior["rejections"]
+        gh_code, gh_out = tick._run_hand("gh", [verb], args)
+        if gh_transfer_pending and _dispatch_reached_github(
+                gh_identity, args.get("repo"), args.get("title"),
+                gh_code, gh_out, gh_rejections_before):
+            _record_admission(gh_identity, args.get("repo"),
+                              args.get("title"), entry.get("principal"),
+                              transfer=True)
+        answer = _hand_answer(gh_code, gh_out, entry)
         if verb == "create-outcome" and answer["status"] == "ok":
             hand_out = answer.get("result") if isinstance(answer.get("result"), dict) else {}
             outcome = hand_out.get("result") if isinstance(hand_out.get("result"), dict) else hand_out

@@ -1305,6 +1305,113 @@ class GhDoOpenIssueTest(GhCase):
         charged_after = json.loads(caps_path.read_text())["counts"]["open_issue"]
         self.assertEqual(charged_after, charged_before)
 
+    def test_a_paid_retry_that_sends_nothing_keeps_the_original_owner(self):
+        # Workflow A owns a create GitHub rejected.
+        # Workflow B retries the same op and words
+        # and pays the fresh debit — but the hand
+        # refuses the draft before any POST, so
+        # B's send never reaches GitHub. Paying
+        # for a send that sent nothing must not
+        # take the create-outcome from A: the
+        # transfer completes only when the
+        # payer's send reaches GitHub, and until
+        # then the payer's obligation stands for
+        # the send its charge already paid for.
+        import hashlib
+        op = "abababababababab"
+        rejected = json.dumps({"status": "ok", "result": {
+            "repo": "tiny-terminal/brain", "outcome": "failed",
+            "rejections": 1}})
+        refused = json.dumps({"status": "refused",
+                              "reason": "the guard refuses this draft"})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_CREATE_OUTCOME": rejected,
+                        "FAKE_GH_OUT_OPEN_ISSUE": refused,
+                        "FAKE_GH_EXIT_OPEN_ISSUE": "2"})
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "warmup", "text": "b",
+                                      "op": "9999999999999999"})
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        fingerprint = hashlib.sha256(
+            f"tiny-terminal/brain\0t".encode()).hexdigest()[:32]
+        caps["charged"][op] = day
+        caps.setdefault("broker_paid", {})[op] = f"{day}:{fingerprint}:workflow-a"
+        caps_path.write_text(json.dumps(caps))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-a")
+        charged_before = caps["counts"]["open_issue"]
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("workflow-b"))
+        caps = json.loads(caps_path.read_text())
+        self.assertEqual(caps["counts"]["open_issue"], charged_before + 1, caps)
+        admissions = json.loads(
+            (self.root / "state" / "broker" / "create-admissions.json").read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        self.assertEqual(caps.get("payer_owed", {}).get(op),
+                         f"{fingerprint}:workflow-b", caps.get("payer_owed"))
+
+    def test_a_refused_debit_keeps_a_standing_admission_it_did_not_create(self):
+        # A standing admission names workflow A
+        # for a known unsent create. A beat
+        # spends the day's last slot between the
+        # retry's route check and its locked
+        # debit, so the debit refuses: the retry
+        # sent nothing and paid nothing, and the
+        # refusal path must not delete the
+        # binding it did not create, or the op
+        # loses its owner-scoped outcome answer.
+        # The caps lock stands in for the beat:
+        # held while the retry records its
+        # admission, released with the day spent.
+        import fcntl
+        import threading
+        import time
+        op = "abababababababab"
+        self.start(MIND_ISSUES_PER_DAY="5")
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "warmup", "text": "b",
+                                      "op": "9999999999999999"})
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        caps["charged"][op] = day
+        caps.setdefault("broker_paid", {})[op] = f"{day}:{'0' * 32}:workflow-a"
+        caps_path.write_text(json.dumps(caps))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-a")
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        before = admissions_path.stat().st_mtime_ns
+        answer = {}
+
+        def retry():
+            answer["got"] = self.post(
+                "/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                        "title": "t", "text": "b", "op": op},
+                tool=self.as_tool("workflow-b"))
+
+        with open(caps_path.with_suffix(".lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            worker = threading.Thread(target=retry)
+            worker.start()
+            deadline = time.time() + 20
+            while admissions_path.stat().st_mtime_ns == before \
+                    and time.time() < deadline:
+                time.sleep(0.005)
+            caps = json.loads(caps_path.read_text())
+            caps["counts"]["open_issue"] = 5
+            caps_path.write_text(json.dumps(caps))
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        worker.join(timeout=20)
+        code, out = answer["got"]
+        self.assertEqual(out["status"], "refused", out)
+        admissions = json.loads(admissions_path.read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+
     def test_a_revised_request_is_not_answered_with_the_originals_issue(self):
         # "a — b" and "a, b" publish the same title,
         # so the landed issue matches the retry's
