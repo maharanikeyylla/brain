@@ -1008,7 +1008,10 @@ an explicit operator decision: the grant's own bounds (repository,
 creator, families) hold whatever implementation runs, and a
 change to the granted job's entrypoint counts as a change to the
 grant, needing the same review as a change to the grant table
-itself rather than a silent deploy. An ask still open after
+itself rather than a silent deploy — the babysitter's audit enforces
+that review (`grant_entrypoint`): a self-change touching the granted
+entrypoint waits for a person, and the grant is inherited only after
+that review merges it. An ask still open after
 recovery is re-adopted by the next outage rather than replaced — a
 person closes the old ask for a fresh one. While a lane is down the
 tool re-checks that its ask is still open: closing it earns one

@@ -187,6 +187,23 @@ def outside_the_jail(path: str) -> bool:
     return not any(_match(path, pattern) for pattern in JAILED_PATHS)
 
 
+#: The granted outage-asks entrypoint: the survivor-close grant
+#: (bin/lib/broker.py, SURVIVOR_CLOSE_GRANTS) follows the job name, and
+#: bin/box runs the live checkout's entry file for that name, so a
+#: replacement entrypoint deployed under the same name inherits the
+#: grant. The grant's own bounds hold whatever runs, but a change to
+#: the granted job's entrypoint is a change to the grant: like a change
+#: to the grant table (outside the jail, above), it needs a person's
+#: review before it merges, never a silent deploy through the home-code
+#: self-merge workflow (docs/mind.md). Every file under the tool's
+#: directory counts, whatever entry name bin/box is told to run.
+GRANTED_ENTRYPOINT_PATHS = ("home/tools/outage-asks/**",)
+
+
+def granted_entrypoint(path: str) -> bool:
+    return any(_match(path, pattern) for pattern in GRANTED_ENTRYPOINT_PATHS)
+
+
 def deploy_all_on() -> bool:
     """BABYSIT_DEPLOY_ALL (default on, with BABYSIT_SELF_MERGE): every merge
     to main deploys, a person's, an agent's or a contributor's, not only

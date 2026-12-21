@@ -158,6 +158,24 @@ class VerdictTest(AllScratch):
                              ("needs_operator", "operator"), path)
             self.assertFalse(result["self_merge"], path)
 
+    def test_the_granted_outage_asks_entrypoint_still_needs_the_operator(self):
+        # The survivor-close grant (bin/lib/broker.py SURVIVOR_CLOSE_GRANTS)
+        # follows the outage-asks job name, and bin/box runs the live
+        # checkout's entry file for that name: a replacement entrypoint
+        # deployed under the same name inherits the grant. The grant's own
+        # bounds hold whatever runs, but a change to the granted job's
+        # entrypoint is a change to the grant, so it needs a person's
+        # review like a change to the grant table — never a silent
+        # self-merge, even though home/ otherwise merges on green checks.
+        self.on()
+        for path in ("home/tools/outage-asks/run.py", "home/tools/outage-asks/alt_entry.py"):
+            self.self_pr(files=[{"filename": path, "status": "modified", "additions": 1, "deletions": 0,
+                                 "patch": patch("x = 1")}])
+            result = audit.audit(REPO, 7)
+            self.assertEqual((result["verdict"], self.rules(result).get("grant_entrypoint")),
+                             ("needs_operator", "operator"), path)
+            self.assertFalse(result["self_merge"], path)
+
     def test_the_brain_its_docs_and_its_home_merge_on_green_checks(self):
         self.on()
         for path in ("brain/SOUL.md", "brain/playbooks/morning.md", "brain/cron.toml", "brain/agents/mind.md",

@@ -58,6 +58,10 @@ the last day (rollback.py), and `outside_the_jail` (operator), any path
 outside brain/, docs/ and home/ (policy.JAILED_PATHS). A hand, a hand's
 tests, the site or anything else there runs outside the mind's jail, as the
 spine's user, with secrets/ in reach; Teeny may write it, a person merges it.
+One path inside the jail is held the same way: `grant_entrypoint` (operator),
+the granted outage-asks entrypoint (policy.GRANTED_ENTRYPOINT_PATHS) — the
+survivor-close grant follows that job name, so a change to its entrypoint is
+a change to the grant and a person merges it before the grant is inherited.
 
 With BABYSIT_EVAL_AFFECTED=1 (default off), such a candidate that touches
 brain/ is measured first (evalgate.py): `eval_regressed` (fail) when the
@@ -82,7 +86,8 @@ and one in a commit message of Teeny's (ordinary ones read as such, and a
 pushed one cannot be reworded; bidi and tag characters block). What the
 agent's `merge` never stands in for: `outside_the_jail` stays the operator's
 (the agent reads a diff, it is not a person signing off code that holds
-keys), and `module_shadow` (operator) says why a file there is worse still.
+keys), `grant_entrypoint` likewise (a grant change is a person's to sign
+off), and `module_shadow` (operator) says why a file there is worse still.
 The agent still fixes, rebases and answers threads on such a pull request;
 an operator's approval of its head is what merges it.
 """
@@ -351,6 +356,13 @@ class _Audit:
         # and code outside the jail runs with every key in reach.
         if self.gate == "checks" and policy.outside_the_jail(raw):
             self.add("outside_the_jail", "operator", path, "runs outside the mind's jail: a person merges it")
+        # Inside the jail, but the survivor-close grant follows this
+        # entrypoint's job name: a change here is a change to the grant,
+        # so a person merges it before the grant is inherited.
+        if self.gate == "checks" and policy.granted_entrypoint(raw):
+            self.add("grant_entrypoint", "operator", path,
+                     "the granted outage-asks entrypoint: a change to it is a change to the "
+                     "survivor-close grant (bin/lib/broker.py), a person merges it")
         if frozen is not None:
             pattern = frozen(raw)
             if pattern is not None:
