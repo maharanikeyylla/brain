@@ -4084,6 +4084,9 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                         successor_title = (successor_reply.get("title")
                                            if isinstance(successor_reply, dict)
                                            else None)
+                        successor_at = _epoch(
+                            (successor_reply or {}).get("closed_at")
+                            if isinstance(successor_reply, dict) else None)
                         if isinstance(successor_title, str) and successor_title \
                                 and successor_title != repair_witness.get("title"):
                             # The reply itself carries
@@ -4094,21 +4097,232 @@ def close_issue(body: Any, gh: GitHubApi | None = None, *, judge: bool = True) -
                             # closed an issue the
                             # witness no longer names.
                             # Reopen it once and hand
-                            # off unconfirmed.
+                            # off unconfirmed — but
+                            # only while this close is
+                            # still the standing
+                            # closure: a maintainer
+                            # who reopens and recloses
+                            # after the readback would
+                            # have their closure
+                            # reversed by an
+                            # unconditional reopen, so
+                            # the standing state is
+                            # re-read against this
+                            # close's own reply and
+                            # the sequence rescanned
+                            # immediately before the
+                            # PATCH, and the reopen is
+                            # attributed afterward.
+                            try:
+                                retitle_standing = gh.issue(
+                                    owner, name, number)
+                            except Exception:  # noqa: BLE001 - cannot bind the reopen
+                                retitle_standing = None
+                            if not (isinstance(retitle_standing, dict)
+                                    and retitle_standing.get("state") == "closed"
+                                    and retitle_standing.get("title")
+                                    == successor_title
+                                    and retitle_standing.get("closed_at")
+                                    == (successor_reply.get("closed_at")
+                                        if isinstance(successor_reply, dict)
+                                        else None)):
+                                return False, _fresh_state(), repair_witness
+                            retitle_prescan, retitle_prescan_ok = \
+                                _scan_sequence()
+                            retitle_closes = [
+                                idx for idx, (at, kind)
+                                in enumerate(retitle_prescan)
+                                if kind == "closed"
+                                and successor_at is not None
+                                and abs(at - successor_at) <= 1]
+                            if not (retitle_prescan_ok
+                                    and len(retitle_closes) == 1
+                                    and retitle_closes[0]
+                                    == len(retitle_prescan) - 1):
+                                return False, _fresh_state(), repair_witness
                             try:
                                 retitle_reply = gh.reopen_issue(
                                     owner, name, number)
                             except Exception:  # noqa: BLE001 - reported below
                                 retitle_reply = None
-                            if (isinstance(retitle_reply, dict)
-                                    and retitle_reply.get("state") == "open"):
-                                _forget_issues()
-                                _record("reopen-issue", repo, False, number,
-                                        url=retitle_reply.get("html_url"))
+                            retitle_reopened = (
+                                isinstance(retitle_reply, dict)
+                                and retitle_reply.get("state") == "open")
+                            retitle_back = None
+                            if not retitle_reopened or _corrective_witness(
+                                    retitle_reply, None) is None:
+                                try:
+                                    retitle_back = gh.issue(
+                                        owner, name, number)
+                                except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                                    retitle_back = None
+                                retitle_reopened = retitle_reopened or (
+                                    isinstance(retitle_back, dict)
+                                    and retitle_back.get("state") == "open")
+                            if not retitle_reopened:
+                                return False, _fresh_state(), repair_witness
+                            _forget_issues()
+                            _record("reopen-issue", repo, False, number,
+                                    url=((retitle_reply.get("html_url")
+                                          if isinstance(retitle_reply, dict)
+                                          else None)
+                                         or (retitle_back.get("html_url")
+                                             if isinstance(retitle_back, dict)
+                                             else None)))
+                            retitle_stamp = (
+                                retitle_reply.get("updated_at")
+                                if isinstance(retitle_reply, dict)
+                                else None)
+                            retitle_witness = _corrective_witness(
+                                retitle_reply, retitle_back)
+                            retitle_at = _epoch(retitle_stamp)
+                            retitle_attributed = False
+                            retitle_preceding = None
+                            retitle_verify_complete = False
+                            retitle_candidates: list[int] = []
+                            retitle_verify: list[tuple[float, str]] = []
+                            if retitle_at is not None:
+                                retitle_verify, retitle_verify_complete = \
+                                    _scan_sequence()
+                                retitle_candidates = [
+                                    idx for idx, (at, kind)
+                                    in enumerate(retitle_verify)
+                                    if kind == "reopened"
+                                    and abs(at - retitle_at) <= 1]
+                                if (retitle_verify_complete
+                                        and len(retitle_candidates) == 1
+                                        and not any(
+                                            kind == "closed"
+                                            for _at, kind in retitle_verify[
+                                                retitle_candidates[0] + 1:])):
+                                    for idx in range(
+                                            retitle_candidates[0] - 1, -1, -1):
+                                        if retitle_verify[idx][1] == "closed":
+                                            retitle_preceding = \
+                                                retitle_verify[idx][0]
+                                            break
+                                    retitle_verify_closes = [
+                                        idx for idx, (at, kind)
+                                        in enumerate(retitle_verify)
+                                        if kind == "closed"
+                                        and successor_at is not None
+                                        and abs(at - successor_at) <= 1]
+                                    retitle_attributed = (
+                                        retitle_preceding is not None
+                                        and successor_at is not None
+                                        and abs(retitle_preceding
+                                                - successor_at) <= 1
+                                        and len(retitle_verify_closes) == 1)
+                            if retitle_attributed:
+                                return False, _fresh_state(), repair_witness
+                            if (retitle_at is not None
+                                    and retitle_verify_complete
+                                    and len(retitle_candidates) == 1
+                                    and not any(
+                                        kind == "closed"
+                                        for _at, kind in retitle_verify[
+                                            retitle_candidates[0] + 1:])
+                                    and retitle_preceding is not None
+                                    and successor_at is not None
+                                    and abs(retitle_preceding
+                                            - successor_at) > 1
+                                    and retitle_witness is not None):
+                                # The reopen reversed a
+                                # maintainer closure
+                                # made after this close,
+                                # and the scan proves
+                                # the open state
+                                # standing is this
+                                # reopen's: restore
+                                # their closure once,
+                                # bound to the reopen
+                                # witness and
+                                # attributed against
+                                # its own stamp, or
+                                # hand off.
+                                try:
+                                    retitle_current = gh.issue(
+                                        owner, name, number)
+                                except Exception:  # noqa: BLE001 - cannot bind the close
+                                    retitle_current = None
+                                if (isinstance(retitle_current, dict)
+                                        and retitle_current.get("state")
+                                        == "open"
+                                        and retitle_current.get("title")
+                                        == retitle_witness.get("title")
+                                        and retitle_current.get("updated_at")
+                                        == retitle_witness.get("updated_at")):
+                                    try:
+                                        retitle_restore_reply = \
+                                            gh.close_issue(
+                                                owner, name, number)
+                                    except Exception:  # noqa: BLE001 - reported below
+                                        retitle_restore_reply = None
+                                    retitle_restore_confirmed = (
+                                        isinstance(retitle_restore_reply, dict)
+                                        and retitle_restore_reply.get("state")
+                                        == "closed")
+                                    if retitle_restore_confirmed:
+                                        _forget_issues()
+                                    try:
+                                        retitle_restore_back = gh.issue(
+                                            owner, name, number)
+                                    except Exception:  # noqa: BLE001 - unconfirmed is an answer
+                                        retitle_restore_back = None
+                                    if (isinstance(retitle_restore_back, dict)
+                                            and isinstance(
+                                                retitle_restore_back.get("state"),
+                                                str)
+                                            and retitle_restore_back.get("state")):
+                                        retitle_restore_confirmed = (
+                                            retitle_restore_back.get("state")
+                                            == "closed")
+                                    if retitle_restore_confirmed:
+                                        if not (
+                                                isinstance(
+                                                    retitle_restore_reply, dict)
+                                                and retitle_restore_reply.get(
+                                                    "state") == "closed"):
+                                            _forget_issues()
+                                        _record(
+                                            "close-issue", repo, False, number,
+                                            url=((retitle_restore_reply.get(
+                                                "html_url")
+                                                if isinstance(
+                                                    retitle_restore_reply, dict)
+                                                else None)
+                                                or witness_source.get(
+                                                    "html_url")))
+                                        retitle_restore_at = _epoch(
+                                            (retitle_restore_reply or {}).get(
+                                                "closed_at")
+                                            if isinstance(
+                                                retitle_restore_reply, dict)
+                                            else None)
+                                        retitle_check, \
+                                            retitle_check_complete = \
+                                            _scan_sequence()
+                                        retitle_check_closes = [
+                                            idx for idx, (at, kind)
+                                            in enumerate(retitle_check)
+                                            if kind == "closed"
+                                            and retitle_restore_at is not None
+                                            and abs(at - retitle_restore_at)
+                                            <= 1]
+                                        if (retitle_check_complete
+                                                and len(retitle_check_closes)
+                                                == 1
+                                                and retitle_check_closes[0]
+                                                == len(retitle_check) - 1
+                                                and retitle_check_closes[0] > 0
+                                                and retitle_check[
+                                                    retitle_check_closes[0] - 1][1]
+                                                == "reopened"
+                                                and abs(retitle_check[
+                                                    retitle_check_closes[0] - 1][0]
+                                                    - retitle_at) <= 1):
+                                            return False, "closed", None
                             return False, _fresh_state(), repair_witness
-                        successor_at = _epoch(
-                            (successor_reply or {}).get("closed_at")
-                            if isinstance(successor_reply, dict) else None)
                         final, final_complete = _scan_sequence()
                         final_candidates = [
                             idx for idx, (at, kind) in enumerate(final)

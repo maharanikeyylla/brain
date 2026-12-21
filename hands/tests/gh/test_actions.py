@@ -4468,6 +4468,8 @@ class IssueTest(Scratch):
                              final_raced=False,
                              successor_retitled=False,
                              successor_reply_retitled=False,
+                             retitle_reopen_raced=False,
+                             retitle_reopen_reversed=False,
                              corrective_rescan_raced=False,
                              corrective_patch_raced=False,
                              final_scan_incomplete=False):
@@ -4715,9 +4717,13 @@ class IssueTest(Scratch):
         self.gh.route("PATCH", "/repos/tiny-terminal/brain/issues/41",
                       successor_reply,
                       when=successor_restore_lands)
+        successor_closed_view = view("closed", "2026-12-16T12:10:00Z",
+                                     "2026-12-16T12:10:00Z")
+        if successor_reply_retitled:
+            successor_closed_view = dict(
+                successor_closed_view, title="retitled by a maintainer")
         self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41",
-                      view("closed", "2026-12-16T12:10:00Z",
-                           "2026-12-16T12:10:00Z"),
+                      successor_closed_view,
                       when=lambda seen: box.get("successor_restore_seen")
                       and not box.get("final_reopen_seen"))
         final_events = post_repair + [{"event": "closed",
@@ -4844,6 +4850,84 @@ class IssueTest(Scratch):
                           dict(view("open", "2026-12-16T12:11:00Z", None),
                                title="retitled by a maintainer"),
                           when=lambda seen: box.get("final_reopen_seen"))
+            retitle_verify_events = final_events + [
+                {"event": "reopened",
+                 "created_at": "2026-12-16T12:11:00Z"}]
+            if retitle_reopen_reversed:
+                retitle_verify_events = final_events + [
+                    {"event": "reopened",
+                     "created_at": "2026-12-16T12:10:30Z"},
+                    {"event": "closed",
+                     "created_at": "2026-12-16T12:10:45Z"},
+                    {"event": "reopened",
+                     "created_at": "2026-12-16T12:11:00Z"}]
+            self.gh.route("GET", "/repos/tiny-terminal/brain/issues/41/events",
+                          retitle_verify_events,
+                          when=lambda seen: box.get("final_reopen_seen")
+                          and not box.get("maint_restore_seen"))
+            if retitle_reopen_raced:
+                def retitle_raced(seen):
+                    if (not box.get("successor_restore_seen")
+                            or box.get("final_reopen_seen")):
+                        return False
+                    reads = [s for s in self.gh.seen
+                             if s.method == "GET"
+                             and s.path
+                             == "/repos/tiny-terminal/brain/issues/41/events"]
+                    return len(reads) >= box.get(
+                        "events_at_successor", 0) + 1
+
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41/events",
+                    final_events + [
+                        {"event": "reopened",
+                         "created_at": "2026-12-16T12:10:30Z"},
+                        {"event": "closed",
+                         "created_at": "2026-12-16T12:10:45Z"}],
+                    when=retitle_raced)
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("closed", "2026-12-16T12:10:45Z",
+                              "2026-12-16T12:10:45Z"),
+                         title="retitled by a maintainer"),
+                    when=lambda seen: box.get("successor_restore_seen")
+                    and not box.get("final_reopen_seen")
+                    and len([s for s in self.gh.seen
+                             if s.method == "GET"
+                             and s.path
+                             == "/repos/tiny-terminal/brain/issues/41/events"])
+                    >= box.get("events_at_successor", 0) + 1)
+            if retitle_reopen_reversed:
+                def retitle_restore_lands(seen):
+                    if (seen.json().get("state") != "closed"
+                            or not box.get("final_reopen_seen")):
+                        return False
+                    if box.get("maint_restore_seen"):
+                        return False
+                    box.update(state="closed",
+                               updated_at="2026-12-16T12:12:00Z",
+                               closed_at="2026-12-16T12:12:00Z",
+                               maint_restore_seen=True)
+                    return True
+
+                self.gh.route(
+                    "PATCH", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("closed", "2026-12-16T12:12:00Z",
+                              "2026-12-16T12:12:00Z"),
+                         title="retitled by a maintainer"),
+                    when=retitle_restore_lands)
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41",
+                    dict(view("closed", "2026-12-16T12:12:00Z",
+                              "2026-12-16T12:12:00Z"),
+                         title="retitled by a maintainer"),
+                    when=lambda seen: box.get("maint_restore_seen"))
+                self.gh.route(
+                    "GET", "/repos/tiny-terminal/brain/issues/41/events",
+                    retitle_verify_events + [
+                        {"event": "closed",
+                         "created_at": "2026-12-16T12:12:00Z"}],
+                    when=lambda seen: box.get("maint_restore_seen"))
         return box
 
     def _corrective_close(self):
@@ -5185,6 +5269,55 @@ class IssueTest(Scratch):
                             if v == "close-issue"),
                         max(i for i, v in enumerate(verbs)
                             if v == "reopen-issue"))
+
+    def test_a_retitle_reopen_refuses_a_maintainer_reclose_seen_on_rescan(self):
+        # The successor close's reply names
+        # another title, but a maintainer
+        # reopens and recloses (12:10:30,
+        # 12:10:45) after the close readback:
+        # the standing closure is theirs now,
+        # not this hand's. A scan immediately
+        # before the retitle reopen PATCH
+        # refuses it instead of reversing
+        # their closure.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True, restore_raced=True,
+            repair_raced=True, successor_reply_retitled=True,
+            retitle_reopen_raced=True)
+        out = self._corrective_close()
+        self.assertEqual(
+            (out["operator_handoff"], out.get("restore_failed"),
+             out["target_state"]),
+            (True, True, "closed"))
+        self.assertNotIn("final_reopen_seen", box)
+        self.assertEqual(box["state"], "closed")
+
+    def test_a_retitle_reopen_that_reversed_a_maintainer_reclose_restores_it(self):
+        # The maintainer's reopen and reclose
+        # (12:10:30, 12:10:45) land between
+        # the pre-PATCH scan and the retitle
+        # reopen, so the reopen reverses
+        # their closure. The post-PATCH
+        # attribution names that write and
+        # their closure is restored once,
+        # attributed, instead of left open
+        # under an unconfirmed answer.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True, restore_raced=True,
+            repair_raced=True, successor_reply_retitled=True,
+            retitle_reopen_reversed=True)
+        out = self._corrective_close()
+        self.assertEqual(
+            (out["operator_handoff"], out.get("restore_failed"),
+             out["target_state"]),
+            (True, True, "closed"))
+        self.assertIn("maint_restore_seen", box)
+        patches = [r.json() for r in
+                   self.gh.requests("PATCH",
+                                    "/repos/tiny-terminal/brain/issues/41")]
+        self.assertEqual(patches[-1],
+                         {"state": "closed", "state_reason": "completed"})
+        self.assertEqual(box["state"], "closed")
 
     def test_a_corrective_reopen_refuses_a_maintainer_reclose_seen_on_rescan(self):
         # The maintainer reopens and recloses
