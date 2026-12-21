@@ -62,6 +62,9 @@ One path inside the jail is held the same way: `grant_entrypoint` (operator),
 the granted outage-asks entrypoint (policy.GRANTED_ENTRYPOINT_PATHS) — the
 survivor-close grant follows that job name, so a change to its entrypoint is
 a change to the grant and a person merges it before the grant is inherited.
+That hold is on both self-merge gates: an eval-gated candidate above merges
+and deploys without a person's approval too, so its entrypoint change waits
+for the operator exactly as a checks-gated one does.
 
 With BABYSIT_EVAL_AFFECTED=1 (default off), such a candidate that touches
 brain/ is measured first (evalgate.py): `eval_regressed` (fail) when the
@@ -358,8 +361,9 @@ class _Audit:
             self.add("outside_the_jail", "operator", path, "runs outside the mind's jail: a person merges it")
         # Inside the jail, but the survivor-close grant follows this
         # entrypoint's job name: a change here is a change to the grant,
-        # so a person merges it before the grant is inherited.
-        if self.gate == "checks" and policy.granted_entrypoint(raw):
+        # so a person merges it before the grant is inherited — on either
+        # self-merge gate, since an eval-gated merge deploys the same way.
+        if self.gate is not None and policy.granted_entrypoint(raw):
             self.add("grant_entrypoint", "operator", path,
                      "the granted outage-asks entrypoint: a change to it is a change to the "
                      "survivor-close grant (bin/lib/broker.py), a person merges it")

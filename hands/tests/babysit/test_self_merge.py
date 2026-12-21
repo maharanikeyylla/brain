@@ -39,6 +39,21 @@ class SelfMergeVerdictTest(SelfMergeScratch):
         self.assertEqual(result["approved_by"], [])
         self.assertEqual(result["eval"], "success")
 
+    def test_the_granted_outage_asks_entrypoint_needs_the_operator_on_the_eval_gate_too(self):
+        # BABYSIT_SELF_MERGE_ALL off: a teeny/gen-* candidate merges on a
+        # trusted teeny/eval alone. The survivor-close grant follows the
+        # outage-asks job name (bin/lib/broker.py), so a replacement
+        # entrypoint merged this way would inherit the grant with no
+        # person's review — the same grant change the checks gate holds.
+        self.configure(BABYSIT_SELF_MERGE="1")
+        for path in ("home/tools/outage-asks/run.py", "home/tools/outage-asks/alt_entry.py"):
+            self.evolve_pr(files=[{"filename": path, "status": "modified", "additions": 1, "deletions": 0,
+                                   "patch": patch("x = 1")}])
+            result = audit.audit(REPO, 7)
+            self.assertEqual((result["verdict"], self.rules(result).get("grant_entrypoint")),
+                             ("needs_operator", "operator"), path)
+            self.assertFalse(result["self_merge"], path)
+
     def test_teenys_evolve_pr_waits_while_teeny_eval_is_pending(self):
         self.configure(BABYSIT_SELF_MERGE="1")
         self.evolve_pr(statuses=[eval_status("pending")])
