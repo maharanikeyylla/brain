@@ -3233,6 +3233,175 @@ class IssueTest(Scratch):
         self.assertEqual((out.get("undo_unconfirmed"), out.get("operator_handoff")),
                          (True, True), (out, patches, box))
 
+    def test_a_budget_skipped_corrective_patch_records_no_completion(self):
+        # A maintainer who retitles before
+        # every corrective close reply and
+        # recloses before every corrective
+        # reopen drives the restore ladder
+        # rung over rung: each restore close
+        # re-enters the retitle compensation,
+        # whose repair and terminal rungs
+        # re-enter it again. The corrective
+        # PATCHes of one operation stop at a
+        # fixed bound and the witness hands
+        # off unconfirmed, instead of the
+        # ladder multiplying its writes. The
+        # skipped rung records no completion:
+        # the operator's reopen a readback
+        # shows is not a write this hand made.
+        survivor = {"number": 40, "state": "open", "title": "the standing ask",
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z", "html_url": "u40", "body": "b"}
+        box = self.tracked(41)
+        box["stage"] = 0
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40", survivor)
+        self.gh.route("GET", "/repos/tiny-terminal/brain/issues/40",
+                      dict(survivor, state="closed"),
+                      when=lambda seen: box["state"] == "closed")
+        path41 = "/repos/tiny-terminal/brain/issues/41"
+
+        def issue_view(state, title, updated, closed_at):
+            return {"number": 41, "state": state, "title": title,
+                    "user": {"login": "tiny-terminal"}, "labels": [], "comments": 0,
+                    "created_at": "2026-12-16T11:59:00Z",
+                    "updated_at": f"2026-12-16T{updated}Z",
+                    "closed_at": closed_at, "html_url": "u41", "body": "b"}
+
+        def ev(kind, at):
+            return {"event": kind, "created_at": f"2026-12-16T{at}Z"}
+
+        base = [ev("closed", "12:01:00"), ev("reopened", "12:01:20"),
+                ev("closed", "12:01:30"), ev("reopened", "12:02:00")]
+        stages = {
+            1: issue_view("closed", "retitle 1", "12:02:15", "2026-12-16T12:02:15Z"),
+            2: issue_view("open", "retitle 1", "12:03:00", None),
+            3: issue_view("closed", "retitle 2", "12:03:15", "2026-12-16T12:03:15Z"),
+            4: issue_view("open", "retitle 2", "12:03:30", None),
+            5: issue_view("closed", "retitle 3", "12:03:45", "2026-12-16T12:03:45Z"),
+            6: issue_view("open", "retitle 3", "12:04:00", None),
+            7: issue_view("closed", "retitle 4", "12:04:15", "2026-12-16T12:04:15Z"),
+            8: issue_view("open", "retitle 4", "12:04:30", None),
+            9: issue_view("closed", "retitle 5", "12:04:45", "2026-12-16T12:04:45Z"),
+            10: issue_view("open", "retitle 5", "12:05:00", None),
+            11: issue_view("closed", "retitle 6", "12:05:15", "2026-12-16T12:05:15Z"),
+            12: issue_view("open", "retitle 6", "12:05:30", None),
+            13: issue_view("closed", "retitle 7", "12:05:45", "2026-12-16T12:05:45Z"),
+            14: issue_view("open", "retitle 7", "12:06:00", None),
+        }
+        events_by_stage = {1: base + [ev("closed", "12:02:15")]}
+        events_by_stage[2] = events_by_stage[1] + [ev("reopened", "12:02:40"),
+                                                   ev("closed", "12:02:50"),
+                                                   ev("reopened", "12:03:00")]
+        events_by_stage[3] = events_by_stage[2] + [ev("reopened", "12:03:10"),
+                                                   ev("closed", "12:03:15")]
+        events_by_stage[4] = events_by_stage[3] + [ev("reopened", "12:03:25"),
+                                                   ev("closed", "12:03:28"),
+                                                   ev("reopened", "12:03:30")]
+        events_by_stage[5] = events_by_stage[4] + [ev("reopened", "12:03:40"),
+                                                   ev("closed", "12:03:45")]
+        events_by_stage[6] = events_by_stage[5] + [ev("reopened", "12:03:55"),
+                                                   ev("closed", "12:03:58"),
+                                                   ev("reopened", "12:04:00")]
+        events_by_stage[7] = events_by_stage[6] + [ev("closed", "12:04:15")]
+        events_by_stage[8] = events_by_stage[7] + [ev("reopened", "12:04:25"),
+                                                   ev("closed", "12:04:28"),
+                                                   ev("reopened", "12:04:30")]
+        events_by_stage[9] = events_by_stage[8] + [ev("reopened", "12:04:40"),
+                                                   ev("closed", "12:04:45")]
+        events_by_stage[10] = events_by_stage[9] + [ev("reopened", "12:04:55"),
+                                                    ev("closed", "12:04:58"),
+                                                    ev("reopened", "12:05:00")]
+        events_by_stage[11] = events_by_stage[10] + [ev("reopened", "12:05:10"),
+                                                     ev("closed", "12:05:15")]
+        events_by_stage[12] = events_by_stage[11] + [ev("reopened", "12:05:25"),
+                                                     ev("closed", "12:05:28"),
+                                                     ev("reopened", "12:05:30")]
+        events_by_stage[13] = events_by_stage[12] + [ev("closed", "12:05:45")]
+        events_by_stage[14] = events_by_stage[13] + [ev("reopened", "12:06:00")]
+
+        def operator_replaced(seen):
+            if seen.json().get("state") != "open":
+                return False
+            box.update(state="open", updated_at="2026-12-16T12:02:00Z", closed_at=None,
+                       operator_closed_at="2026-12-16T12:01:30Z")
+            return True
+
+        self.gh.route("PATCH", path41,
+                      {"number": 41, "state": "open", "title": "the duplicate",
+                       "user": {"login": "tiny-terminal"}, "updated_at": "2026-12-16T12:02:00Z",
+                       "closed_at": None, "html_url": "u41"},
+                      when=operator_replaced)
+        self.gh.route("GET", f"{path41}/events", base,
+                      when=lambda seen: box.get("operator_closed_at") is not None
+                      and box["stage"] == 0)
+        for stage in range(1, 15):
+            view = stages[stage]
+            if stage != 11:
+                self.gh.route("GET", path41, view,
+                              when=(lambda st: lambda seen: box["stage"] == st)(stage))
+            self.gh.route("GET", f"{path41}/events", events_by_stage[stage],
+                          when=(lambda st: lambda seen: box["stage"] == st)(stage))
+
+            def lands(seen, st=stage, view=view):
+                want = "closed" if st % 2 == 1 else "open"
+                if box["stage"] != st - 1 or seen.json().get("state") != want:
+                    return False
+                if st == 1 and not box.get("operator_closed_at"):
+                    return False
+                box.update(stage=st, state=view["state"],
+                           updated_at=view["updated_at"],
+                           closed_at=view["closed_at"], title=view["title"])
+                return True
+
+            self.gh.route("PATCH", path41, view, when=lands)
+        # At the last rung the budget is spent:
+        # the standing read still shows the
+        # operator's closure, the corrective
+        # reopen PATCH is skipped, and the
+        # operator reopens before the fallback
+        # read — the stage-11 reads answer
+        # closed through the standing read and
+        # open from the fallback read on.
+        def stage11_closed(seen):
+            if box["stage"] != 11:
+                return False
+            box["g11"] = box.get("g11", 0) + 1
+            return box["g11"] <= 2
+
+        self.gh.route("GET", path41, stages[11], when=stage11_closed)
+        self.gh.route("GET", path41, stages[12],
+                      when=lambda seen: box["stage"] == 11 and box.get("g11", 0) >= 3)
+        out = actions.close_issue({"repo": "tiny-terminal/brain", "number": 41,
+                                   "survivor": 40, "close_not_before": "2026-12-16T12:00:00Z", "recovery_owner": "outage-asks", "recovery_nonce": "0123456789abcdef0123456789abcdef", "expect_title_prefix": "the ", "expect_creator": "tiny-terminal", "comment": "duplicate of #40"})
+        patches = [r.json() for r in self.gh.requests("PATCH", path41)]
+        self.assertLessEqual(len(patches), 13,
+                             f"corrective PATCHes multiplied past the bound: {patches}")
+        self.assertEqual((out.get("undo_unconfirmed"), out.get("operator_handoff")),
+                         (True, True), (out, patches, box))
+        # The rung whose corrective PATCH the
+        # budget skipped sent nothing: a readback
+        # showing the operator's reopen must not
+        # record a reopen the hand did not
+        # perform. Every reopen-issue ledger row
+        # answers a PATCH this hand sent.
+        sent_reopens = [p for p in patches if p.get("state") == "open"]
+        recorded_reopens = [r for r in ledger() if r["verb"] == "reopen-issue"]
+        # Six reopens were sent; the last rung's
+        # reopen hands off unconfirmed before its
+        # record, so five rows stand. The
+        # budget-skipped rung adds none: the
+        # operator's reopen its fallback read
+        # shows is not a write this hand made.
+        self.assertEqual(len(sent_reopens), 6, patches)
+        self.assertEqual(len(recorded_reopens), 5,
+                         (recorded_reopens, patches, out, box))
+        # The skipped rung answers a distinct
+        # budget-exhausted result, not a
+        # reconciliation of the operator's
+        # reopen as this hand's corrective
+        # PATCH.
+        self.assertEqual(out.get("correction_budget_exhausted"), True, out)
+
     def test_the_corrective_reopen_matches_the_close_by_its_closed_at(self):
         # The compensating close's PATCH reply
         # carries updated_at past its closed_at

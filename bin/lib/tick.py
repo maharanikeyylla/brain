@@ -876,7 +876,7 @@ def _fresh_charge_standing(op: str, rejections: int | None = None) -> bool:
 
 def _broker_paid(day: str) -> dict[str, str]:
     """The broker debit proofs from the caps file:
-    operation -> "<day>:<fingerprint>", the debit
+    operation -> "<day>:<fingerprint>:<payer>", the debit
     the broker itself landed for the admission
     binding those words (the fingerprint binds
     repo+title). A charge record alone names only
@@ -933,7 +933,35 @@ def _broker_admission_paid(op: str, fingerprint: str, *, today_only: bool = True
     proof = _broker_paid(day).get(op)
     if proof is None:
         return False
-    return proof == f"{day}:{fingerprint}" if today_only else proof.endswith(f":{fingerprint}")
+    parts = proof.split(":", 2)
+    if len(parts) < 2 or parts[1] != fingerprint:
+        return False
+    return parts[0] == day if today_only else True
+
+
+def _broker_admission_payer(op: str, fingerprint: str, *, today_only: bool = True) -> str | None:
+    """The principal the broker debit proof for OP's
+    admission binding names as its payer, landed
+    atomically with the debit: the workflow whose
+    slot paid for these words ("" for the mind's
+    shared bearer). None when no proof for these
+    words stands, or the standing proof predates
+    payer naming and cannot say whose debit it
+    was. The payer is the recoverable transfer
+    obligation: a debit whose ownership transfer
+    then failed to save still names its payer
+    here, so the payer's counted retry completes
+    the transfer without another slot."""
+    day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
+    proof = _broker_paid(day).get(op)
+    if proof is None:
+        return None
+    parts = proof.split(":", 2)
+    if len(parts) < 3 or parts[1] != fingerprint:
+        return None
+    if today_only and parts[0] != day:
+        return None
+    return parts[2]
 
 
 def _write_caps(day: str, counts: dict[str, int], charged: dict[str, str],
@@ -1038,7 +1066,8 @@ def _charge_admission(do: str, op: str, *, today_only: bool = False) -> bool:
     return True
 
 
-def _charge_broker_admission(do: str, op: str, fingerprint: str) -> bool:
+def _charge_broker_admission(do: str, op: str, fingerprint: str,
+                             principal: str | None = None) -> bool:
     """Charges DO's daily allowance for the broker
     admission OP binding FINGERPRINT's words: the
     count, the charge record and the debit proof
@@ -1061,7 +1090,7 @@ def _charge_broker_admission(do: str, op: str, fingerprint: str) -> bool:
     limit = mind_cap(do) if do in MIND_CAPS else None
     with _caps_lock():
         day = dt.datetime.fromtimestamp(hand.now(), dt.timezone.utc).strftime("%Y-%m-%d")
-        if _broker_paid(day).get(op) == f"{day}:{fingerprint}":
+        if _broker_admission_paid(op, fingerprint):
             return False
         counts, charged = _caps_state(day)
         if limit is not None and counts.get(key, 0) >= limit:
@@ -1069,13 +1098,14 @@ def _charge_broker_admission(do: str, op: str, fingerprint: str) -> bool:
         counts[key] = counts.get(key, 0) + 1
         charged[op] = day
         paid = _broker_paid(day)
-        paid[op] = f"{day}:{fingerprint}"
+        paid[op] = f"{day}:{fingerprint}:{principal or ''}"
         _write_caps(day, counts, charged, broker_paid=paid)
     return True
 
 
 def _charge_fresh_admission(do: str, op: str, rejections: int | None = None,
-                            fingerprint: str | None = None) -> bool:
+                            fingerprint: str | None = None,
+                            principal: str | None = None) -> bool:
     """Charges DO's daily allowance for a new send under
     operation OP even when an earlier charge stands under
     it today: the standing charge paid for the send that
@@ -1113,7 +1143,7 @@ def _charge_fresh_admission(do: str, op: str, rejections: int | None = None,
             # for, in the same replace, so a later
             # retry reads this debit — never a
             # stranger's — as its payment.
-            paid[op] = f"{day}:{fingerprint}"
+            paid[op] = f"{day}:{fingerprint}:{principal or ''}"
         _write_caps(day, counts, charged, fresh=fresh, broker_paid=paid)
     return True
 

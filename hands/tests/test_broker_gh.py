@@ -110,6 +110,17 @@ class GhCase(BrokerCase):
         (registry / name).write_text(f"{token}\n{os.getpid()} {starttime}\n")
         return f"{name}:{token}"
 
+    def _seed_admission(self, op, repo, title, principal="__absent__"):
+        path = self.root / "state" / "broker" / "create-admissions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        got = json.loads(path.read_text()) if path.exists() else {}
+        record = {"repo": repo, "title": title, "day": "2026-12-21"}
+        if principal != "__absent__":
+            record["principal"] = principal
+        got[op] = record
+        path.write_text(json.dumps(got))
+
+
     def folder(self, rel="work/tool", files=None):
         top = self.home / rel
         for name, text in (files or {"README.md": "# tool\n", "src/main.py": "print('hi')\n"}).items():
@@ -255,16 +266,6 @@ class GhVerbsTest(GhCase):
         lookup = {"repo": "tiny-terminal/brain", "nonce": "0123456789abcdef"}
         code, out = self.gh("create-outcome", lookup, tool=self.as_tool("outage-asks"))
         self.assertEqual((code, out["status"]), (200, "ok"), out)
-
-    def _seed_admission(self, op, repo, title, principal="__absent__"):
-        path = self.root / "state" / "broker" / "create-admissions.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        got = json.loads(path.read_text()) if path.exists() else {}
-        record = {"repo": repo, "title": title, "day": "2026-12-21"}
-        if principal != "__absent__":
-            record["principal"] = principal
-        got[op] = record
-        path.write_text(json.dumps(got))
 
     def test_a_named_title_does_not_answer_another_workflows_create(self):
         # Naming repo+nonce+exact title is not
@@ -1036,6 +1037,112 @@ class GhDoOpenIssueTest(GhCase):
         self.assertEqual(out["op"], "dddddddddddddddd")
         after = len([c for c in self.hand_calls() if c["argv"] == ["open-issue"]])
         self.assertEqual(after, before)
+    def test_a_paid_retry_completes_a_failed_ownership_transfer_without_charging_again(self):
+        # Workflow B paid for a retry owned by A,
+        # but the transfer write failed after the
+        # debit landed: the recorded owner still
+        # stands A while the debit proof names B
+        # as payer. B's counted retry completes
+        # the transfer from that proof, without
+        # spending another slot.
+        op = "cccccccccccccccc"
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_UNCERTAIN_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        admissions_path = self.root / "state" / "broker" / "create-admissions.json"
+        admissions = json.loads(admissions_path.read_text())
+        admissions[op]["principal"] = "workflow-a"
+        admissions_path.write_text(json.dumps(admissions))
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        charged_before = json.loads(caps_path.read_text())["counts"]["open_issue"]
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        admissions = json.loads(admissions_path.read_text())
+        self.assertIsNone(admissions[op].get("principal"), admissions[op])
+        charged_after = json.loads(caps_path.read_text())["counts"]["open_issue"]
+        self.assertEqual(charged_after, charged_before)
+
+    def test_an_open_issue_replay_answers_only_the_admitting_workflow(self):
+        # The /do replay of a landed create
+        # answers the issue only to the workflow
+        # the admission recorded: another workflow
+        # naming the same op and words is refused
+        # the landed issue's number and URL, as
+        # create-outcome already refuses it.
+        op = "dddddddddddddddd"
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_ECHO_OP": "1", "FAKE_GH_OPENED_OP": op})
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (500, "error"), out)
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op},
+                              tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        self.assertEqual((code, out["status"]), (200, "ok"), out)
+        self.assertEqual(out["result"]["number"], 41)
+
+    def test_a_gh_open_issue_replay_refuses_a_workflow_that_did_not_admit_it(self):
+        # A /gh open-issue replay under a stored
+        # op dispatches to a hand that replays the
+        # landed issue: a workflow the admission
+        # did not record is refused before
+        # dispatch, and nothing is sent.
+        op = "0123456789abcdef"
+        self.start()
+        self._seed_admission(op, "tiny-terminal/brain",
+                             "crash on empty input", principal=None)
+        code, out = self.gh("open-issue", {"repo": "tiny-terminal/brain",
+                                           "title": "crash on empty input",
+                                           "body": "b", "op": op},
+                            tool=self.as_tool("other-tool"))
+        self.assertEqual(out["status"], "refused", out)
+        sent = [c for c in self.hand_calls() if c["argv"] == ["open-issue"]]
+        self.assertEqual(sent, [])
+
+    def test_a_standing_fresh_charge_does_not_transfer_ownership_to_a_non_payer(self):
+        # The stale-charge retry finds a bound
+        # fresh charge already standing — paid by
+        # the workflow that admitted the create —
+        # so this call debits nothing and takes
+        # no ownership: the recorded owner stands.
+        import hashlib
+        op = "abababababababab"
+        stale = json.dumps({"status": "ok", "result": {"stale_charge": True,
+                                                       "rejections": 1}})
+        self.start(MIND_ISSUES_PER_DAY="5",
+                   env={"FAKE_GH_OUT_OPEN_ISSUE": stale})
+        caps_path = self.root / "state" / "tick" / "caps.json"
+        caps_path.parent.mkdir(parents=True, exist_ok=True)
+        # The caps day is the broker's today:
+        # seed it from a warmup charge's day by
+        # writing the day the broker reports in
+        # its own caps file after one dispatch.
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "warmup", "text": "b",
+                                      "op": "9999999999999999"})
+        caps = json.loads(caps_path.read_text())
+        day = caps["day"]
+        fingerprint = hashlib.sha256(
+            f"tiny-terminal/brain\0t".encode()).hexdigest()[:32]
+        caps["charged"][op] = day
+        caps.setdefault("fresh", {})[op] = f"{day}:1"
+        caps.setdefault("broker_paid", {})[op] = f"{day}:{fingerprint}:workflow-a"
+        caps_path.write_text(json.dumps(caps))
+        self._seed_admission(op, "tiny-terminal/brain", "t",
+                             principal="workflow-a")
+        charged_before = caps["counts"]["open_issue"]
+        code, out = self.post("/do", {"do": "open_issue", "repo": "tiny-terminal/brain",
+                                      "title": "t", "text": "b", "op": op})
+        admissions = json.loads(
+            (self.root / "state" / "broker" / "create-admissions.json").read_text())
+        self.assertEqual(admissions[op].get("principal"), "workflow-a", admissions[op])
+        charged_after = json.loads(caps_path.read_text())["counts"]["open_issue"]
+        self.assertEqual(charged_after, charged_before)
 
     def test_a_revised_request_is_not_answered_with_the_originals_issue(self):
         # "a — b" and "a, b" publish the same title,

@@ -633,6 +633,55 @@ def _record_admission(op: str, repo: Any, title: Any, principal: Any = None,
     return True
 
 
+def _complete_paid_transfer(op: str, repo: Any, title: Any, principal: Any) -> bool:
+    """Complete an ownership transfer a paid debit
+    already earned: the debit proof names its
+    payer atomically with the debit, so when the
+    transfer write after that debit failed to
+    save, the payer's counted retry finds the
+    obligation in the proof and finishes the
+    transfer here, without another slot. True
+    when the recorded owner now stands as
+    PRINCIPAL (transferred now, or already
+    standing); False when no transfer is owed
+    this caller, or the write failed again and
+    the obligation stands in the proof for the
+    next retry."""
+    binding = _admission_binding(op, repo, title)
+    if binding is None:
+        return False
+    if binding.get("principal") == principal and "principal" in binding:
+        return True
+    payer = tick._broker_admission_payer(
+        op, _admission_fingerprint(repo, title), today_only=False)
+    if payer is None or payer != (principal or ""):
+        return False
+    return _record_admission(op, repo, title, principal, transfer=True)
+
+
+def _replay_owner_ok(op: str, repo: Any, title: Any, principal: Any) -> bool:
+    """Whether PRINCIPAL may be answered a create's
+    landed issue on a replay path, under the rule
+    create-outcome applies: the workflow the
+    admission recorded, the payer a debit proof
+    names (whose transfer may still be owed), or
+    — for a record written before principals
+    were kept — the mind alone. No standing
+    binding for these words records no owner to
+    scope against, and the replay answers as it
+    did before admissions were kept."""
+    binding = _admission_binding(op, repo, title)
+    if binding is None:
+        return True
+    if "principal" in binding and binding.get("principal") == principal:
+        return True
+    if "principal" not in binding and principal is None:
+        return True
+    payer = tick._broker_admission_payer(
+        op, _admission_fingerprint(repo, title), today_only=False)
+    return payer is not None and payer == (principal or "")
+
+
 def _drop_admission(op: str) -> None:
     path = _admissions_path()
     try:
@@ -713,6 +762,22 @@ def do(body: Json, entry: Json) -> Json:
                     raise Refused("that op already names a different create; "
                                   "a revised create needs a new op")
                 if landed is not None and landed.get("status") == "ok":
+                    # A replay answers the landed
+                    # issue only to its owner, as
+                    # create-outcome does: naming the
+                    # op and its words is not
+                    # ownership. A payer whose
+                    # ownership transfer failed to
+                    # save completes it here first,
+                    # from the debit proof.
+                    _complete_paid_transfer(create_op, repo, body.get("title"),
+                                            entry.get("principal"))
+                    if not _replay_owner_ok(create_op, repo, body.get("title"),
+                                            entry.get("principal")):
+                        raise Refused("that op's create answers only the workflow "
+                                      "that admitted it: naming another workflow's "
+                                      "op and title is not ownership — reconcile a "
+                                      "create you sent under the job that sent it")
                     # The confirmed issue rides at
                     # landed["result"], the shape a fresh
                     # success answers with: handing the
@@ -884,6 +949,13 @@ def do(body: Json, entry: Json) -> Json:
             elif isinstance(landed, dict):
                 landed = {**landed, "rejections": fresh_rejections}
     spent_cap: str | None = None
+    if verb == "open_issue" and create_op is not None and counted_retry:
+        # A counted retry whose debit proof names
+        # this caller as payer completes any
+        # ownership transfer that debit earned but
+        # could not save, without another slot.
+        _complete_paid_transfer(create_op, hand_body.get("repo"),
+                                hand_body.get("title"), entry.get("principal"))
     if verb == "open_issue" and create_op is not None and not counted_retry:
         # The admission and its cap charge commit
         # together, in that order: the binding names
@@ -925,7 +997,8 @@ def do(body: Json, entry: Json) -> Json:
                     admission_debited = tick._charge_fresh_admission(
                         verb, create_op, bound_rejections,
                         fingerprint=_admission_fingerprint(
-                            hand_body.get("repo"), hand_body.get("title")))
+                            hand_body.get("repo"), hand_body.get("title")),
+                        principal=entry.get("principal"))
                     if bound_rejections is not None:
                         # The claim re-validates the
                         # count this charge was bound
@@ -952,7 +1025,8 @@ def do(body: Json, entry: Json) -> Json:
                     # for two creates.
                     admission_debited = tick._charge_broker_admission(
                         verb, create_op, _admission_fingerprint(
-                            hand_body.get("repo"), hand_body.get("title")))
+                            hand_body.get("repo"), hand_body.get("title")),
+                        principal=entry.get("principal"))
         except ValueError as exc:  # the day's cap, spent between the check and the count
             if not reconcile_only:
                 if not rejected_retry:
@@ -983,9 +1057,18 @@ def do(body: Json, entry: Json) -> Json:
             # it), so a retry that could not pay
             # takes nothing from the workflow
             # that admitted the create.
-            _record_admission(create_op, hand_body.get("repo"),
-                              hand_body.get("title"), entry.get("principal"),
-                              transfer=True)
+            if not _record_admission(create_op, hand_body.get("repo"),
+                                     hand_body.get("title"), entry.get("principal"),
+                                     transfer=True):
+                # The transfer could not be
+                # saved: the debit proof names
+                # this payer, so the payer's
+                # counted retry completes the
+                # transfer from the proof
+                # instead of the recorded owner
+                # standing against its own
+                # create-outcome forever.
+                pass
         counted_retry = True
     if verb == "open_issue" and create_op is not None and not hand.dry_run() \
             and "fresh_rejections" not in hand_body and not hand_body.get("reconcile_only"):
@@ -1059,7 +1142,8 @@ def do(body: Json, entry: Json) -> Json:
             admission_debited = tick._charge_fresh_admission(
                 verb, create_op, proven,
                 fingerprint=_admission_fingerprint(
-                    hand_body.get("repo"), hand_body.get("title")))
+                    hand_body.get("repo"), hand_body.get("title")),
+                principal=entry.get("principal"))
         except ValueError as exc:
             spent_cap = str(exc)
             hand_body = {**hand_body, "reconcile_only": True}
@@ -1069,13 +1153,38 @@ def do(body: Json, entry: Json) -> Json:
                 hand_body = {**hand_body, "fresh_rejections": proven}
             else:
                 hand_body.pop("fresh_rejections", None)
-            # The fresh charge landed: this
-            # payer owns the admission, as at
-            # the first charge step.
-            _record_admission(create_op, hand_body.get("repo"),
-                              hand_body.get("title"), entry.get("principal"),
-                              transfer=True)
+            if admission_debited:
+                # The fresh charge landed: this
+                # payer owns the admission, as at
+                # the first charge step. A bound
+                # fresh charge already standing
+                # debited nothing for this call —
+                # a concurrent payer's slot, or a
+                # rehearsal — and takes no
+                # ownership; a transfer that
+                # cannot be saved stands owed in
+                # the debit proof, as at the
+                # first charge step.
+                _record_admission(create_op, hand_body.get("repo"),
+                                  hand_body.get("title"), entry.get("principal"),
+                                  transfer=True)
         counted_retry = True
+    if verb == "open_issue" and create_op is not None and code == 0 \
+            and not hand.dry_run():
+        result_now = out.get("result") if isinstance(out.get("result"), dict) else out
+        if isinstance(result_now, dict) and result_now.get("number") is not None \
+                and not _replay_owner_ok(create_op, hand_body.get("repo"),
+                                         hand_body.get("title"),
+                                         entry.get("principal")):
+            # The dispatch reconciled a landed
+            # issue for a caller the admission
+            # does not name: its number and URL
+            # answer only the admitting
+            # workflow, as on the replay paths.
+            raise Refused("that op's create answers only the workflow "
+                          "that admitted it: naming another workflow's "
+                          "op and title is not ownership — reconcile a "
+                          "create you sent under the job that sent it")
     if not held:
         _settle_reply(verb, body, code, out)
     answer = _hand_answer(code, out, entry)
@@ -2572,6 +2681,26 @@ def gh(body: Json, entry: Json) -> Json:
                         gh_identity, args.get("repo"), args.get("title")) is None:
                     raise Refused("that op already names a different create; "
                                   "a revised create needs a new op")
+                if isinstance(recorded, dict):
+                    # A replay under a standing
+                    # binding dispatches to a hand
+                    # that replays the landed
+                    # issue: it answers only the
+                    # workflow the admission
+                    # recorded (a payer whose
+                    # transfer could not be saved
+                    # completes it here first), as
+                    # create-outcome answers.
+                    _complete_paid_transfer(gh_identity, args.get("repo"),
+                                            args.get("title"),
+                                            entry.get("principal"))
+                    if not _replay_owner_ok(gh_identity, args.get("repo"),
+                                            args.get("title"),
+                                            entry.get("principal")):
+                        raise Refused("that op's create answers only the workflow "
+                                      "that admitted it: naming another workflow's "
+                                      "op and title is not ownership — reconcile a "
+                                      "create you sent under the job that sent it")
                 if not isinstance(recorded, dict) and not _record_admission(
                         gh_identity, args.get("repo"),
                         _request_title(args.get("title")),
