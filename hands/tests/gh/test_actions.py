@@ -4573,6 +4573,10 @@ class IssueTest(Scratch):
                              comp_final_overwrite=False,
                              comp_final_retitled_during_finalscan=False,
                              comp_final_repair_reversed=False,
+                             term_restore_readback_open=False,
+                             term_restore_borrowed_stamp=False,
+                             term_restore_retitled=False,
+                             term_restore_overwrite=False,
                              comp_retitled_during_scan=False,
                              comp_reply_unconfirmed=False,
                              stamp_reopen_dup=False,
@@ -5554,6 +5558,217 @@ class IssueTest(Scratch):
                             {"event": "closed",
                              "created_at": "2026-12-16T12:13:00Z"}],
                         when=lambda seen: box.get("comp_final_restore_seen"))
+                    if term_restore_readback_open:
+                        # The terminal restore PATCH
+                        # confirms the close (12:13)
+                        # but an operator reopens
+                        # before the read-back, which
+                        # shows open: the confirmed
+                        # close must already stand in
+                        # the ledger.
+                        self.gh.route(
+                            "GET", "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("open", "2026-12-16T12:13:30Z", None),
+                                 title="retitled by a maintainer"),
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen"))
+                    if term_restore_borrowed_stamp:
+                        # The terminal restore PATCH
+                        # reply never says closed and
+                        # only a maintainer's own
+                        # closure (12:13:30) stands
+                        # at the read-back: its stamp
+                        # must not be borrowed to
+                        # attribute that closure to
+                        # the restore.
+                        def borrowed_lands(seen):
+                            if (seen.json().get("state") != "closed"
+                                    or not box.get(
+                                        "comp_final_repair_seen")):
+                                return False
+                            if box.get("comp_final_restore_seen"):
+                                return False
+                            box.update(
+                                state="closed",
+                                updated_at="2026-12-16T12:13:30Z",
+                                closed_at="2026-12-16T12:13:30Z",
+                                comp_final_restore_seen=True)
+                            return True
+
+                        borrowed = dict(
+                            view("closed", "2026-12-16T12:13:00Z",
+                                 "2026-12-16T12:13:00Z"),
+                            title="retitled by a maintainer")
+                        borrowed = {k: v for k, v in borrowed.items()
+                                    if k != "state"}
+                        self.gh.route(
+                            "PATCH",
+                            "/repos/tiny-terminal/brain/issues/41",
+                            borrowed, when=borrowed_lands)
+                        self.gh.route(
+                            "GET", "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("closed", "2026-12-16T12:13:30Z",
+                                      "2026-12-16T12:13:30Z"),
+                                 title="retitled by a maintainer"),
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen"))
+                        self.gh.route(
+                            "GET",
+                            "/repos/tiny-terminal/brain/issues/41/events",
+                            reversed_events + [
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:13:30Z"}],
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen"))
+                    if term_restore_retitled:
+                        # The maintainer retitles the
+                        # issue after the terminal
+                        # restore's binding read, so
+                        # its PATCH confirms closure
+                        # under another title: the
+                        # reply-proven title change
+                        # is a wrong close, undone
+                        # with its own compensation
+                        # witness (reopen 12:14).
+                        def retitled_lands(seen):
+                            if (seen.json().get("state") != "closed"
+                                    or not box.get(
+                                        "comp_final_repair_seen")):
+                                return False
+                            if box.get("comp_final_restore_seen"):
+                                return False
+                            box.update(
+                                state="closed",
+                                updated_at="2026-12-16T12:13:00Z",
+                                closed_at="2026-12-16T12:13:00Z",
+                                comp_final_restore_seen=True)
+                            return True
+
+                        self.gh.route(
+                            "PATCH",
+                            "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("closed", "2026-12-16T12:13:00Z",
+                                      "2026-12-16T12:13:00Z"),
+                                 title="retitled again by a maintainer"),
+                            when=retitled_lands)
+                        self.gh.route(
+                            "GET", "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("closed", "2026-12-16T12:13:00Z",
+                                      "2026-12-16T12:13:00Z"),
+                                 title="retitled again by a maintainer"),
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen")
+                            and not box.get("term_comp_seen"))
+                        self.gh.route(
+                            "GET",
+                            "/repos/tiny-terminal/brain/issues/41/events",
+                            reversed_events + [
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:13:00Z"}],
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen")
+                            and not box.get("term_comp_seen"))
+
+                        def term_comp_lands(seen):
+                            if (seen.json().get("state") != "open"
+                                    or not box.get(
+                                        "comp_final_restore_seen")):
+                                return False
+                            if box.get("term_comp_seen"):
+                                return False
+                            box.update(
+                                state="open",
+                                updated_at="2026-12-16T12:14:00Z",
+                                closed_at=None, term_comp_seen=True)
+                            return True
+
+                        self.gh.route(
+                            "PATCH",
+                            "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("open", "2026-12-16T12:14:00Z",
+                                      None),
+                                 title="retitled again by a maintainer"),
+                            when=term_comp_lands)
+                        self.gh.route(
+                            "GET", "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("open", "2026-12-16T12:14:00Z",
+                                      None),
+                                 title="retitled again by a maintainer"),
+                            when=lambda seen: box.get("term_comp_seen"))
+                        self.gh.route(
+                            "GET",
+                            "/repos/tiny-terminal/brain/issues/41/events",
+                            reversed_events + [
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:13:00Z"},
+                                {"event": "reopened",
+                                 "created_at": "2026-12-16T12:14:00Z"}],
+                            when=lambda seen: box.get("term_comp_seen"))
+                    if term_restore_overwrite:
+                        # The maintainer closes and
+                        # reopens again (12:12:30,
+                        # 12:12:45) between the
+                        # terminal restore's binding
+                        # read and its PATCH, so the
+                        # restore close (12:13) lands
+                        # on their newer open state:
+                        # the attribution must repair
+                        # it with one bound reopen
+                        # (12:14) instead of handing
+                        # the witness off closed.
+                        self.gh.route(
+                            "GET",
+                            "/repos/tiny-terminal/brain/issues/41/events",
+                            reversed_events + [
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:12:30Z"},
+                                {"event": "reopened",
+                                 "created_at": "2026-12-16T12:12:45Z"},
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:13:00Z"}],
+                            when=lambda seen: box.get(
+                                "comp_final_restore_seen")
+                            and not box.get("term_repair_seen"))
+
+                        def term_repair_lands(seen):
+                            if (seen.json().get("state") != "open"
+                                    or not box.get(
+                                        "comp_final_restore_seen")):
+                                return False
+                            if box.get("term_repair_seen"):
+                                return False
+                            box.update(
+                                state="open",
+                                updated_at="2026-12-16T12:14:00Z",
+                                closed_at=None, term_repair_seen=True)
+                            return True
+
+                        self.gh.route(
+                            "PATCH",
+                            "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("open", "2026-12-16T12:14:00Z",
+                                      None),
+                                 title="retitled by a maintainer"),
+                            when=term_repair_lands)
+                        self.gh.route(
+                            "GET", "/repos/tiny-terminal/brain/issues/41",
+                            dict(view("open", "2026-12-16T12:14:00Z",
+                                      None),
+                                 title="retitled by a maintainer"),
+                            when=lambda seen: box.get("term_repair_seen"))
+                        self.gh.route(
+                            "GET",
+                            "/repos/tiny-terminal/brain/issues/41/events",
+                            reversed_events + [
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:12:30Z"},
+                                {"event": "reopened",
+                                 "created_at": "2026-12-16T12:12:45Z"},
+                                {"event": "closed",
+                                 "created_at": "2026-12-16T12:13:00Z"},
+                                {"event": "reopened",
+                                 "created_at": "2026-12-16T12:14:00Z"}],
+                            when=lambda seen: box.get("term_repair_seen"))
         return box
 
     def _corrective_close(self):
@@ -6246,6 +6461,98 @@ class IssueTest(Scratch):
                                     "/repos/tiny-terminal/brain/issues/41")]
         self.assertEqual(patches[-1],
                          {"state": "closed", "state_reason": "completed"})
+
+
+    def test_a_terminal_restore_close_confirmed_by_reply_is_recorded_before_the_readback(self):
+        # The terminal restore PATCH confirms
+        # the close at 12:13, then an operator
+        # reopens before the read-back: the
+        # confirmed close must already stand
+        # in the ledger, or the action
+        # history loses a state change that
+        # landed.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True, comp_final_overwrite=True,
+            comp_final_repair_reversed=True,
+            term_restore_readback_open=True)
+        out = self._corrective_close()
+        self.assertIn("comp_final_restore_seen", box)
+        closes = [r for r in ledger()
+                  if r["verb"] == "close-issue" and r["ref"] == "41"]
+        self.assertEqual(len(closes), 4)
+        self.assertEqual(out["operator_handoff"], True)
+
+    def test_a_terminal_restore_never_borrows_a_successor_stamp(self):
+        # The terminal restore reply never
+        # said closed; the closure standing
+        # at the read-back is the
+        # maintainer's own (12:13:30). Its
+        # stamp must not attribute their
+        # closure to the restore: the bound
+        # reopen's witness (12:12) rides the
+        # handoff instead of a restored
+        # claim.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True, comp_final_overwrite=True,
+            comp_final_repair_reversed=True,
+            term_restore_borrowed_stamp=True)
+        out = self._corrective_close()
+        self.assertIn("comp_final_restore_seen", box)
+        self.assertEqual(
+            (out["reopen_witness_title"],
+             out["reopen_witness_updated_at"]),
+            ("retitled by a maintainer", "2026-12-16T12:12:00Z"))
+
+    def test_a_terminal_restore_reply_naming_another_title_is_compensated(self):
+        # The maintainer retitles after the
+        # terminal restore's binding read,
+        # so its PATCH confirms closure
+        # under another title: the event
+        # attribution alone would pass, but
+        # the reply-proven title change is a
+        # wrong close and is undone with its
+        # own compensation witness.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True, comp_final_overwrite=True,
+            comp_final_repair_reversed=True,
+            term_restore_retitled=True)
+        out = self._corrective_close()
+        self.assertIn("term_comp_seen", box)
+        self.assertEqual(box["state"], "open")
+        self.assertEqual(
+            (out["reopen_witness_title"],
+             out["reopen_witness_updated_at"]),
+            ("retitled again by a maintainer", "2026-12-16T12:14:00Z"))
+
+    def test_a_terminal_restore_that_closed_a_newer_open_state_is_repaired(self):
+        # The maintainer closes and reopens
+        # again between the terminal
+        # restore's binding read and its
+        # PATCH, so the restore close lands
+        # on their newer open state: the
+        # attribution repairs it with one
+        # bound reopen instead of handing
+        # the witness off with the issue
+        # closed.
+        box = self._corrective_scaffold(
+            "2026-12-16T12:06:00Z", raced=True,
+            comp_reply_retitled=True, comp_raced=True,
+            comp_restore_raced=True, comp_final_overwrite=True,
+            comp_final_repair_reversed=True,
+            term_restore_overwrite=True)
+        out = self._corrective_close()
+        self.assertIn("term_repair_seen", box)
+        self.assertEqual(box["state"], "open")
+        self.assertEqual(
+            (out["reopen_witness_title"],
+             out["reopen_witness_updated_at"]),
+            ("retitled by a maintainer", "2026-12-16T12:14:00Z"))
 
     def test_a_retitle_during_the_compensation_scan_refuses_the_reopen(self):
         # The maintainer retitles the closed
